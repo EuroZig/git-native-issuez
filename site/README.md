@@ -10,8 +10,9 @@ sectioned docs, a changelog with an RSS feed and a community page.
 - `mise install`: installs Zine
 - `mise dev`: runs the Zine dev server with live reload (http://127.0.0.1:1990/)
 - `mise build`: builds the site into `public/`
-- `mise run screens`: copies the screenshots from `../docs/` into
-  `assets/screens/` (runs automatically before `mise dev` and `mise build`)
+- `mise run screens`: tints the screenshots from `../docs/` in the brand's
+  ink and teal into `assets/screens/` (ImageMagick; committed, so run it
+  after a screenshot changes)
 - `mise run brand`: refreshes the committed `assets/brand/` from a checkout
   of the design system at `design/` (gitignored; the design system isn't
   public, so the site builds without it)
@@ -47,14 +48,15 @@ From the repository root: `mise site` (the dev server), or
 | `assets/site.js` | Theme toggle, mobile menu, copy buttons |
 | `assets/icons/` | Vendored [lucide](https://lucide.dev) icons (ISC) |
 | `assets/docs-nav.ziggy` | Docs sidebar |
-| `assets/brand/` | The design system's tokens, Ubuntu fonts (with their licence, `UFL.txt`) and hero image (copied by `mise run brand`) |
+| `assets/brand/` | The design system's tokens, Ubuntu fonts (with their licence, `UFL.txt`) (copied by `mise run brand`) |
+| `assets/screens/` | Every screenshot the site shows: those of `../docs/`, tinted in ink and teal by `mise run screens` |
+| `assets/hero.ziggy` | The landing page's carousel: its screenshots in order, with titles and alt texts |
 | `assets/favicon/` | The project mark: lucide's git-branch in brand teal on ink (`favicon.svg`, PNGs made with `rsvg-convert`) |
 
 ## Design system
 
 Colors, type, radii and spacing come from `assets/brand/system/variables.css`,
-a copy of the Staffinity design system's tokens, with its Ubuntu fonts
-and hero image. The design system isn't public, so the copy is
+a copy of the Staffinity design system's tokens, with its Ubuntu fonts. The design system isn't public, so the copy is
 committed. To pick up a new version, check the design system out at
 `design/` (gitignored), run `mise run brand` and commit `assets/brand/`.
 

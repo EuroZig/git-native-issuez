@@ -11,7 +11,7 @@ the keys, and the mouse works everywhere.
 
 # [The list]($heading.id('the-list'))
 
-[The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/issuez-list.png').alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
+[The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/list.png').alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
 
 The list (`1`) is sortable and filterable, optionally as a tree of
 sub-issues. The filter takes words and `key:value` terms:
@@ -22,9 +22,9 @@ label:ui @ada p:high is:blocked -label:wontfix
 
 `b` sorts then by a second key, within the groups the first one has in
 common: by priority then by rank, say, with each group named on a line of
-its own.
+its own in the list, and between the cards on the board.
 
-[The list sorted by priority, then by rank, with a line for each priority](<$image.siteAsset('screens/issuez-group-sorting.png').alt('The list sorted by priority, then by rank, with a line for each priority')>)
+[The board sorted by priority, then by rank, with each priority named between the cards](<$image.siteAsset('screens/group-sorting.png').alt('The board sorted by priority, then by rank, with each priority named between the cards')>)
 
 # [The board]($heading.id('the-board'))
 
@@ -32,7 +32,7 @@ The board (`2`) has a column per workflow state, in your own order. Drag a
 card to its place in its column or in another one, or move it with `J` and
 `K`. The order is the issues' `X-Rank` field, shared like any other.
 
-[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/issuez-board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
+[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 # [An issue]($heading.id('an-issue'))
 
@@ -41,7 +41,7 @@ edited in place. Descriptions and comments are rendered as Markdown:
 headings, emphasis, code, lists, quotes, tables and links. `r` shows them
 as written.
 
-[An issue with its description rendered as Markdown](<$image.siteAsset('screens/issuez-markdown.png').alt('An issue with its description rendered as Markdown')>)
+[An issue with its description rendered as Markdown](<$image.siteAsset('screens/markdown.png').alt('An issue with its description rendered as Markdown')>)
 
 # [Milestones and the timeline]($heading.id('milestones-and-the-timeline'))
 
@@ -52,7 +52,7 @@ the days. In its edit mode (`E`), bars move and stretch with the keys or
 the mouse, and nothing is written until `ctrl+s` applies every change at
 once.
 
-[The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers](<$image.siteAsset('screens/issuez-gantt.png').alt('The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers')>)
+[The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers](<$image.siteAsset('screens/gantt.png').alt('The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers')>)
 
 Schedules count working days once you say which they are:
 

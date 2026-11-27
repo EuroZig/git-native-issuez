@@ -72,4 +72,60 @@
 		});
 		pre.appendChild(btn);
 	});
+
+	// Hero carousel: tabs pick a slide, the tab follows the slide in view
+	// (also when swiped), and it advances on its own every 6 s, except
+	// while hovered or focused, or with reduced motion.
+	document.querySelectorAll("[data-carousel]").forEach(function (carousel) {
+		var track = carousel.querySelector("[data-carousel-track]");
+		// The tabs and the dots: each names its slide, counting from 1.
+		var controls = Array.prototype.slice.call(carousel.querySelectorAll("[data-slide]"));
+		var count = track.children.length;
+		if (count === 0) return;
+		var current = 0;
+
+		function mark(i) {
+			current = i;
+			controls.forEach(function (c) {
+				c.setAttribute("aria-current", Number(c.dataset.slide) - 1 === i ? "true" : "false");
+			});
+		}
+
+		function show(i) {
+			i = (i + count) % count;
+			track.scrollTo({ left: i * track.clientWidth });
+			mark(i);
+		}
+
+		controls.forEach(function (c) {
+			c.addEventListener("click", function () { show(Number(c.dataset.slide) - 1); });
+		});
+		carousel.querySelectorAll("[data-carousel-step]").forEach(function (b) {
+			b.addEventListener("click", function () { show(current + Number(b.dataset.carouselStep)); });
+		});
+
+		var settle;
+		track.addEventListener("scroll", function () {
+			clearTimeout(settle);
+			settle = setTimeout(function () {
+				var i = Math.round(track.scrollLeft / track.clientWidth);
+				if (i !== current) mark(i);
+			}, 80);
+		});
+
+		var paused = false;
+		["mouseenter", "focusin"].forEach(function (e) {
+			carousel.addEventListener(e, function () { paused = true; });
+		});
+		["mouseleave", "focusout"].forEach(function (e) {
+			carousel.addEventListener(e, function () { paused = false; });
+		});
+
+		mark(0);
+		if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			setInterval(function () {
+				if (!paused && !document.hidden) show(current + 1);
+			}, 6000);
+		}
+	});
 })();

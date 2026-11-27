@@ -4,5 +4,3 @@ zig-out/
 .DS_Store
 # A checkout of the Staffinity design system, for `mise run brand`
 design/
-# Copied by `mise run screens` from ../docs/
-assets/screens/

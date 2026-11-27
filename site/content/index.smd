@@ -64,7 +64,7 @@ $ git issue sync origin
 
 At a terminal, `git issue` alone opens the terminal UI.
 
-[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/issuez-board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
+[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 Ready to try it? Follow the [quickstart]($link.page('quickstart')), or read
 the [documentation]($link.page('docs')) to learn how it works.

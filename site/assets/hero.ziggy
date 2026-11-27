@@ -1,0 +1,29 @@
+// The hero carousel on the landing page, in display order: the screenshots
+// from ../docs/, tinted by `mise run screens` into screens/.
+[
+    {
+        "title": "Board",
+        "image": "screens/board.png",
+        "alt": "The board: a column per workflow state, with cards showing priority, labels and assignee",
+    },
+    {
+        "title": "Timeline",
+        "image": "screens/gantt.png",
+        "alt": "The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers",
+    },
+    {
+        "title": "List",
+        "image": "screens/list.png",
+        "alt": "The list: issues with their labels, priority, workflow state, assignee and due date",
+    },
+    {
+        "title": "Then by",
+        "image": "screens/group-sorting.png",
+        "alt": "The board sorted by priority, then by rank, with each priority named between the cards",
+    },
+    {
+        "title": "Markdown",
+        "image": "screens/markdown.png",
+        "alt": "An issue with its description rendered as Markdown",
+    },
+]

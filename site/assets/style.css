@@ -508,17 +508,245 @@ a.badge:hover {
 	gap: var(--space-md);
 }
 
-/* Key visual (poster of the site's background video, with the 30° teal
-   slice) behind the hero at 50 % over ink, as in design/DESIGN.md. */
-.hero-visual {
+/* Key visual: a screenshot of the terminal UI, tinted in the brand's ink
+   and teal (`mise run screens`), in a window frame that rises out of the
+   hero's bottom edge and fades into the ink. */
+.hero::before {
+	content: "";
 	position: absolute;
-	inset: 0;
+	inset: auto 0 0 0;
 	z-index: -1;
+	height: 70%;
+	background: radial-gradient(60% 80% at 50% 100%, color-mix(in srgb, var(--color-brand-teal) 28%, transparent), transparent 70%);
+}
+
+.hero-shot {
+	position: relative;
+	z-index: 1;
+	margin-top: auto;
+	padding-top: var(--space-lg);
+}
+
+.hero-window {
+	overflow: hidden;
+	border: 1px solid color-mix(in srgb, var(--color-brand-teal) 45%, transparent);
+	border-bottom: 0;
+	border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+	background: var(--color-brand-ink);
+	box-shadow: 0 -12px 60px color-mix(in srgb, var(--color-brand-teal) 22%, transparent);
+}
+
+.hero-window-bar {
+	display: flex;
+	align-items: center;
+	gap: var(--space-lg);
+	padding: 6px 14px;
+	border-bottom: 1px solid color-mix(in srgb, var(--color-brand-teal) 30%, transparent);
+}
+
+.hero-window-dots {
+	display: flex;
+	flex: none;
+	gap: 6px;
+}
+
+.hero-window-dots span {
+	width: 10px;
+	height: 10px;
+	border-radius: 50%;
+	background: color-mix(in srgb, var(--color-brand-teal) 55%, transparent);
+}
+
+/* The carousel's controls, styled as the terminal UI's own view tabs. */
+.hero-tabs {
+	display: flex;
+	gap: 2px;
+	min-width: 0;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+.hero-tab {
+	flex: none;
+	padding: 2px 10px;
+	border: 0;
+	border-radius: var(--radius-sm, 4px);
+	background: transparent;
+	color: var(--color-muted-foreground);
+	font: 500 13px/1.6 var(--font-mono);
+	cursor: pointer;
+}
+
+.hero-tab:hover {
+	color: var(--color-foreground);
+}
+
+.hero-tab[aria-current="true"] {
+	background: color-mix(in srgb, var(--color-brand-teal) 35%, transparent);
+	color: var(--color-foreground);
+}
+
+.hero-tab:focus-visible,
+.hero-slides:focus-visible {
+	outline: 2px solid var(--color-ring);
+	outline-offset: -2px;
+}
+
+/* Slides side by side, one per view; swipe or scroll on touch, tabs and
+   auto-advance with site.js. Every slide has the same frame, the image at
+   its top, so the shorter screenshots end in ink. */
+.hero-slides {
+	display: flex;
+	overflow-x: auto;
+	scroll-snap-type: x mandatory;
+	scroll-behavior: smooth;
+	scrollbar-width: none;
+	-webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
+	mask-image: linear-gradient(to bottom, #000 55%, transparent);
+}
+
+.hero-slides::-webkit-scrollbar {
+	display: none;
+}
+
+.hero-slide {
+	flex: 0 0 100%;
+	margin: 0;
+	aspect-ratio: 1600 / 560;
+	overflow: hidden;
+	scroll-snap-align: start;
+}
+
+.hero-slide img {
 	width: 100%;
-	height: 100%;
-	object-fit: cover;
-	object-position: center;
-	opacity: 0.5;
+}
+
+/* Desktop: previous and next buttons over the slides, and a dot per slide
+   below the window. Touch screens swipe, and see the tabs. */
+.hero-window {
+	position: relative;
+}
+
+.hero-step,
+.hero-dots {
+	display: none;
+}
+
+@media (min-width: 768px) and (hover: hover) {
+	.hero-step {
+		position: absolute;
+		top: 50%;
+		z-index: 1;
+		display: grid;
+		place-items: center;
+		width: 44px;
+		height: 44px;
+		border: 1px solid color-mix(in srgb, var(--color-brand-teal) 45%, transparent);
+		border-radius: 50%;
+		background: color-mix(in srgb, var(--color-brand-ink) 80%, transparent);
+		color: var(--color-foreground);
+		cursor: pointer;
+		transition: opacity 150ms ease-out, border-color 100ms ease-out;
+	}
+
+	.hero-step:hover {
+		border-color: var(--color-brand-teal);
+	}
+
+	.hero-step:focus-visible {
+		outline: 2px solid var(--color-ring);
+		outline-offset: 2px;
+	}
+
+	.hero-step .icon {
+		width: 20px;
+		height: 20px;
+	}
+
+	.hero-step-prev {
+		left: var(--space-md);
+	}
+
+	.hero-step-prev .icon {
+		transform: rotate(180deg);
+	}
+
+	.hero-step-next {
+		right: var(--space-md);
+	}
+
+	/* Below the window, over the hero's bottom edge, where the slides fade. */
+	.hero-dots {
+		position: absolute;
+		bottom: var(--space-lg);
+		left: 50%;
+		z-index: 2;
+		display: flex;
+		gap: var(--space-sm);
+		transform: translateX(-50%);
+	}
+
+	.hero-dot {
+		width: 8px;
+		height: 8px;
+		padding: 0;
+		border: 0;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--color-brand-teal) 40%, transparent);
+		cursor: pointer;
+		transition: width 200ms ease-out, background-color 200ms ease-out;
+	}
+
+	/* A larger hit area than the dot itself. */
+	.hero-dot {
+		box-shadow: 0 0 0 8px transparent;
+	}
+
+	.hero-dot:hover {
+		background: color-mix(in srgb, var(--color-brand-teal) 70%, transparent);
+	}
+
+	.hero-dot[aria-current="true"] {
+		width: 24px;
+		background: var(--color-brand-teal);
+	}
+
+	.hero-dot:focus-visible {
+		outline: 2px solid var(--color-ring);
+		outline-offset: 3px;
+	}
+}
+
+/* With a mouse, the controls (tabs, previous and next, dots) show only
+   while the carousel is hovered, or while focus is in it so keyboards
+   reach them. Touch screens have no hover: they keep the tabs. */
+@media (hover: hover) {
+	.hero-tabs,
+	.hero-step,
+	.hero-dots {
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 150ms ease-out, border-color 100ms ease-out;
+	}
+
+	.hero-shot:hover :is(.hero-tabs, .hero-step, .hero-dots),
+	.hero-shot:focus-within :is(.hero-tabs, .hero-step, .hero-dots) {
+		opacity: 1;
+		pointer-events: auto;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.hero-slides {
+		scroll-behavior: auto;
+	}
+
+	.hero-dot,
+	.hero-tabs,
+	.hero-step,
+	.hero-dots {
+		transition: none;
+	}
 }
 
 @media (min-width: 768px) {

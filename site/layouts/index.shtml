@@ -32,7 +32,30 @@
 			</div>
 			</ctx>
 		</div>
-		<img class="hero-visual" src="$site.asset('brand/imagery/video-bgd-poster.jpg').link()" alt="" width="1920" height="1080">
+		<div class="container-wide hero-shot" data-carousel>
+			<section class="hero-window" aria-roledescription="carousel" aria-label="Screenshots of the terminal UI">
+				<div class="hero-window-bar">
+					<span class="hero-window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+					<div class="hero-tabs" :loop="$site.asset('hero.ziggy').ziggy()">
+						<button class="hero-tab" type="button" aria-label="$loop.it.get('title').prefix('Show the ')" data-slide="$loop.idx" :text="$loop.it.get('title')"></button>
+					</div>
+				</div>
+				<div class="hero-slides" tabindex="0" aria-label="Screenshots, scroll sideways for more" data-carousel-track :loop="$site.asset('hero.ziggy').ziggy()">
+					<figure class="hero-slide" role="group" aria-roledescription="slide" aria-label="$loop.it.get('title')">
+						<img src="$site.asset($loop.it.get('image')).link()" alt="$loop.it.get('alt')" width="1600">
+					</figure>
+				</div>
+				<button class="hero-step hero-step-prev" type="button" aria-label="Previous screenshot" data-carousel-step="-1">
+					<span class="icon i-chevron-right"></span>
+				</button>
+				<button class="hero-step hero-step-next" type="button" aria-label="Next screenshot" data-carousel-step="1">
+					<span class="icon i-chevron-right"></span>
+				</button>
+			</section>
+			<div class="hero-dots" :loop="$site.asset('hero.ziggy').ziggy()">
+				<button class="hero-dot" type="button" aria-label="$loop.it.get('title').prefix('Show the ')" data-slide="$loop.idx"></button>
+			</div>
+		</div>
 	</section>
 
 	<ctx :if="$page.hasContentSection('proof')">
