@@ -9,9 +9,8 @@ description = "Refresh assets/brand/ from a checkout of the Staffinity design sy
 run = """
 test -d design/brand-assets || { echo 'error: no design system checkout at site/design/' >&2; exit 1; }
 rm -rf assets/brand
-mkdir -p assets/brand/system assets/brand/logos assets/brand/imagery
+mkdir -p assets/brand/system assets/brand/imagery
 cp -R design/brand-assets/fonts assets/brand/
-cp -R design/brand-assets/logos/favicon assets/brand/logos/
 cp design/brand-assets/imagery/video-bgd-poster.jpg assets/brand/imagery/
 cp design/brand-assets/system/variables.css assets/brand/system/
 """

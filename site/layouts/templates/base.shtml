@@ -16,8 +16,9 @@
 			·
 			<ctx :text="$site.title"></ctx>
 		</title>
-		<link rel="icon" type="image/png" href="$site.asset('brand/logos/favicon/favicon.png').link()">
-		<link rel="apple-touch-icon" href="$site.asset('brand/logos/favicon/196x196.png').link()">
+		<link rel="icon" type="image/svg+xml" href="$site.asset('favicon/favicon.svg').link()">
+		<link rel="icon" type="image/png" href="$site.asset('favicon/favicon.png').link()">
+		<link rel="apple-touch-icon" href="$site.asset('favicon/196x196.png').link()">
 		<link rel="alternate" type="application/rss+xml" title="$site.title.suffix(' changelog')" href="$site.page('log').alternative('rss').link()">
 		<link rel="preload" as="font" type="font/woff2" crossorigin href="$site.asset('brand/fonts/ubuntu/ubuntu-latin-400-normal.woff2').link()">
 		<link rel="preload" as="font" type="font/woff2" crossorigin href="$site.asset('brand/fonts/ubuntu/ubuntu-mono-latin-700-normal.woff2').link()">

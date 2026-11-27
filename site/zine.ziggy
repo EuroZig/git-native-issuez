@@ -15,7 +15,7 @@
         // can't discover through $site.asset().
         "icons",
         "brand/fonts/ubuntu",
-        "brand/logos/favicon",
+        "favicon",
     ],
 }),
 // Project links used by the navigation and footer.

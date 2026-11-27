@@ -47,13 +47,14 @@ From the repository root: `mise site` (the dev server), or
 | `assets/site.js` | Theme toggle, mobile menu, copy buttons |
 | `assets/icons/` | Vendored [lucide](https://lucide.dev) icons (ISC) |
 | `assets/docs-nav.ziggy` | Docs sidebar |
-| `assets/brand/` | The design system's tokens, fonts, favicon and hero image (copied by `mise run brand`) |
+| `assets/brand/` | The design system's tokens, Ubuntu fonts (with their licence, `UFL.txt`) and hero image (copied by `mise run brand`) |
+| `assets/favicon/` | The project mark: lucide's git-branch in brand teal on ink (`favicon.svg`, PNGs made with `rsvg-convert`) |
 
 ## Design system
 
 Colors, type, radii and spacing come from `assets/brand/system/variables.css`,
-a copy of the Staffinity design system's tokens, with its Ubuntu fonts,
-favicon and hero image. The design system isn't public, so the copy is
+a copy of the Staffinity design system's tokens, with its Ubuntu fonts
+and hero image. The design system isn't public, so the copy is
 committed. To pick up a new version, check the design system out at
 `design/` (gitignored), run `mise run brand` and commit `assets/brand/`.
 
