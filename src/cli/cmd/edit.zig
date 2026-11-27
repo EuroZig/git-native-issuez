@@ -40,6 +40,7 @@ pub const help =
     \\   --before <issue-id>       Right before that issue in your order, as in
     \\                             its board column; with the other changes
     \\   --after <issue-id>        Right after it
+    \\
 ++ ext_flags.help_edit ++
     \\   -h, --help                Show this help
     \\

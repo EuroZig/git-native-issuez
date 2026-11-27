@@ -8,6 +8,11 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Fixed
+
+- `edit --help` printed `--after` and `--parent` on one line, and the shell
+  completions, made from the help, offered no `--parent` for `edit`.
+
 ## [0.6.0] - 2026-11-18
 
 Your own order on the board, views of your own, a second sort key in the

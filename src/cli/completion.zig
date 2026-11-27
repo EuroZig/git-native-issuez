@@ -779,6 +779,15 @@ test "every listed command has a help text and parses" {
         for (c.options) |o| {
             try testing.expect(o.long != null or o.short != null);
             try testing.expect(o.desc.len > 0);
+            // Two options run together on one line: a help text's literal
+            // line before a `++` that lacks its newline.
+            if (std.mem.find(u8, o.desc, "   -") != null) {
+                std.debug.print(
+                    "'{s}' help has two options on one line: {s}\n",
+                    .{ c.name, o.desc },
+                );
+                return error.OptionsOnOneLine;
+            }
             if (o.long) |l| if (std.mem.eql(u8, l, "--help")) {
                 has_help = true;
             };
