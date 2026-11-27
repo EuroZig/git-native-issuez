@@ -1,0 +1,36 @@
+.zine_version = "0.14.0",
+.supermd = .{
+    // `#` in content renders as <h2>; the layout owns the page <h1>.
+    .headings_h2 = true,
+    .auto_target_blank = true,
+},
+.site = .simple(.{
+    .title = "git-native-issuez",
+    .host_url = "https://issuez.io",
+    .content_dir_path = "content",
+    .layouts_dir_path = "layouts",
+    .assets_dir_path = "assets",
+    .static_assets = [
+        // Files referenced from CSS (url(...)) or by a fixed URL, which Zine
+        // can't discover through $site.asset().
+        "icons",
+        "brand/fonts/ubuntu",
+        "brand/logos/favicon",
+    ],
+}),
+// Project links used by the navigation and footer.
+.custom = {
+    "description": "Issue tracking stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library.",
+    "repo_url": "https://github.com/EuroZig/git-native-issuez",
+    "releases_url": "https://github.com/EuroZig/git-native-issuez/releases",
+    "issues_url": "https://github.com/EuroZig/git-native-issuez/issues",
+    "docs_url": "https://github.com/EuroZig/git-native-issuez/blob/main/docs",
+    "upstream_url": "https://github.com/remenoscodes/git-native-issue",
+    "license": "MIT",
+    "eurozig_name": "EuroZig e.V.",
+    "eurozig_url": "https://eurozig.eu",
+    "eurozig_domain": "eurozig.eu",
+    "staffinity_name": "Staffinity Technologies GmbH",
+    "staffinity_url": "https://staffinity.ai",
+    "staffinity_domain": "staffinity.ai",
+},

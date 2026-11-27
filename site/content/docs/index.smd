@@ -1,0 +1,36 @@
+---
+.title = "Introduction",
+.description = "What git-native-issuez is, how it works and where to start.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+.custom = { "toc": false },
+---
+
+git-native-issuez is issue tracking stored in git: a Zig library and a
+drop-in `git-issue` command, with a terminal UI and an MCP server for
+coding agents. It reads and writes the format of
+[git-native-issue](https://github.com/remenoscodes/git-native-issue)
+(format 1), so issues written by either tool work with the other.
+
+# [How it works]($heading.id('how-it-works'))
+
+- An issue is a chain of commits under `refs/issues/<uuid>`: the first
+  creates it, each later one comments, edits or closes it. Nothing is
+  written to your working tree.
+- Fields come from git trailers (`Labels:`, `Priority:`, `State:`).
+  git-native-issuez adds its own, such as parents, blockers, dates and
+  workflow states, which upstream keeps and shows.
+- History is never rewritten: editing or deleting a comment adds a commit.
+- `git issue sync <remote>` shares issues through any git remote. Edits
+  made concurrently in two clones are merged, and conflicts are shown.
+
+# [Where to start]($heading.id('where-to-start'))
+
+- New to it? Start with the [quickstart]($link.page('quickstart')).
+- Installing: [Installation]($link.page('docs/installation')).
+- Everyday work: the [terminal UI]($link.page('docs/guides/tui')),
+  [planning]($link.page('docs/guides/planning')) and
+  [syncing]($link.page('docs/guides/sync')).
+- Agents and scripts: [coding agents]($link.page('docs/guides/agents'))
+  and the [CLI reference]($link.page('docs/reference/cli')).
+- Building on it: [the library]($link.page('docs/library')).

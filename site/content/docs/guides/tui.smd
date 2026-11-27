@@ -1,0 +1,80 @@
+---
+.title = "The terminal UI",
+.description = "The list, the board, milestones and the timeline.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+`git issue tui`, or plain `git issue` at a terminal, opens the terminal
+UI. It updates live when the CLI, another TUI or an agent writes. `?` shows
+the keys, and the mouse works everywhere.
+
+# [The list]($heading.id('the-list'))
+
+[The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/issuez-list.png').alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
+
+The list (`1`) is sortable and filterable, optionally as a tree of
+sub-issues. The filter takes words and `key:value` terms:
+
+```
+label:ui @ada p:high is:blocked -label:wontfix
+```
+
+`b` sorts then by a second key, within the groups the first one has in
+common: by priority then by rank, say, with each group named on a line of
+its own.
+
+[The list sorted by priority, then by rank, with a line for each priority](<$image.siteAsset('screens/issuez-group-sorting.png').alt('The list sorted by priority, then by rank, with a line for each priority')>)
+
+# [The board]($heading.id('the-board'))
+
+The board (`2`) has a column per workflow state, in your own order. Drag a
+card to its place in its column or in another one, or move it with `J` and
+`K`. The order is the issues' `X-Rank` field, shared like any other.
+
+[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/issuez-board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
+
+# [An issue]($heading.id('an-issue'))
+
+Enter opens an issue, where every field, the title and the description are
+edited in place. Descriptions and comments are rendered as Markdown:
+headings, emphasis, code, lists, quotes, tables and links. `r` shows them
+as written.
+
+[An issue with its description rendered as Markdown](<$image.siteAsset('screens/issuez-markdown.png').alt('An issue with its description rendered as Markdown')>)
+
+# [Milestones and the timeline]($heading.id('milestones-and-the-timeline'))
+
+Milestones (`3`) shows every milestone with its progress, due date and
+health; Enter opens its issues, where `m`, `[` and `]` move work between
+milestones. The timeline (`4`) draws milestones, issues and blockers over
+the days. In its edit mode (`E`), bars move and stretch with the keys or
+the mouse, and nothing is written until `ctrl+s` applies every change at
+once.
+
+[The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers](<$image.siteAsset('screens/issuez-gantt.png').alt('The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers')>)
+
+Schedules count working days once you say which they are:
+
+```console
+$ git config issue.workDays "mon,tue,wed,thu,fri"
+$ git config issue.hoursPerDay 8
+```
+
+# [Syncing]($heading.id('syncing'))
+
+The `⇅` badge in the top bar says what isn't pushed (`↑`), what the
+remote's history was refused for (`!`) and what is left in conflict (`✕`).
+`y` syncs in the background, `Y` opens the sync panel.
+
+```console
+$ git config issue.remote origin
+$ git config issue.autoSync 10   # fetch and merge every 10 minutes; never pushes
+```
+
+# [Views of your own]($heading.id('views-of-your-own'))
+
+`V`, or the `+ View` button after the tabs, saves the filter and sort shown
+under a name and a key of `5` to `0`. Each repository has its own views,
+kept in `git-issue/tui.zon` in your configuration folder. `ctrl+t` saves
+them as a template for other repositories.

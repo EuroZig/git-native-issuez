@@ -1,0 +1,83 @@
+---
+.title = "Quickstart",
+.description = "Install git-native-issuez and track your first issue in five minutes.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "page.shtml",
+---
+
+# [Install]($heading.id('install'))
+
+On Linux and macOS, the install script downloads the latest release for
+your machine, checks it against `SHA256SUMS` and unpacks it into
+`~/.local`:
+
+```console
+$ curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/install.sh | sh
+```
+
+Or with Homebrew (macOS 13 or later, Linux):
+
+```console
+$ brew tap eurozig/tap
+$ brew trust eurozig/tap
+$ brew install git-native-issuez
+```
+
+Windows archives, the CLI-only flavor and building from source are in
+[Installation]($link.page('docs/installation')). Check that it works:
+
+```console
+$ git issue version
+```
+
+# [Create an issue]($heading.id('create-an-issue'))
+
+In any git repository:
+
+```console
+$ git issue create "Login page crashes" -l bug -p high
+Created issue a7f3c21
+$ git issue ls
+a7f3c21 [open] Login page crashes
+```
+
+The issue is a commit chain under `refs/issues/`, not a file in your
+working tree. IDs can be shortened to any unique prefix.
+
+# [Work on it]($heading.id('work-on-it'))
+
+```console
+$ git issue comment a7f3 -m "Happens on Safari only."
+$ git issue edit a7f3 -a ada@example.com --estimate 2h --workflow in-progress
+$ git issue show a7f3
+$ git issue close a7f3 --fixed-by 1a2b3c4
+```
+
+# [Share it]($heading.id('share-it'))
+
+`git issue sync` fetches the remote's issues, merges them with yours and
+pushes the result, through the remote you already push code to:
+
+```console
+$ git issue sync origin
+```
+
+Anyone who clones the repository and runs `git issue sync origin` gets the
+same issues.
+
+# [Open the terminal UI]($heading.id('open-the-terminal-ui'))
+
+```console
+$ git issue
+```
+
+At a terminal, `git issue` alone opens the list, the board, the milestones
+and the timeline; `?` shows the keys.
+
+>[]($block.attrs('note'))
+>`git issue <command> --help`, or `man git-issue-<command>`, describes
+>every command.
+
+Next, read about the [terminal UI]($link.page('docs/guides/tui')),
+[syncing]($link.page('docs/guides/sync')) or
+[coding agents]($link.page('docs/guides/agents')).

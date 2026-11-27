@@ -1,0 +1,55 @@
+---
+.title = "Coding agents",
+.description = "The issues over the Model Context Protocol.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+`git issue mcp` serves the repository's issues to coding agents over the
+[Model Context Protocol](https://modelcontextprotocol.io), on stdio. It is
+part of the default (full) flavor.
+
+# [Claude Code]($heading.id('claude-code'))
+
+Once, for every project:
+
+```console
+$ git issue mcp install
+```
+
+That registers the server with `claude mcp add`, by its absolute path.
+`--scope local` registers it for the current project only; `--scope
+project` writes it to the repository's `.mcp.json`, to commit, so everyone
+working on it gets the server.
+
+# [Other clients]($heading.id('other-clients'))
+
+`git issue mcp install --print` prints the configuration that JSON-configured
+clients (Claude Desktop, Cursor, ...) take:
+
+```json
+{
+  "mcpServers": {
+    "git-issue": {
+      "command": "/abs/path/git-issue",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+A client without a working directory (Claude Desktop) needs
+`"--repo", "/path/to/repo"` in `args`.
+
+# [Tools and resources]($heading.id('tools-and-resources'))
+
+- Tools to list, show, search, create, comment on, edit and close issues.
+  Every tool reads the repository afresh, and writes take an optional
+  `expect_version`, so an agent never overwrites a change made meanwhile.
+- Resources (`git-issue://issues`, `git-issue://milestones`,
+  `git-issue://issues/{id}`) notify subscribers when anyone changes them.
+- Every tool takes an optional `repo`, for an agent working in another
+  repository.
+
+The full list is in
+[docs/mcp.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/mcp.md).

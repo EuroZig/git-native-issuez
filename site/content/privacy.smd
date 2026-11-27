@@ -1,0 +1,56 @@
+---
+.title = "Privacy Policy",
+.description = "What issuez.io collects, and your rights.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "page.shtml",
+.custom = { "noindex": true },
+---
+
+# [Data we collect]($heading.id('data-we-collect'))
+
+This website collects no personal data itself: it has no accounts, no
+forms, no analytics and no cookies, and it loads no fonts, scripts or
+images from third parties.
+
+**Hosting.** The website is hosted on GitHub Pages, a service of GitHub,
+Inc. When you visit it, GitHub stores your IP address for security
+purposes, on the basis of GitHub's legitimate interest in keeping its
+service secure (Art. 6(1)(f) GDPR). See the
+[GitHub General Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+
+**Theme setting.** If you switch between the light and the dark theme, your
+choice is stored in your browser's local storage, so the site looks the
+same on your next visit. It never leaves your browser, and you can remove
+it by clearing the site's data.
+
+**Links.** Links to other websites, such as the repository on GitHub, lead
+to services with their own privacy policies.
+
+For questions or deletion requests, write to
+[privacy@eurozig.eu](mailto:privacy@eurozig.eu).
+
+# [Responsible party]($heading.id('responsible-party'))
+
+EuroZig e.V. (in founding)\
+Leonhardstraße 20A\
+90443 Nürnberg\
+Germany
+
+Contact details are in the [imprint]($link.page('imprint')).
+
+# [Your rights under the GDPR]($heading.id('your-rights'))
+
+You have the right to:
+
+- access the personal data stored about you (Art. 15 GDPR);
+- have incorrect data rectified (Art. 16 GDPR);
+- have your data erased (Art. 17 GDPR);
+- restrict its processing (Art. 18 GDPR);
+- be notified of rectification, erasure or restriction (Art. 19 GDPR);
+- data portability (Art. 20 GDPR);
+- object to processing (Art. 21 GDPR);
+- not be subject to a decision based solely on automated processing
+  (Art. 22 GDPR).
+
+You can lodge a complaint with a supervisory authority, for example the
+Federal Commissioner for Data Protection and Freedom of Information (BfDI).

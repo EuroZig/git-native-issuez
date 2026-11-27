@@ -1,0 +1,42 @@
+[tools]
+"github:kristoff-it/zine" = "0.14.0"
+
+[tasks.brand]
+description = "Refresh assets/brand/ from a checkout of the Staffinity design system at design/"
+# assets/brand/ is committed, so the site builds without the design system,
+# which isn't public. To refresh it, put a checkout at design/ (gitignored),
+# run this and commit the result. Only the files the site uses are copied.
+run = """
+test -d design/brand-assets || { echo 'error: no design system checkout at site/design/' >&2; exit 1; }
+rm -rf assets/brand
+mkdir -p assets/brand/system assets/brand/logos assets/brand/imagery
+cp -R design/brand-assets/fonts assets/brand/
+cp -R design/brand-assets/logos/favicon assets/brand/logos/
+cp design/brand-assets/imagery/video-bgd-poster.jpg assets/brand/imagery/
+cp design/brand-assets/system/variables.css assets/brand/system/
+"""
+
+[tasks.screens]
+description = "Copy the screenshots from the repository's docs/ into assets/screens/"
+# One copy of each screenshot, in docs/ next to the README that shows them.
+# assets/screens/ is generated and gitignored.
+run = """
+rm -rf assets/screens
+mkdir -p assets/screens
+cp ../docs/*.png assets/screens/
+"""
+
+[tasks.dev]
+description = "Run the Zine dev server with live reload (http://127.0.0.1:1990/)"
+depends = ["screens"]
+# Zine prints no address once it listens, and by default listens on
+# localhost's IPv6 address only, which http://127.0.0.1 doesn't reach.
+run = """
+echo 'Serving http://127.0.0.1:1990/ (ctrl+c stops)'
+zine --host 127.0.0.1
+"""
+
+[tasks.build]
+description = "Build the site into public/"
+depends = ["screens"]
+run = "rm -rf public && zine release"

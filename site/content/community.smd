@@ -1,0 +1,42 @@
+---
+.title = "Community",
+.description = "Where to ask questions, report bugs and contribute.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "page.shtml",
+---
+
+# [Get help]($heading.id('get-help'))
+
+- **Questions and bug reports:** open an issue in the
+  [issue tracker](https://github.com/EuroZig/git-native-issuez/issues).
+  Search first, someone may have asked already.
+- **Import, export and provider sync** (GitHub, GitLab, Gitea/Forgejo,
+  Azure DevOps) come from upstream
+  [git-native-issue](https://github.com/remenoscodes/git-native-issue):
+  questions about them belong there.
+
+# [Contribute]($heading.id('contribute'))
+
+git-native-issuez is open source under the MIT license, and contributions
+are welcome.
+
+1. Read
+   [`CONTRIBUTING.md`](https://github.com/EuroZig/git-native-issuez/blob/main/CONTRIBUTING.md)
+   in the repository.
+2. For anything larger than a small fix, open an issue first so we can
+   agree on the approach.
+3. Send a pull request against `main`. `zig build ci` must pass, and CI
+   runs it before review.
+
+# [Who is behind it]($heading.id('who-is-behind-it'))
+
+git-native-issuez is a project of [EuroZig e.V.](https://eurozig.eu),
+which holds the repository and the copyright, supported by
+[Staffinity Technologies GmbH](https://staffinity.ai). It builds on the
+format of [git-native-issue](https://github.com/remenoscodes/git-native-issue)
+by its upstream authors; no part of upstream's GPL-2.0 code is included.
+
+# [Code of conduct]($heading.id('code-of-conduct'))
+
+Be kind, assume good intent and keep discussions on topic. Maintainers may
+remove content or people that make the community worse for others.
