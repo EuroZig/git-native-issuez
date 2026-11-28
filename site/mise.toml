@@ -2,16 +2,17 @@
 "github:kristoff-it/zine" = "0.14.0"
 
 [tasks.brand]
-description = "Refresh assets/brand/ from a checkout of the Staffinity design system at design/"
-# assets/brand/ is committed, so the site builds without the design system,
-# which isn't public. To refresh it, put a checkout at design/ (gitignored),
-# run this and commit the result. Only the files the site uses are copied.
+description = "Refresh the fonts in assets/brand/ from a checkout of the Staffinity design system at design/"
+# assets/brand/fonts/ (Ubuntu, under the Ubuntu Font Licence) is committed, so
+# the site builds without the design system, which isn't public. To refresh
+# it, put a checkout at design/ (gitignored), run this and commit the result.
+# The design system's tokens are not copied: assets/tokens.css is the site's
+# own, edited by hand.
 run = """
 test -d design/brand-assets || { echo 'error: no design system checkout at site/design/' >&2; exit 1; }
 rm -rf assets/brand
-mkdir -p assets/brand/system
+mkdir -p assets/brand
 cp -R design/brand-assets/fonts assets/brand/
-cp design/brand-assets/system/variables.css assets/brand/system/
 """
 
 [tasks.screens]

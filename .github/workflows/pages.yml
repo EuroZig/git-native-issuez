@@ -9,10 +9,12 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'mise.toml'
       - '.github/workflows/pages.yml'
   pull_request:
     paths:
       - 'site/**'
+      - 'mise.toml'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -34,8 +36,12 @@ jobs:
         with:
           working_directory: site
           install_args: github:kristoff-it/zine
+      # The repository root's mise.toml lists Zig too, which mise run would
+      # install as well; the site needs only Zine.
       - run: mise run build
         working-directory: site
+        env:
+          MISE_TASK_RUN_AUTO_INSTALL: 'false'
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:

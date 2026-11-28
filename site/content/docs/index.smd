@@ -20,7 +20,8 @@ coding agents. It reads and writes the format of
 - Fields come from git trailers (`Labels:`, `Priority:`, `State:`).
   git-native-issuez adds its own, such as parents, blockers, dates and
   workflow states, which upstream keeps and shows.
-- History is never rewritten: editing or deleting a comment adds a commit.
+- History is only ever added to: editing or deleting a comment adds a
+  commit. Only `purge`, for abuse or a legal request, rewrites it.
 - `git issue sync <remote>` shares issues through any git remote. Edits
   made concurrently in two clones are merged, and conflicts are shown.
 

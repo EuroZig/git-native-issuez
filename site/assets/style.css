@@ -1,7 +1,6 @@
 /*
- * Site styles. Colors, radii, spacing and fonts come from the Staffinity design
- * system tokens in brand/system/variables.css (generated from design/DESIGN.md).
- * Never put hex values here: use var(--color-*).
+ * Site styles. Colors, radii, spacing and fonts come from the tokens in
+ * tokens.css. Never put hex values here: use var(--color-*).
  */
 
 /* ---------- Base ---------- */
@@ -37,6 +36,12 @@ svg {
 
 a {
 	color: inherit;
+}
+
+code,
+kbd,
+pre {
+	font-family: var(--font-mono);
 }
 
 :focus-visible {
@@ -224,6 +229,8 @@ h4 {
 .i-terminal { --i: url("icons/terminal.svg"); }
 .i-triangle-alert { --i: url("icons/triangle-alert.svg"); }
 .i-x { --i: url("icons/x.svg"); }
+.i-pause { --i: url("icons/pause.svg"); }
+.i-play { --i: url("icons/play.svg"); }
 .i-zap { --i: url("icons/zap.svg"); }
 
 /* ---------- Buttons ---------- */
@@ -417,7 +424,7 @@ a.badge:hover {
 	display: none;
 }
 
-@media (max-width: 767px) {
+@media (max-width: 899px) {
 	.nav-open {
 		display: inline-flex;
 		margin-left: auto;
@@ -577,8 +584,33 @@ a.badge:hover {
 	cursor: pointer;
 }
 
-.hero-tab:hover {
+.hero-tab:hover,
+.hero-pause:hover {
 	color: var(--color-foreground);
+}
+
+/* Stops and restarts the auto-advance (WCAG 2.2.2); always shown. */
+.hero-pause {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	margin-left: auto;
+	padding: 4px;
+	border: 0;
+	border-radius: var(--radius-sm, 4px);
+	background: transparent;
+	color: var(--color-muted-foreground);
+	cursor: pointer;
+}
+
+.hero-pause .icon {
+	width: 12px;
+	height: 12px;
+}
+
+.hero-pause:focus-visible {
+	outline: 2px solid var(--color-ring);
+	outline-offset: -2px;
 }
 
 .hero-tab[aria-current="true"] {
@@ -908,8 +940,15 @@ a.badge:hover {
 	max-width: none;
 }
 
+/* The section's own border is the rule above the heading. */
+.section-about .prose h2 {
+	padding-top: 0;
+	border-top: 0;
+}
+
 .about-grid {
 	display: grid;
+	grid-template-columns: minmax(0, 1fr);
 	gap: var(--space-lg);
 	margin-block: var(--space-xl);
 }
@@ -963,6 +1002,7 @@ a.badge:hover {
 	max-height: none;
 	width: 100vw;
 	height: 100vh;
+	height: 100dvh;
 	margin: 0;
 	padding: var(--space-xl);
 	border: 0;
@@ -977,7 +1017,7 @@ a.badge:hover {
 }
 
 .lightbox::backdrop {
-	background: rgb(10 14 14 / 0.88);
+	background: color-mix(in srgb, var(--color-brand-ink) 90%, transparent);
 }
 
 .lightbox img {
@@ -993,7 +1033,7 @@ a.badge:hover {
 	position: fixed;
 	top: var(--space-md);
 	right: var(--space-md);
-	color: #fff;
+	color: white;
 }
 
 .lightbox-open {
@@ -1141,16 +1181,28 @@ a.badge:hover {
 
 .prose a {
 	color: var(--link);
-	text-decoration: none;
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, var(--link) 40%, transparent);
 	text-underline-offset: 3px;
 }
 
 .prose a:hover {
-	text-decoration: underline;
+	text-decoration-color: currentColor;
+}
+
+.prose h2 > a,
+.prose h3 > a {
+	text-decoration: none;
 }
 
 .prose strong {
 	font-weight: 600;
+}
+
+/* SuperMD puts a block image in a <p>, which the browser splits around the
+   <figure>, leaving empty paragraphs behind. */
+.prose p:empty {
+	display: none;
 }
 
 .prose :not(pre) > code {

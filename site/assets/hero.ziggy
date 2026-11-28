@@ -3,30 +3,35 @@
 [
     {
         "title": "Board",
+        "label": "Show the board",
         "image": "screens/board.png",
         "height": "596",
         "alt": "The board: a column per workflow state, with cards showing priority, labels and assignee",
     },
     {
         "title": "Timeline",
+        "label": "Show the timeline",
         "image": "screens/gantt.png",
         "height": "494",
         "alt": "The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers",
     },
     {
         "title": "List",
+        "label": "Show the list",
         "image": "screens/list.png",
         "height": "397",
         "alt": "The list: issues with their labels, priority, workflow state, assignee and due date",
     },
     {
         "title": "Then by",
+        "label": "Show the board sorted then by rank",
         "image": "screens/group-sorting.png",
         "height": "765",
         "alt": "The board sorted by priority, then by rank, with each priority named between the cards",
     },
     {
         "title": "Markdown",
+        "label": "Show Markdown rendered in an issue",
         "image": "screens/markdown.png",
         "height": "965",
         "alt": "An issue with its description rendered as Markdown",

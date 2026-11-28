@@ -1,7 +1,9 @@
-/* Generated from DESIGN.md by brand-assets/system/scripts/build-tokens.mjs. Do not edit. */
+/* The site's design tokens: colors, type, radii and spacing, in a light and a
+   dark theme. The values follow the Staffinity design system's palette; only
+   the tokens style.css and highlight.css use are here. A stored choice
+   (data-theme on <html>) wins over prefers-color-scheme. */
 :root {
   color-scheme: light;
-  --radius-none: 0px;
   --radius-sm: 4px;
   --radius-md: 8px;
   --radius-lg: 12px;
@@ -20,8 +22,6 @@
   --color-foreground: #121A1A;
   --color-card: #F3F8F7;
   --color-card-foreground: #121A1A;
-  --color-popover: #FFFFFF;
-  --color-popover-foreground: #121A1A;
   --color-primary: #0B6E6A;
   --color-primary-foreground: #FFFFFF;
   --color-secondary: #E6F0EF;
@@ -30,30 +30,19 @@
   --color-muted-foreground: #4A5F5D;
   --color-accent: #D9EBE9;
   --color-accent-foreground: #121A1A;
-  --color-cta: #7A5A1C;
-  --color-destructive: #B42318;
-  --color-destructive-foreground: #FFFFFF;
   --color-destructive-text: #B42318;
   --color-success: #2F7D32;
-  --color-success-foreground: #FFFFFF;
   --color-warning: #FBBF24;
-  --color-warning-foreground: #121A1A;
-  --color-info: #2459C9;
-  --color-info-foreground: #FFFFFF;
   --color-border: #D3E3E1;
   --color-input: #6B8B88;
   --color-ring: #0B8C86;
-  --color-sidebar: #F3F8F7;
   --color-sidebar-accent: #D9EBE9;
-  --color-brand-aqua: #66FBF0;
   --color-brand-teal: #46A19E;
-  --color-brand-sand: #E6CFA1;
   --color-brand-ink: #121A1A;
   --color-data-1: #00908F;
   --color-data-2: #B7791F;
   --color-data-3: #2F6FE0;
   --color-data-4: #C0267A;
-  --color-data-5: #7C4DDB;
   --color-data-6: #5E8C2A;
 }
 
@@ -64,8 +53,6 @@
   --color-foreground: #121A1A;
   --color-card: #F3F8F7;
   --color-card-foreground: #121A1A;
-  --color-popover: #FFFFFF;
-  --color-popover-foreground: #121A1A;
   --color-primary: #0B6E6A;
   --color-primary-foreground: #FFFFFF;
   --color-secondary: #E6F0EF;
@@ -74,30 +61,19 @@
   --color-muted-foreground: #4A5F5D;
   --color-accent: #D9EBE9;
   --color-accent-foreground: #121A1A;
-  --color-cta: #7A5A1C;
-  --color-destructive: #B42318;
-  --color-destructive-foreground: #FFFFFF;
   --color-destructive-text: #B42318;
   --color-success: #2F7D32;
-  --color-success-foreground: #FFFFFF;
   --color-warning: #FBBF24;
-  --color-warning-foreground: #121A1A;
-  --color-info: #2459C9;
-  --color-info-foreground: #FFFFFF;
   --color-border: #D3E3E1;
   --color-input: #6B8B88;
   --color-ring: #0B8C86;
-  --color-sidebar: #F3F8F7;
   --color-sidebar-accent: #D9EBE9;
-  --color-brand-aqua: #66FBF0;
   --color-brand-teal: #46A19E;
-  --color-brand-sand: #E6CFA1;
   --color-brand-ink: #121A1A;
   --color-data-1: #00908F;
   --color-data-2: #B7791F;
   --color-data-3: #2F6FE0;
   --color-data-4: #C0267A;
-  --color-data-5: #7C4DDB;
   --color-data-6: #5E8C2A;
 }
 
@@ -108,8 +84,6 @@
   --color-foreground: #FFFFFF;
   --color-card: #152827;
   --color-card-foreground: #FFFFFF;
-  --color-popover: #152827;
-  --color-popover-foreground: #FFFFFF;
   --color-primary: #66FBF0;
   --color-primary-foreground: #121A1A;
   --color-secondary: #183635;
@@ -118,30 +92,19 @@
   --color-muted-foreground: #A8C2C0;
   --color-accent: #1F4644;
   --color-accent-foreground: #FFFFFF;
-  --color-cta: #E6CFA1;
-  --color-destructive: #B42318;
-  --color-destructive-foreground: #FFFFFF;
   --color-destructive-text: #FF8A75;
   --color-success: #2F7D32;
-  --color-success-foreground: #FFFFFF;
   --color-warning: #FBBF24;
-  --color-warning-foreground: #121A1A;
-  --color-info: #2459C9;
-  --color-info-foreground: #FFFFFF;
   --color-border: #24403E;
   --color-input: #46A19E;
   --color-ring: #66FBF0;
-  --color-sidebar: #152827;
   --color-sidebar-accent: #1F4644;
-  --color-brand-aqua: #66FBF0;
   --color-brand-teal: #46A19E;
-  --color-brand-sand: #E6CFA1;
   --color-brand-ink: #121A1A;
   --color-data-1: #14A8A8;
   --color-data-2: #BB7A1A;
   --color-data-3: #4C7BFF;
   --color-data-4: #E0559E;
-  --color-data-5: #9B7BF0;
   --color-data-6: #6E9E2E;
 }
 
@@ -152,8 +115,6 @@
     --color-foreground: #FFFFFF;
     --color-card: #152827;
     --color-card-foreground: #FFFFFF;
-    --color-popover: #152827;
-    --color-popover-foreground: #FFFFFF;
     --color-primary: #66FBF0;
     --color-primary-foreground: #121A1A;
     --color-secondary: #183635;
@@ -162,30 +123,19 @@
     --color-muted-foreground: #A8C2C0;
     --color-accent: #1F4644;
     --color-accent-foreground: #FFFFFF;
-    --color-cta: #E6CFA1;
-    --color-destructive: #B42318;
-    --color-destructive-foreground: #FFFFFF;
     --color-destructive-text: #FF8A75;
     --color-success: #2F7D32;
-    --color-success-foreground: #FFFFFF;
     --color-warning: #FBBF24;
-    --color-warning-foreground: #121A1A;
-    --color-info: #2459C9;
-    --color-info-foreground: #FFFFFF;
     --color-border: #24403E;
     --color-input: #46A19E;
     --color-ring: #66FBF0;
-    --color-sidebar: #152827;
     --color-sidebar-accent: #1F4644;
-    --color-brand-aqua: #66FBF0;
     --color-brand-teal: #46A19E;
-    --color-brand-sand: #E6CFA1;
     --color-brand-ink: #121A1A;
     --color-data-1: #14A8A8;
     --color-data-2: #BB7A1A;
     --color-data-3: #4C7BFF;
     --color-data-4: #E0559E;
-    --color-data-5: #9B7BF0;
     --color-data-6: #6E9E2E;
   }
 }

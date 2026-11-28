@@ -1,7 +1,7 @@
 # issuez.io
 
-The website of git-native-issuez, built with [Zine](https://zine-ssg.io) and
-styled with the Staffinity design system.
+The website of git-native-issuez, built with [Zine](https://zine-ssg.io),
+in the colors and type of the Staffinity design system.
 It started from the staffinity-zine-template: a landing page, a quickstart,
 sectioned docs, a changelog with an RSS feed and a community page.
 
@@ -13,9 +13,9 @@ sectioned docs, a changelog with an RSS feed and a community page.
 - `mise run screens`: tints the screenshots from `../docs/` in the brand's
   ink and teal into `assets/screens/` (ImageMagick; committed, so run it
   after a screenshot changes)
-- `mise run brand`: refreshes the committed `assets/brand/` from a checkout
-  of the design system at `design/` (gitignored; the design system isn't
-  public, so the site builds without it)
+- `mise run brand`: refreshes the committed fonts in `assets/brand/` from a
+  checkout of the design system at `design/` (gitignored; the design system
+  isn't public, so the site builds without it)
 
 From the repository root: `mise site` (the dev server), or
 `mise //site:<task>` for any task here.
@@ -46,23 +46,26 @@ From the repository root: `mise site` (the dev server), or
 | `zine.ziggy` | Site config and project links |
 | `content/` | SuperMD pages: landing, quickstart, docs, changelog, community |
 | `layouts/` | SuperHTML layouts: `templates/base.shtml`, `index` (+ `sitemap.xml` and `404.shtml`, alternatives of the landing page), `page`, `docs`, `log` (+ `log.xml` RSS) |
-| `assets/style.css` | Site styles, built only on design-system tokens |
+| `assets/tokens.css` | The site's design tokens: colors, type, radii, spacing, light and dark |
+| `assets/style.css` | Site styles, built only on the tokens |
 | `assets/highlight.css` | Syntax highlighting with the data-palette tokens |
-| `assets/site.js` | Theme toggle, mobile menu, copy buttons |
+| `assets/site.js` | Theme toggle, mobile menu, docs sidebar, copy buttons, the hero carousel, full-screen previews |
 | `assets/icons/` | Vendored [lucide](https://lucide.dev) icons (ISC) |
 | `assets/docs-nav.ziggy` | Docs sidebar |
-| `assets/brand/` | The design system's tokens, Ubuntu fonts (with their licence, `UFL.txt`) (copied by `mise run brand`) |
+| `assets/brand/` | Ubuntu fonts, with their licence (`UFL.txt`) (copied by `mise run brand`) |
 | `assets/screens/` | Every screenshot the site shows: those of `../docs/`, tinted in ink and teal by `mise run screens`, and `og.png`, the link preview |
 | `assets/robots.txt` | Points crawlers to the sitemap |
-| `assets/hero.ziggy` | The landing page's carousel: its screenshots in order, with titles and alt texts |
+| `assets/hero.ziggy` | The landing page's carousel: its screenshots in order, with titles, button labels and alt texts |
 | `assets/favicon/` | The project mark: lucide's git-branch in brand teal on ink (`favicon.svg`, PNGs made with `rsvg-convert`) |
 
 ## Design system
 
-Colors, type, radii and spacing come from `assets/brand/system/variables.css`,
-a copy of the Staffinity design system's tokens, with its Ubuntu fonts. The design system isn't public, so the copy is
-committed. To pick up a new version, check the design system out at
-`design/` (gitignored), run `mise run brand` and commit `assets/brand/`.
+Colors, type, radii and spacing come from `assets/tokens.css`, the site's own
+tokens: the subset of the Staffinity design system's palette the site uses,
+edited by hand. The fonts are Ubuntu and Ubuntu Mono (Ubuntu Font Licence),
+committed under `assets/brand/fonts/`. The design system itself isn't public
+and isn't copied; `mise run brand` refreshes only the fonts from a checkout
+at `design/` (gitignored).
 
 Writing new content:
 

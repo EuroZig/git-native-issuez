@@ -29,7 +29,7 @@
 		<link rel="preload" as="font" type="font/woff2" crossorigin href="$site.asset('brand/fonts/ubuntu/ubuntu-latin-400-normal.woff2').link()">
 		<link rel="preload" as="font" type="font/woff2" crossorigin href="$site.asset('brand/fonts/ubuntu/ubuntu-mono-latin-700-normal.woff2').link()">
 		<link rel="stylesheet" href="$site.asset('brand/fonts/fonts.css').link()">
-		<link rel="stylesheet" href="$site.asset('brand/system/variables.css').link()">
+		<link rel="stylesheet" href="$site.asset('tokens.css').link()">
 		<link rel="stylesheet" href="$site.asset('style.css').link()">
 		<link rel="stylesheet" href="$site.asset('highlight.css').link()">
 		<script>

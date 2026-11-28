@@ -32,12 +32,37 @@
 	if (openBtn) openBtn.addEventListener("click", function () { setNav(true); });
 	if (closeBtn) closeBtn.addEventListener("click", function () { setNav(false); });
 	document.addEventListener("keydown", function (e) {
-		if (e.key === "Escape" && sheet && sheet.hasAttribute("data-open")) setNav(false);
+		if (!sheet || !sheet.hasAttribute("data-open")) return;
+		if (e.key === "Escape") setNav(false);
+		// Keep Tab inside the open menu.
+		if (e.key === "Tab") {
+			var f = sheet.querySelectorAll("a[href], button:not([disabled])");
+			if (!f.length) return;
+			var first = f[0], last = f[f.length - 1];
+			if (e.shiftKey && document.activeElement === first) { last.focus(); e.preventDefault(); }
+			else if (!e.shiftKey && document.activeElement === last) { first.focus(); e.preventDefault(); }
+			else if (!sheet.contains(document.activeElement)) { first.focus(); e.preventDefault(); }
+		}
+	});
+	// The menu is a sheet below 900px only: growing past it closes the sheet.
+	var navQuery = matchMedia("(max-width: 899px)");
+	navQuery.addEventListener("change", function (q) {
+		if (!q.matches && sheet && sheet.hasAttribute("data-open")) {
+			sheet.removeAttribute("data-open");
+			if (openBtn) openBtn.setAttribute("aria-expanded", "false");
+			document.body.style.overflow = "";
+		}
 	});
 
-	// The docs sidebar is a collapsible <details> on phones only.
+	// The docs sidebar is a collapsible <details> on phones, always open on
+	// wider screens, which hide its toggle.
 	var docsNav = document.querySelector(".docs-nav");
-	if (docsNav && matchMedia("(max-width: 767px)").matches) docsNav.open = false;
+	if (docsNav) {
+		var phone = matchMedia("(max-width: 767px)");
+		var fitNav = function () { docsNav.open = !phone.matches; };
+		fitNav();
+		phone.addEventListener("change", fitNav);
+	}
 
 	function copy(text, btn) {
 		navigator.clipboard.writeText(text).then(function () {
@@ -48,7 +73,7 @@
 				icon.classList.replace("i-check", "i-copy");
 				btn.setAttribute("aria-label", "Copy");
 			}, 1500);
-		});
+		}).catch(function () {});
 	}
 
 	document.querySelectorAll("[data-copy]").forEach(function (btn) {
@@ -76,9 +101,11 @@
 
 	// Hero carousel: tabs pick a slide, the tab follows the slide in view
 	// (also when swiped), and it advances on its own every 6 s, except
-	// while hovered or focused, or with reduced motion.
+	// while hovered or focused, once paused or a slide is picked, or with
+	// reduced motion.
 	document.querySelectorAll("[data-carousel]").forEach(function (carousel) {
 		var track = carousel.querySelector("[data-carousel-track]");
+		if (!track) return;
 		// The tabs and the dots: each names its slide, counting from 1.
 		var controls = Array.prototype.slice.call(carousel.querySelectorAll("[data-slide]"));
 		var count = track.children.length;
@@ -98,11 +125,29 @@
 			mark(i);
 		}
 
+		// Auto-advance runs until the reader stops it with the pause button or
+		// picks a slide themselves (a tab, a step, a dot, a swipe).
+		var auto = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+		var pauseBtn = carousel.querySelector("[data-carousel-pause]");
+		function setAuto(on) {
+			auto = on;
+			if (!pauseBtn) return;
+			pauseBtn.setAttribute("aria-label", on ? "Pause the slideshow" : "Play the slideshow");
+			pauseBtn.setAttribute("aria-pressed", on ? "false" : "true");
+			var icon = pauseBtn.querySelector(".icon");
+			if (icon) icon.className = "icon " + (on ? "i-pause" : "i-play");
+		}
+		setAuto(auto);
+		if (pauseBtn) pauseBtn.addEventListener("click", function () { setAuto(!auto); });
+
 		controls.forEach(function (c) {
-			c.addEventListener("click", function () { show(Number(c.dataset.slide) - 1); });
+			c.addEventListener("click", function () { setAuto(false); show(Number(c.dataset.slide) - 1); });
 		});
 		carousel.querySelectorAll("[data-carousel-step]").forEach(function (b) {
-			b.addEventListener("click", function () { show(current + Number(b.dataset.carouselStep)); });
+			b.addEventListener("click", function () { setAuto(false); show(current + Number(b.dataset.carouselStep)); });
+		});
+		["touchstart"].forEach(function (e) {
+			track.addEventListener(e, function () { setAuto(false); }, { passive: true });
 		});
 
 		var settle;
@@ -123,11 +168,9 @@
 		});
 
 		mark(0);
-		if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-			setInterval(function () {
-				if (!paused && !document.hidden) show(current + 1);
-			}, 6000);
-		}
+		setInterval(function () {
+			if (auto && !paused && !document.hidden) show(current + 1);
+		}, 6000);
 	});
 
 	// Full-screen preview: a [data-zoom] button around an image opens it in a
