@@ -64,7 +64,7 @@ fn header(w: *Writer, sub: ?[]const u8, summary: []const u8) Writer.Error!void {
 }
 
 pub fn writeMain(w: *Writer, spec: completion.Spec) Writer.Error!void {
-    try header(w, null, "distributed issue tracking stored in Git");
+    try header(w, null, "sane issue tracking for humans (and agents), stored in git");
     try body(w, cmd_help.text, .{ .bold_first_column = true });
     try w.writeAll(
         \\.SH NOTES
