@@ -900,6 +900,42 @@ a.badge:hover {
 	font-size: clamp(28px, 3.2vw, 48px);
 }
 
+/* The about section: the CLI on the left, the TUI on the right where there is
+   room for both, the screenshot below the text otherwise. */
+.about-shot figure {
+	margin: 0;
+}
+
+.about-shot img {
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-lg);
+}
+
+.about-shot figcaption {
+	margin-top: var(--space-sm);
+	font-size: 14px;
+	color: var(--color-muted-foreground);
+}
+
+.about-shot p {
+	margin: 0;
+}
+
+@media (max-width: 1151px) {
+	.about-shot {
+		margin-top: var(--space-2xl);
+	}
+}
+
+@media (min-width: 1152px) {
+	.about-grid {
+		display: grid;
+		grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+		gap: var(--space-2xl);
+		align-items: center;
+	}
+}
+
 .footer-legal-links {
 	display: inline-flex;
 	gap: var(--space-lg);

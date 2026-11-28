@@ -72,10 +72,12 @@ $ git issue sync origin
 
 At a terminal, `git issue` alone opens the terminal UI.
 
-[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').size(1600, 596).alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 Ready to try it? Follow the [quickstart]($link.page('quickstart')), or read
 the [documentation]($link.page('docs')) to learn how it works.
+
+[]($section.id('about-shot'))
+[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').size(1600, 596).alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 # [EuroZig e.V. (in founding)]($section.id('supporter-eurozig').data('url','https://eurozig.eu','domain','eurozig.eu'))
 The association behind the project, in the process of being registered.
