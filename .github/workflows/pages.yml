@@ -1,0 +1,56 @@
+name: pages
+
+# Builds issuez.io from site/ with Zine and deploys it to GitHub Pages.
+# Pull requests only build it; pushes to main deploy. The custom domain is set
+# in the repository's Pages settings, so the site needs no CNAME file.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push doesn't cancel one in progress.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # Zine at the version pinned in site/mise.toml.
+      - uses: jdx/mise-action@v5
+        with:
+          working_directory: site
+          install_args: github:kristoff-it/zine
+      - run: mise run build
+        working-directory: site
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/public
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
