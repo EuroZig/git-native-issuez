@@ -1,6 +1,6 @@
 ---
-.title = "Issue tracking stored in git",
-.description = "Issue tracking stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library.",
+.title = "Sane issue tracking for humans (and agents)",
+.description = "Sane issue tracking for humans (and agents), stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library.",
 .date = .date("2026-11-27T00:00:00"),
 .layout = "index.shtml",
 .alternatives = [.{
@@ -13,7 +13,7 @@
   .output = "404.html",
 }],
 .custom = {
-  "tagline": "Issue tracking stored in git.",
+  "tagline": "Sane issue tracking for humans (and agents).",
   "lead": "Issues live in your repository as commits under refs/issues/, and travel with every clone and every remote. A drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library with C and Go bindings. No server, no database, no account.",
   "install": "curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/install.sh | sh",
 },

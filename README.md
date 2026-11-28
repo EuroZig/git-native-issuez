@@ -1,5 +1,7 @@
 # git-native-issuez
 
+**Sane issue tracking for humans (and agents).**
+
 Issue tracking stored in git, as a Zig library and a drop-in `git-issue`
 command. It reads and writes the format of
 [git-native-issue](https://github.com/remenoscodes/git-native-issue) (format

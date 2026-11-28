@@ -21,7 +21,7 @@
 }),
 // Project links used by the navigation and footer.
 .custom = {
-    "description": "Issue tracking stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library.",
+    "description": "Sane issue tracking for humans (and agents), stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library.",
     "repo_url": "https://github.com/EuroZig/git-native-issuez",
     "releases_url": "https://github.com/EuroZig/git-native-issuez/releases",
     "issues_url": "https://github.com/EuroZig/git-native-issuez/issues",
