@@ -86,11 +86,20 @@
 
 	<ctx :if="$page.hasContentSection('about')">
 	<section class="section section-about">
-		<div class="container about-grid">
-			<div class="prose" :html="$page.contentSection('about')"></div>
-			<ctx :if="$page.hasContentSection('about-shot')">
-			<div class="about-shot" :html="$page.contentSection('about-shot')"></div>
-			</ctx>
+		<div class="container">
+			<div class="prose about-head" :html="$page.contentSection('about')"></div>
+			<div class="about-grid">
+				<div class="prose about-col" :html="$page.contentSection('about-cli')"></div>
+				<div class="prose about-col" :loop="$page.contentSections()">
+					<ctx :if="$loop.it.id.eql('about-tui')">
+						<ctx :html="$loop.it.html()"></ctx>
+						<div class="about-shot">
+							<img src="$site.asset($loop.it.data.get('image')).link()" alt="$loop.it.data.get('alt')" width="$loop.it.data.get('width')" height="$loop.it.data.get('height')" loading="lazy">
+						</div>
+					</ctx>
+				</div>
+			</div>
+			<div class="prose about-next" :html="$page.contentSection('about-next')"></div>
 		</div>
 	</section>
 	</ctx>

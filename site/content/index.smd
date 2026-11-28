@@ -57,6 +57,8 @@ The CLI is a thin client of a Zig library, with a C API and a Go binding.
 for scripts.
 
 # [Issues next to your code]($section.id('about'))
+
+[]($section.id('about-cli'))
 An issue is a chain of commits in your repository. Create one, sync it
 with the team, close it with the commit that fixed it:
 
@@ -70,14 +72,12 @@ Closed issue a7f3c21
 $ git issue sync origin
 ```
 
-At a terminal, `git issue` alone opens the terminal UI.
+[](<$section.id('about-tui').data('image','screens/board.png','width','1600','height','596','alt','The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
+At a terminal, `git issue` alone opens the terminal UI:
 
-
+[]($section.id('about-next'))
 Ready to try it? Follow the [quickstart]($link.page('quickstart')), or read
 the [documentation]($link.page('docs')) to learn how it works.
-
-[]($section.id('about-shot'))
-[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').size(1600, 596).alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 # [EuroZig e.V. (in founding)]($section.id('supporter-eurozig').data('url','https://eurozig.eu','domain','eurozig.eu'))
 The association behind the project, in the process of being registered.

@@ -900,39 +900,67 @@ a.badge:hover {
 	font-size: clamp(28px, 3.2vw, 48px);
 }
 
-/* The about section: the CLI on the left, the TUI on the right where there is
-   room for both, the screenshot below the text otherwise. */
-.about-shot figure {
+/* The about section: the heading, then the CLI and the TUI side by side, each
+   a lead-in line over a panel of the same height (subgrid keeps both rows
+   level), then a closing line across the full width. Stacked on narrower
+   screens. */
+.section-about .prose {
+	max-width: none;
+}
+
+.about-grid {
+	display: grid;
+	gap: var(--space-lg);
+	margin-block: var(--space-xl);
+}
+
+.about-col > div:not(.about-shot) {
+	display: contents;
+}
+
+.section-about .about-col p {
+	margin: 0 0 var(--space-md);
+}
+
+.section-about .about-col pre {
 	margin: 0;
 }
 
-.about-shot img {
+.about-shot {
+	display: flex;
+	align-items: center;
+	overflow: hidden;
+	background: var(--color-card);
 	border: 1px solid var(--color-border);
 	border-radius: var(--radius-lg);
 }
 
-.about-shot figcaption {
-	margin-top: var(--space-sm);
-	font-size: 14px;
-	color: var(--color-muted-foreground);
+.section-about .about-shot img {
+	width: 100%;
+	margin: 0;
+	border: 0;
+	border-radius: 0;
 }
 
-.about-shot p {
+.section-about .about-next p {
 	margin: 0;
 }
 
-@media (max-width: 1151px) {
-	.about-shot {
-		margin-top: var(--space-2xl);
-	}
-}
-
-@media (min-width: 1152px) {
+@media (min-width: 1200px) {
 	.about-grid {
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		grid-template-rows: auto 1fr;
+		column-gap: var(--space-2xl);
+	}
+
+	.about-col {
 		display: grid;
-		grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-		gap: var(--space-2xl);
-		align-items: center;
+		grid-row: span 2;
+		grid-template-rows: subgrid;
+	}
+
+	.section-about .about-col p {
+		align-self: end;
 	}
 }
 
