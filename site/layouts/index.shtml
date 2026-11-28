@@ -94,7 +94,9 @@
 					<ctx :if="$loop.it.id.eql('about-tui')">
 						<ctx :html="$loop.it.html()"></ctx>
 						<div class="about-shot">
-							<img src="$site.asset($loop.it.data.get('image')).link()" alt="$loop.it.data.get('alt')" width="$loop.it.data.get('width')" height="$loop.it.data.get('height')" loading="lazy">
+							<button class="zoom" type="button" aria-label="Show the screenshot full screen" data-zoom>
+								<img src="$site.asset($loop.it.data.get('image')).link()" alt="$loop.it.data.get('alt')" width="$loop.it.data.get('width')" height="$loop.it.data.get('height')" loading="lazy">
+							</button>
 						</div>
 					</ctx>
 				</div>

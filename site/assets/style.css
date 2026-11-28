@@ -942,6 +942,64 @@ a.badge:hover {
 	border-radius: 0;
 }
 
+/* A [data-zoom] button around an image: click for a full-screen preview
+   (site.js). */
+.zoom {
+	display: block;
+	width: 100%;
+	padding: 0;
+	border: 0;
+	background: none;
+	cursor: zoom-in;
+}
+
+.zoom:focus-visible {
+	outline: 2px solid var(--color-ring, currentColor);
+	outline-offset: -2px;
+}
+
+.lightbox {
+	max-width: none;
+	max-height: none;
+	width: 100vw;
+	height: 100vh;
+	margin: 0;
+	padding: var(--space-xl);
+	border: 0;
+	background: transparent;
+	cursor: zoom-out;
+}
+
+.lightbox[open] {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.lightbox::backdrop {
+	background: rgb(10 14 14 / 0.88);
+}
+
+.lightbox img {
+	max-width: 100%;
+	max-height: 100%;
+	width: auto;
+	height: auto;
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-lg);
+}
+
+.lightbox-close {
+	position: fixed;
+	top: var(--space-md);
+	right: var(--space-md);
+	color: #fff;
+}
+
+.lightbox-open {
+	overflow: hidden;
+}
+
 .section-about .about-next p {
 	margin: 0;
 }

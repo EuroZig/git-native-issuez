@@ -1,4 +1,5 @@
-// Theme toggle, mobile navigation and copy buttons. No dependencies.
+// Theme toggle, mobile navigation, copy buttons, the hero carousel and
+// full-screen previews. No dependencies.
 (function () {
 	var root = document.documentElement;
 
@@ -128,4 +129,28 @@
 			}, 6000);
 		}
 	});
+
+	// Full-screen preview: a [data-zoom] button around an image opens it in a
+	// modal dialog. Esc, a click anywhere or the close button closes it.
+	var zooms = document.querySelectorAll("[data-zoom]");
+	if (zooms.length && typeof HTMLDialogElement === "function") {
+		var box = document.createElement("dialog");
+		box.className = "lightbox";
+		box.setAttribute("aria-label", "Full-screen preview");
+		box.innerHTML = '<button class="btn btn-ghost btn-icon lightbox-close" type="button" aria-label="Close preview"><span class="icon i-x"></span></button><img alt="">';
+		document.body.appendChild(box);
+		var big = box.querySelector("img");
+		box.addEventListener("click", function () { box.close(); });
+		box.addEventListener("close", function () { root.classList.remove("lightbox-open"); });
+		zooms.forEach(function (btn) {
+			btn.addEventListener("click", function () {
+				var img = btn.querySelector("img");
+				if (!img) return;
+				big.src = img.currentSrc || img.src;
+				big.alt = img.alt;
+				root.classList.add("lightbox-open");
+				box.showModal();
+			});
+		});
+	}
 })();
