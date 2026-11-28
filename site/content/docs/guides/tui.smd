@@ -11,7 +11,7 @@ the keys, and the mouse works everywhere.
 
 # [The list]($heading.id('the-list'))
 
-[The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/list.png').alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
+[The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/list.png').size(1600, 397).alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
 
 The list (`1`) is sortable and filterable, optionally as a tree of
 sub-issues. The filter takes words and `key:value` terms:
@@ -24,15 +24,18 @@ label:ui @ada p:high is:blocked -label:wontfix
 common: by priority then by rank, say, with each group named on a line of
 its own in the list, and between the cards on the board.
 
-[The board sorted by priority, then by rank, with each priority named between the cards](<$image.siteAsset('screens/group-sorting.png').alt('The board sorted by priority, then by rank, with each priority named between the cards')>)
+[The board sorted by priority, then by rank, with each priority named between the cards](<$image.siteAsset('screens/group-sorting.png').size(1600, 765).alt('The board sorted by priority, then by rank, with each priority named between the cards')>)
 
 # [The board]($heading.id('the-board'))
 
 The board (`2`) has a column per workflow state, in your own order. Drag a
 card to its place in its column or in another one, or move it with `J` and
 `K`. The order is the issues' `X-Rank` field, shared like any other.
+From the CLI, `git issue edit a7f3 --before 5e21` (or `--after`) puts an
+issue next to another one, in that issue's column, also when the same edit
+moves it to another workflow state.
 
-[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
+[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').size(1600, 596).alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 # [An issue]($heading.id('an-issue'))
 
@@ -41,7 +44,7 @@ edited in place. Descriptions and comments are rendered as Markdown:
 headings, emphasis, code, lists, quotes, tables and links. `r` shows them
 as written.
 
-[An issue with its description rendered as Markdown](<$image.siteAsset('screens/markdown.png').alt('An issue with its description rendered as Markdown')>)
+[An issue with its description rendered as Markdown](<$image.siteAsset('screens/markdown.png').size(1600, 965).alt('An issue with its description rendered as Markdown')>)
 
 # [Milestones and the timeline]($heading.id('milestones-and-the-timeline'))
 
@@ -52,7 +55,7 @@ the days. In its edit mode (`E`), bars move and stretch with the keys or
 the mouse, and nothing is written until `ctrl+s` applies every change at
 once.
 
-[The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers](<$image.siteAsset('screens/gantt.png').alt('The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers')>)
+[The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers](<$image.siteAsset('screens/gantt.png').size(1600, 494).alt('The timeline: issues grouped by milestone as bars over the weeks, with due dates and blockers')>)
 
 Schedules count working days once you say which they are:
 
@@ -76,5 +79,19 @@ $ git config issue.autoSync 10   # fetch and merge every 10 minutes; never pushe
 
 `V`, or the `+ View` button after the tabs, saves the filter and sort shown
 under a name and a key of `5` to `0`. Each repository has its own views,
-kept in `git-issue/tui.zon` in your configuration folder. `ctrl+t` saves
-them as a template for other repositories.
+kept in `git-issue/tui.zon` in your configuration folder (`~/.config`,
+`~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows).
+`ctrl+t` saves them as a template for other repositories.
+
+>[]($block.attrs('note'))
+>Two TUIs on one repository, its worktrees included, each write the views
+>they have: views saved in one are lost when the other saves its own.
+
+# [A star on GitHub]($heading.id('a-star-on-github'))
+
+Now and then the status bar asks for a star on GitHub: never in a
+session's first ten minutes, at most once a month, a few times in all.
+With the GitHub CLI (`gh`) logged in, it asks GitHub first and stays quiet
+once you have starred the project, and one click stars it (or `!`, then
+`Star it`). Without `gh` the click opens the project's page. `Never` stops
+it for good.

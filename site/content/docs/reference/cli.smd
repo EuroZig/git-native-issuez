@@ -58,6 +58,20 @@ renamed or removed:
 $ git issue ls --json | jq -r '.[].title'
 ```
 
+# [Showing an issue]($heading.id('showing-an-issue'))
+
+On a terminal, `show` renders the description and comments as Markdown.
+`--raw` prints them as written, and `--color always` renders and styles
+into a pipe as well, `--color never` without styles. `NO_COLOR` turns the
+styles off.
+
+# [Setting up a repository]($heading.id('setting-up-a-repository'))
+
+`init` is optional: every command works without a remote. `git issue init
+origin` configures the remote so `git fetch` also fetches issues, into
+`refs/remotes/origin/issues/`. `--fix-refspec` replaces upstream's
+refspec, which makes a plain `git fetch` overwrite local issue refs.
+
 # [Configuration]($heading.id('configuration'))
 
 | Key | Meaning |
@@ -65,6 +79,6 @@ $ git issue ls --json | jq -r '.[].title'
 | `issue.remote` | The TUI's remote for syncing |
 | `issue.autoSync` | Minutes between the TUI's fetch and merge (never pushes) |
 | `issue.workflowStates` | Your workflow states |
-| `issue.doneStates` | States besides `closed` that count as done |
+| `issue.doneStates` | States besides `closed` that count as done (default `wontfix,duplicate`) |
 | `issue.workDays` | Working days for schedules, e.g. `mon,tue,wed,thu,fri` |
 | `issue.hoursPerDay` | Hours in an estimate's day (default 8) |

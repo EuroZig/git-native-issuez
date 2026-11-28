@@ -1,0 +1,18 @@
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+	<url><loc :text="$site.host_url.addPath($page.link())"></loc></url>
+	<ctx :loop="$page.subpages()">
+		<ctx :if="$loop.it.custom.getOr('noindex', false).not()">
+			<url><loc :text="$site.host_url.addPath($loop.it.link())"></loc></url>
+		</ctx>
+		<ctx :if="$loop.it.isSection()">
+			<ctx :loop="$loop.it.subpages()">
+				<url><loc :text="$site.host_url.addPath($loop.it.link())"></loc></url>
+				<ctx :if="$loop.it.isSection()">
+					<ctx :loop="$loop.it.subpages()">
+						<url><loc :text="$site.host_url.addPath($loop.it.link())"></loc></url>
+					</ctx>
+				</ctx>
+			</ctx>
+		</ctx>
+	</ctx>
+</urlset>

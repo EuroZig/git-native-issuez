@@ -1,0 +1,21 @@
+<extend template="base.shtml">
+<title id="title">Page not found</title>
+<head id="head">
+	<meta name="robots" content="noindex">
+</head>
+<main id="main">
+	<article class="container-reading page">
+		<header class="page-header">
+			<p class="overline">404</p>
+			<h1 class="h1">Page not found</h1>
+			<p class="page-lead">This page doesn't exist, or it moved.</p>
+		</header>
+		<div class="prose">
+			<p>
+				Try the <a href="$site.page('').link()">home page</a>,
+				the <a href="$site.page('docs').link()">documentation</a> or the
+				<a href="$site.page('log').link()">changelog</a>.
+			</p>
+		</div>
+	</article>
+</main>

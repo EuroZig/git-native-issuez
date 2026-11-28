@@ -1,22 +1,30 @@
 ---
-.title = "Home",
+.title = "Issue tracking stored in git",
 .description = "Issue tracking stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library.",
 .date = .date("2026-11-27T00:00:00"),
 .layout = "index.shtml",
+.alternatives = [.{
+  .name = "sitemap",
+  .layout = "sitemap.xml",
+  .output = "sitemap.xml",
+}, .{
+  .name = "404",
+  .layout = "404.shtml",
+  .output = "404.html",
+}],
 .custom = {
   "tagline": "Issue tracking stored in git.",
   "lead": "Issues live in your repository as commits under refs/issues/, and travel with every clone and every remote. A drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library with C and Go bindings. No server, no database, no account.",
   "install": "curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/install.sh | sh",
-  "release": "v0.6.0",
 },
 ---
 
 []($section.id('proof'))
 - Open source, MIT
 - Compatible with git-native-issue format 1
-- Linux, macOS and Windows
+- Linux, macOS and Windows (untested)
 - Works offline, syncs through any git remote
-- Supported by EuroZig e.V. and Staffinity
+- Supported by EuroZig e.V. (in founding) and Staffinity
 
 # [No server, no database]($section.id('feature-git').data('icon','git-branch'))
 Issues are commit chains under `refs/issues/<uuid>`. `git issue sync`
@@ -40,13 +48,13 @@ milestones, as extra fields that upstream keeps and shows.
 
 # [For coding agents]($section.id('feature-mcp').data('icon','message-circle'))
 `git issue mcp` serves the issues over the Model Context Protocol: tools
-to list, search, create, edit and close issues, and resources that notify
-on change.
+to list, show, search, create, edit, comment on and react to issues, set
+their state and list milestones, and resources that notify on change.
 
 # [A library first]($section.id('feature-lib').data('icon','package'))
 The CLI is a thin client of a Zig library, with a C API and a Go binding.
-`--json` on every read command, man pages and shell completions for
-scripts.
+`--json` on the commands that read issues, man pages and shell completions
+for scripts.
 
 # [Issues next to your code]($section.id('about'))
 An issue is a chain of commits in your repository. Create one, sync it
@@ -64,15 +72,14 @@ $ git issue sync origin
 
 At a terminal, `git issue` alone opens the terminal UI.
 
-[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
+[The board: a column per workflow state, cards with priority, progress, labels and assignee](<$image.siteAsset('screens/board.png').size(1600, 596).alt('The board: a column per workflow state, cards with priority, progress, labels and assignee')>)
 
 Ready to try it? Follow the [quickstart]($link.page('quickstart')), or read
 the [documentation]($link.page('docs')) to learn how it works.
 
-# [EuroZig e.V.]($section.id('supporter-eurozig').data('url','https://eurozig.eu','domain','eurozig.eu'))
-The registered association behind the project. It holds the repository
-and the copyright, and publishes the releases.
+# [EuroZig e.V. (in founding)]($section.id('supporter-eurozig').data('url','https://eurozig.eu','domain','eurozig.eu'))
+The association behind the project, in the process of being registered.
+It holds the repository and the copyright, and publishes the releases.
 
 # [Staffinity Technologies GmbH]($section.id('supporter-staffinity').data('url','https://staffinity.ai','domain','staffinity.ai'))
-Supports the development of git-native-issuez, and its design system
-styles this site.
+Supports the development of git-native-issuez.

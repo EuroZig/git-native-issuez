@@ -24,7 +24,9 @@ $ git issue edit a7f3 --start today --due fri --estimate 1h30m
 $ git issue edit a7f3 --workflow review
 ```
 
-Dates take `YYYY-MM-DD`, `today`, `+3d`, a weekday such as `fri`, or `eom`.
+Dates take `YYYY-MM-DD`, `today` or `tomorrow`, an offset such as `+3d`,
+`-1w` or `+2m`, a weekday such as `fri`, or `eow` and `eom` for the end of
+the week and the month.
 The workflow states are `backlog`, `ready`, `in-progress` and `review` by
 default; `git config issue.workflowStates` sets your own.
 
@@ -36,8 +38,9 @@ $ git issue edit 5e21 --milestone v1.0   # sub-issues inherit it
 $ git issue milestone show v1.0          # its issues and progress
 ```
 
-- An issue is in a milestone directly or through its parent. A milestone
-  completes once all of its issues are closed.
+- An issue is in a milestone directly or through its parent. `git issue
+  milestone complete v1.0` marks a milestone completed, once all of its
+  issues are closed.
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
 

@@ -30,9 +30,13 @@ $ git issue ls --conflicts
 history was rewritten is quarantined until you decide:
 
 ```console
-$ git issue status       # unpushed, quarantined and conflicted issues
-$ git issue quarantine   # resolve a quarantined issue
+$ git issue status                               # unpushed, quarantined and conflicted issues
+$ git issue quarantine origin --keep-local a7f3   # keep yours, the next sync pushes it
+$ git issue quarantine origin --accept-remote a7f3
 ```
+
+`--accept-remote` takes the remote's version, and keeps the replaced local
+one under `refs/issuez-sync/<remote>/replaced/`.
 
 # [With upstream]($heading.id('with-upstream'))
 

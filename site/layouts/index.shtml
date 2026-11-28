@@ -6,7 +6,7 @@
 		<div class="container hero-inner">
 			<a class="badge badge-outline hero-release" href="$site.page('log').link()">
 				<span class="dot"></span>
-				<ctx :text="$page.custom.get('release').prefix('Latest release ')"></ctx>
+				<ctx :text="$site.custom.get('release').prefix('Latest release ')"></ctx>
 				<span class="icon i-arrow-right"></span>
 			</a>
 			<h1 class="display" :text="$site.title"></h1>
@@ -42,7 +42,7 @@
 				</div>
 				<div class="hero-slides" tabindex="0" aria-label="Screenshots, scroll sideways for more" data-carousel-track :loop="$site.asset('hero.ziggy').ziggy()">
 					<figure class="hero-slide" role="group" aria-roledescription="slide" aria-label="$loop.it.get('title')">
-						<img src="$site.asset($loop.it.get('image')).link()" alt="$loop.it.get('alt')" width="1600">
+						<img src="$site.asset($loop.it.get('image')).link()" alt="$loop.it.get('alt')" width="1600" height="$loop.it.get('height')" loading="$loop.first.then('eager', 'lazy')">
 					</figure>
 				</div>
 				<button class="hero-step hero-step-prev" type="button" aria-label="Previous screenshot" data-carousel-step="-1">

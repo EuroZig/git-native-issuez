@@ -16,7 +16,8 @@ cp design/brand-assets/system/variables.css assets/brand/system/
 
 [tasks.screens]
 description = "Tint the screenshots from ../docs/ in the brand's ink and teal, into assets/screens/ (needs ImageMagick)"
-# The site shows only these: the carousel, the landing page and the docs.
+# The site shows only these: the carousel, the landing page, the docs and
+# the link preview.
 # A duotone: dark to ink (#121A1A), mid-tones to teal (#46A19E), light to a
 # pale teal. The results are committed, so building needs no ImageMagick;
 # run this after a screenshot in docs/ changes.
@@ -30,6 +31,8 @@ for f in ../docs/issuez-*.png; do
   magick "$f" -quiet -colorspace gray -auto-level "$clut" -clut -resize 1600x "assets/screens/${n#issuez-}.png"
 done
 rm -f "$clut"
+# The link preview (og:image): the board on ink, 1200x630.
+magick -size 1200x630 xc:'#121A1A' \\( assets/screens/board.png -resize 1104x \\) -gravity center -composite -strip -depth 8 assets/screens/og.png
 """
 
 [tasks.dev]

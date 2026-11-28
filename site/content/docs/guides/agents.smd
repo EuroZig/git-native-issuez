@@ -43,7 +43,9 @@ A client without a working directory (Claude Desktop) needs
 
 # [Tools and resources]($heading.id('tools-and-resources'))
 
-- Tools to list, show, search, create, comment on, edit and close issues.
+- Tools to list, show, search, create, edit, comment on and react to
+  issues, to set their state (close, reopen or any other) and to list
+  milestones.
   Every tool reads the repository afresh, and writes take an optional
   `expect_version`, so an agent never overwrites a change made meanwhile.
 - Resources (`git-issue://issues`, `git-issue://milestones`,

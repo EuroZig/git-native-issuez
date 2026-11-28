@@ -13,7 +13,9 @@
 - **Import, export and provider sync** (GitHub, GitLab, Gitea/Forgejo,
   Azure DevOps) come from upstream
   [git-native-issue](https://github.com/remenoscodes/git-native-issue):
-  questions about them belong there.
+  questions about using them belong there. Bridges of our own are open
+  for contributions, see
+  [`CONTRIBUTING.md`](https://github.com/EuroZig/git-native-issuez/blob/main/CONTRIBUTING.md).
 
 # [Contribute]($heading.id('contribute'))
 
@@ -25,13 +27,14 @@ are welcome.
    in the repository.
 2. For anything larger than a small fix, open an issue first so we can
    agree on the approach.
-3. Send a pull request against `main`. `zig build ci` must pass, and CI
-   runs it before review.
+3. Send a pull request against `main`. `zig build ci` and
+   `zig build test -Dtui=false` must pass, and CI runs them before review.
 
 # [Who is behind it]($heading.id('who-is-behind-it'))
 
-git-native-issuez is a project of [EuroZig e.V.](https://eurozig.eu),
-which holds the repository and the copyright, supported by
+git-native-issuez is a project of
+[EuroZig e.V. (in founding)](https://eurozig.eu), which holds the
+repository and the copyright, supported by
 [Staffinity Technologies GmbH](https://staffinity.ai). It builds on the
 format of [git-native-issue](https://github.com/remenoscodes/git-native-issue)
 by its upstream authors; no part of upstream's GPL-2.0 code is included.

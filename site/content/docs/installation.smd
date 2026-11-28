@@ -35,13 +35,14 @@ $ brew install git-native-issuez
 The [EuroZig tap](https://github.com/EuroZig/homebrew-tap) installs the
 full flavor with the man pages and the bash, zsh and fish completions.
 `brew trust` is needed once, as Homebrew only loads formulae from taps
-outside its own once you trust them. After that, `brew upgrade` keeps it
-up to date.
+outside its own once you trust them; a Homebrew without `brew trust`
+doesn't need that line. After that, `brew upgrade` keeps it up to date.
 
 # [Flavors and archives]($heading.id('flavors-and-archives'))
 
 Each [release](https://github.com/EuroZig/git-native-issuez/releases) has
-two flavors, for Linux and macOS (x86_64, aarch64) and Windows (x86_64):
+two flavors, for Linux and macOS (x86_64, aarch64) and Windows (x86_64).
+The Windows builds are released but not tested yet.
 
 | Flavor | Contains |
 | --- | --- |
@@ -49,13 +50,14 @@ two flavors, for Linux and macOS (x86_64, aarch64) and Windows (x86_64):
 | `minimal` | The CLI only |
 
 The Linux and macOS archives also have the shell completions, man pages
-and docs under `share/`. The Windows archive has `git-issue.exe` only:
-run `git issue <command>` there. To install one by hand, unpack it into a
+and docs under `share/`. The Windows archive has `git-issue.exe` with the
+license and docs, but no `git-issue-<command>` entry points, completions or
+man pages: run `git issue <command>` there. To install one by hand, unpack it into a
 prefix with `bin/` on your `PATH`:
 
 ```console
-$ gh release download v0.6.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
-$ tar -xzf git-native-issuez-0.6.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+$ gh release download --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+$ tar -xzf git-native-issuez-*-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
 ```
 
 >[]($block.attrs('warning'))

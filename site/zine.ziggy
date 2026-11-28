@@ -16,6 +16,7 @@
         "icons",
         "brand/fonts/ubuntu",
         "favicon",
+        "robots.txt",
     ],
 }),
 // Project links used by the navigation and footer.
@@ -27,7 +28,9 @@
     "docs_url": "https://github.com/EuroZig/git-native-issuez/blob/main/docs",
     "upstream_url": "https://github.com/remenoscodes/git-native-issue",
     "license": "MIT",
-    "eurozig_name": "EuroZig e.V.",
+    // The latest release, shown in the hero. Update it with every release.
+    "release": "v0.6.0",
+    "eurozig_name": "EuroZig e.V. (in founding)",
     "eurozig_url": "https://eurozig.eu",
     "eurozig_domain": "eurozig.eu",
     "staffinity_name": "Staffinity Technologies GmbH",

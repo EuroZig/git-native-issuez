@@ -12,7 +12,8 @@ The specifications live next to the code, in the repository's `docs/`:
   the format on disk, git-native-issue format 1 and its extensions. It only
   ever grows.
 - [Compatibility](https://github.com/EuroZig/git-native-issuez/blob/main/docs/compatibility.md):
-  where the CLI differs from upstream on purpose.
+  upstream v1.3.3 as the target, and where the CLI differs from it on
+  purpose.
 - [JSON](https://github.com/EuroZig/git-native-issuez/blob/main/docs/json.md):
   the `--json` output.
 - [Design](https://github.com/EuroZig/git-native-issuez/blob/main/docs/design.md):

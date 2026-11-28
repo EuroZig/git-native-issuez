@@ -7,7 +7,12 @@
 
 # [Add the package]($heading.id('add-the-package'))
 
-Add it with `zig fetch --save <url>` and import the `issuez` module:
+Add it to your `build.zig.zon`, pinned to a release, and import the
+`issuez` module:
+
+```console
+$ zig fetch --save git+https://github.com/EuroZig/git-native-issuez#v0.6.0
+```
 
 ```zig
 // build.zig

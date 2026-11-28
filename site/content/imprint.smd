@@ -6,7 +6,7 @@
 .custom = { "noindex": true },
 ---
 
-# [Information according to § 5 DDG]($heading.id('information'))
+# [Information according to § 5 TMG]($heading.id('information'))
 
 EuroZig e.V. (in founding)\
 Leonhardstraße 20A\
@@ -25,9 +25,3 @@ E-mail: [imprint@eurozig.eu](mailto:imprint@eurozig.eu)
 
 The association is in the process of being registered with the
 Vereinsregister at the Amtsgericht Nürnberg.
-
-# [Supporters]($heading.id('supporters'))
-
-git-native-issuez is developed by EuroZig e.V. with the support of
-[Staffinity Technologies GmbH](https://staffinity.ai). EuroZig e.V. is
-responsible for this website.

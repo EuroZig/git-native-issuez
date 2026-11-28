@@ -22,7 +22,9 @@ From the repository root: `mise site` (the dev server), or
 
 ## Editing
 
-1. Project links live in `zine.ziggy` (`.custom`).
+1. Project links live in `zine.ziggy` (`.custom`), and so does the latest
+   release the hero shows (`release`): update it with every release, and
+   the pinned tag in `content/docs/library/index.smd`.
 2. The landing page is `content/index.smd`: the hero text in `.custom`, the
    proof strip in the `proof` section, each feature card in a `feature-*`
    section (`.data('icon','zap')` picks the icon), the closing text in
@@ -33,8 +35,9 @@ From the repository root: `mise site` (the dev server), or
 4. Add releases to `content/log.smd` as `# [vX.Y.Z]($section.id('vX.Y.Z').data('date','YYYY-MM-DD'))`,
    a short summary of the release's `CHANGELOG.md` entry.
 5. Images take a site asset with the alt text in angle brackets:
-   `[alt](<$image.siteAsset('screens/x.png').alt('alt text')>)`. Without
-   the brackets, a space in the alt text breaks the link.
+   `[alt](<$image.siteAsset('screens/x.png').size(1600, 900).alt('alt text')>)`.
+   Without the brackets, a space in the alt text breaks the link; the size
+   keeps the page from shifting while the image loads.
 
 ## Layout
 
@@ -42,14 +45,15 @@ From the repository root: `mise site` (the dev server), or
 | --- | --- |
 | `zine.ziggy` | Site config and project links |
 | `content/` | SuperMD pages: landing, quickstart, docs, changelog, community |
-| `layouts/` | SuperHTML layouts: `templates/base.shtml`, `index`, `page`, `docs`, `log` (+ `log.xml` RSS) |
+| `layouts/` | SuperHTML layouts: `templates/base.shtml`, `index` (+ `sitemap.xml` and `404.shtml`, alternatives of the landing page), `page`, `docs`, `log` (+ `log.xml` RSS) |
 | `assets/style.css` | Site styles, built only on design-system tokens |
 | `assets/highlight.css` | Syntax highlighting with the data-palette tokens |
 | `assets/site.js` | Theme toggle, mobile menu, copy buttons |
 | `assets/icons/` | Vendored [lucide](https://lucide.dev) icons (ISC) |
 | `assets/docs-nav.ziggy` | Docs sidebar |
 | `assets/brand/` | The design system's tokens, Ubuntu fonts (with their licence, `UFL.txt`) (copied by `mise run brand`) |
-| `assets/screens/` | Every screenshot the site shows: those of `../docs/`, tinted in ink and teal by `mise run screens` |
+| `assets/screens/` | Every screenshot the site shows: those of `../docs/`, tinted in ink and teal by `mise run screens`, and `og.png`, the link preview |
+| `assets/robots.txt` | Points crawlers to the sitemap |
 | `assets/hero.ziggy` | The landing page's carousel: its screenshots in order, with titles and alt texts |
 | `assets/favicon/` | The project mark: lucide's git-branch in brand teal on ink (`favicon.svg`, PNGs made with `rsvg-convert`) |
 

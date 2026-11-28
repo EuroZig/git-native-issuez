@@ -11,6 +11,12 @@
 		<meta property="og:site_name" content="$site.title">
 		<meta property="og:title" content="$page.title.suffix(' · ', $site.title)">
 		<meta property="og:url" content="$site.host_url.addPath($page.link())">
+		<meta property="og:description" content="$page.description.len().gt(0).then($page.description, $site.custom.get('description'))">
+		<meta property="og:image" content="$site.host_url.addPath($site.asset('screens/og.png').link())">
+		<meta property="og:image:width" content="1200">
+		<meta property="og:image:height" content="630">
+		<meta property="og:image:alt" content="The board of the git-native-issuez terminal UI">
+		<meta name="twitter:card" content="summary_large_image">
 		<title id="title">
 			<super>
 			·

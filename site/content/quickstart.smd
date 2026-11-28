@@ -23,6 +23,8 @@ $ brew trust eurozig/tap
 $ brew install git-native-issuez
 ```
 
+`brew trust` is needed once; a Homebrew without it doesn't need that line.
+
 Windows archives, the CLI-only flavor and building from source are in
 [Installation]($link.page('docs/installation')). Check that it works:
 
