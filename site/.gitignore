@@ -1,0 +1,6 @@
+public/
+.zig-cache/
+zig-out/
+.DS_Store
+# A checkout of the Staffinity design system, for `mise run brand`
+design/

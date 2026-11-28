@@ -1,0 +1,141 @@
+/* The site's design tokens: colors, type, radii and spacing, in a light and a
+   dark theme. The values follow the Staffinity design system's palette; only
+   the tokens style.css and highlight.css use are here. A stored choice
+   (data-theme on <html>) wins over prefers-color-scheme. */
+:root {
+  color-scheme: light;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 9999px;
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --space-3xl: 48px;
+  --space-4xl: 96px;
+  --font-sans: Ubuntu, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Ubuntu Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --color-background: #FFFFFF;
+  --color-foreground: #121A1A;
+  --color-card: #F3F8F7;
+  --color-card-foreground: #121A1A;
+  --color-primary: #0B6E6A;
+  --color-primary-foreground: #FFFFFF;
+  --color-secondary: #E6F0EF;
+  --color-secondary-foreground: #121A1A;
+  --color-muted: #E6F0EF;
+  --color-muted-foreground: #4A5F5D;
+  --color-accent: #D9EBE9;
+  --color-accent-foreground: #121A1A;
+  --color-destructive-text: #B42318;
+  --color-success: #2F7D32;
+  --color-warning: #FBBF24;
+  --color-border: #D3E3E1;
+  --color-input: #6B8B88;
+  --color-ring: #0B8C86;
+  --color-sidebar-accent: #D9EBE9;
+  --color-brand-teal: #46A19E;
+  --color-brand-ink: #121A1A;
+  --color-data-1: #00908F;
+  --color-data-2: #B7791F;
+  --color-data-3: #2F6FE0;
+  --color-data-4: #C0267A;
+  --color-data-6: #5E8C2A;
+}
+
+.light,
+[data-theme="light"] {
+  color-scheme: light;
+  --color-background: #FFFFFF;
+  --color-foreground: #121A1A;
+  --color-card: #F3F8F7;
+  --color-card-foreground: #121A1A;
+  --color-primary: #0B6E6A;
+  --color-primary-foreground: #FFFFFF;
+  --color-secondary: #E6F0EF;
+  --color-secondary-foreground: #121A1A;
+  --color-muted: #E6F0EF;
+  --color-muted-foreground: #4A5F5D;
+  --color-accent: #D9EBE9;
+  --color-accent-foreground: #121A1A;
+  --color-destructive-text: #B42318;
+  --color-success: #2F7D32;
+  --color-warning: #FBBF24;
+  --color-border: #D3E3E1;
+  --color-input: #6B8B88;
+  --color-ring: #0B8C86;
+  --color-sidebar-accent: #D9EBE9;
+  --color-brand-teal: #46A19E;
+  --color-brand-ink: #121A1A;
+  --color-data-1: #00908F;
+  --color-data-2: #B7791F;
+  --color-data-3: #2F6FE0;
+  --color-data-4: #C0267A;
+  --color-data-6: #5E8C2A;
+}
+
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --color-background: #121A1A;
+  --color-foreground: #FFFFFF;
+  --color-card: #152827;
+  --color-card-foreground: #FFFFFF;
+  --color-primary: #66FBF0;
+  --color-primary-foreground: #121A1A;
+  --color-secondary: #183635;
+  --color-secondary-foreground: #FFFFFF;
+  --color-muted: #183635;
+  --color-muted-foreground: #A8C2C0;
+  --color-accent: #1F4644;
+  --color-accent-foreground: #FFFFFF;
+  --color-destructive-text: #FF8A75;
+  --color-success: #2F7D32;
+  --color-warning: #FBBF24;
+  --color-border: #24403E;
+  --color-input: #46A19E;
+  --color-ring: #66FBF0;
+  --color-sidebar-accent: #1F4644;
+  --color-brand-teal: #46A19E;
+  --color-brand-ink: #121A1A;
+  --color-data-1: #14A8A8;
+  --color-data-2: #BB7A1A;
+  --color-data-3: #4C7BFF;
+  --color-data-4: #E0559E;
+  --color-data-6: #6E9E2E;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"]):not(.light)) {
+    color-scheme: dark;
+    --color-background: #121A1A;
+    --color-foreground: #FFFFFF;
+    --color-card: #152827;
+    --color-card-foreground: #FFFFFF;
+    --color-primary: #66FBF0;
+    --color-primary-foreground: #121A1A;
+    --color-secondary: #183635;
+    --color-secondary-foreground: #FFFFFF;
+    --color-muted: #183635;
+    --color-muted-foreground: #A8C2C0;
+    --color-accent: #1F4644;
+    --color-accent-foreground: #FFFFFF;
+    --color-destructive-text: #FF8A75;
+    --color-success: #2F7D32;
+    --color-warning: #FBBF24;
+    --color-border: #24403E;
+    --color-input: #46A19E;
+    --color-ring: #66FBF0;
+    --color-sidebar-accent: #1F4644;
+    --color-brand-teal: #46A19E;
+    --color-brand-ink: #121A1A;
+    --color-data-1: #14A8A8;
+    --color-data-2: #BB7A1A;
+    --color-data-3: #4C7BFF;
+    --color-data-4: #E0559E;
+    --color-data-6: #6E9E2E;
+  }
+}

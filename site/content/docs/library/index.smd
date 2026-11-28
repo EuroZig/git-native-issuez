@@ -1,0 +1,55 @@
+---
+.title = "The Zig library",
+.description = "git-issue is a thin client of a library you can use too.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+# [Add the package]($heading.id('add-the-package'))
+
+Add it to your `build.zig.zon`, pinned to a release, and import the
+`issuez` module:
+
+```console
+$ zig fetch --save git+https://github.com/EuroZig/git-native-issuez#v0.6.0
+```
+
+```zig
+// build.zig
+const issuez_dep = b.dependency("git_native_issuez", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("issuez", issuez_dep.module("issuez"));
+```
+
+As a dependency, the package builds only the library: the TUI's and the
+MCP server's dependencies are never fetched.
+
+# [Use it]($heading.id('use-it'))
+
+```zig
+const issuez = @import("issuez");
+const GitProcess = issuez.GitProcess; // or GitSim, or your own backend
+
+var git = try GitProcess.open(io, gpa, .{ .path = ".", .environ_map = env });
+defer git.close();
+const h = try issuez.open(GitProcess, arena, &git); // the repository's settings
+const created = try h.repo.create(arena, .{ .title = "Login page crashes", .labels = &.{"bug"} }, .{});
+_ = try h.repo.comment(arena, created.id, .{ .text = "Seen on 1.4.2." }, .{});
+const open = try issuez.query.list(arena, try h.repo.loadAll(arena), .{ .state = .open }, .{});
+for (open) |issue| std.debug.print("{s} {s}\n", .{ issue.state.text(), issue.title });
+```
+
+`Repo` is generic over its backend: `GitProcess` drives the `git` binary,
+`GitSim` is an in-memory repository for tests, or bring your own.
+
+# [Examples]($heading.id('examples'))
+
+| Example | Shows |
+| --- | --- |
+| `zig build example-quickstart` | Create, resolve by prefix, comment, edit, close, list, show (in memory) |
+| `zig build example-sync` | Two clones syncing through a remote, with a concurrent edit |
+| `zig build example-attachments` | Attach, read bytes back, rename and remove |
+| `zig build example-real-repo -- <repo> ls` | The same API on a real repository |
+| `zig build example-custom-backend` | Your own backend and ETag-style `.expect` versions |
+
+The sources are in
+[examples/](https://github.com/EuroZig/git-native-issuez/tree/main/examples).

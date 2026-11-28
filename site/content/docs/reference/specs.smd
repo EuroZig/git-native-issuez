@@ -1,0 +1,23 @@
+---
+.title = "Format and design",
+.description = "The on-disk format, compatibility and how the library is built.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+.custom = { "toc": false },
+---
+
+The specifications live next to the code, in the repository's `docs/`:
+
+- [Format](https://github.com/EuroZig/git-native-issuez/blob/main/docs/format.md):
+  the format on disk, git-native-issue format 1 and its extensions. It only
+  ever grows.
+- [Compatibility](https://github.com/EuroZig/git-native-issuez/blob/main/docs/compatibility.md):
+  upstream v1.3.3 as the target, and where the CLI differs from it on
+  purpose.
+- [JSON](https://github.com/EuroZig/git-native-issuez/blob/main/docs/json.md):
+  the `--json` output.
+- [Design](https://github.com/EuroZig/git-native-issuez/blob/main/docs/design.md):
+  how the library is put together, its backends, the simulator and the
+  fuzzer.
+- [Embedding](https://github.com/EuroZig/git-native-issuez/blob/main/docs/embedding.md):
+  embedding the library in a host, from Zig, C or Go.

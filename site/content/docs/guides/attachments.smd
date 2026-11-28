@@ -1,0 +1,37 @@
+---
+.title = "Attachments",
+.description = "Images on issues, stored with git-lfs.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+PNG, JPEG and WebP images (no animation), at most 5 MiB each and 30 per
+issue by default.
+
+# [Commands]($heading.id('commands'))
+
+```console
+$ git issue comment a7f3 -m "Cut off on small screens." --attach login.png
+$ git issue attach ls a7f3
+$ git issue attach cat a7f3 fc7b > login.png
+$ git issue attach rename a7f3 fc7b login-safari.png
+$ git issue attach rm a7f3 fc7b
+```
+
+An attachment is named by a unique prefix of its ID, at least 4
+characters. `show` lists the attachments, and each comment names the
+images it added.
+
+# [git-lfs]($heading.id('git-lfs'))
+
+Attachments need [git-lfs](https://git-lfs.com). Without it, only the
+attachment commands refuse; issues still show and sync.
+
+`git issue sync` and `push` upload the bytes with `git lfs push` before any
+ref goes out, so the remote needs an LFS server (GitHub, GitLab, Gitea and
+Forgejo have one). Bytes are never downloaded during a sync:
+`attach cat` and `attach fetch` get them when they are needed.
+
+See
+[docs/attachments.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/attachments.md)
+for where things live and the library interface.

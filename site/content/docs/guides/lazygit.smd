@@ -1,0 +1,28 @@
+---
+.title = "lazygit",
+.description = "An issues menu for lazygit under one key.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+[lazygit](https://github.com/jesseduffield/lazygit) custom commands can
+drive `git issue`, so issues are one keypress away while you work on code.
+One key, `I`, opens a menu of issue actions, so no built-in keybinding is
+shadowed. A part of the configuration, for lazygit's `config.yml`:
+
+```yaml
+customCommands:
+  - key: 'I'
+    description: 'Issues'
+    commandMenu:
+      - key: 'l'
+        description: 'List open issues'
+        command: 'git issue ls --format full'
+        output: 'popup'
+        outputTitle: 'Open issues'
+```
+
+The whole menu, with showing, creating, commenting on, closing and
+searching issues and syncing them,
+is in
+[docs/lazygit.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/lazygit.md).

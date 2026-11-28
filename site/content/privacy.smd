@@ -1,0 +1,69 @@
+---
+.title = "Privacy Policy",
+.description = "What issuez.io collects, and your rights.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "page.shtml",
+.custom = { "noindex": true },
+---
+
+# [Data we collect]($heading.id('data-we-collect'))
+
+This website collects no personal data itself: it has no accounts, no
+forms, no analytics and no cookies, and it loads no fonts, scripts or
+images from third parties.
+
+**Hosting.** The website is hosted on GitHub Pages, a service of GitHub,
+Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, USA. When you
+visit it, GitHub processes access data, such as your IP address, the date
+and time and the page requested, to deliver the website and to keep it
+secure. The legal basis is our legitimate interest in a secure and
+reliable website (Art. 6(1)(f) GDPR).
+
+This means personal data is transferred to the USA. GitHub, Inc. is
+certified under the EU-US Data Privacy Framework, for which the European
+Commission has adopted an adequacy decision (Art. 45 GDPR). See the
+[GitHub General Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+
+**Theme setting.** If you switch between the light and the dark theme, your
+choice is stored in your browser's local storage, so the site looks the
+same on your next visit. It never leaves your browser, and you can remove
+it by clearing the site's data.
+
+**Links.** Links to other websites, such as the repository on GitHub, lead
+to services with their own privacy policies.
+
+For questions or deletion requests, write to
+[privacy@eurozig.eu](mailto:privacy@eurozig.eu).
+
+# [Responsible party]($heading.id('responsible-party'))
+
+EuroZig e.V. (in founding)\
+Leonhardstraße 20A\
+90443 Nürnberg\
+Germany
+
+Contact details are in the [imprint]($link.page('imprint')).
+
+# [Your rights under the GDPR]($heading.id('your-rights'))
+
+You have the right to:
+
+- access the personal data stored about you (Art. 15 GDPR);
+- have incorrect data rectified (Art. 16 GDPR);
+- have your data erased (Art. 17 GDPR);
+- restrict its processing (Art. 18 GDPR);
+- be notified of rectification, erasure or restriction (Art. 19 GDPR);
+- data portability (Art. 20 GDPR);
+- object to processing (Art. 21 GDPR);
+- not be subject to a decision based solely on automated processing
+  (Art. 22 GDPR).
+
+**Right to object.** Where we process data on the basis of our legitimate
+interest (Art. 6(1)(f) GDPR), you can object to it at any time, on grounds
+relating to your particular situation (Art. 21 GDPR).
+
+You can lodge a complaint with a supervisory authority. The authority
+competent for us is the Bavarian State Office for Data Protection
+Supervision (Bayerisches Landesamt für Datenschutzaufsicht, BayLDA),
+Promenade 18, 91522 Ansbach, Germany,
+[www.lda.bayern.de](https://www.lda.bayern.de).

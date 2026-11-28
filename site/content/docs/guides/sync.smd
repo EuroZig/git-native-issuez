@@ -1,0 +1,48 @@
+---
+.title = "Syncing",
+.description = "Sharing issues through any git remote.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+# [Sync with a remote]($heading.id('sync-with-a-remote'))
+
+```console
+$ git issue sync origin
+```
+
+`sync` fetches the remote's issues and milestones, merges them with yours
+and pushes the result. The remote is a remote's name, or a URL or a path.
+`git issue push <remote>` only pushes.
+
+# [Concurrent edits]($heading.id('concurrent-edits'))
+
+When two clones edit the same issue, the merge writes a merge commit, and
+fields edited on both sides are shown as conflicts:
+
+```console
+$ git issue ls --conflicts
+```
+
+# [Rewritten history]($heading.id('rewritten-history'))
+
+`sync` never force-pushes or drops a version. An issue whose remote
+history was rewritten is quarantined until you decide:
+
+```console
+$ git issue status                               # unpushed, quarantined and conflicted issues
+$ git issue quarantine origin --keep-local a7f3   # keep yours, the next sync pushes it
+$ git issue quarantine origin --accept-remote a7f3
+```
+
+`--accept-remote` takes the remote's version, and keeps the replaced local
+one under `refs/issuez-sync/<remote>/replaced/`.
+
+# [With upstream]($heading.id('with-upstream'))
+
+Clones can also sync with upstream's `git issue merge` and `git push`.
+Both tools share the same refs.
+
+>[]($block.attrs('note'))
+>A server can refuse pushes of invalid issue histories with
+>`git issue push-check` in its pre-receive hook.

@@ -1,0 +1,25 @@
+---
+.title = "Importing from GitHub and others",
+.description = "Provider bridges come from upstream git-native-issue.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+Import, export and sync with GitHub, GitLab and Gitea/Forgejo, and import
+from Azure DevOps, come from upstream
+[git-native-issue](https://github.com/remenoscodes/git-native-issue).
+git-native-issuez doesn't reimplement them.
+
+# [Using upstream's bridges]($heading.id('using-upstreams-bridges'))
+
+1. Install upstream first, then git-native-issuez. Both install `git-issue`
+   and its `git-issue-<command>` entry points, so upstream installed
+   afterwards into the same prefix overwrites ours (run
+   `update-git-native-issuez` again to fix it).
+2. Run upstream's `git-issue-import`, `git-issue-export` or
+   `git-issue-sync` in the repository.
+
+Both tools share the issue refs, so imported issues work here as they are.
+Upstream's
+[Platform Bridges](https://github.com/remenoscodes/git-native-issue#platform-bridges)
+cover providers, tokens and options.

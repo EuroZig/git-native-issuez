@@ -1,0 +1,66 @@
+{
+  "format": "brand-fonts/1",
+  "license": "Ubuntu Font Licence 1.0 (ubuntu/UFL.txt)",
+  "files": [
+    {
+      "family": "Ubuntu",
+      "weight": "300",
+      "file": "ubuntu/ubuntu-latin-300-normal.woff2",
+      "style": "normal",
+      "format": "woff2",
+      "subset": "latin",
+      "sourceUrl": "https://www.npmjs.com/package/@fontsource/ubuntu (v5.1.0, files/)",
+      "bytes": 38752
+    },
+    {
+      "family": "Ubuntu",
+      "weight": "400",
+      "file": "ubuntu/ubuntu-latin-400-normal.woff2",
+      "style": "normal",
+      "format": "woff2",
+      "subset": "latin",
+      "sourceUrl": "https://www.npmjs.com/package/@fontsource/ubuntu (v5.1.0, files/)",
+      "bytes": 34852
+    },
+    {
+      "family": "Ubuntu",
+      "weight": "500",
+      "file": "ubuntu/ubuntu-latin-500-normal.woff2",
+      "style": "normal",
+      "format": "woff2",
+      "subset": "latin",
+      "sourceUrl": "https://www.npmjs.com/package/@fontsource/ubuntu (v5.1.0, files/)",
+      "bytes": 30480
+    },
+    {
+      "family": "Ubuntu",
+      "weight": "700",
+      "file": "ubuntu/ubuntu-latin-700-normal.woff2",
+      "style": "normal",
+      "format": "woff2",
+      "subset": "latin",
+      "sourceUrl": "https://www.npmjs.com/package/@fontsource/ubuntu (v5.1.0, files/)",
+      "bytes": 29752
+    },
+    {
+      "family": "Ubuntu Mono",
+      "weight": "400",
+      "file": "ubuntu/ubuntu-mono-latin-400-normal.woff2",
+      "style": "normal",
+      "format": "woff2",
+      "subset": "latin",
+      "sourceUrl": "https://www.npmjs.com/package/@fontsource/ubuntu-mono (v5.1.0, files/)",
+      "bytes": 27384
+    },
+    {
+      "family": "Ubuntu Mono",
+      "weight": "700",
+      "file": "ubuntu/ubuntu-mono-latin-700-normal.woff2",
+      "style": "normal",
+      "format": "woff2",
+      "subset": "latin",
+      "sourceUrl": "https://www.npmjs.com/package/@fontsource/ubuntu-mono (v5.1.0, files/)",
+      "bytes": 25748
+    }
+  ]
+}

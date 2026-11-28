@@ -1,0 +1,14 @@
+# Tools for this repository. `zig` here is 0.17.1, whatever the machine's
+# default is. The site lives in site/ with its own mise.toml (Zine); its
+# tasks run from anywhere in the repo as `mise //site:<task>`.
+monorepo_root = true
+
+[monorepo]
+config_roots = ["site"]
+
+[tools]
+zig = "0.17.1"
+
+[tasks.site]
+description = "Run the site's dev server (http://127.0.0.1:1990/)"
+run = "mise //site:dev"

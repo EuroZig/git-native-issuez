@@ -1,0 +1,84 @@
+---
+.title = "Installation",
+.description = "Install git-native-issuez on Linux, macOS or Windows.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+# [Install script]($heading.id('install-script'))
+
+```console
+$ curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/install.sh | sh
+```
+
+The script downloads the latest release for your machine, checks it
+against `SHA256SUMS` and unpacks it into `~/.local`. It doesn't touch your
+shell configuration: if `~/.local/bin` isn't on `PATH`, it says so.
+
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.6.0`,
+  `--prefix /usr/local`. For a prefix you can't write to, pipe it into
+  `sudo sh -s -- --prefix /usr/local`.
+- To read it first, download it and run `sh install.sh`.
+- `update-git-native-issuez`, installed next to `git-issue`, updates with
+  the same flavor and prefix.
+- `update-git-native-issuez --uninstall` removes everything it installed,
+  and nothing else. The issues in your repositories stay.
+
+# [Homebrew]($heading.id('homebrew'))
+
+```console
+$ brew tap eurozig/tap
+$ brew trust eurozig/tap
+$ brew install git-native-issuez
+```
+
+The [EuroZig tap](https://github.com/EuroZig/homebrew-tap) installs the
+full flavor with the man pages and the bash, zsh and fish completions.
+`brew trust` is needed once, as Homebrew only loads formulae from taps
+outside its own once you trust them; a Homebrew without `brew trust`
+doesn't need that line. After that, `brew upgrade` keeps it up to date.
+
+# [Flavors and archives]($heading.id('flavors-and-archives'))
+
+Each [release](https://github.com/EuroZig/git-native-issuez/releases) has
+two flavors, for Linux and macOS (x86_64, aarch64) and Windows (x86_64).
+The Windows builds are released but not tested yet.
+
+| Flavor | Contains |
+| --- | --- |
+| `full` (default) | The CLI, the terminal UI and the MCP server |
+| `minimal` | The CLI only |
+
+The Linux and macOS archives also have the shell completions, man pages
+and docs under `share/`. The Windows archive has `git-issue.exe` with the
+license and docs, but no `git-issue-<command>` entry points, completions or
+man pages: run `git issue <command>` there. To install one by hand, unpack it into a
+prefix with `bin/` on your `PATH`:
+
+```console
+$ gh release download --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+$ tar -xzf git-native-issuez-*-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+```
+
+>[]($block.attrs('warning'))
+>On macOS, an archive downloaded with a browser is quarantined and
+>`git-issue` won't run. Download it with `gh` or `curl -LO`, or run
+>`xattr -d com.apple.quarantine <archive>` before unpacking.
+
+# [From source]($heading.id('from-source'))
+
+With Zig 0.17 (0.17.1 recommended) and git 2.30 or newer:
+
+```console
+$ zig build -Doptimize=ReleaseSafe --prefix ~/.local
+```
+
+Add `-Dminimal` for the CLI only.
+
+# [Next to upstream]($heading.id('next-to-upstream'))
+
+Both tools install `git-issue` and its `git-issue-<command>` entry
+points. If you also want upstream's provider bridges, install upstream
+first: installed afterwards into the same prefix, it overwrites ours (run
+`update-git-native-issuez` again to fix it). See
+[Importing from GitHub and others]($link.page('docs/guides/import')).

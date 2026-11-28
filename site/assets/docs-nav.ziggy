@@ -1,0 +1,29 @@
+// Sidebar of the docs layout: groups of page paths, in display order.
+// Paths are relative to content/ (a section is its directory, e.g. "docs").
+[
+    {
+        "title": "Getting started",
+        "pages": ["docs", "docs/installation"],
+    },
+    {
+        "title": "Guides",
+        "pages": [
+            "docs/guides",
+            "docs/guides/tui",
+            "docs/guides/planning",
+            "docs/guides/sync",
+            "docs/guides/attachments",
+            "docs/guides/agents",
+            "docs/guides/lazygit",
+            "docs/guides/import",
+        ],
+    },
+    {
+        "title": "Library",
+        "pages": ["docs/library", "docs/library/c-go"],
+    },
+    {
+        "title": "Reference",
+        "pages": ["docs/reference/cli", "docs/reference/specs"],
+    },
+]

@@ -1,5 +1,7 @@
 # git-native-issuez
 
+**Sane issue tracking for humans (and agents).**
+
 Issue tracking stored in git, as a Zig library and a drop-in `git-issue`
 command. It reads and writes the format of
 [git-native-issue](https://github.com/remenoscodes/git-native-issue) (format
@@ -13,8 +15,8 @@ command. It reads and writes the format of
 - **A terminal UI:** a list, a kanban board, milestones and an editable
   timeline, usable with the mouse, updating live when anyone else writes.
 - **For coding agents:** `git issue mcp`, a Model Context Protocol server.
-- **For scripts:** `--json` on every read command, man pages and shell
-  completions.
+- **For scripts:** `--json` on the commands that read issues, man pages and
+  shell completions.
 - **For other languages:** a C API and a
   [Go binding](bindings/go/README.md).
 
@@ -71,8 +73,9 @@ git issue edit 5e21 --milestone v1.0   # sub-issues inherit it
 git issue milestone show v1.0          # its issues and progress
 ```
 
-- An issue is in a milestone directly or through its parent; a milestone
-  completes once all of its issues are closed.
+- An issue is in a milestone directly or through its parent;
+  `git issue milestone complete v1.0` marks a milestone completed, once all
+  of its issues are closed.
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
 
@@ -101,7 +104,8 @@ git issue attach cat a7f3 fc7b > login.png
 ```
 
 PNG, JPEG or WebP images, stored as git-lfs objects that `git issue sync`
-uploads and downloads. Without git-lfs only the attachment commands refuse.
+uploads; `attach cat` and `attach fetch` download them, a sync never does.
+Without git-lfs only the attachment commands refuse.
 See [docs/attachments.md](docs/attachments.md).
 
 ### Terminal UI

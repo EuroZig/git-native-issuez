@@ -1,0 +1,20 @@
+---
+.title = "Guides",
+.description = "Task-oriented walkthroughs.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+.custom = { "toc": false },
+---
+
+- [The terminal UI]($link.page('docs/guides/tui')): the list, the board,
+  milestones and the timeline.
+- [Planning and milestones]($link.page('docs/guides/planning')): sub-issues,
+  blockers, dates, estimates and milestones.
+- [Syncing]($link.page('docs/guides/sync')): sharing issues through a git
+  remote.
+- [Attachments]($link.page('docs/guides/attachments')): images on issues,
+  stored with git-lfs.
+- [Coding agents]($link.page('docs/guides/agents')): the MCP server.
+- [lazygit]($link.page('docs/guides/lazygit')): an issues menu under one key.
+- [Importing from GitHub and others]($link.page('docs/guides/import')):
+  upstream's provider bridges.

@@ -1,0 +1,31 @@
+---
+.title = "C and Go",
+.description = "The library from C, Go and any language with a C FFI.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+# [C]($heading.id('c'))
+
+Each release has the library as `libissuez-*` archives. From source:
+
+```console
+$ zig build capi
+```
+
+That writes `zig-out/lib/libissuez.a` and `zig-out/include/issuez.h`; the
+header's preamble covers errors, ownership and threads. `zig build
+example-c-quickstart` runs
+[examples/c/quickstart.c](https://github.com/EuroZig/git-native-issuez/blob/main/examples/c/quickstart.c).
+
+>[]($block.attrs('warning'))
+>Before 1.0, the header and the library must have the same minor version.
+
+# [Go]($heading.id('go'))
+
+```console
+$ go get github.com/EuroZig/git-native-issuez-go/issuez
+```
+
+The module comes with the release's libraries. See
+[bindings/go](https://github.com/EuroZig/git-native-issuez/blob/main/bindings/go/README.md).

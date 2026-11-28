@@ -1,0 +1,69 @@
+---
+.title = "Changelog",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "log.shtml",
+.alternatives = [.{
+  .name = "rss",
+  .layout = "log.xml",
+  .output = "index.xml",
+}],
+---
+
+[]($section.id('about'))
+The notable changes of each release. Every detail, including the library
+and C API changes, is in
+[`CHANGELOG.md`](https://github.com/EuroZig/git-native-issuez/blob/main/CHANGELOG.md).
+Before 1.0, minor versions may change the library API; the on-disk format
+only ever grows.
+
+# [v0.6.0]($section.id('v0.6.0').data('date','2026-11-18'))
+
+- **Your own order:** the board is in an order you set by hand. Drag a card
+  to its place, or move it with `J` and `K`. The order is a new optional
+  field, `X-Rank`, shared like any other; `edit --before` / `--after` and
+  `ls --sort rank` use it from the command line.
+- **Views of your own:** `V` saves the filter and sort of the list, board,
+  milestones or timeline under a name and a key of `5` to `0`.
+- **Then by:** `b` sorts by a second key within the groups of the first,
+  each group named on a line of its own.
+- **Markdown:** descriptions and comments are rendered in the TUI and by
+  `show` on a terminal.
+
+>[]($block.attrs('note'))
+>A C host needs the 0.6.0 `issuez.h`. The format stays at
+>`Format-Version: 1`.
+
+# [v0.5.0]($section.id('v0.5.0').data('date','2026-11-10'))
+
+- Building needs Zig 0.17 (0.17.1 recommended).
+- A purge fix: purging a comment that upstream's merge had undone rewrites
+  until nothing changes. Update the hosts that run `push-check`.
+
+# [v0.4.0]($section.id('v0.4.0').data('date','2026-11-08'))
+
+- **Other languages:** a C API (`libissuez-*` archives, `zig build capi`)
+  and a Go binding (`go get github.com/EuroZig/git-native-issuez-go/issuez`).
+- `git issue purge`, for moderation and legal requests, and
+  `git issue push-check` for pre-receive hooks.
+- Reactions, locked conversations, issue numbers, several assignees and
+  import provenance.
+
+# [v0.3.0]($section.id('v0.3.0').data('date','2026-11-05'))
+
+- The TUI's milestones view, with progress, due dates and health.
+- The timeline: milestones, issues and blockers over the days, with an edit
+  mode that writes every change at once.
+- Syncing from the TUI, with a badge for what is unpushed, quarantined or
+  in conflict.
+
+# [v0.2.0]($section.id('v0.2.0').data('date','2026-11-03'))
+
+- The terminal UI: a sortable, filterable list, a kanban board and a detail
+  view where every field is edited in place, with the mouse everywhere.
+- Live updates from other writers, and MCP resources with subscriptions.
+
+# [v0.1.0]($section.id('v0.1.0').data('date','2026-11-03'))
+
+First release: the `git-issue` command and the Zig library, reading and
+writing git-native-issue format 1, with planning fields, milestones,
+attachments, `sync` and the MCP server.

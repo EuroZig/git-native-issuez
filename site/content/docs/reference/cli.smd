@@ -1,0 +1,84 @@
+---
+.title = "CLI reference",
+.description = "Every command, at a glance.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "docs.shtml",
+---
+
+`git issue <command> --help`, or `man git-issue-<command>`, describes each
+command and its options. Issue IDs can be shortened to any unique prefix.
+
+# [Upstream-compatible commands]($heading.id('upstream-compatible-commands'))
+
+| Command | Does |
+| --- | --- |
+| `create` | Create a new issue |
+| `ls` | List issues |
+| `show` | Show an issue with its comments |
+| `comment` | Add a comment, or edit, delete or restore one |
+| `edit` | Change issue metadata |
+| `state` | Close or reopen an issue |
+| `search` | Search issues by text |
+| `merge` | Merge issues from a remote |
+| `fsck` | Check issue data integrity |
+| `init` | Configure the repository for issue tracking |
+| `version` | Print version information |
+
+The `git-issue-<command>` entry points are installed like upstream's, so
+scripts calling them keep working.
+
+# [git-native-issuez commands]($heading.id('git-native-issuez-commands'))
+
+| Command | Does |
+| --- | --- |
+| `push` | Push issues to a remote |
+| `sync` | Merge from and push to a remote |
+| `close`, `reopen` | Close or reopen an issue |
+| `delete`, `restore` | Delete an issue, or bring it back |
+| `tree` | The parent/child tree with progress and blockers |
+| `milestone` | Create, list and manage milestones |
+| `attach` | Attach images to an issue |
+| `react` | React to an issue or a comment |
+| `purge` | Remove an issue or a comment from history for good |
+| `push-check` | Check a push in a server's pre-receive hook |
+| `status` | Unpushed, quarantined and conflicted issues |
+| `quarantine` | Resolve a quarantined issue |
+| `completion` | A shell completion script (bash, zsh, fish) |
+| `tui` | The terminal UI |
+| `mcp` | Serve the issues to coding agents |
+
+# [JSON output]($heading.id('json-output'))
+
+`--json` works on `ls`, `show`, `tree`, `search`, `status`, `attach ls`,
+`milestone ls` and `milestone show`. Fields are only ever added, never
+renamed or removed:
+[docs/json.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/json.md).
+
+```console
+$ git issue ls --json | jq -r '.[].title'
+```
+
+# [Showing an issue]($heading.id('showing-an-issue'))
+
+On a terminal, `show` renders the description and comments as Markdown.
+`--raw` prints them as written, and `--color always` renders and styles
+into a pipe as well, `--color never` without styles. `NO_COLOR` turns the
+styles off.
+
+# [Setting up a repository]($heading.id('setting-up-a-repository'))
+
+`init` is optional: every command works without a remote. `git issue init
+origin` configures the remote so `git fetch` also fetches issues, into
+`refs/remotes/origin/issues/`. `--fix-refspec` replaces upstream's
+refspec, which makes a plain `git fetch` overwrite local issue refs.
+
+# [Configuration]($heading.id('configuration'))
+
+| Key | Meaning |
+| --- | --- |
+| `issue.remote` | The TUI's remote for syncing |
+| `issue.autoSync` | Minutes between the TUI's fetch and merge (never pushes) |
+| `issue.workflowStates` | Your workflow states |
+| `issue.doneStates` | States besides `closed` that count as done (default `wontfix,duplicate`) |
+| `issue.workDays` | Working days for schedules, e.g. `mon,tue,wed,thu,fri` |
+| `issue.hoursPerDay` | Hours in an estimate's day (default 8) |

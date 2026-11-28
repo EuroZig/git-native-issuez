@@ -1,0 +1,27 @@
+---
+.title = "Imprint",
+.description = "Legal notice for issuez.io.",
+.date = .date("2026-11-27T00:00:00"),
+.layout = "page.shtml",
+.custom = { "noindex": true },
+---
+
+# [Information according to § 5 DDG]($heading.id('information'))
+
+EuroZig e.V. (in founding)\
+Leonhardstraße 20A\
+90443 Nürnberg\
+Germany
+
+# [Represented by]($heading.id('represented-by'))
+
+David Sugar (chairperson)
+
+# [Contact]($heading.id('contact'))
+
+E-mail: [imprint@eurozig.eu](mailto:imprint@eurozig.eu)
+
+# [Register entry]($heading.id('register-entry'))
+
+The association is in the process of being registered with the
+Vereinsregister at the Amtsgericht Nürnberg.
