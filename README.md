@@ -188,6 +188,38 @@ that notify subscribers of changes. For Claude Code, run
 `git issue mcp install` once; [docs/mcp.md](docs/mcp.md) has the tools and
 other clients.
 
+To make agents track their work with git issue, put this in your
+project's `AGENTS.md` (or `CLAUDE.md`):
+
+```markdown
+## Issues
+
+This project tracks its work with git-native-issuez (`git issue`): issues
+live in the repository's `refs/issues/*`. Track every task, bug and plan
+there: not in TODO files, plan files or a `tasks/` folder, and not in a
+forge's issues.
+
+- Use the `git-issue` MCP tools. Before creating an issue, look for one
+  with `list_issues`, `search_issues` and `show_issue`. Without the tools,
+  use the `git issue` CLI (`git issue <command> --help`) and tell the user
+  the server is missing.
+- Label every issue you create `ai`.
+- A feature is a parent issue with a sub-issue per step (`parent`), in the
+  order given by `blocked_by`. The plan goes into the issues.
+- Set `workflow` as the work goes (backlog, ready, in-progress, review),
+  and record decisions and progress with `comment_issue`.
+- Close an issue (`set_issue_state`, reason `completed`, `fixed_by` the
+  commit) once its work is committed and verified. Commit messages name
+  the issue by its short ID.
+- Pass `expect_version` when editing an issue you read earlier, so a
+  change made meanwhile isn't overwritten.
+- Don't sync: `git issue sync origin` shares the issues, only when asked,
+  like a push.
+
+Setup, with `git-issue` on the PATH: `git issue mcp install`, or
+`git issue mcp install --scope project` for a `.mcp.json` to commit.
+```
+
 ### Scripts and other tools
 
 - `--json` on `ls`, `show`, `tree`, `search`, `status`, `attach ls`,
