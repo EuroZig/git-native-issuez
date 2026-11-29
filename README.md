@@ -31,6 +31,29 @@ It reads and writes the format of
 > Generative AI was used to edit and/or produce large portions of this code.
 > Every line in this repo was verified by a human.
 
+## Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Features](#features)
+  - [Planning and milestones](#planning-and-milestones)
+  - [History is never rewritten](#history-is-never-rewritten)
+  - [Sync](#sync)
+  - [Attachments](#attachments)
+  - [Terminal UI](#terminal-ui)
+  - [Coding agents (MCP)](#coding-agents-mcp)
+  - [Scripts and other tools](#scripts-and-other-tools)
+  - [Importing from GitHub, GitLab and others](#importing-from-github-gitlab-and-others)
+- [Using the library](#using-the-library)
+- [Docs](#docs)
+- [Installing in detail](#installing-in-detail)
+  - [Flavors and archives](#flavors-and-archives)
+  - [install.sh](#installsh)
+  - [Homebrew](#homebrew)
+  - [From source](#from-source)
+- [Development](#development)
+- [License](#license)
+
 ## Install
 
 ```sh
