@@ -14,6 +14,8 @@ const sync_job = @import("sync_job.zig");
 const star = @import("star.zig");
 const user_state = @import("user_state.zig");
 const custom_view = @import("custom_view.zig");
+const modal = @import("modal.zig");
+const TextArea = @import("text.zig").TextArea;
 const local_time = issuez.local_time;
 
 const GitProcess = issuez.backend.GitProcess;
@@ -51,6 +53,8 @@ const Event = union(enum) {
     star_checked,
     /// The star was given: `StarWorker.outcome`.
     star_done,
+    /// The user's editor is done: `EditorWorker.finish`, with the edit.
+    editor_done: u32,
 };
 
 /// Syncs as a task of their own with a git of their own, so the UI
@@ -340,6 +344,129 @@ const StarWorker = struct {
     }
 };
 
+/// Edits a description or comment in the flow whose terminal this runs
+/// in: `flow FILE` opens the file there and exits once its buffer is
+/// closed, with 1 when it was closed without saving. A task of its own,
+/// so the UI keeps going. Cancelling kills `flow`, which leaves the file
+/// open in flow.
+const EditorWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    /// Where the files are: the git directory.
+    dir: []const u8,
+    task: ?std.Io.Future(void) = null,
+    /// The latest edit: the event of one cancelled before is dropped.
+    edit: u32 = 0,
+    /// In `gpa`, from `start` until the next one.
+    path: []u8 = &.{},
+    /// What `start` was given, then what the editor saved.
+    text: []u8 = &.{},
+    /// Written by the task before it posts.
+    outcome: enum { saved, cancelled, failed } = .failed,
+    message_buf: [400]u8 = undefined,
+    message_len: usize = 0,
+
+    fn start(context: *anyopaque, name: []const u8, text: []const u8) anyerror!void {
+        const w: *EditorWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.Busy;
+        w.release();
+        w.path = try std.fs.path.join(w.gpa, &.{ w.dir, name });
+        w.text = try w.gpa.dupe(u8, text);
+        w.edit +%= 1;
+        w.task = try w.io.concurrent(work, .{ w, w.edit });
+    }
+
+    fn cancel(context: *anyopaque) void {
+        const w: *EditorWorker = @ptrCast(@alignCast(context));
+        w.edit +%= 1;
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+    }
+
+    fn work(w: *EditorWorker, edit: u32) void {
+        w.outcome = w.job() catch |e| switch (e) {
+            error.Canceled => {
+                std.Io.Dir.cwd().deleteFile(w.io, w.path) catch {};
+                // Whoever waits on the task must see it too.
+                return w.io.recancel();
+            },
+        };
+        std.Io.Dir.cwd().deleteFile(w.io, w.path) catch {};
+        w.loop.postEvent(.{ .editor_done = edit }) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    fn job(w: *EditorWorker) error{Canceled}!@FieldType(EditorWorker, "outcome") {
+        const io = w.io;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = w.path, .data = w.text }) catch |e| {
+            if (e == error.Canceled) return error.Canceled;
+            return w.fail("can't write {s}: {t}", .{ w.path, e });
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const result = std.process.run(arena_state.allocator(), io, .{
+            .argv = &.{ "flow", w.path },
+            .environ_map = w.environ_map,
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound => return w.fail("flow isn't on PATH", .{}),
+            else => return w.fail("can't run flow: {t}", .{e}),
+        };
+        const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
+        switch (result.term) {
+            .exited => |code| if (code == 0) {
+                const saved = std.Io.Dir.cwd().readFileAlloc(io, w.path, w.gpa, .limited(TextArea.max_bytes)) catch |e| {
+                    if (e == error.Canceled) return error.Canceled;
+                    return w.fail("can't read {s}: {t}", .{ w.path, e });
+                };
+                w.gpa.free(w.text);
+                w.text = saved;
+                return .saved;
+            } else if (code == 1 and stderr.len == 0) return .cancelled,
+            else => {},
+        }
+        // What flow said last, else how it ended.
+        if (stderr.len > 0) {
+            const line = stderr[if (std.mem.findScalarLast(u8, stderr, '\n')) |n| n + 1 else 0..];
+            return w.fail("flow: {s}", .{line});
+        }
+        return w.fail("flow ended: {any}", .{result.term});
+    }
+
+    fn fail(w: *EditorWorker, comptime format: []const u8, args: anytype) @FieldType(EditorWorker, "outcome") {
+        const msg = std.fmt.bufPrint(&w.message_buf, format, args) catch &w.message_buf;
+        w.message_len = msg.len;
+        return .failed;
+    }
+
+    /// After `editor_done`: the task is over. Null for a cancelled edit's.
+    fn finish(w: *EditorWorker, edit: u32) ?modal.EditorResult {
+        if (edit != w.edit) return null;
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+        return switch (w.outcome) {
+            .saved => .{ .saved = w.text },
+            .cancelled => .cancelled,
+            .failed => .{ .failed = w.message_buf[0..w.message_len] },
+        };
+    }
+
+    fn release(w: *EditorWorker) void {
+        w.gpa.free(w.path);
+        w.gpa.free(w.text);
+        w.path = &.{};
+        w.text = &.{};
+    }
+
+    fn stop(w: *EditorWorker) void {
+        cancel(w);
+        w.release();
+    }
+};
+
 /// Posts `tick` every few seconds until stopped.
 const Ticker = struct {
     io: std.Io,
@@ -554,6 +681,23 @@ fn run(
         app.star_runner = null;
         star_worker.stop();
     }
+    // In a flow terminal, descriptions and comments are edited in flow.
+    var editor_worker: EditorWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .dir = project,
+    };
+    if (environ_map.get("FLOW_TERMINAL") != null) app.editor_runner = .{
+        .context = &editor_worker,
+        .start = EditorWorker.start,
+        .cancel = EditorWorker.cancel,
+    };
+    defer {
+        app.editor_runner = null;
+        editor_worker.stop();
+    }
     var ticker: Ticker = .{ .io = io, .loop = &loop };
     ticker.thread = std.Thread.spawn(.{}, Ticker.run, .{&ticker}) catch null;
     defer if (ticker.thread) |t| {
@@ -607,6 +751,10 @@ fn run(
             .star_done => blk: {
                 star_worker.finish();
                 app.starDone(star_worker.outcome);
+                break :blk null;
+            },
+            .editor_done => |edit| blk: {
+                if (editor_worker.finish(edit)) |result| app.editorDone(result);
                 break :blk null;
             },
         };

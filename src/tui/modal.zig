@@ -137,6 +137,27 @@ pub const Editor = struct {
     /// What it started with, to tell whether there is anything to lose.
     original: []const u8,
     purpose: Purpose,
+    /// The text is open in the user's editor: `App.editor_runner`.
+    waiting: bool = false,
+
+    /// The file the user's editor opens, in the git directory.
+    pub fn fileName(e: *const Editor, a: Allocator) Allocator.Error![]const u8 {
+        return switch (e.purpose) {
+            .description => |id| std.fmt.allocPrint(a, "ISSUE_DESCRIPTION-{s}.md", .{shortId(id.slice())}),
+            .comment => |id| std.fmt.allocPrint(a, "ISSUE_COMMENT-{s}.md", .{shortId(id.slice())}),
+            else => unreachable,
+        };
+    }
+};
+
+/// What the user's editor did with an `Editor`'s text.
+pub const EditorResult = union(enum) {
+    /// Closed, with this text in the file.
+    saved: []const u8,
+    /// Closed without saving.
+    cancelled,
+    /// Why it couldn't be edited there.
+    failed: []const u8,
 };
 
 pub const Menu = struct {
@@ -329,7 +350,7 @@ pub const Modal = union(enum) {
         return switch (m.*) {
             .prompt => |*p| if (p.date) "⏎ save  esc cancel  (" ++ dates.hint ++
                 ")" else "⏎ save  esc cancel",
-            .editor => "ctrl+s save  esc cancel  (⏎ new line)",
+            .editor => |*e| if (e.waiting) "esc cancel" else "ctrl+s save  esc cancel  (⏎ new line)",
             .menu => "↑↓ j k choose  a letter jumps  ⏎ select  esc cancel",
             .form => "tab/↑↓ next field  ←→ choose  ctrl+s create  esc cancel",
             .milestone_form => "tab/↑↓ next field  ctrl+s save  esc cancel",
@@ -366,7 +387,7 @@ pub const Modal = union(enum) {
         _ = found;
         const a = s.input_arena.allocator();
         switch (m.*) {
-            .editor => |*e| try e.input.scrollBy(a, delta),
+            .editor => |*e| if (!e.waiting) try e.input.scrollBy(a, delta),
             .form => |*fm| try fm.description.scrollBy(a, delta),
             .milestone_form => |*fm| try fm.description.scrollBy(a, delta),
             .menu => |*mn| {
@@ -408,6 +429,7 @@ pub const Modal = union(enum) {
             s.closeModal();
             return .none;
         }
+        if (m.* == .editor and m.editor.waiting) return if (t == .cancel) .cancel_external_edit else .none;
         switch (t) {
             .ok => return submit(s),
             .cancel => s.closeModal(),
@@ -529,7 +551,8 @@ pub fn editTitle(s: *AppState, i: u32) void {
     openPrompt(s, "Title", "", issue.title, .{ .title = .of(issue.id) }, false);
 }
 
-pub fn editDescription(s: *AppState, i: u32) void {
+/// In the user's editor, if they have one: `.external_edit`.
+pub fn editDescription(s: *AppState, i: u32) Action {
     const issue = s.snap.issues[i];
     s.closeModal();
     var e: Editor = .{
@@ -539,9 +562,11 @@ pub fn editDescription(s: *AppState, i: u32) void {
     };
     e.input.set(s.gpa, issue.description) catch {};
     s.openModal(.{ .editor = e });
+    return .external_edit;
 }
 
-pub fn addComment(s: *AppState, i: u32) void {
+/// Like `editDescription`.
+pub fn addComment(s: *AppState, i: u32) Action {
     const issue = s.snap.issues[i];
     s.closeModal();
     s.openModal(.{ .editor = .{
@@ -549,6 +574,7 @@ pub fn addComment(s: *AppState, i: u32) void {
         .original = "",
         .purpose = .{ .comment = .of(issue.id) },
     } });
+    return .external_edit;
 }
 
 pub fn editField(s: *AppState, i: u32, field: Field) void {
@@ -828,7 +854,9 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!Action {
             }
         },
         .editor => |*e| {
-            if (k.matches(K.escape, .{})) {
+            if (e.waiting) {
+                if (k.matches(K.escape, .{})) return .cancel_external_edit;
+            } else if (k.matches(K.escape, .{})) {
                 const changed = !std.mem.eql(u8, e.input.text(), e.original);
                 const ask = "unsaved text: press esc again to discard, ctrl+s to save";
                 closeOrAsk(s, changed, ask, .{});
@@ -1010,7 +1038,7 @@ pub fn noteOpener(s: *AppState, had_confirm: bool, k: vaxis.Key) void {
 fn pasteKey(s: *AppState, m: *Modal, k: vaxis.Key) Allocator.Error!void {
     const ta: *TextArea = switch (m.*) {
         .prompt => |*p| &p.input,
-        .editor => |*e| &e.input,
+        .editor => |*e| if (e.waiting) return else &e.input,
         .form => |*fm| fm.textArea(fm.focus) orelse return,
         .milestone_form => |*fm| fm.textArea(fm.focus),
         .picker => |*p| &p.filter,
@@ -1050,6 +1078,28 @@ pub fn rebase(s: *AppState) void {
     if (m.* == .prompt and m.prompt.purpose == .milestone) {
         const mp = &m.prompt.purpose.milestone;
         if (s.snap.findMilestone(mp.id.slice())) |n| mp.tip = s.snap.milestones[n].tip;
+    }
+}
+
+/// The user's editor is done with the open `Editor`'s text. Saved, it is
+/// submitted, and stays open here when that fails; failed, it is edited
+/// here instead.
+pub fn editedElsewhere(s: *AppState, result: EditorResult) Allocator.Error!Action {
+    const m = &(s.modal orelse return .none);
+    if (m.* != .editor or !m.editor.waiting) return .none;
+    const e = &m.editor;
+    e.waiting = false;
+    switch (result) {
+        .saved => |t| {
+            if (std.mem.eql(u8, t, e.original)) return unchanged(s);
+            try e.input.set(s.gpa, t);
+            return submit(s);
+        },
+        .cancelled => {
+            s.closeModal();
+            return s.noted("cancelled", .{});
+        },
+        .failed => |why| return s.failed("{s}: edit it here", .{why}),
     }
 }
 
@@ -1436,6 +1486,21 @@ fn drawPrompt(s: *AppState, f: ui.Frame, win: ui.Window, p: *Prompt) Allocator.E
 }
 
 fn drawEditor(f: ui.Frame, win: ui.Window, e: *Editor) Allocator.Error!void {
+    if (e.waiting) {
+        const box = ui.centered(win, 72, 7);
+        const inner = ui.panel(box, e.title, .{ .bg = palette.panel_bg });
+        const bg = palette.panel_bg;
+        _ = ui.text(inner, 1, 1, "Waiting for your editor", .{ .bg = bg });
+        _ = ui.text(inner, 1, 2, "Save and close it there, or close it without saving to cancel.", .{
+            .fg = palette.muted,
+            .bg = bg,
+            .italic = true,
+        });
+        const cancel = "Cancel  esc";
+        const x = inner.width -| (inner.gwidth(cancel) + 3);
+        _ = try ui.button(f, inner, x, inner.height -| 1, cancel, .{ .modal = .cancel }, ui.buttonStyle(false));
+        return;
+    }
     const box = ui.centered(win, 100, win.height -| 4);
     const inner = ui.panel(box, e.title, .{ .bg = palette.panel_bg });
     const input = inner.child(
