@@ -394,7 +394,9 @@ const EditorWorker = struct {
             },
         };
         std.Io.Dir.cwd().deleteFile(w.io, w.path) catch {};
-        w.loop.postEvent(.{ .editor_done = edit }) catch |err| if (err == error.Canceled) w.io.recancel();
+        w.loop.postEvent(.{ .editor_done = edit }) catch |err| {
+            if (err == error.Canceled) w.io.recancel();
+        };
     }
 
     fn job(w: *EditorWorker) error{Canceled}!@FieldType(EditorWorker, "outcome") {
@@ -418,7 +420,8 @@ const EditorWorker = struct {
         const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
         switch (result.term) {
             .exited => |code| if (code == 0) {
-                const saved = std.Io.Dir.cwd().readFileAlloc(io, w.path, w.gpa, .limited(TextArea.max_bytes)) catch |e| {
+                const limit: std.Io.Limit = .limited(TextArea.max_bytes);
+                const saved = std.Io.Dir.cwd().readFileAlloc(io, w.path, w.gpa, limit) catch |e| {
                     if (e == error.Canceled) return error.Canceled;
                     return w.fail("can't read {s}: {t}", .{ w.path, e });
                 };
@@ -436,7 +439,11 @@ const EditorWorker = struct {
         return w.fail("flow ended: {any}", .{result.term});
     }
 
-    fn fail(w: *EditorWorker, comptime format: []const u8, args: anytype) @FieldType(EditorWorker, "outcome") {
+    fn fail(
+        w: *EditorWorker,
+        comptime format: []const u8,
+        args: anytype,
+    ) @FieldType(EditorWorker, "outcome") {
         const msg = std.fmt.bufPrint(&w.message_buf, format, args) catch &w.message_buf;
         w.message_len = msg.len;
         return .failed;

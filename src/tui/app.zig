@@ -49,7 +49,11 @@ pub fn App(comptime B: type) type {
         pub const EditorRunner = struct {
             context: *anyopaque,
             /// `text` into the file `name`, opened in the editor.
-            start: *const fn (context: *anyopaque, name: []const u8, text: []const u8) anyerror!void,
+            start: *const fn (
+                context: *anyopaque,
+                name: []const u8,
+                text: []const u8,
+            ) anyerror!void,
             /// No result comes back.
             cancel: *const fn (context: *anyopaque) void,
         };

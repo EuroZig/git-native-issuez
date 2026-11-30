@@ -143,7 +143,11 @@ pub const Editor = struct {
     /// The file the user's editor opens, in the git directory.
     pub fn fileName(e: *const Editor, a: Allocator) Allocator.Error![]const u8 {
         return switch (e.purpose) {
-            .description => |id| std.fmt.allocPrint(a, "ISSUE_DESCRIPTION-{s}.md", .{shortId(id.slice())}),
+            .description => |id| std.fmt.allocPrint(
+                a,
+                "ISSUE_DESCRIPTION-{s}.md",
+                .{shortId(id.slice())},
+            ),
             .comment => |id| std.fmt.allocPrint(a, "ISSUE_COMMENT-{s}.md", .{shortId(id.slice())}),
             else => unreachable,
         };
@@ -350,7 +354,10 @@ pub const Modal = union(enum) {
         return switch (m.*) {
             .prompt => |*p| if (p.date) "⏎ save  esc cancel  (" ++ dates.hint ++
                 ")" else "⏎ save  esc cancel",
-            .editor => |*e| if (e.waiting) "esc cancel" else "ctrl+s save  esc cancel  (⏎ new line)",
+            .editor => |*e| if (e.waiting)
+                "esc cancel"
+            else
+                "ctrl+s save  esc cancel  (⏎ new line)",
             .menu => "↑↓ j k choose  a letter jumps  ⏎ select  esc cancel",
             .form => "tab/↑↓ next field  ←→ choose  ctrl+s create  esc cancel",
             .milestone_form => "tab/↑↓ next field  ctrl+s save  esc cancel",
@@ -429,7 +436,9 @@ pub const Modal = union(enum) {
             s.closeModal();
             return .none;
         }
-        if (m.* == .editor and m.editor.waiting) return if (t == .cancel) .cancel_external_edit else .none;
+        if (m.* == .editor and m.editor.waiting) {
+            return if (t == .cancel) .cancel_external_edit else .none;
+        }
         switch (t) {
             .ok => return submit(s),
             .cancel => s.closeModal(),
@@ -1491,14 +1500,16 @@ fn drawEditor(f: ui.Frame, win: ui.Window, e: *Editor) Allocator.Error!void {
         const inner = ui.panel(box, e.title, .{ .bg = palette.panel_bg });
         const bg = palette.panel_bg;
         _ = ui.text(inner, 1, 1, "Waiting for your editor", .{ .bg = bg });
-        _ = ui.text(inner, 1, 2, "Save and close it there, or close it without saving to cancel.", .{
+        const hint = "Save and close it there, or close it without saving to cancel.";
+        _ = ui.text(inner, 1, 2, hint, .{
             .fg = palette.muted,
             .bg = bg,
             .italic = true,
         });
         const cancel = "Cancel  esc";
         const x = inner.width -| (inner.gwidth(cancel) + 3);
-        _ = try ui.button(f, inner, x, inner.height -| 1, cancel, .{ .modal = .cancel }, ui.buttonStyle(false));
+        const style = ui.buttonStyle(false);
+        _ = try ui.button(f, inner, x, inner.height -| 1, cancel, .{ .modal = .cancel }, style);
         return;
     }
     const box = ui.centered(win, 100, win.height -| 4);
