@@ -8,6 +8,14 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- Releases carry a signed [packslip](https://packslip.dev) bundle,
+  `packslip.sigstore.json`, and GitHub attestations of the archives:
+  `mise use packslip:EuroZig/git-native-issuez` installs and verifies
+  git-issue, with its completions. `variant = "minimal"` picks the CLI-only
+  flavor.
+
 ### Fixed
 
 - `edit --help` printed `--after` and `--parent` on one line, and the shell

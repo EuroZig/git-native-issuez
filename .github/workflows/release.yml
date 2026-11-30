@@ -105,6 +105,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      # packslip signs with this workflow's identity and attests the archives.
+      id-token: write
+      attestations: write
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
@@ -196,6 +199,26 @@ jobs:
             fi
           done
 
+      # The signed packslip bundle (packslip.sigstore.json) for mise's
+      # packslip backend: the git-issue archives with their digests, the
+      # minimal flavor as the variant `minimal`, and the completions from
+      # `git issue completion`. Not libissuez: it has no executable. mise
+      # pins this workflow as the signer, so every release is signed here.
+      - name: Packslip variants
+        id: variants
+        run: |
+          cd zig-out/release
+          echo "minimal=$(printf '%s=minimal ' git-native-issuez-"$VERSION"-minimal-*)" >> "$GITHUB_OUTPUT"
+      - name: Sign with packslip
+        uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
+        with:
+          artifacts: zig-out/release/git-native-issuez-*.tar.gz zig-out/release/git-native-issuez-*.zip
+          bin: git-issue
+          variants: ${{ steps.variants.outputs.minimal }}
+          resources: |
+            completion/bash,zsh,fish=exec:git-issue completion {shell}
+          upload: "false"
+
       # On a rerun the release may be there already, a draft if an upload
       # failed: its archives are replaced and it is published. Nothing after
       # this job has used them yet.
@@ -203,7 +226,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -- zig-out/release/*.tar.gz zig-out/release/*.zip zig-out/release/SHA256SUMS
+          set -- zig-out/release/*.tar.gz zig-out/release/*.zip zig-out/release/SHA256SUMS packslip/packslip.sigstore.json
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$@"
             gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
@@ -323,3 +346,38 @@ jobs:
 
       - name: Push
         run: git push
+
+  # mise as users run it, on what was published: it verifies the packslip
+  # bundle (signed by this workflow, on this tag) and installs both flavors.
+  mise:
+    needs: [check, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: jdx/mise-action@v5
+        with:
+          install: false
+
+      - name: Install with mise
+        working-directory: ${{ runner.temp }}
+        run: |
+          for variant in full minimal; do
+            mkdir "$variant" && cd "$variant"
+            option='' && [ "$variant" = minimal ] && option=', variant = "minimal"'
+            printf '[tools]\n"packslip:github.com/EuroZig/git-native-issuez" = { version = "%s", prerelease = true%s }\n' \
+              "$VERSION" "$option" > mise.toml
+            mise trust --quiet mise.toml
+            mise install
+            test "$(mise exec -- git-issue version)" = "git-issue version $VERSION"
+            if [ "$variant" = full ]; then
+              mise exec -- git-issue mcp --help
+            elif mise exec -- git-issue mcp --help; then
+              echo "::error::mise installed the full flavor for the variant minimal."
+              exit 1
+            fi
+            mise exec -- git-issue completion bash > /dev/null
+            cd ..
+          done
