@@ -41,6 +41,22 @@ pub fn App(comptime B: type) type {
         /// Writes the user's views to the state file; null keeps them for
         /// the session, as in the tests.
         views_store: ?ViewsStore = null,
+        /// Edits descriptions and comments in the user's editor, in the
+        /// background; null edits them in the dialog, as in the tests.
+        editor_runner: ?EditorRunner = null,
+
+        /// The result comes back to `editorDone`.
+        pub const EditorRunner = struct {
+            context: *anyopaque,
+            /// `text` into the file `name`, opened in the editor.
+            start: *const fn (
+                context: *anyopaque,
+                name: []const u8,
+                text: []const u8,
+            ) anyerror!void,
+            /// No result comes back.
+            cancel: *const fn (context: *anyopaque) void,
+        };
 
         pub const Runner = struct {
             context: *anyopaque,
@@ -85,6 +101,7 @@ pub fn App(comptime B: type) type {
             self.runner = null;
             self.star_runner = null;
             self.views_store = null;
+            self.editor_runner = null;
             self.inline_arena = .init(gpa);
         }
 
@@ -205,6 +222,26 @@ pub fn App(comptime B: type) type {
                     st.comment(c.id.slice(), c.text) catch |err| return self.failed(err);
                     s.closeModal();
                     s.info("commented", .{});
+                },
+                .external_edit => {
+                    const r = self.editor_runner orelse return true;
+                    const m = &(s.modal orelse return true);
+                    if (m.* != .editor) return true;
+                    const e = &m.editor;
+                    const name = e.fileName(s.modalArena()) catch {
+                        s.fail("out of memory", .{});
+                        return true;
+                    };
+                    r.start(r.context, name, e.input.text()) catch |err| {
+                        s.fail("your editor can't open it ({t}): edit it here", .{err});
+                        return true;
+                    };
+                    e.waiting = true;
+                },
+                .cancel_external_edit => {
+                    if (self.editor_runner) |r| r.cancel(r.context);
+                    s.closeModal();
+                    s.info("cancelled", .{});
                 },
                 .toggle => |id| {
                     const i = st.snap.find(id.slice()) orelse return true;
@@ -613,6 +650,14 @@ pub fn App(comptime B: type) type {
                 },
                 .checking, .starring, .off => {},
             }
+        }
+
+        pub fn editorDone(self: *Self, result: modal.EditorResult) void {
+            const action = modal.editedElsewhere(&self.state, result) catch {
+                self.state.fail("out of memory", .{});
+                return;
+            };
+            _ = self.perform(action);
         }
 
         pub fn starChecked(self: *Self, check: star.Check, now_s: i64) void {

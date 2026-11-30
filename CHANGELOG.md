@@ -15,6 +15,11 @@ versions may change the library API; the on-disk format only ever grows (see
   `mise use packslip:EuroZig/git-native-issuez` installs and verifies
   git-issue, with its completions. `variant = "minimal"` picks the CLI-only
   flavor.
+- In a terminal of the Flow Control editor (`FLOW_TERMINAL` is set), the TUI
+  edits descriptions and comments in flow: `flow FILE` opens a file in the git
+  directory there, and the dialog waits. Saved and closed, the text is
+  written. Closed without saving, or `esc` in the dialog, cancels. When flow
+  cannot open it, the text is edited in the dialog as before.
 
 ### Fixed
 
