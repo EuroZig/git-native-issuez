@@ -50,6 +50,9 @@ pub fn App(comptime B: type) type {
         /// Runs `git issue sync` with the mirrors for the sync panel's `m`; it posts its
         /// result back to `mirrorDone`. Null: mirroring isn't there.
         mirror_runner: ?MirrorRunner = null,
+        /// Edits descriptions and comments in the user's editor, in the
+        /// background; null edits them in the dialog, as in the tests.
+        editor_runner: ?EditorRunner = null,
 
         pub const MirrorRunner = struct {
             context: *anyopaque,
@@ -70,6 +73,19 @@ pub fn App(comptime B: type) type {
             /// saves it as `git issue auth login` does, and plans again;
             /// posts back like `plan`. Null: no signing in here.
             sign_in: ?*const fn (context: *anyopaque, token: []const u8) anyerror!void = null,
+        };
+
+        /// The result comes back to `editorDone`.
+        pub const EditorRunner = struct {
+            context: *anyopaque,
+            /// `text` into the file `name`, opened in the editor.
+            start: *const fn (
+                context: *anyopaque,
+                name: []const u8,
+                text: []const u8,
+            ) anyerror!void,
+            /// No result comes back.
+            cancel: *const fn (context: *anyopaque) void,
         };
 
         pub const Runner = struct {
@@ -119,6 +135,7 @@ pub fn App(comptime B: type) type {
             self.views_store = null;
             self.import_runner = null;
             self.mirror_runner = null;
+            self.editor_runner = null;
             self.inline_arena = .init(gpa);
         }
 
@@ -241,6 +258,26 @@ pub fn App(comptime B: type) type {
                     st.comment(c.id.slice(), c.text) catch |err| return self.failed(err);
                     s.closeModal();
                     s.info("commented", .{});
+                },
+                .external_edit => {
+                    const r = self.editor_runner orelse return true;
+                    const m = &(s.modal orelse return true);
+                    if (m.* != .editor) return true;
+                    const e = &m.editor;
+                    const name = e.fileName(s.modalArena()) catch {
+                        s.fail("out of memory", .{});
+                        return true;
+                    };
+                    r.start(r.context, name, e.input.text()) catch |err| {
+                        s.fail("your editor can't open it ({t}): edit it here", .{err});
+                        return true;
+                    };
+                    e.waiting = true;
+                },
+                .cancel_external_edit => {
+                    if (self.editor_runner) |r| r.cancel(r.context);
+                    s.closeModal();
+                    s.info("cancelled", .{});
                 },
                 .toggle => |id| {
                     const i = st.snap.find(id.slice()) orelse return true;
@@ -919,6 +956,14 @@ pub fn App(comptime B: type) type {
                 },
                 .checking, .starring, .off => {},
             }
+        }
+
+        pub fn editorDone(self: *Self, result: modal.EditorResult) void {
+            const action = modal.editedElsewhere(&self.state, result) catch {
+                self.state.fail("out of memory", .{});
+                return;
+            };
+            _ = self.perform(action);
         }
 
         pub fn starChecked(self: *Self, check: star.Check, now_s: i64) void {

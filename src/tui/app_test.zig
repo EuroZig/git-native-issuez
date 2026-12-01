@@ -1022,6 +1022,171 @@ test "ctrl+c asks again when text would be lost" {
     try testing.expect(!try h.app.handle(ctrl_c, h.now_ms));
 }
 
+/// Stands in for flow: notes what it was given, the test answers.
+const FakeEditor = struct {
+    name: std.ArrayList(u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    starts: u32 = 0,
+    cancels: u32 = 0,
+    refuse: bool = false,
+
+    fn runner(f: *FakeEditor) App(GitSim).EditorRunner {
+        return .{ .context = f, .start = start, .cancel = cancel };
+    }
+
+    fn start(context: *anyopaque, name: []const u8, text: []const u8) anyerror!void {
+        const f: *FakeEditor = @ptrCast(@alignCast(context));
+        if (f.refuse) return error.FileNotFound;
+        f.starts += 1;
+        f.name.clearRetainingCapacity();
+        try f.name.appendSlice(testing.allocator, name);
+        f.text.clearRetainingCapacity();
+        try f.text.appendSlice(testing.allocator, text);
+    }
+
+    fn cancel(context: *anyopaque) void {
+        const f: *FakeEditor = @ptrCast(@alignCast(context));
+        f.cancels += 1;
+    }
+
+    fn deinit(f: *FakeEditor) void {
+        f.name.deinit(testing.allocator);
+        f.text.deinit(testing.allocator);
+    }
+};
+
+fn descriptionOf(h: *Harness, id: store_mod.Id) []const u8 {
+    return h.snap().issues[h.snap().find(id.slice()).?].description;
+}
+
+fn waitingEditor(h: *Harness) bool {
+    const m = h.app.state.modal orelse return false;
+    return m == .editor and m.editor.waiting;
+}
+
+test "in the user's editor: the dialog waits, and what was saved is written" {
+    const h = try Harness.create();
+    defer h.destroy();
+    var fake: FakeEditor = .{};
+    defer fake.deinit();
+    h.app.editor_runner = fake.runner();
+    const id = try h.app.store.create(.{ .title = "Elsewhere", .body = "Text" });
+    h.app.state.openIssue(id.slice());
+    try h.draw();
+    try h.press('e', .{});
+    try testing.expect(waitingEditor(h));
+    try testing.expectEqualStrings("Text", fake.text.items);
+    const name = try std.fmt.allocPrint(
+        testing.allocator,
+        "ISSUE_DESCRIPTION-{s}.md",
+        .{shortId(id.slice())},
+    );
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings(name, fake.name.items);
+    try testing.expect(h.shows("Waiting for your editor"));
+    // Typing does nothing meanwhile, nor does saving.
+    try h.typeText("x");
+    try h.press('s', .{ .ctrl = true });
+    try testing.expect(waitingEditor(h));
+    try testing.expectEqualStrings("Text", h.app.state.modal.?.editor.input.text());
+
+    h.app.editorDone(.{ .saved = "Text, edited" });
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqualStrings("saved", h.app.state.status());
+    try testing.expectEqualStrings("Text, edited", descriptionOf(h, id));
+
+    // Saved as it was: nothing written.
+    try h.press('e', .{});
+    h.app.editorDone(.{ .saved = "Text, edited" });
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqualStrings("unchanged", h.app.state.status());
+
+    // A comment, the same way.
+    try h.press('c', .{});
+    try testing.expect(waitingEditor(h));
+    try testing.expectEqualStrings("", fake.text.items);
+    h.app.editorDone(.{ .saved = "A comment" });
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqualStrings("commented", h.app.state.status());
+    try testing.expectEqual(@as(u32, 0), fake.cancels);
+}
+
+test "in the user's editor: closed without saving, or esc, cancels" {
+    const h = try Harness.create();
+    defer h.destroy();
+    var fake: FakeEditor = .{};
+    defer fake.deinit();
+    h.app.editor_runner = fake.runner();
+    const id = try h.app.store.create(.{ .title = "Elsewhere", .body = "Text" });
+    h.app.state.openIssue(id.slice());
+    try h.draw();
+    try h.press('e', .{});
+    h.app.editorDone(.cancelled);
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqualStrings("cancelled", h.app.state.status());
+    try testing.expectEqualStrings("Text", descriptionOf(h, id));
+
+    try h.press('e', .{});
+    try h.press(K.escape, .{});
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqual(@as(u32, 1), fake.cancels);
+    // A result after that is for no dialog.
+    h.app.editorDone(.{ .saved = "Late" });
+    try testing.expectEqualStrings("Text", descriptionOf(h, id));
+
+    // The dialog's cancel button, too.
+    try h.press('e', .{});
+    try h.draw();
+    try h.click(.{ .modal = .cancel });
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqual(@as(u32, 2), fake.cancels);
+}
+
+test "in the user's editor: when it can't, the text is edited here" {
+    const h = try Harness.create();
+    defer h.destroy();
+    var fake: FakeEditor = .{};
+    defer fake.deinit();
+    h.app.editor_runner = fake.runner();
+    const id = try h.app.store.create(.{ .title = "Elsewhere", .body = "Text" });
+    h.app.state.openIssue(id.slice());
+    try h.draw();
+
+    // It fails after opening.
+    try h.press('e', .{});
+    h.app.editorDone(.{ .failed = "flow: no such server" });
+    try testing.expect(h.app.state.modal != null and !waitingEditor(h));
+    try testing.expectEqualStrings("flow: no such server: edit it here", h.app.state.status());
+    try testing.expectEqualStrings("Text", h.app.state.modal.?.editor.input.text());
+    h.app.state.closeModal();
+
+    // It can't start.
+    fake.refuse = true;
+    try h.press('e', .{});
+    try testing.expect(h.app.state.modal != null and !waitingEditor(h));
+    try testing.expect(std.mem.endsWith(u8, h.app.state.status(), "edit it here"));
+    try h.typeText(" here");
+    try h.press('s', .{ .ctrl = true });
+    try testing.expectEqualStrings("Text here", descriptionOf(h, id));
+    fake.refuse = false;
+
+    // Someone else wrote meanwhile: what was saved is kept, here, to save
+    // again.
+    try h.press('e', .{});
+    try h.app.store.edit(id.slice(), .{ .description = "Theirs" });
+    h.app.editorDone(.{ .saved = "Mine" });
+    try testing.expect(h.app.state.modal != null and !waitingEditor(h));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        h.app.state.status(),
+        "changed meanwhile: save again to replace it with yours",
+    ));
+    try testing.expectEqualStrings("Theirs", descriptionOf(h, id));
+    try h.press('s', .{ .ctrl = true });
+    try testing.expect(h.app.state.modal == null);
+    try testing.expectEqualStrings("Mine", descriptionOf(h, id));
+}
+
 fn setConfig(h: *Harness, key: []const u8, value: []const u8) !void {
     try h.sim.config.append(h.arena_state.allocator(), .{ .key = key, .value = value });
     try h.app.store.reload();

@@ -53,6 +53,10 @@ pub const Action = union(enum) {
     milestone_link: struct { id: Id, link: store.MilestoneLink },
     state: struct { id: Id, state: []const u8 },
     comment: struct { id: Id, text: []const u8 },
+    /// The open `Editor`'s text into the user's editor, when they have one.
+    external_edit,
+    /// Stops waiting for the user's editor, and closes the `Editor`.
+    cancel_external_edit,
     /// Close an open issue, reopen a done one.
     toggle: Id,
     /// To a board column: a workflow state, or done.
