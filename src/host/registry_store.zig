@@ -13,6 +13,7 @@ const object = issuez.backend.object;
 const Oid = object.Oid;
 const Tree = object.Tree;
 const registry_mod = @import("registry.zig");
+const tree_file = @import("tree_file.zig");
 const Registry = registry_mod.Registry;
 
 pub const branch = "refs/heads/main";
@@ -53,9 +54,9 @@ pub fn Store(comptime B: type) type {
         ) LoadError!Snapshot {
             const tip = try s.backend.resolveRef(branch) orelse
                 return .{ .tip = null, .files = &.{}, .registry = .init(arena) };
-            const files = try s.treeOf(arena, tip);
+            const files = try tree_file.filesAt(B, s.backend, arena, tip);
             // Without it the counter would start again and reuse numbers.
-            const text = try s.read(arena, files, registry_file) orelse
+            const text = try tree_file.read(B, s.backend, arena, files, registry_file) orelse
                 return error.InvalidStore;
             return .{
                 .tip = tip,
@@ -71,7 +72,7 @@ pub fn Store(comptime B: type) type {
             snap: Snapshot,
             name: []const u8,
         ) (B.Error || error{InvalidStore})!?[]const u8 {
-            return s.read(arena, snap.files, name);
+            return tree_file.read(B, s.backend, arena, snap.files, name);
         }
 
         /// The snapshot's registry, written as the next commit.
@@ -124,35 +125,6 @@ pub fn Store(comptime B: type) type {
                 .{ .create = new };
             try s.backend.updateRefs(&.{.{ .name = branch, .op = op }});
             return new;
-        }
-
-        fn treeOf(
-            s: Self,
-            arena: Allocator,
-            tip: Oid,
-        ) (B.Error || error{InvalidStore})![]const Tree.Entry {
-            const format = s.backend.objectFormat();
-            const c_obj = try s.backend.readObject(arena, tip) orelse return error.InvalidStore;
-            if (c_obj.kind != .commit) return error.InvalidStore;
-            const c = object.Commit.parse(arena, format, c_obj.data) catch
-                return error.InvalidStore;
-            const t_obj = try s.backend.readObject(arena, c.tree) orelse return error.InvalidStore;
-            if (t_obj.kind != .tree) return error.InvalidStore;
-            return Tree.parse(arena, format, t_obj.data) catch error.InvalidStore;
-        }
-
-        fn read(
-            s: Self,
-            arena: Allocator,
-            files: []const Tree.Entry,
-            name: []const u8,
-        ) (B.Error || error{InvalidStore})!?[]const u8 {
-            for (files) |f| if (std.mem.eql(u8, f.name, name)) {
-                const obj = try s.backend.readObject(arena, f.oid) orelse return error.InvalidStore;
-                if (obj.kind != .blob) return error.InvalidStore;
-                return obj.data;
-            };
-            return null;
         }
     };
 }
