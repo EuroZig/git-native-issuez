@@ -1,5 +1,5 @@
 //! The policy: who the admins are, and what each role may do. A served
-//! repository keeps it as the file `policy` in `refs/public-policy`, which
+//! repository keeps it as the file `policy` in `refs/meta/public-policy`, which
 //! only its admins may push. `registry.git` has one too, beside the
 //! registry: its admins are the registry admins.
 //!
@@ -41,7 +41,9 @@ const Allocator = std.mem.Allocator;
 const tree_file = @import("tree_file.zig");
 const registry = @import("registry.zig");
 
-pub const ref = "refs/public-policy";
+/// Under `refs/meta/`, like Gerrit's `refs/meta/config`: git's
+/// receive-pack refuses a ref with one level under `refs/`.
+pub const ref = "refs/meta/public-policy";
 pub const file = "policy";
 
 pub const Role = enum { anonymous, user, admin };
@@ -306,7 +308,7 @@ pub fn initialText(arena: Allocator, admins: []const Admin) Allocator.Error![]co
     return aw.written();
 }
 
-/// The policy at `refs/public-policy`; the defaults when there is none.
+/// The policy at `refs/meta/public-policy`; the defaults when there is none.
 pub fn load(
     comptime B: type,
     backend: *B,

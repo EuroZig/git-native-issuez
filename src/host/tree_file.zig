@@ -1,6 +1,6 @@
 //! Files in the tree of a commit, for the small repositories the server
 //! keeps its own data in: `registry.git`'s branch, a repository's
-//! `refs/public-policy`.
+//! `refs/meta/public-policy`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

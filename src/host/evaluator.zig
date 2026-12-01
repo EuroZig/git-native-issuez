@@ -19,7 +19,7 @@
 //!
 //! Ref updates: a rewrite or a delete of an issue is `purge`, as is a
 //! tombstone; milestones are `milestones`, attachment refs `attachments`,
-//! and refs outside the issue namespaces `refs`. `refs/public-policy` is
+//! and refs outside the issue namespaces `refs`. `refs/meta/public-policy` is
 //! the admins' alone, whatever the rules say.
 //!
 //! The owner of an issue is the ID that holds its root's author email now.

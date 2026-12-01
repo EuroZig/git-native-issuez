@@ -18,6 +18,7 @@ const context = @import("context.zig");
 const Context = context.Context;
 const registry_mod = @import("registry.zig");
 const registry_store = @import("registry_store.zig");
+const layout_mod = @import("layout.zig");
 
 /// The environment variable the hook reads the pusher's key from.
 pub const key_env = "ISSUEZ_KEY";
@@ -190,7 +191,12 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
         },
         .refuse => |why| return ctx.fail("{s}", .{why}),
         .exec => |e| {
-            if (e.set_key) ctx.environ_map.put(key_env, fingerprint) catch return ctx.oom();
+            // sshd's environment is bare: the hook learns the key and the
+            // data directory from these.
+            if (e.set_key) {
+                ctx.environ_map.put(key_env, fingerprint) catch return ctx.oom();
+                ctx.environ_map.put(layout_mod.env_root, ctx.layout.root) catch return ctx.oom();
+            }
             ctx.out.flush() catch {};
             ctx.err.flush() catch {};
             const err = std.process.replace(ctx.io, .{

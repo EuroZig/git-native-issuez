@@ -6,6 +6,7 @@ const context = @import("context.zig");
 const Context = context.Context;
 const shell = @import("shell.zig");
 const keys_command = @import("keys_command.zig");
+const hook = @import("hook.zig");
 
 pub const program = "issuez-host";
 
@@ -87,7 +88,8 @@ pub fn run(ctx: *Context, argv0: []const u8, all_args: []const []const u8) u8 {
         },
         .shell => shell.main(ctx, inv.args),
         .@"keys-command" => keys_command.main(ctx, inv.args),
-        .@"pre-receive", .setup => notBuilt(ctx, name),
+        .@"pre-receive" => hook.main(ctx, inv.args),
+        .setup => notBuilt(ctx, name),
     };
 }
 
@@ -106,9 +108,9 @@ test resolve {
     try t.expectEqualStrings("shell", sh.command.?);
     try t.expectEqual(1, sh.args.len);
 
-    const hook = resolve("/data/hooks/pre-receive", &.{});
-    try t.expectEqualStrings("pre-receive", hook.command.?);
-    try t.expectEqual(0, hook.args.len);
+    const hk = resolve("/data/hooks/pre-receive", &.{});
+    try t.expectEqualStrings("pre-receive", hk.command.?);
+    try t.expectEqual(0, hk.args.len);
 }
 
 const Captured = struct {
@@ -168,6 +170,14 @@ test run {
     try t.expectEqualStrings("/srv", c.ctx.layout.root);
 
     c.init(arena);
-    try t.expectEqual(context.exit_fatal, run(&c.ctx, "/hooks/pre-receive", &.{}));
-    try t.expect(std.mem.startsWith(u8, c.err.written(), "fatal: 'pre-receive' is not built"));
+    try t.expectEqual(context.exit_fatal, run(&c.ctx, "issuez-host", &.{"setup"}));
+    try t.expect(std.mem.startsWith(u8, c.err.written(), "fatal: 'setup' is not built"));
+
+    // As the hook link, without the shell's key.
+    c.init(arena);
+    try t.expectEqual(context.exit_error, run(&c.ctx, "/hooks/pre-receive", &.{}));
+    try t.expectEqualStrings(
+        "error: pushes go through ssh: this one has no key\n",
+        c.err.written(),
+    );
 }
