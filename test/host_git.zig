@@ -131,6 +131,14 @@ const User = struct {
         return std.mem.trimEnd(u8, out.stdout["Created issue ".len..], "\n");
     }
 
+    /// `ssh git@<host> <command>`, through the fake ssh with this user's key.
+    fn ssh(u: *User, command: []const u8) !Sandbox.Output {
+        const a = u.server.sb.arena();
+        const line = u.env.get("GIT_SSH_COMMAND").?;
+        const sep = std.mem.indexOfScalar(u8, line, ' ').?;
+        return u.run(&.{ line[0..sep], line[sep + 1 ..], try a.dupe(u8, "git@host"), command });
+    }
+
     fn push(u: *User) !Sandbox.Output {
         return u.run(&.{ "git", "push", "-q", "origin", "refs/issues/*:refs/issues/*" });
     }
@@ -312,4 +320,44 @@ test "setup: a new server needs its admin" {
     const out = try sb.tool(paths.issuez_host_exe, &.{ "--data", data, "setup" });
     try testing.expectEqual(128, out.code);
     try expectContains(out.stderr, "a new server needs --admin-email and --admin-key");
+}
+
+test "ssh commands: add an email, then push with it; sign up without a push" {
+    var s = try Server.init();
+    defer s.deinit();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    _ = try alice.create("Crash");
+    try expectSuccess(try alice.push());
+
+    const added = try alice.ssh("emails add alice@home.example");
+    try expectSuccess(added);
+    try testing.expectEqualStrings("Added alice@home.example.\n", added.stdout);
+    alice.as("alice@home.example");
+    _ = try alice.create("From home");
+    try expectSuccess(try alice.push());
+
+    const who = try alice.ssh("whoami");
+    try expectSuccess(who);
+    try testing.expectEqualStrings(
+        \\ID 2
+        \\Keys:
+        \\  SHA256:alice  (this key)
+        \\Emails:
+        \\  alice@example.org  (primary)
+        \\  alice@home.example
+        \\
+    , who.stdout);
+
+    // Freeing an email asks first.
+    try expectRefused(try alice.ssh("emails remove alice@home.example"), "--yes");
+    try expectSuccess(try alice.ssh("emails remove alice@home.example --yes"));
+
+    // A sign-up with no push, and an email that is taken.
+    var bob = try s.user("bob", "bob@example.org", "SHA256:bob");
+    try expectRefused(try bob.ssh("emails add alice@example.org"), "belongs to another user");
+    const signed = try bob.ssh("emails add bob@example.org");
+    try expectSuccess(signed);
+    const registered = "Registered your key as ID 3, with bob@example.org.\n";
+    try testing.expectEqualStrings(registered, signed.stdout);
+    try expectContains(try s.registryText(), "3 mail:bob@example.org primary\n");
 }

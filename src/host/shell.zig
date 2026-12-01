@@ -19,6 +19,7 @@ const Context = context.Context;
 const registry_mod = @import("registry.zig");
 const registry_store = @import("registry_store.zig");
 const layout_mod = @import("layout.zig");
+const manage = @import("manage.zig");
 
 /// The environment variable the hook reads the pusher's key from.
 pub const key_env = "ISSUEZ_KEY";
@@ -103,6 +104,8 @@ pub const Plan = union(enum) {
     print: []const u8,
     /// Say why on stderr and fail.
     refuse: []const u8,
+    /// A management command on the registry (`manage.zig`).
+    manage: []const []const u8,
 };
 
 pub fn plan(
@@ -117,6 +120,7 @@ pub fn plan(
         },
         .manage => |words| {
             if (std.mem.eql(u8, words[0], "help")) return .{ .print = user_help };
+            for (manage.commands) |c| if (std.mem.eql(u8, words[0], c)) return .{ .manage = words };
             return .{ .refuse = try std.fmt.allocPrint(
                 ctx.arena,
                 "'{s}' is not built yet in this version of issuez-host",
@@ -190,6 +194,7 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
             return context.exit_ok;
         },
         .refuse => |why| return ctx.fail("{s}", .{why}),
+        .manage => |words| return manage.main(ctx, fingerprint, words),
         .exec => |e| {
             // sshd's environment is bare: the hook learns the key and the
             // data directory from these.
@@ -293,4 +298,8 @@ test plan {
     const words = [_][]const u8{"help"};
     try testing.expectEqualStrings(user_help, (try plan(&ctx, .{ .manage = &words }, user)).print);
     try testing.expect(try plan(&ctx, .interactive, user) == .refuse);
+    const whoami = [_][]const u8{"whoami"};
+    try testing.expect(try plan(&ctx, .{ .manage = &whoami }, .anonymous) == .manage);
+    const repo = [_][]const u8{ "repo", "list" };
+    try testing.expect(try plan(&ctx, .{ .manage = &repo }, user) == .refuse);
 }
