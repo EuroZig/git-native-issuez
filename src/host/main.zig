@@ -42,4 +42,6 @@ test {
     _ = @import("registry_store.zig");
     _ = @import("policy.zig");
     _ = @import("evaluator.zig");
+    _ = @import("shell.zig");
+    _ = @import("keys_command.zig");
 }

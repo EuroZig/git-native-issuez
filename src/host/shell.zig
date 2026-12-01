@@ -1,0 +1,290 @@
+//! `issuez-host shell <fingerprint>`: sshd's forced command for one key
+//! (`keys_command.zig` writes it). The command the client asked for is in
+//! `SSH_ORIGINAL_COMMAND`. Allowed:
+//!
+//! - `git-upload-pack '<name>.git'` (a fetch or clone): any key that isn't
+//!   banned;
+//! - `git-receive-pack '<name>.git'` (a push): any key that isn't banned;
+//!   the pre-receive hook decides, from `ISSUEZ_KEY`;
+//! - the management commands (`help`, `whoami`, `keys`, `emails`, `repo`);
+//! - nothing: the TUI.
+//!
+//! A repository that doesn't exist and one the key can't use get the same
+//! message, so nobody learns which names exist.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const context = @import("context.zig");
+const Context = context.Context;
+const registry_mod = @import("registry.zig");
+const registry_store = @import("registry_store.zig");
+
+/// The environment variable the hook reads the pusher's key from.
+pub const key_env = "ISSUEZ_KEY";
+
+pub const help =
+    \\usage: issuez-host shell <fingerprint>
+    \\
+    \\sshd's forced command for one key: runs what SSH_ORIGINAL_COMMAND asks
+    \\for, if it is allowed.
+    \\
+;
+
+/// What `ssh git@<host> help` prints.
+pub const user_help =
+    \\Commands, as `ssh git@<host> <command>`:
+    \\   help      Show this help
+    \\   whoami    Show your ID, keys and emails
+    \\   keys      List, add or remove your SSH keys
+    \\   emails    List, add or remove your git emails
+    \\   repo      Create, list or delete repositories (registry admins)
+    \\
+    \\Clone with `git clone git@<host>:<name>.git`. Anyone may read. Your
+    \\first push registers your key, with the one email your commits use.
+    \\
+;
+
+pub const Request = union(enum) {
+    /// No command: an interactive session.
+    interactive,
+    upload_pack: []const u8,
+    receive_pack: []const u8,
+    /// `help`, `whoami`, `keys`, `emails`, `repo`, with their arguments.
+    manage: []const []const u8,
+};
+
+const management = [_][]const u8{ "help", "whoami", "keys", "emails", "repo" };
+
+pub const ParseError = error{ NotAllowed, BadPath } || Allocator.Error;
+
+/// What the client asked for. The repository path is as written, minus
+/// its quotes and a leading `/` or `~/`.
+pub fn parseRequest(arena: Allocator, command: ?[]const u8) ParseError!Request {
+    const cmd = std.mem.trim(u8, command orelse return .interactive, " \t");
+    if (cmd.len == 0) return .interactive;
+    var words: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, cmd, " \t");
+    while (it.next()) |w| try words.append(arena, w);
+    const first = words.items[0];
+
+    for (management) |m| if (std.mem.eql(u8, first, m)) return .{ .manage = words.items };
+
+    // `git-upload-pack 'x.git'`, or `git upload-pack 'x.git'`.
+    var verb = first;
+    var rest = std.mem.trimStart(u8, cmd[first.len..], " \t");
+    if (std.mem.eql(u8, first, "git") and words.items.len > 1) {
+        verb = try std.fmt.allocPrint(arena, "git-{s}", .{words.items[1]});
+        rest = std.mem.trimStart(u8, rest[words.items[1].len..], " \t");
+    }
+    const upload = std.mem.eql(u8, verb, "git-upload-pack");
+    if (!upload and !std.mem.eql(u8, verb, "git-receive-pack")) return error.NotAllowed;
+    const path = try repoPath(rest);
+    return if (upload) .{ .upload_pack = path } else .{ .receive_pack = path };
+}
+
+/// One argument, in single quotes or bare, with no quotes inside.
+fn repoPath(arg: []const u8) error{BadPath}![]const u8 {
+    var p = std.mem.trim(u8, arg, " \t");
+    if (p.len >= 2 and p[0] == '\'' and p[p.len - 1] == '\'') p = p[1 .. p.len - 1];
+    if (p.len == 0) return error.BadPath;
+    for (p) |c| if (c == '\'' or c == '"' or c == '\\' or c == ' ' or c == '\t')
+        return error.BadPath;
+    if (std.mem.startsWith(u8, p, "~/")) p = p[2..];
+    if (std.mem.startsWith(u8, p, "/")) p = p[1..];
+    return p;
+}
+
+/// What the shell does about a request.
+pub const Plan = union(enum) {
+    /// Replace this process with it.
+    exec: struct { argv: []const []const u8, set_key: bool },
+    /// Print it to stdout and end.
+    print: []const u8,
+    /// Say why on stderr and fail.
+    refuse: []const u8,
+};
+
+pub fn plan(
+    ctx: *Context,
+    request: Request,
+    key_id: registry_mod.Id,
+) Allocator.Error!Plan {
+    if (key_id == .banned) return .{ .refuse = "this key is banned" };
+    switch (request) {
+        .interactive => return .{
+            .refuse = "there is no interactive session yet. Run 'ssh git@<host> help'.",
+        },
+        .manage => |words| {
+            if (std.mem.eql(u8, words[0], "help")) return .{ .print = user_help };
+            return .{ .refuse = try std.fmt.allocPrint(
+                ctx.arena,
+                "'{s}' is not built yet in this version of issuez-host",
+                .{words[0]},
+            ) };
+        },
+        .upload_pack, .receive_pack => |name| {
+            const upload = request == .upload_pack;
+            const path = try ctx.layout.repo(ctx.arena, name) orelse return notFound(ctx, name);
+            std.Io.Dir.cwd().access(ctx.io, path, .{}) catch return notFound(ctx, name);
+            const argv = try ctx.arena.dupe([]const u8, &.{
+                "git",
+                if (upload) "upload-pack" else "receive-pack",
+                path,
+            });
+            return .{ .exec = .{ .argv = argv, .set_key = !upload } };
+        },
+    }
+}
+
+fn notFound(ctx: *Context, name: []const u8) Allocator.Error!Plan {
+    return .{ .refuse = try std.fmt.allocPrint(
+        ctx.arena,
+        "repository '{s}' not found",
+        .{name},
+    ) };
+}
+
+pub fn main(ctx: *Context, args: []const []const u8) u8 {
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "--help"))) {
+        ctx.out.writeAll(help) catch {};
+        return context.exit_ok;
+    }
+    if (args.len != 1) return ctx.fail("shell takes <fingerprint>", .{});
+    const fingerprint = args[0];
+    if (!registry_mod.validFingerprint(fingerprint))
+        return ctx.fail("not a key fingerprint: '{s}'", .{fingerprint});
+
+    const request = parseRequest(ctx.arena, ctx.environ_map.get("SSH_ORIGINAL_COMMAND")) catch |e|
+        switch (e) {
+            error.OutOfMemory => return ctx.oom(),
+            error.NotAllowed => return ctx.fail(
+                "that command is not allowed here. Run 'ssh git@<host> help'.",
+                .{},
+            ),
+            error.BadPath => return ctx.fail("not a repository name", .{}),
+        };
+
+    const registry_path = ctx.layout.registry(ctx.arena) catch return ctx.oom();
+    var diag: registry_mod.Diagnostic = .{};
+    const registry = registry_store.loadFromDisk(
+        ctx.io,
+        ctx.gpa,
+        ctx.arena,
+        ctx.environ_map,
+        registry_path,
+        &diag,
+    ) catch |e| switch (e) {
+        error.InvalidRegistry => return ctx.fatal(
+            "the server's registry is damaged (line {d}: {s})",
+            .{ diag.line, diag.message },
+        ),
+        else => return ctx.fatal("can't read the server's registry: {t}", .{e}),
+    };
+    const key_id: registry_mod.Id = if (registry) |r| r.idOfKey(fingerprint) else .anonymous;
+
+    const p = plan(ctx, request, key_id) catch return ctx.oom();
+    switch (p) {
+        .print => |text| {
+            ctx.out.writeAll(text) catch return context.exit_error;
+            return context.exit_ok;
+        },
+        .refuse => |why| return ctx.fail("{s}", .{why}),
+        .exec => |e| {
+            if (e.set_key) ctx.environ_map.put(key_env, fingerprint) catch return ctx.oom();
+            ctx.out.flush() catch {};
+            ctx.err.flush() catch {};
+            const err = std.process.replace(ctx.io, .{
+                .argv = e.argv,
+                .environ_map = ctx.environ_map,
+            });
+            return ctx.fatal("can't run git: {t}", .{err});
+        },
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test parseRequest {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expect(try parseRequest(arena, null) == .interactive);
+    try testing.expect(try parseRequest(arena, "  ") == .interactive);
+
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "git-upload-pack 'project.git'", "project.git", true },
+        .{ "git-upload-pack '/project.git'", "project.git", true },
+        .{ "git-upload-pack '~/project.git'", "project.git", true },
+        .{ "git upload-pack 'project.git'", "project.git", true },
+        .{ "git-receive-pack 'project.git'", "project.git", false },
+        .{ "git-receive-pack project.git", "project.git", false },
+    };
+    for (cases) |c| {
+        const r = try parseRequest(arena, c[0]);
+        if (c[2]) {
+            try testing.expectEqualStrings(c[1], r.upload_pack);
+        } else {
+            try testing.expectEqualStrings(c[1], r.receive_pack);
+        }
+    }
+
+    const m = try parseRequest(arena, "emails add a@x.org");
+    try testing.expectEqual(3, m.manage.len);
+    try testing.expectEqualStrings("add", m.manage[1]);
+
+    try testing.expectError(error.NotAllowed, parseRequest(arena, "git-upload-archive 'p.git'"));
+    try testing.expectError(error.NotAllowed, parseRequest(arena, "sh -c 'id'"));
+    try testing.expectError(error.NotAllowed, parseRequest(arena, "bash"));
+    try testing.expectError(error.BadPath, parseRequest(arena, "git-upload-pack"));
+    try testing.expectError(error.BadPath, parseRequest(arena, "git-upload-pack 'a b.git'"));
+    try testing.expectError(error.BadPath, parseRequest(arena, "git-upload-pack 'a'; id'"));
+}
+
+test plan {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "repos/project.git");
+    const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var env: std.process.Environ.Map = .init(arena);
+    var ctx: Context = .{
+        .io = testing.io,
+        .gpa = arena,
+        .arena = arena,
+        .out = &out.writer,
+        .err = &out.writer,
+        .environ_map = &env,
+        .layout = .{ .root = root },
+    };
+    const user: registry_mod.Id = .{ .number = 1 };
+
+    const fetch = try plan(&ctx, .{ .upload_pack = "project.git" }, .anonymous);
+    try testing.expectEqualStrings("upload-pack", fetch.exec.argv[1]);
+    try testing.expect(std.mem.endsWith(u8, fetch.exec.argv[2], "/repos/project.git"));
+    try testing.expect(!fetch.exec.set_key);
+
+    const push = try plan(&ctx, .{ .receive_pack = "project.git" }, user);
+    try testing.expectEqualStrings("receive-pack", push.exec.argv[1]);
+    try testing.expect(push.exec.set_key);
+
+    // Missing and invalid names read alike.
+    const missing = try plan(&ctx, .{ .upload_pack = "nope.git" }, user);
+    try testing.expectEqualStrings("repository 'nope.git' not found", missing.refuse);
+    const outside = try plan(&ctx, .{ .upload_pack = "../registry.git" }, user);
+    try testing.expectEqualStrings("repository '../registry.git' not found", outside.refuse);
+
+    const banned = try plan(&ctx, .{ .upload_pack = "project.git" }, .banned);
+    try testing.expectEqualStrings("this key is banned", banned.refuse);
+
+    const words = [_][]const u8{"help"};
+    try testing.expectEqualStrings(user_help, (try plan(&ctx, .{ .manage = &words }, user)).print);
+    try testing.expect(try plan(&ctx, .interactive, user) == .refuse);
+}
