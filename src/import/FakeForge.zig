@@ -21,6 +21,9 @@ repo: contract.Repository = .{
     .name = "app",
 },
 account: contract.User = .{ .login = "mirror-bot", .id = 900, .name = "Mirror Bot" },
+/// `me` is refused: a Forgejo token limited to the repository, which
+/// can't read its own account.
+me_refused: bool = false,
 /// Who may be assigned.
 collaborators: []const []const u8 = &.{ "ada", "bob", "mirror-bot" },
 /// Seconds; every write moves it on.
@@ -590,6 +593,8 @@ pub fn isPrivate(self: *FakeForge, arena: Allocator) Error!bool {
 pub fn me(self: *FakeForge, arena: Allocator) Error!contract.User {
     _ = arena;
     _ = try self.before();
+    // A token limited to the repository, on Forgejo.
+    if (self.me_refused) return error.Forbidden;
     return self.account;
 }
 
@@ -615,7 +620,7 @@ pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Err
     });
     self.writes += 1;
     try self.after(call);
-    return .{ .number = number, .id = self.next_id, .updated = time(now) };
+    return .{ .number = number, .id = self.next_id, .updated = time(now), .author = self.account };
 }
 
 pub fn editIssue(
@@ -685,7 +690,7 @@ pub fn createComment(
     i.updated = now;
     self.writes += 1;
     try self.after(call);
-    return .{ .id = self.next_id, .updated = time(now) };
+    return .{ .id = self.next_id, .updated = time(now), .author = self.account };
 }
 
 fn findComment(self: *FakeForge, number: u64, id: u64) Error!*Comment {

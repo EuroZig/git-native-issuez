@@ -67,7 +67,7 @@ A personal access token, made on the forge's page:
 | Forge | Page | Scopes |
 | --- | --- | --- |
 | GitHub | `https://github.com/settings/tokens` (classic) or fine-grained tokens | classic: `repo` (`public_repo` is enough for public repositories); fine-grained: the repository, with Issues read and write, Metadata read, Contents read |
-| Gitea, Forgejo | `https://<host>/user/settings/applications` | `write:issue`, `write:repository`, `read:user`; a token limited to the repository: `write:issue`, `write:repository`, and the account's login in git config (below) |
+| Gitea, Forgejo | `https://<host>/user/settings/applications` | `write:issue`, `write:repository`, `read:user`; a token limited to the repository: `write:issue`, `write:repository` (below) |
 
 For a mirror, make the token on a dedicated account: the forge shows every
 issue and comment as written by it.
@@ -77,18 +77,12 @@ issue and comment as written by it.
 For CI, a token that reaches only the mirrored repository is the safer
 one: a fine-grained token on GitHub, a token limited to the repository on
 Forgejo (Codeberg). Forgejo's can't have the user scope, so it can't say
-which account it is, and a mirror must know: only its own posts' hidden
-markers count. Name the account in the clone that runs the mirror:
-
-```
-git config issue.mirror.codeberg.login mirror-bot
-```
-
-It is used only when the forge refuses to say (without it, the run stops
-and says this). Not in `.gitissuez`: whose markers count is this clone's
-to say. In GitHub Actions, issuez-sync's `logins` input sets it. GitHub's
-fine-grained tokens say who they are; the run's own token is
-github-actions[bot].
+which account it is, though a mirror must know (only its own posts'
+hidden markers count, and its own reactions there). Nothing needs
+setting: the mirror takes the account its state remembers from earlier
+runs, and learns it from its first write there, whose answer names the
+author. GitHub's fine-grained tokens say who they are; the run's own
+token is github-actions[bot].
 
 ## `git issue auth`
 

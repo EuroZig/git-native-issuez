@@ -482,9 +482,12 @@ pub const Made = struct {
     /// The forge's own ID of the issue (GitHub's sub-issue API needs it).
     id: ?u64 = null,
     updated: ?Time = null,
+    /// Who wrote it, as the forge says: the token's account, also for a
+    /// token that can't read it itself.
+    author: ?User = null,
 };
 
-pub const MadeComment = struct { id: u64, updated: ?Time = null };
+pub const MadeComment = struct { id: u64, updated: ?Time = null, author: ?User = null };
 
 /// A milestone there: GitHub's number or Gitea's ID is `id`.
 pub const Milestone = struct {

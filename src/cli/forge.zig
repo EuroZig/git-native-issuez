@@ -32,17 +32,6 @@ pub const Flags = struct {
     transport: ?[]const u8 = null,
 };
 
-/// git config `issue.mirror.<name>.login`: the account a mirror's token
-/// is, for a token that can't read it itself.
-fn loginOf(comptime B: type, ctx: *context.Context(B), mirror: ?[]const u8) ?[]const u8 {
-    const name = mirror orelse return null;
-    const backend = ctx.backend catch return null;
-    const key = std.fmt.allocPrint(ctx.arena, "issue.mirror.{s}.login", .{name}) catch return null;
-    const v = (backend.configGet(ctx.arena, key) catch null) orelse return null;
-    const l = std.mem.trim(u8, v, " \t");
-    return if (l.len > 0) l else null;
-}
-
 /// The transport a command uses; errors are printed, null returned.
 pub fn preference(
     comptime B: type,
@@ -114,7 +103,6 @@ pub fn open(
         .preference = pref,
         .tokens = tokenOptions(B, ctx, flags),
         .api = apiOverride(ctx.environ_map),
-        .login = loginOf(B, ctx, flags.mirror),
     }) catch {
         _ = common.oom(ctx.err);
         return null;

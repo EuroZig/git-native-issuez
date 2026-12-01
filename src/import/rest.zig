@@ -38,11 +38,6 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
         /// arena for a run.
         labels: ?std.StringHashMapUnmanaged(u64) = null,
         milestone_ids: ?std.StringHashMapUnmanaged(u64) = null,
-        /// The account the token is, for a token that can't read it
-        /// itself: a repository token without the user scope (git config
-        /// `issue.mirror.<name>.login`). Used only when `/user` is refused.
-        login: ?[]const u8 = null,
-
         pub fn init(transport: *T, repo: contract.Repository) Self {
             switch (dialect) {
                 .github => std.debug.assert(repo.forge == .github),
@@ -308,16 +303,11 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
 
         pub fn me(self: *Self, arena: Allocator) Error!contract.User {
             const r = self.get(arena, "user") catch |err| switch (err) {
-                error.Forbidden => {
-                    if (self.login) |l| return .{ .login = l };
-                    // GitHub refuses `/user` to the token of a GitHub
-                    // Actions run (an app installation's): what it writes
-                    // shows as github-actions[bot].
-                    if (dialect == .github) return actions_bot;
-                    return self.fail(err, "the token can't read which account it is (a " ++
-                        "repository token without read:user): name it with git config " ++
-                        "issue.mirror.<name>.login <its login>", .{});
-                },
+                // GitHub refuses `/user` to the token of a GitHub Actions
+                // run (an app installation's): what it writes shows as
+                // github-actions[bot]. Elsewhere it's a token limited to the
+                // repository: what it writes says (`Made.author`).
+                error.Forbidden => if (dialect == .github) return actions_bot else return err,
                 else => return err,
             };
             return self.decodeUser("user", try self.parse(arena, "user", r.body));
@@ -599,7 +589,15 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                     return self.fail(error.BadResponse, "{s}: no number in the answer", .{target}),
                 .id = int(field(v, "id")),
                 .updated = self.time(target, field(v, "updated_at")) catch null,
+                .author = self.authorOf(target, v),
             };
+        }
+
+        /// Who wrote what a write made, when the answer says.
+        fn authorOf(self: *Self, target: []const u8, v: Value) ?contract.User {
+            const u = field(v, "user") orelse return null;
+            if (u != .object) return null;
+            return self.decodeUser(target, u) catch null;
         }
 
         pub fn createIssue(
@@ -688,6 +686,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 .id = int(field(v, "id")) orelse
                     return self.fail(error.BadResponse, "{s}: no id in the answer", .{target}),
                 .updated = self.time(target, field(v, "updated_at")) catch null,
+                .author = self.authorOf(target, v),
             };
         }
 
@@ -1418,7 +1417,7 @@ test "GitHub: errors by status" {
     try testing.expectError(error.BadResponse, src.issue(arena, 4));
 }
 
-test "me: refused /user: github-actions[bot] on GitHub, else the login git config names" {
+test "me: a GitHub Actions token, which /user refuses, is github-actions[bot]" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1432,12 +1431,6 @@ test "me: refused /user: github-actions[bot] on GitHub, else the login git confi
     try testing.expectEqual(@as(?u64, 41898282), me.id);
     var gt = Gitea(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
     try testing.expectError(error.Forbidden, gt.me(arena));
-    // A repository token without read:user: told how, then the login given.
-    try testing.expect(std.mem.find(u8, gt.problem(), "issue.mirror.<name>.login") != null);
-    gt.login = "mirror-bot";
-    try testing.expectEqualStrings("mirror-bot", (try gt.me(arena)).login);
-    gh.login = "acme-mirror";
-    try testing.expectEqualStrings("acme-mirror", (try gh.me(arena)).login);
 }
 
 test "issues since a time: GitHub's and Gitea's since=" {

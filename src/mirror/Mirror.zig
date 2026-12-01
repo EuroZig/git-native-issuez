@@ -1205,7 +1205,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const t = ctx.self.targets[i];
             var store = try Store.init(ctx.self.repo.backend, t.name);
             var st = (try store.load(arena, null)) orelse return;
-            const account = try t.forge.me(arena);
+            const account: ic.User = t.forge.me(arena) catch |err| switch (err) {
+                // The account the push learned, or none yet: then the
+                // reactions wait for a run that knows its own there.
+                error.Forbidden => st.account orelse return,
+                else => return err,
+            };
+            if (account.login.len == 0) return;
             const hub = try ctx.self.repo.loadAll(arena);
             var wrote = false;
             for (hub) |h| {
@@ -1489,7 +1495,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
             try forge.check(arena);
-            ctx.me[i] = try forge.me(arena);
+            // A token that can't say which account it is (Forgejo's limited
+            // to the repository): the one the state knows; the push learns
+            // it from its first write.
+            ctx.me[i] = forge.me(arena) catch |err| switch (err) {
+                error.Forbidden => ctx.states[i].account orelse .{ .login = "" },
+                else => return err,
+            };
             ctx.original[i] = try forge.originalUrl(arena);
             if (ctx.scope) |sc| {
                 for (ctx.hub) |h| if (sc.contains(h.id)) if (numberOn(ctx, i, h)) |n| {
@@ -3105,6 +3117,41 @@ test "mirror: reactions" {
     _ = try w.run(.{});
     try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, hub.id)).?.reactions.len);
     try testing.expectEqual(@as(usize, 0), on_cb.reactions.items.len);
+}
+
+test "mirror: a token that can't say its account learns it from its writes" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(74);
+    // Codeberg's token is limited to the repository: /user is refused.
+    w.cb.me_refused = true;
+    const a = try w.repo.create(w.arena, .{ .title = "First" }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const on_cb = try w.copy(&w.cb, a.id);
+    try testing.expectEqualStrings("mirror-bot", on_cb.author);
+    // The account is remembered: its copies are its own, nothing doubles.
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    const st = (try store.load(w.arena, null)).?;
+    try testing.expectEqualStrings("mirror-bot", st.account.?.login);
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    // A copy it made whose record a stopped run didn't write: its own, by
+    // the account the state knows, so linked and not imported.
+    const b = try w.repo.create(w.arena, .{ .title = "Second" }, .{});
+    const body = try std.fmt.allocPrint(w.arena, "<!-- git-issue:issue={s} -->\nSecond", .{b.id});
+    const orphan = try w.cb.openBy("mirror-bot", "Second", body);
+    const r2 = try w.run(.{});
+    try testing.expectEqual(@as(u32, 0), r2.pulled[1].imported);
+    try testing.expectEqual(orphan, (try w.copy(&w.cb, b.id)).number);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    // Reactions go too, as the account the writes named.
+    const n = (try w.copy(&w.gh, a.id)).number;
+    try w.gh.reactBy(n, null, "bob", "heart");
+    w.gh.get(n).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), on_cb.reactions.items.len);
+    try testing.expectEqualStrings("mirror-bot", on_cb.reactions.items[0].login);
 }
 
 test "mirror: sub-issues and blockers; on Forgejo a parent depends on its child" {

@@ -121,7 +121,6 @@ clone or its secrets. They live in its git config:
 | `issue.mirror.<name>.trusted` | the repository `git issue mirror trust` trusted, `forge:host/owner/repo` |
 | `issue.mirror.<name>.allowPublic` | `true`: this public mirror may show a private one's issues |
 | `issue.mirror.<name>.tokenEnv` | the environment variable with this mirror's token, read before the usual ones ([auth.md](auth.md)) |
-| `issue.mirror.<name>.login` | the account this mirror's token is, for a token that can't say (one limited to the repository on Forgejo; [auth.md](auth.md#tokens-limited-to-one-repository)) |
 | `issue.transport` | `auto`, `http` or `cli`: how the forges are reached ([auth.md](auth.md)) |
 | `issue.remote` | the git remote `git issue sync` syncs with when none is named |
 | `issue.mirrorOnSync` | `false`: `git issue sync` (and `y` in the terminal UI) runs no mirror unless `--mirror` names it |

@@ -187,6 +187,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return null;
             }
 
+            /// The account the forge says wrote what this run made: the
+            /// token's, remembered (an earlier one stays trusted).
+            fn learn(ctx: *Run, author: ?ic.User) Error!void {
+                const a = author orelse return;
+                if (a.login.len == 0 or std.ascii.eqlIgnoreCase(a.login, ctx.account.login)) return;
+                ctx.account = a;
+                try ctx.state.setAccount(ctx.arena, a);
+            }
+
             /// Issues a run made that stopped before recording them: by their
             /// marker, among what this account made since the cursor (the
             /// forge's time of the last saved run, with a margin). Unrecorded
@@ -196,6 +205,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 issues: []const HubIssue,
             ) Error!std.StringHashMapUnmanaged(ic.Issue) {
                 var found: std.StringHashMapUnmanaged(ic.Issue) = .empty;
+                // The account isn't known yet: it hasn't written there.
+                if (ctx.account.login.len == 0) return found;
                 const made = try ctx.self.forge.createdBy(ctx.arena, ctx.account.login, .{
                     .seconds = ctx.state.cursor - 600,
                 });
@@ -445,6 +456,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 };
                 d.number = made.number;
                 ctx.saw(made.updated);
+                try ctx.learn(made.author);
                 try ctx.recordIssue(issue, made.number);
                 var snap: state_mod.Issue = .{
                     .uuid = issue.id,
@@ -725,6 +737,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try ctx.write();
                     const made = try ctx.self.forge.createComment(ctx.arena, number, want);
                     ctx.saw(made.updated);
+                    try ctx.learn(made.author);
                     try ctx.recordComment(issue, number, c.oid, made.id);
                     try kept.append(ctx.arena, kept1(oid, made.id, want));
                 }
@@ -813,8 +826,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 state = .{ .url = url, .host = r.host };
             }
             try self.forge.check(arena);
-            const account = try self.forge.me(arena);
-            try state.setAccount(arena, account);
+            // A token that can't say which account it is (Forgejo's limited
+            // to the repository): the one the state knows, until a write
+            // says (`learn`).
+            const account: ic.User = self.forge.me(arena) catch |err| switch (err) {
+                error.Forbidden => state.account orelse .{ .login = "" },
+                else => return err,
+            };
+            if (account.login.len > 0) try state.setAccount(arena, account);
             var ctx: Run = .{
                 .self = self,
                 .arena = arena,

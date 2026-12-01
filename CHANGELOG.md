@@ -101,9 +101,11 @@ versions may change the library API; the on-disk format only ever grows (see
   ways, and new comments on a locked issue wait for the unlock; a comment
   hidden on GitHub is deleted here and on the other forges, and restored
   here when unhidden.
-- A mirror runs with a token limited to the repository (for CI): Forgejo's
-  can't say which account it is, so git config `issue.mirror.<name>.login`
-  names it ([docs/auth.md](docs/auth.md#tokens-limited-to-one-repository)).
+- A mirror runs with a token limited to the repository (for CI). Forgejo's
+  can't say which account it is: the mirror takes the one its state
+  remembers and learns it from its first write, with nothing to set
+  ([docs/auth.md](docs/auth.md#tokens-limited-to-one-repository)).
+  Library: `Made.author`, `MadeComment.author`.
 - `git issue sync` is one command for all of it: merge from the remote
   (the one named, else `issue.remote`, else origin), the mirrors this clone
   trusts, push; `--mirror <name>` picks mirrors, `--no-remote` leaves the
