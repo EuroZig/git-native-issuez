@@ -31,11 +31,22 @@ The server is a container: OpenSSH with one login, `git`, and
    On the first start, the volume has no registry, and setup reads the admin
    variables. Later starts ignore them.
 3. Create a repository: push to a name that does not exist yet. The URL is
-   `ssh://git@<host>:2222/<name>.git`.
+   `ssh://git@<host>:2222/<name>.git`. Put everything you want to import in
+   this first push, the issues included:
 
    ```
-   git push ssh://git@issues.example.org:2222/project.git 'refs/issues/*:refs/issues/*'
+   git push ssh://git@issues.example.org:2222/project.git \
+     'refs/heads/*:refs/heads/*' 'refs/issues/*:refs/issues/*' \
+     'refs/milestones/*:refs/milestones/*'
    ```
+
+   Only the first push is an import (see Repositories). `git push <url>`
+   without refspecs pushes the current branch only. If the issues come in a
+   later push, the hook checks their authors: commits by other people are
+   refused.
+
+   If you get `repository '<name>' not found`, the server does not see you
+   as an admin. If you have several keys, read the next section.
 
 `zig build test-container` builds the image, starts it with a new volume and
 drives it over real ssh.
@@ -76,6 +87,45 @@ ssh -p 2222 git@issues.example.org emails add you@home.example
 
 `ssh git@<host> help` lists the commands. `whoami` shows the ID, its keys and
 its emails.
+
+### Several keys
+
+The server accepts every key, so that anyone can read. Your ssh client offers
+your keys one at a time, and the server accepts the first one. Thus ssh logs
+you in with whatever key it offers first. If that key is not in your ID, the
+server does not know that it is you. It refuses your pushes, because your
+email belongs to your ID and not to that key. Admin commands and
+push-to-create fail too.
+
+To see which key ssh uses, run `whoami`. It shows the key's fingerprint, and
+marks it `(this key)` when it is in your ID:
+
+```
+ssh -p 2222 git@issues.example.org whoami
+```
+
+To make every key work, add all your public keys to your ID. Connect with a
+key that is in your ID, once for each other public key:
+
+```
+ssh -p 2222 -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes git@issues.example.org \
+  keys add < ~/.ssh/id_other.pub
+```
+
+As an alternative, tell ssh which key to use for the server, in
+`~/.ssh/config`:
+
+```
+Host issues.example.org
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+```
+
+For one push only, set the key in `GIT_SSH_COMMAND`:
+
+```
+GIT_SSH_COMMAND='ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes' git push
+```
 
 ## Identities
 
