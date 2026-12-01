@@ -93,7 +93,8 @@ pub fn main(ctx: *Context, is_admin: bool, words: []const []const u8) u8 {
                 name = w;
             } else return ctx.fail("repo delete takes one name", .{});
         }
-        const n = name orelse return ctx.fail("repo delete takes one name", .{});
+        const typed = name orelse return ctx.fail("repo delete takes one name", .{});
+        const n = layout_mod.fullRepoName(ctx.arena, typed) catch return ctx.oom();
         const path = (ctx.layout.repo(ctx.arena, n) catch return ctx.oom()) orelse
             return ctx.fail("repository '{s}' not found", .{n});
         std.Io.Dir.cwd().access(ctx.io, path, .{}) catch

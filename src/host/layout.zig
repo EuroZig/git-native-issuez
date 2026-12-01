@@ -60,6 +60,13 @@ pub const Layout = struct {
     }
 };
 
+/// A repository name as people type it: `.git` is optional, so `project`
+/// names `project.git`.
+pub fn fullRepoName(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.endsWith(u8, name, ".git")) return name;
+    return std.fmt.allocPrint(arena, "{s}.git", .{name});
+}
+
 /// `a-z`, `0-9`, `.`, `_` and `-` only, ending in `.git` with something
 /// before it, and no leading `.`.
 pub fn validRepoName(name: []const u8) bool {
@@ -90,6 +97,17 @@ test validRepoName {
     @memcpy(long[long.len - 4 ..], ".git");
     try t.expect(!validRepoName(&long));
     try t.expect(validRepoName(long[1..]));
+}
+
+test fullRepoName {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try t.expectEqualStrings("project.git", try fullRepoName(arena, "project"));
+    try t.expectEqualStrings("project.git", try fullRepoName(arena, "project.git"));
+    // Still checked afterwards.
+    try t.expect(!validRepoName(try fullRepoName(arena, "../x")));
 }
 
 test Layout {

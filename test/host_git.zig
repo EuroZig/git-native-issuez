@@ -464,3 +464,28 @@ test "git issue sync works through the server" {
         "the policy doesn't let users do field:Labels on someone else's issue",
     );
 }
+
+test "repository names work without .git" {
+    var s = try Server.init();
+    defer s.deinit();
+    const a = s.sb.arena();
+    var carol = try s.user("carol", carol_email, carol_fp);
+
+    // Push-to-create with a bare name makes new.git.
+    try expectSuccess(try s.sb.tool(paths.git_issue_exe, &.{ "create", "Old bug" }));
+    const push = [_][]const u8{
+        "git", "push", "-q", "git@host:new", "refs/issues/*:refs/issues/*",
+    };
+    const created = try Sandbox.exec(a, s.sb.repo, &push, carol.env);
+    try expectSuccess(created);
+    try expectContains(created.stderr, "Created new.git");
+
+    // A clone without .git.
+    const dir = try std.fmt.allocPrint(a, "{s}-bare-name", .{s.sb.repo});
+    const clone = [_][]const u8{ "git", "clone", "-q", "git@host:p", dir };
+    try expectSuccess(try Sandbox.exec(a, ".", &clone, carol.env));
+
+    try expectRefused(try carol.ssh("repo delete new"), "--yes");
+    try expectSuccess(try carol.ssh("repo delete new --yes"));
+    try testing.expectEqualStrings("p.git\n", (try carol.ssh("repo list")).stdout);
+}

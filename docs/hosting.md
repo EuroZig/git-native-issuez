@@ -332,6 +332,8 @@ commit that names the admin.
 
 A registry admin creates a repository with a push to a name that does not
 exist. A name has only `a-z`, `0-9`, `.`, `_` and `-`, and ends in `.git`.
+You can leave out the `.git` in every URL and command: `project` is
+`project.git`.
 When anybody else pushes to a free name, or fetches it, the answer is
 `repository '<name>' not found`. Only admins learn which names are free.
 
