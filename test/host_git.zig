@@ -433,3 +433,34 @@ test "a pushed policy must parse" {
         "the pushed policy is invalid: line 1: not an action: shout",
     );
 }
+
+test "git issue sync works through the server" {
+    var s = try Server.init();
+    defer s.deinit();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    const id = try alice.create("Crash");
+    const first = try alice.issue(&.{ "sync", "origin" });
+    try expectSuccess(first);
+    try expectContains(try s.registryText(), "2 mail:alice@example.org primary\n");
+
+    var bob = try s.user("bob", "bob@example.org", "SHA256:bob");
+    try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
+    try expectSuccess(try bob.issue(&.{ "comment", id, "-m", "Same here" }));
+    try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
+
+    // Concurrent writes: sync merges, and its merge passes the hook.
+    try expectSuccess(try alice.issue(&.{ "comment", id, "-m", "More detail" }));
+    const merged = try alice.issue(&.{ "sync", "origin" });
+    try expectSuccess(merged);
+    const shown = try alice.issue(&.{ "show", id });
+    try expectContains(shown.stdout, "Same here");
+    try expectContains(shown.stdout, "More detail");
+
+    // A refused sync says why.
+    try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
+    try expectSuccess(try bob.issue(&.{ "edit", id, "--add-label", "wontfix" }));
+    try expectRefused(
+        try bob.issue(&.{ "sync", "origin" }),
+        "the policy doesn't let users do field:Labels on someone else's issue",
+    );
+}

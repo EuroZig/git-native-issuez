@@ -411,6 +411,35 @@ hold identical refs: the fuzzer checks exactly that.
   moves its issue's ref, so nothing is missed. A program embedding the
   library uses the same pair with whatever watcher it has.
 
+## The hosting server
+
+`issuez-host` (`src/host/`, `zig build host`) is a program of its own, built
+from the library. It is not part of `git-issue`. [hosting.md](hosting.md)
+describes what it does. Its parts:
+
+- `shell.zig` is sshd's forced command, and `keys_command.zig` its
+  AuthorizedKeysCommand. sshd runs both with a bare environment, so the data
+  directory comes in as `--data`, and the shell passes it and the key to git
+  as `ISSUEZ_HOST_DATA` and `ISSUEZ_KEY`.
+- `hook.zig` is the pre-receive hook. It runs the library's push check twice:
+  once to read the authors, then with authors enforced. Then it applies the
+  policy.
+- `registry.zig` and `policy.zig` parse and change their text formats, with
+  no I/O. `evaluator.zig` turns the push check's verdicts into policy actions.
+  `manage.zig` and `admin.zig` are the ssh commands, as functions over the
+  registry. Tests run all of these without git.
+- `registry_store.zig` keeps the registry in `registry.git`, on the backend
+  contract like the engine. A commit moves the branch only from the tip that
+  it read, and a file lock keeps a decision and its commit together. The
+  server's git commands start from an environment without `GIT_*`, so a
+  push's quarantine never reaches `registry.git`.
+- `setup.zig` and `repos.zig` prepare the data directory and create
+  repositories.
+
+`test/host_git.zig` runs a server in a temporary directory, with a fake ssh
+that runs the real forced command, hook and `git-issue`. `zig build
+test-container` drives the image over real ssh.
+
 ## Simulator, oracle and fuzzer
 
 Every write rule is stated twice: once in the engine, and once in an oracle

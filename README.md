@@ -429,6 +429,8 @@ own, with `go get github.com/EuroZig/git-native-issuez-go/issuez`:
   people without push access, through the forge.
 - [docs/lazygit.md](docs/lazygit.md): an issues menu for lazygit.
 - [docs/mcp.md](docs/mcp.md): the MCP server for coding agents.
+- [docs/hosting.md](docs/hosting.md): `issuez-host`, a server where anyone can
+  read and users push issues and comments under each repository's rules.
 - [docs/design.md](docs/design.md): how the library is put together.
 - [docs/embedding.md](docs/embedding.md): embedding the library in a host,
   from Zig, C or Go.
