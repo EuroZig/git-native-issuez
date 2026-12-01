@@ -38,6 +38,10 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
         /// arena for a run.
         labels: ?std.StringHashMapUnmanaged(u64) = null,
         milestone_ids: ?std.StringHashMapUnmanaged(u64) = null,
+        /// The account the token is, for a token that can't read it
+        /// itself: a repository token without the user scope (git config
+        /// `issue.mirror.<name>.login`). Used only when `/user` is refused.
+        login: ?[]const u8 = null,
 
         pub fn init(transport: *T, repo: contract.Repository) Self {
             switch (dialect) {
@@ -269,7 +273,9 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
         pub fn user(self: *Self, arena: Allocator, login: []const u8) Error!?contract.User {
             const target = try std.fmt.allocPrint(arena, "users/{f}", .{pathPart(login)});
             const r = self.get(arena, target) catch |err| switch (err) {
-                error.NotFound => return null,
+                // A repository token without the user scope may not look:
+                // the name is only a nicety.
+                error.NotFound, error.Forbidden => return null,
                 else => |e| return e,
             };
             const v = try self.parse(arena, target, r.body);
@@ -302,10 +308,16 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
 
         pub fn me(self: *Self, arena: Allocator) Error!contract.User {
             const r = self.get(arena, "user") catch |err| switch (err) {
-                // GitHub refuses `/user` to the token of a GitHub Actions
-                // run (an app installation's): what it writes shows as
-                // github-actions[bot].
-                error.Forbidden => if (dialect == .github) return actions_bot else return err,
+                error.Forbidden => {
+                    if (self.login) |l| return .{ .login = l };
+                    // GitHub refuses `/user` to the token of a GitHub
+                    // Actions run (an app installation's): what it writes
+                    // shows as github-actions[bot].
+                    if (dialect == .github) return actions_bot;
+                    return self.fail(err, "the token can't read which account it is (a " ++
+                        "repository token without read:user): name it with git config " ++
+                        "issue.mirror.<name>.login <its login>", .{});
+                },
                 else => return err,
             };
             return self.decodeUser("user", try self.parse(arena, "user", r.body));
@@ -1406,7 +1418,7 @@ test "GitHub: errors by status" {
     try testing.expectError(error.BadResponse, src.issue(arena, 4));
 }
 
-test "me: a GitHub Actions token, which /user refuses, is github-actions[bot]" {
+test "me: refused /user: github-actions[bot] on GitHub, else the login git config names" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1420,6 +1432,12 @@ test "me: a GitHub Actions token, which /user refuses, is github-actions[bot]" {
     try testing.expectEqual(@as(?u64, 41898282), me.id);
     var gt = Gitea(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
     try testing.expectError(error.Forbidden, gt.me(arena));
+    // A repository token without read:user: told how, then the login given.
+    try testing.expect(std.mem.find(u8, gt.problem(), "issue.mirror.<name>.login") != null);
+    gt.login = "mirror-bot";
+    try testing.expectEqualStrings("mirror-bot", (try gt.me(arena)).login);
+    gh.login = "acme-mirror";
+    try testing.expectEqualStrings("acme-mirror", (try gh.me(arena)).login);
 }
 
 test "issues since a time: GitHub's and Gitea's since=" {

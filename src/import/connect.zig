@@ -99,6 +99,8 @@ pub const Options = struct {
     /// Of one request.
     timeout: Io.Duration = .fromSeconds(120),
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// The account the token is, when it can't read it itself (`Rest.login`).
+    login: ?[]const u8 = null,
 };
 
 pub const Kind = enum { http, cli };
@@ -212,11 +214,13 @@ pub fn open(
         .github => {
             const f = try arena.create(GitHubForge);
             f.* = .init(c.transport, r);
+            f.login = o.login;
             c.forge = .{ .a = f };
         },
         .gitea, .forgejo => {
             const f = try arena.create(GiteaForge);
             f.* = .init(c.transport, r);
+            f.login = o.login;
             c.forge = .{ .b = f };
         },
     }
