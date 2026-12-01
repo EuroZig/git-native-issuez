@@ -1,0 +1,1305 @@
+//! The push half of a mirror run, and `git issue export`: wherever one
+//! forge differs from this repository, make it this repository's.
+//!
+//! - An issue that isn't there is created, with a marker, who opened it
+//!   and where, and a footer of its other forges; then upstream's record
+//!   (`Record export to <Forge> #n`, `Provider-ID`) is written here.
+//! - Fields that differ from the mirror's snapshot (or, without one, from
+//!   what the forge shows now) are patched in one call.
+//! - Comments that aren't there are posted, with a marker and who wrote
+//!   them, then recorded (`Record export of comment`, `Provider-Comment-ID`,
+//!   `Exported-Commit`); edited ones are edited, deleted ones deleted.
+//! - An issue deleted here is deleted there, or closed with a note where
+//!   the API can't delete.
+//!
+//! Every write is followed by its record before the next one. A run that
+//! stops in between leaves a marker on the forge: the next run finds it
+//! and records it instead of posting again (`pending` for issues, the
+//! issue's comments for comments).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ic = @import("../import/contract.zig");
+const repo_mod = @import("../engine/repo.zig");
+const issue_model = @import("../model/issue.zig");
+const state_mod = @import("state.zig");
+const milestone_mod = @import("../engine/milestone.zig");
+const images_mod = @import("images.zig");
+const text = @import("text.zig");
+const refs = @import("refs.zig");
+const labels_mod = @import("labels.zig");
+const object = @import("../backend/object.zig");
+
+const Oid = object.Oid;
+const HubIssue = issue_model.Issue;
+const fingerprint = state_mod.fingerprint;
+
+/// A body's or a comment's fingerprint without the marker, header and
+/// footer a mirror puts around it: a copy upstream exported without them
+/// is the same text, and a new forge's link in the footer is no change.
+fn content(t: []const u8) state_mod.Fingerprint {
+    return fingerprint(text.strip(t).text);
+}
+
+pub const Options = struct {
+    /// Issues imported from another forge are exported too. Upstream's
+    /// `export` skips them unless `--cross-platform`; a mirror never does.
+    cross_platform: bool = true,
+    dry_run: bool = false,
+    /// Forge writes in one run; the next run goes on.
+    max_writes: u32 = 500,
+    /// Issues deleted here are deleted (or closed) there.
+    deletions: bool = true,
+    /// `@login` from this repository's logins (the primary mirror's) to
+    /// this forge's; null leaves mentions as they are.
+    mentions: ?refs.Mentions = null,
+    /// `attachment:<uuid>` links as this forge's URLs; null leaves them.
+    images: ?images_mod.Out = null,
+    /// Priority and workflow state as prefixed labels; null: not sent.
+    labels: ?labels_mod.Map = null,
+    /// Where `#n` of an issue not on this forge points: the primary
+    /// mirror's copy. Null leaves such references as they are.
+    primary: ?ic.Repository = null,
+    /// Assignee emails to logins on this forge; null leaves the ones it
+    /// can't tell from a noreply address out.
+    logins: ?Logins = null,
+    progress: ?Progress = null,
+    cancel: ?*const std.atomic.Value(bool) = null,
+    /// Only these issues, by ID (a mirror run's `only`); null: every one.
+    only: ?*const std.StringHashMapUnmanaged(void) = null,
+};
+
+pub const Logins = struct {
+    context: ?*anyopaque = null,
+    call: *const fn (context: ?*anyopaque, email: []const u8) ?[]const u8,
+};
+
+pub const Progress = struct {
+    context: ?*anyopaque = null,
+    call: *const fn (context: ?*anyopaque, done: usize, total: usize) void,
+};
+
+pub const Action = enum { created, updated, deleted, unchanged, skipped };
+
+pub const Done = struct {
+    /// The hub issue.
+    id: []const u8,
+    title: []const u8,
+    /// Its number on the forge.
+    number: ?u64,
+    action: Action,
+    /// Fields patched (title, body, state, labels, assignees, milestone,
+    /// lock).
+    fields: []const []const u8 = &.{},
+    /// New comments not posted: the issue is locked (a forge's moderation
+    /// holds there too), until it is unlocked.
+    comments_held: u32 = 0,
+    comments_posted: u32 = 0,
+    comments_edited: u32 = 0,
+    comments_deleted: u32 = 0,
+    /// Found by their marker after a run that stopped: recorded, not posted.
+    repaired: u32 = 0,
+    /// Assignees with no login there.
+    unassigned: []const []const u8 = &.{},
+};
+
+pub const Failure = struct { id: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
+
+pub const Result = struct {
+    repository: ic.Repository,
+    done: []const Done,
+    failures: []const Failure,
+    writes: u32,
+    /// Why it stopped early: the write budget (`error.WriteBudget`), a
+    /// rate limit, the network, Canceled; issues left for the next run.
+    stopped: ?anyerror = null,
+    problem: []const u8 = "",
+    not_reached: usize = 0,
+    /// A snapshot that didn't parse was dropped and rebuilt.
+    state_rebuilt: bool = false,
+
+    pub fn count(r: Result, a: Action) usize {
+        var n: usize = 0;
+        for (r.done) |d| n += @intFromBool(d.action == a);
+        return n;
+    }
+};
+
+pub fn Exporter(comptime B: type, comptime F: type) type {
+    ic.assertForge(F);
+    return struct {
+        const Self = @This();
+        const Repo = repo_mod.Repo(B);
+        const Store = state_mod.Store(B);
+
+        pub const Error = Repo.Error || ic.SourceError || Store.Error || error{WriteBudget};
+
+        repo: Repo,
+        forge: *F,
+        /// The mirror's name, for its state ref: `github`, `codeberg`.
+        name: []const u8,
+
+        pub fn init(repo: Repo, forge: *F, name: []const u8) Self {
+            return .{ .repo = repo, .forge = forge, .name = name };
+        }
+
+        const Run = struct {
+            self: *Self,
+            arena: Allocator,
+            options: Options,
+            r: ic.Repository,
+            state: state_mod.State,
+            account: ic.User,
+            /// Every issue here, for `#n` references.
+            issues: []const HubIssue = &.{},
+            /// Catalog milestones' names by ID: an issue linked to one has
+            /// its name now, renamed or not.
+            milestone_names: std.StringHashMapUnmanaged([]const u8) = .empty,
+            writes: u32 = 0,
+            /// The latest forge time a write reported: the next cursor.
+            seen: i64 = 0,
+
+            fn saw(ctx: *Run, t: ?ic.Time) void {
+                if (t) |x| ctx.seen = @max(ctx.seen, x.seconds);
+            }
+
+            fn write(ctx: *Run) Error!void {
+                if (ctx.options.cancel) |c| if (c.load(.acquire)) return error.Canceled;
+                if (ctx.writes >= ctx.options.max_writes) return error.WriteBudget;
+                ctx.writes += 1;
+            }
+
+            fn milestoneOf(ctx: *const Run, issue: HubIssue) ?[]const u8 {
+                if (issue.milestone_id) |id| if (ctx.milestone_names.get(id)) |n| return n;
+                return issue.milestone;
+            }
+
+            fn forgeName(ctx: *const Run) []const u8 {
+                return ctx.r.forge.displayName();
+            }
+
+            /// The issue's number on this forge.
+            fn numberOf(ctx: *const Run, issue: HubIssue) ?u64 {
+                for (issue.provider_ids) |pid| if (ctx.r.numberOf(pid)) |n| {
+                    // Transferred away: not this issue's any more.
+                    if (!ctx.state.isGone(n)) return n;
+                };
+                return null;
+            }
+
+            /// Issues a run made that stopped before recording them: by their
+            /// marker, among what this account made since the cursor (the
+            /// forge's time of the last saved run, with a margin). Unrecorded
+            /// hub issues only; uuid → the forge's issue.
+            fn madeBefore(
+                ctx: *Run,
+                issues: []const HubIssue,
+            ) Error!std.StringHashMapUnmanaged(ic.Issue) {
+                var found: std.StringHashMapUnmanaged(ic.Issue) = .empty;
+                const made = try ctx.self.forge.createdBy(ctx.arena, ctx.account.login, .{
+                    .seconds = ctx.state.cursor - 600,
+                });
+                for (made) |m| {
+                    const mk = text.strip(m.body).marker orelse continue;
+                    if (mk != .issue) continue;
+                    for (issues) |i| {
+                        const other = !std.mem.eql(u8, i.id, mk.issue);
+                        if (other or ctx.numberOf(i) != null) continue;
+                        if (!found.contains(i.id)) try found.put(ctx.arena, i.id, m);
+                    }
+                }
+                return found;
+            }
+
+            fn exportIssue(
+                ctx: *Run,
+                issue: HubIssue,
+                made_before: std.StringHashMapUnmanaged(ic.Issue),
+            ) Error!?Done {
+                const number = ctx.numberOf(issue) orelse {
+                    if (issue.deleted) return null;
+                    if (made_before.get(issue.id)) |m| return try ctx.adopt(issue, m);
+                    // Maybe already there: waits for `mirror link`.
+                    if (ctx.state.proposed(issue.id)) return .{
+                        .id = issue.id,
+                        .title = issue.title,
+                        .number = null,
+                        .action = .skipped,
+                    };
+                    // Upstream's rule: skip what was imported from another
+                    // provider. Exported to one isn't imported from it.
+                    if (!ctx.options.cross_platform and issue.origin_provider_id != null) return .{
+                        .id = issue.id,
+                        .title = issue.title,
+                        .number = null,
+                        .action = .skipped,
+                    };
+                    return try ctx.create(issue);
+                };
+                if (issue.deleted) return try ctx.remove(issue, number);
+                return try ctx.update(issue, number);
+            }
+
+            // --- What the forge should show.
+
+            /// The issue came from this forge: its text there is its author's,
+            /// left without marker, header or footer.
+            fn isFromHere(ctx: *const Run, issue: HubIssue) bool {
+                const origin = issue.origin_provider_id orelse return false;
+                return ctx.r.numberOf(origin) != null;
+            }
+
+            /// `#n` from this repository's numbers to this forge's.
+            fn refsOut(ctx: *Run, t: []const u8) Allocator.Error![]const u8 {
+                const numbers: refs.Map = .{ .context = ctx, .call = refTarget };
+                const out = try refs.rewriteAll(ctx.arena, t, numbers, ctx.options.mentions);
+                const im = ctx.options.images orelse return out;
+                return images_mod.rewriteOut(ctx.arena, out, im);
+            }
+
+            fn refTarget(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                n: u64,
+            ) Allocator.Error!?refs.Target {
+                const ctx: *const Run = @ptrCast(@alignCast(context.?));
+                const issue = for (ctx.issues) |i| {
+                    if (i.number == n and !i.deleted) break i;
+                } else return null;
+                if (ctx.numberOf(issue)) |m| return .{ .number = m };
+                const p = ctx.options.primary orelse return null;
+                for (issue.provider_ids) |pid| if (p.numberOf(pid)) |m| {
+                    return .{ .text = try issueUrl(arena, p, m) };
+                };
+                return null;
+            }
+
+            fn desiredLabels(ctx: *Run, issue: HubIssue) Allocator.Error![]const []const u8 {
+                const map = ctx.options.labels orelse return issue.labels;
+                const a = ctx.arena;
+                return labels_mod.join(a, issue.labels, issue.priority, issue.workflow, map);
+            }
+
+            fn desiredBody(ctx: *Run, issue: HubIssue) Allocator.Error![]const u8 {
+                if (ctx.isFromHere(issue)) return ctx.refsOut(issue.description);
+                var links: std.ArrayList(text.Link) = .empty;
+                for (issue.provider_ids) |pid| {
+                    if (ctx.r.numberOf(pid) != null) continue;
+                    const other = repositoryOf(pid) orelse continue;
+                    const n = other.numberOf(pid) orelse continue;
+                    try links.append(ctx.arena, .{
+                        .forge = other.forge.displayName(),
+                        .url = try issueUrl(ctx.arena, other, n),
+                    });
+                }
+                const origin: ?text.Origin = if (issue.origin_provider_id) |pid| blk: {
+                    const o = repositoryOf(pid) orelse break :blk null;
+                    const n = o.numberOf(pid) orelse break :blk null;
+                    const url = try issueUrl(ctx.arena, o, n);
+                    break :blk .{ .forge = o.forge.displayName(), .url = url };
+                } else null;
+                return text.issueBody(ctx.arena, .{
+                    .uuid = issue.id,
+                    .author = issue.author.name,
+                    .origin = origin,
+                    .body = try ctx.refsOut(issue.description),
+                    .links = links.items,
+                });
+            }
+
+            fn desiredState(ctx: *const Run, issue: HubIssue) struct { ic.State, ?ic.StateReason } {
+                if (!ctx.self.repo.isDone(issue)) return .{ .open, null };
+                // The Reason field, else a done state's name (`duplicate`,
+                // `wontfix`).
+                const named = switch (issue.state) {
+                    .other => |o| o,
+                    else => null,
+                };
+                const reason: ?ic.StateReason = if (issue.field("Reason") orelse named) |rs|
+                    if (std.mem.eql(u8, rs, "completed"))
+                        .completed
+                    else if (std.mem.eql(u8, rs, "duplicate"))
+                        .duplicate
+                    else if (std.mem.eql(u8, rs, "wontfix") or std.mem.eql(u8, rs, "invalid"))
+                        .not_planned
+                    else
+                        null
+                else
+                    null;
+                return .{ .closed, reason };
+            }
+
+            /// Logins for the assignees, and the emails without one.
+            fn desiredAssignees(ctx: *Run, issue: HubIssue) Allocator.Error!struct {
+                []const []const u8,
+                []const []const u8,
+            } {
+                var logins: std.ArrayList([]const u8) = .empty;
+                var missing: std.ArrayList([]const u8) = .empty;
+                for (issue.assignees) |a| {
+                    const given = if (ctx.options.logins) |l| l.call(l.context, a.email) else null;
+                    const login = given orelse noreplyLogin(ctx.r, a.email);
+                    if (login) |x|
+                        try logins.append(ctx.arena, x)
+                    else
+                        try missing.append(ctx.arena, a.email);
+                }
+                return .{ logins.items, missing.items };
+            }
+
+            const Comment = issue_model.Comment;
+
+            fn isText(c: Comment) bool {
+                return c.kind == .comment and !c.is_merge;
+            }
+
+            /// The comment's whole text: subject, blank line, body.
+            fn commentText(ctx: *Run, c: Comment) Allocator.Error![]const u8 {
+                if (c.history.len > 0) return c.history[c.history.len - 1].text;
+                if (c.body.len == 0) return c.subject;
+                return std.fmt.allocPrint(ctx.arena, "{s}\n\n{s}", .{
+                    c.subject, try std.mem.join(ctx.arena, "\n", c.body),
+                });
+            }
+
+            /// The comment came from this forge: its text there is its author's.
+            fn commentFromHere(ctx: *const Run, c: Comment) ?u64 {
+                const cid = c.provider_comment_id orelse return null;
+                if (c.exported_commit != null) return null;
+                return commentNumber(ctx.r, cid);
+            }
+
+            fn desiredComment(ctx: *Run, c: Comment) Allocator.Error![]const u8 {
+                const t = try ctx.refsOut(try ctx.commentText(c));
+                if (ctx.commentFromHere(c) != null) return t;
+                const hex = c.oid.hex();
+                const origin: ?text.Origin = if (c.provider_comment_id) |cid| blk: {
+                    if (c.exported_commit != null) break :blk null;
+                    const o = repositoryOf(cid) orelse break :blk null;
+                    const url = try commentUrl(ctx.arena, o, cid);
+                    break :blk .{ .forge = o.forge.displayName(), .url = url };
+                } else null;
+                return text.commentBody(ctx.arena, .{
+                    .oid = try ctx.arena.dupe(u8, hex.slice()),
+                    .author = c.author.name,
+                    .origin = origin,
+                    .text = t,
+                });
+            }
+
+            /// The forge's comment ID of each hub comment on this forge: its own
+            /// if it came from here, else an export record's.
+            fn commentLinks(
+                ctx: *Run,
+                issue: HubIssue,
+            ) Allocator.Error!std.StringHashMapUnmanaged(u64) {
+                var links: std.StringHashMapUnmanaged(u64) = .empty;
+                for (issue.comments) |c| {
+                    if (c.exported_commit) |target| {
+                        const cid = c.provider_comment_id orelse continue;
+                        const id = commentNumber(ctx.r, cid) orelse continue;
+                        try links.put(ctx.arena, target, id);
+                    } else if (ctx.commentFromHere(c)) |id| {
+                        const hex = c.oid.hex();
+                        try links.put(ctx.arena, try ctx.arena.dupe(u8, hex.slice()), id);
+                    }
+                }
+                return links;
+            }
+
+            // --- Writes.
+
+            fn create(ctx: *Run, issue: HubIssue) Error!Done {
+                const assignees, const missing = try ctx.desiredAssignees(issue);
+                const body = try ctx.desiredBody(issue);
+                var d: Done = .{
+                    .id = issue.id,
+                    .title = issue.title,
+                    .number = null,
+                    .action = .created,
+                    .unassigned = missing,
+                };
+                if (ctx.options.dry_run) {
+                    for (issue.comments) |c| if (isText(c) and !c.deleted and !c.purged) {
+                        d.comments_posted += 1;
+                    };
+                    return d;
+                }
+                try ctx.write();
+                const new: ic.NewIssue = .{
+                    .title = issue.title,
+                    .body = body,
+                    .labels = try ctx.desiredLabels(issue),
+                    .assignees = assignees,
+                    .milestone = ctx.milestoneOf(issue),
+                };
+                const made = ctx.self.forge.createIssue(ctx.arena, new) catch |err| switch (err) {
+                    error.Rejected => if (assignees.len > 0) blk: {
+                        // An assignee it won't take: without them.
+                        var again = new;
+                        again.assignees = &.{};
+                        d.unassigned = try both(ctx.arena, missing, assignees);
+                        break :blk try ctx.self.forge.createIssue(ctx.arena, again);
+                    } else return err,
+                    else => return err,
+                };
+                d.number = made.number;
+                ctx.saw(made.updated);
+                try ctx.recordIssue(issue, made.number);
+                var snap: state_mod.Issue = .{
+                    .uuid = issue.id,
+                    .number = made.number,
+                    .id = made.id,
+                    .title = fingerprint(issue.title),
+                    .body = content(body),
+                    .footer = fingerprint(text.footerOf(body)),
+                    .labels = new.labels,
+                    .assignees = if (d.unassigned.len > missing.len) &.{} else assignees,
+                    .refused = if (d.unassigned.len > missing.len) assignees else &.{},
+                    .milestone = ctx.milestoneOf(issue),
+                };
+                const st, const reason = ctx.desiredState(issue);
+                if (st == .closed) {
+                    try ctx.write();
+                    const e = try ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                        .state = .closed,
+                        .state_reason = reason,
+                    });
+                    ctx.saw(e.updated);
+                    snap.state = .closed;
+                    snap.reason = reason;
+                }
+                if (issue.locked) {
+                    try ctx.write();
+                    try ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason);
+                    snap.locked = true;
+                }
+                try ctx.state.put(ctx.arena, snap);
+                try ctx.syncComments(issue, made.number, &d, false);
+                return d;
+            }
+
+            /// An issue a stopped run made: recorded now.
+            fn adopt(ctx: *Run, issue: HubIssue, m: ic.Issue) Error!Done {
+                if (!ctx.options.dry_run) try ctx.recordIssue(issue, m.number);
+                ctx.saw(m.updated);
+                try ctx.state.put(ctx.arena, try ctx.snapshotOf(issue.id, m));
+                var d = try ctx.update(issue, m.number);
+                d.repaired += 1;
+                d.action = .created;
+                return d;
+            }
+
+            fn recordIssue(ctx: *Run, issue: HubIssue, number: u64) Error!void {
+                _ = try ctx.self.repo.recordExport(ctx.arena, issue.id, .{
+                    .forge = ctx.forgeName(),
+                    .number = number,
+                    .what = .{ .issue = try ctx.r.providerId(ctx.arena, number) },
+                }, .{});
+            }
+
+            /// What the forge shows, as a snapshot: for a mirror without one.
+            fn snapshotOf(
+                ctx: *Run,
+                uuid: []const u8,
+                m: ic.Issue,
+            ) Allocator.Error!state_mod.Issue {
+                const assignees = try ctx.arena.alloc([]const u8, m.assignees.len);
+                for (m.assignees, assignees) |a, *o| o.* = a.login;
+                return .{
+                    .uuid = uuid,
+                    .number = m.number,
+                    .title = fingerprint(m.title),
+                    .body = content(m.body),
+                    .footer = fingerprint(text.footerOf(m.body)),
+                    .state = m.state,
+                    .reason = m.state_reason,
+                    .labels = m.labels,
+                    .assignees = assignees,
+                    .milestone = m.milestone,
+                    .locked = m.locked orelse false,
+                    .updated = if (m.updated) |u| u.seconds else 0,
+                    .remote_comments = m.comments orelse 0,
+                };
+            }
+
+            fn update(ctx: *Run, issue: HubIssue, number: u64) Error!Done {
+                var snap: state_mod.Issue = if (ctx.state.find(issue.id)) |s| s.* else blk: {
+                    // No snapshot: what the forge shows now.
+                    const m = ctx.self.forge.issue(ctx.arena, number) catch |err| switch (err) {
+                        error.NotFound => return .{
+                            .id = issue.id,
+                            .title = issue.title,
+                            .number = number,
+                            .action = .skipped,
+                        },
+                        else => return err,
+                    };
+                    var s = try ctx.snapshotOf(issue.id, m);
+                    // Its comments, by the links in the history.
+                    const remote = try ctx.self.forge.comments(ctx.arena, number);
+                    var cs: std.ArrayList(state_mod.Comment) = .empty;
+                    var links = try ctx.commentLinks(issue);
+                    var it = links.iterator();
+                    while (it.next()) |e| for (remote) |rc| if (rc.id == e.value_ptr.*) {
+                        try cs.append(ctx.arena, .{
+                            .oid = e.key_ptr.*,
+                            .id = rc.id,
+                            .body = content(rc.body),
+                        });
+                    };
+                    s.comments = cs.items;
+                    break :blk s;
+                };
+                const assignees, const missing = try ctx.desiredAssignees(issue);
+                const body = try ctx.desiredBody(issue);
+                const st, const reason = ctx.desiredState(issue);
+                var patch: ic.IssuePatch = .{};
+                var fields: std.ArrayList([]const u8) = .empty;
+                if (!std.mem.eql(u8, &snap.title, &fingerprint(issue.title))) {
+                    patch.title = issue.title;
+                    try fields.append(ctx.arena, "title");
+                }
+                const footer = fingerprint(text.footerOf(body));
+                const footer_moved = !ctx.isFromHere(issue) and
+                    !std.mem.eql(u8, &(snap.footer orelse fingerprint("")), &footer);
+                if (!std.mem.eql(u8, &snap.body, &content(body)) or footer_moved) {
+                    patch.body = body;
+                    try fields.append(ctx.arena, "body");
+                }
+                const reason_changed = st == .closed and snap.reason != reason and reason != null;
+                if (snap.state != st or reason_changed) {
+                    patch.state = st;
+                    patch.state_reason = reason;
+                    try fields.append(ctx.arena, "state");
+                }
+                const want_labels = try ctx.desiredLabels(issue);
+                if (!sameSet(snap.labels, want_labels)) {
+                    patch.labels = want_labels;
+                    try fields.append(ctx.arena, "labels");
+                }
+                const tried = try both(ctx.arena, snap.assignees, snap.refused);
+                if (!sameSet(tried, assignees)) {
+                    patch.assignees = assignees;
+                    try fields.append(ctx.arena, "assignees");
+                }
+                const ms = ctx.milestoneOf(issue) orelse "";
+                if (!std.mem.eql(u8, snap.milestone orelse "", ms)) {
+                    patch.milestone = ms;
+                    try fields.append(ctx.arena, "milestone");
+                }
+                var d: Done = .{
+                    .id = issue.id,
+                    .title = issue.title,
+                    .number = number,
+                    .action = .updated,
+                    .fields = fields.items,
+                    .unassigned = missing,
+                };
+                if (!patch.isEmpty() and !ctx.options.dry_run) {
+                    try ctx.write();
+                    const forge = ctx.self.forge;
+                    _ = forge.editIssue(ctx.arena, number, patch) catch |err| switch (err) {
+                        error.Rejected => if (patch.assignees != null) blk: {
+                            var again = patch;
+                            again.assignees = null;
+                            d.unassigned = try both(ctx.arena, missing, assignees);
+                            break :blk try ctx.self.forge.editIssue(ctx.arena, number, again);
+                        } else return err,
+                        else => return err,
+                    };
+                    if (patch.title != null) snap.title = fingerprint(issue.title);
+                    if (patch.body != null) {
+                        snap.body = content(body);
+                        snap.footer = footer;
+                    }
+                    if (patch.state != null) {
+                        snap.state = st;
+                        snap.reason = reason;
+                    }
+                    if (patch.labels) |l| snap.labels = l;
+                    if (patch.assignees != null) {
+                        const refused = d.unassigned.len > missing.len;
+                        snap.assignees = if (refused) snap.assignees else assignees;
+                        snap.refused = if (refused) assignees else &.{};
+                    }
+                    if (patch.milestone != null) snap.milestone = ctx.milestoneOf(issue);
+                }
+                // Locked or unlocked here: there too, before the comments
+                // (a lock holds new ones back).
+                if (issue.locked != snap.locked) {
+                    var with: std.ArrayList([]const u8) = .empty;
+                    try with.appendSlice(ctx.arena, d.fields);
+                    try with.append(ctx.arena, "lock");
+                    d.fields = with.items;
+                    if (!ctx.options.dry_run) {
+                        try ctx.write();
+                        try ctx.self.forge.lock(ctx.arena, number, issue.locked, issue.lock_reason);
+                        snap.locked = issue.locked;
+                    }
+                }
+                try ctx.state.put(ctx.arena, snap);
+                try ctx.syncComments(issue, number, &d, true);
+                if (d.fields.len == 0 and d.comments_posted == 0 and d.comments_edited == 0 and
+                    d.comments_deleted == 0 and d.repaired == 0) d.action = .unchanged;
+                return d;
+            }
+
+            /// Posts, edits and deletes comments until the forge has the hub's.
+            fn syncComments(
+                ctx: *Run,
+                issue: HubIssue,
+                number: u64,
+                d: *Done,
+                known: bool,
+            ) Error!void {
+                const forge = ctx.self.forge;
+                var links = try ctx.commentLinks(issue);
+                const snap_ptr = ctx.state.find(issue.id).?;
+                var snap = snap_ptr.*;
+                var kept: std.ArrayList(state_mod.Comment) = .empty;
+                try kept.appendSlice(ctx.arena, snap.comments);
+                // What a stopped run posted: marker → forge id, read once.
+                var posted: ?std.StringHashMapUnmanaged(u64) = null;
+                for (issue.comments) |c| {
+                    if (!isText(c)) continue;
+                    const hex = c.oid.hex();
+                    const oid = try ctx.arena.dupe(u8, hex.slice());
+                    const linked = links.get(oid);
+                    if (c.deleted or c.purged) {
+                        const id = linked orelse continue;
+                        if (!ctx.options.deletions) continue;
+                        // Hidden there by a moderator: it stays, hidden.
+                        if (ctx.state.isHidden(id)) continue;
+                        // Not there (any more): nothing to delete.
+                        if (findKept(kept.items, oid) == null) continue;
+                        d.comments_deleted += 1;
+                        if (ctx.options.dry_run) continue;
+                        try ctx.write();
+                        forge.deleteComment(ctx.arena, number, id) catch |err| switch (err) {
+                            error.NotFound => {},
+                            else => return err,
+                        };
+                        removeKept(&kept, oid);
+                        continue;
+                    }
+                    const want = try ctx.desiredComment(c);
+                    if (linked) |id| {
+                        const have = findKept(kept.items, oid);
+                        if (have) |h| if (std.mem.eql(u8, &h.body, &content(want))) continue;
+                        if (have == null) {
+                            // Linked, never seen: what is there now is its text.
+                            try kept.append(ctx.arena, kept1(oid, id, want));
+                            if (known) continue;
+                        }
+                        d.comments_edited += 1;
+                        if (ctx.options.dry_run) continue;
+                        try ctx.write();
+                        const edited = forge.editComment(ctx.arena, number, id, want);
+                        _ = edited catch |err| switch (err) {
+                            error.NotFound => {
+                                removeKept(&kept, oid);
+                                continue;
+                            },
+                            else => return err,
+                        };
+                        setKept(&kept, oid, id, content(want));
+                        continue;
+                    }
+                    // Locked: held until it is unlocked.
+                    if (issue.locked) {
+                        d.comments_held += 1;
+                        continue;
+                    }
+                    d.comments_posted += 1;
+                    if (ctx.options.dry_run) continue;
+                    if (posted == null) posted = try ctx.postedByMarker(number);
+                    if (posted.?.get(oid)) |id| {
+                        // Posted by a run that stopped before recording it.
+                        d.comments_posted -= 1;
+                        d.repaired += 1;
+                        try ctx.recordComment(issue, number, c.oid, id);
+                        try kept.append(ctx.arena, kept1(oid, id, want));
+                        continue;
+                    }
+                    try ctx.write();
+                    const made = try ctx.self.forge.createComment(ctx.arena, number, want);
+                    ctx.saw(made.updated);
+                    try ctx.recordComment(issue, number, c.oid, made.id);
+                    try kept.append(ctx.arena, kept1(oid, made.id, want));
+                }
+                snap.comments = kept.items;
+                try ctx.state.put(ctx.arena, snap);
+            }
+
+            fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(u64) {
+                var out: std.StringHashMapUnmanaged(u64) = .empty;
+                const remote = ctx.self.forge.comments(ctx.arena, number) catch |err| switch (err) {
+                    error.NotFound => return out,
+                    else => return err,
+                };
+                for (remote) |rc| {
+                    if (!ctx.state.trusts(rc.author.login)) continue;
+                    const mk = text.strip(rc.body).marker orelse continue;
+                    if (mk == .comment) try out.put(ctx.arena, mk.comment, rc.id);
+                }
+                return out;
+            }
+
+            fn recordComment(
+                ctx: *Run,
+                issue: HubIssue,
+                number: u64,
+                oid: Oid,
+                id: u64,
+            ) Error!void {
+                _ = try ctx.self.repo.recordExport(ctx.arena, issue.id, .{
+                    .forge = ctx.forgeName(),
+                    .number = number,
+                    .what = .{ .comment = .{
+                        .oid = oid,
+                        .provider_comment_id = try ctx.r.commentId(ctx.arena, id),
+                    } },
+                }, .{});
+            }
+
+            fn remove(ctx: *Run, issue: HubIssue, number: u64) Error!?Done {
+                if (!ctx.options.deletions) return null;
+                const snap = ctx.state.find(issue.id);
+                // Gone there already, or deleted before this mirror knew it.
+                if (snap == null) return null;
+                var d: Done = .{
+                    .id = issue.id,
+                    .title = issue.title,
+                    .number = number,
+                    .action = .deleted,
+                };
+                if (ctx.options.dry_run) return d;
+                try ctx.write();
+                const forge = ctx.self.forge;
+                const gone = forge.deleteIssue(ctx.arena, number) catch |err| switch (err) {
+                    error.NotFound => true,
+                    else => return err,
+                };
+                if (!gone) {
+                    // The API can't: closed, with a note in place of the body.
+                    try ctx.write();
+                    _ = try ctx.self.forge.editIssue(ctx.arena, number, .{
+                        .state = .closed,
+                        .state_reason = .not_planned,
+                        .body = try std.fmt.allocPrint(
+                            ctx.arena,
+                            "<!-- git-issue:issue={s} -->\n_Deleted._\n",
+                            .{issue.id},
+                        ),
+                    });
+                    d.fields = &.{"deleted"};
+                }
+                ctx.state.remove(issue.id);
+                return d;
+            }
+        };
+
+        pub fn run(self: *Self, arena: Allocator, options: Options) Error!Result {
+            const r = self.forge.repository();
+            var store = try Store.init(self.repo.backend, self.name);
+            var rebuilt = false;
+            var state = (try store.load(arena, &rebuilt)) orelse state_mod.State{};
+            const url = try std.fmt.allocPrint(arena, "{f}", .{r});
+            if (!std.mem.eql(u8, state.url, url) or !std.mem.eql(u8, state.host, r.host)) {
+                // Another repository under this name: what was seen there
+                // says nothing about this one.
+                if (state.url.len > 0) rebuilt = true;
+                state = .{ .url = url, .host = r.host };
+            }
+            try self.forge.check(arena);
+            const account = try self.forge.me(arena);
+            try state.setAccount(arena, account);
+            var ctx: Run = .{
+                .self = self,
+                .arena = arena,
+                .options = options,
+                .r = r,
+                .state = state,
+                .account = account,
+            };
+            var done: std.ArrayList(Done) = .empty;
+            var failures: std.ArrayList(Failure) = .empty;
+            var result: Result = .{ .repository = r, .done = &.{}, .failures = &.{}, .writes = 0 };
+            result.state_rebuilt = rebuilt;
+
+            const issues = try self.repo.loadAll(arena);
+            ctx.issues = issues;
+            for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
+                try ctx.milestone_names.put(arena, m.id, m.name);
+            }
+            std.mem.sort(HubIssue, issues, {}, byCreated);
+            const made_before = try ctx.madeBefore(issues);
+            for (issues, 0..) |issue, n| {
+                if (options.progress) |p| p.call(p.context, n, issues.len);
+                if (options.only) |only| if (!only.contains(issue.id)) continue;
+                const d = ctx.exportIssue(issue, made_before) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    const problem = try arena.dupe(u8, self.forge.problem());
+                    try failures.append(arena, .{
+                        .id = issue.id,
+                        .number = ctx.numberOf(issue),
+                        .err = err,
+                        .problem = problem,
+                    });
+                    if (stops(err)) {
+                        result.stopped = err;
+                        result.problem = problem;
+                        result.not_reached = issues.len - n - 1;
+                        break;
+                    }
+                    continue;
+                };
+                if (d) |x| try done.append(arena, x);
+            }
+            ctx.state.cursor = @max(ctx.state.cursor, ctx.seen);
+            if (!options.dry_run) {
+                const who = try self.repo.identity(arena, null);
+                const message = try std.fmt.allocPrint(arena, "Export to {f}: {d} writes\n", .{
+                    r, ctx.writes,
+                });
+                try store.save(arena, &ctx.state, who, message);
+            }
+            result.done = done.items;
+            result.failures = failures.items;
+            result.writes = ctx.writes;
+            return result;
+        }
+
+        fn byCreated(_: void, a: HubIssue, b: HubIssue) bool {
+            if (a.created != b.created) return a.created < b.created;
+            return std.mem.lessThan(u8, a.id, b.id);
+        }
+
+        /// What ends the run: the forge or the budget, not one issue.
+        fn stops(err: anyerror) bool {
+            return switch (err) {
+                error.WriteBudget,
+                error.RateLimited,
+                error.Network,
+                error.NotSignedIn,
+                error.ToolMissing,
+                error.Canceled,
+                error.Forbidden,
+                => true,
+                else => false,
+            };
+        }
+    };
+}
+
+fn findKept(list: []const state_mod.Comment, oid: []const u8) ?state_mod.Comment {
+    for (list) |c| if (std.mem.eql(u8, c.oid, oid)) return c;
+    return null;
+}
+
+fn removeKept(list: *std.ArrayList(state_mod.Comment), oid: []const u8) void {
+    for (list.items, 0..) |c, n| if (std.mem.eql(u8, c.oid, oid)) {
+        _ = list.orderedRemove(n);
+        return;
+    };
+}
+
+fn kept1(oid: []const u8, id: u64, body: []const u8) state_mod.Comment {
+    return .{ .oid = oid, .id = id, .body = content(body) };
+}
+
+fn both(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    return std.mem.concat(arena, []const u8, &.{ a, b });
+}
+
+fn setKept(
+    list: *std.ArrayList(state_mod.Comment),
+    oid: []const u8,
+    id: u64,
+    body: state_mod.Fingerprint,
+) void {
+    for (list.items) |*c| if (std.mem.eql(u8, c.oid, oid)) {
+        c.id = id;
+        c.body = body;
+        return;
+    };
+}
+
+fn sameSet(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a) |x| {
+        for (b) |y| {
+            if (std.mem.eql(u8, x, y)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// `github:o/r#12` or `github:o/r#comment-3`: its repository.
+pub fn repositoryOf(provider_id: []const u8) ?ic.Repository {
+    const hash = std.mem.findScalarLast(u8, provider_id, '#') orelse return null;
+    return ic.Repository.parse(provider_id[0..hash]) catch null;
+}
+
+/// `…#comment-123` of this repository: 123.
+pub fn commentNumber(r: ic.Repository, cid: []const u8) ?u64 {
+    var buf: [256]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&buf, "{f}#comment-", .{r}) catch return null;
+    if (!std.mem.startsWith(u8, cid, prefix)) return null;
+    return std.fmt.parseInt(u64, cid[prefix.len..], 10) catch null;
+}
+
+pub fn issueUrl(arena: Allocator, r: ic.Repository, number: u64) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "https://{s}/{s}/{s}/issues/{d}", .{
+        r.host, r.owner, r.name, number,
+    });
+}
+
+fn commentUrl(arena: Allocator, r: ic.Repository, cid: []const u8) Allocator.Error![]const u8 {
+    const repo_url = try std.fmt.allocPrint(arena, "https://{s}/{s}/{s}", .{
+        r.host, r.owner, r.name,
+    });
+    const id = commentNumber(r, cid) orelse return repo_url;
+    return std.fmt.allocPrint(arena, "{s}/issues#issuecomment-{d}", .{ repo_url, id });
+}
+
+/// The login a noreply address names on this forge:
+/// `[id+]login@users.noreply.github.com`, `login@noreply.<host>`.
+pub fn noreplyLogin(r: ic.Repository, email: []const u8) ?[]const u8 {
+    const at = std.mem.findScalarLast(u8, email, '@') orelse return null;
+    const local = email[0..at];
+    const domain = email[at + 1 ..];
+    const host_end = std.mem.findAny(u8, r.host, ":/") orelse r.host.len;
+    const ok = switch (r.forge) {
+        .github => std.ascii.eqlIgnoreCase(domain, "users.noreply.github.com"),
+        .gitea, .forgejo => domain.len > "noreply.".len and
+            std.ascii.startsWithIgnoreCase(domain, "noreply.") and
+            std.ascii.eqlIgnoreCase(domain["noreply.".len..], r.host[0..host_end]),
+    };
+    if (!ok or local.len == 0) return null;
+    const plus = std.mem.findScalar(u8, local, '+');
+    return if (plus) |p| local[p + 1 ..] else local;
+}
+
+const testing = std.testing;
+const GitSim = @import("../backend/GitSim.zig");
+const FakeForge = @import("../import/FakeForge.zig");
+const TestRepo = @import("../engine/test_repo.zig").TestRepo;
+const fields_fmt = @import("../format/fields.zig");
+const Importer = @import("../import/Importer.zig").Importer;
+
+const Fixture = struct {
+    fx: TestRepo = .{},
+    forge: FakeForge = undefined,
+    arena: Allocator = undefined,
+    repo: repo_mod.Repo(GitSim) = undefined,
+
+    fn setUp(t: *Fixture, seed: u64) !void {
+        t.arena, _, t.repo = try t.fx.open(seed);
+        t.forge = .init(t.arena);
+    }
+
+    fn exporter(t: *Fixture) Exporter(GitSim, FakeForge) {
+        return .init(t.repo, &t.forge, "codeberg");
+    }
+
+    fn run(t: *Fixture, options: Options) !Result {
+        var e = t.exporter();
+        return e.run(t.arena, options);
+    }
+
+    fn hub(t: *Fixture, id: []const u8) !HubIssue {
+        return (try t.repo.find(t.arena, id)).?;
+    }
+
+    fn remoteOf(t: *Fixture, id: []const u8) !*FakeForge.Issue {
+        const issue = try t.hub(id);
+        for (issue.provider_ids) |pid| if (t.forge.repo.numberOf(pid)) |n| return t.forge.get(n).?;
+        return error.NotExported;
+    }
+};
+
+test "export: create, then nothing to do, then the hub's edits" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(41);
+    _ = try t.forge.addPull("A pull request takes #1");
+    const a = try t.repo.create(t.arena, .{
+        .title = "Crash on start",
+        .body = "It crashes.",
+        .labels = &.{ "bug", "ui" },
+        .assignees = &.{.byEmail("ada@noreply.codeberg.org")},
+        .milestone = .{ .text = "v1" },
+    }, .{});
+    const said = try t.repo.comment(t.arena, a.id, .{ .text = "Same here" }, .{});
+    const b = try t.repo.create(t.arena, .{ .title = "Old idea" }, .{});
+    _ = try t.repo.setState(t.arena, b.id, .{ .state = .closed, .reason = "wontfix" }, .{});
+
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 2), r.count(.created));
+    try testing.expectEqual(@as(usize, 2), t.forge.count());
+    const ra = try t.remoteOf(a.id);
+    try testing.expectEqual(@as(u64, 2), ra.number);
+    try testing.expectEqualStrings("Crash on start", ra.title);
+    const sa = text.strip(ra.body);
+    try testing.expectEqualStrings(a.id, sa.marker.?.issue);
+    try testing.expectEqualStrings("It crashes.", sa.text);
+    try testing.expectEqualStrings("ui", ra.labels[1]);
+    try testing.expectEqualStrings("ada", ra.assignees[0]);
+    try testing.expectEqualStrings("v1", ra.milestone.?);
+    try testing.expectEqual(@as(usize, 1), ra.comments.items.len);
+    const sc = text.strip(ra.comments.items[0].body);
+    const hex = said.tip.hex();
+    try testing.expectEqualStrings(hex.slice(), sc.marker.?.comment);
+    try testing.expectEqualStrings("Same here", sc.text);
+    const rb = try t.remoteOf(b.id);
+    try testing.expectEqual(ic.State.closed, rb.state);
+    try testing.expectEqual(ic.StateReason.not_planned, rb.state_reason.?);
+    // The records are upstream's.
+    const ha = try t.hub(a.id);
+    try testing.expectEqualStrings("forgejo:acme/app#2", ha.provider_ids[0]);
+    try testing.expectEqual(@as(usize, 0), ha.conflicts.len);
+
+    // Again: nothing.
+    const writes = t.forge.writes;
+    const r2 = try t.run(.{});
+    try testing.expectEqual(@as(u32, 0), r2.writes);
+    try testing.expectEqual(writes, t.forge.writes);
+    try testing.expectEqual(@as(usize, 2), r2.count(.unchanged));
+
+    // The hub's edits go over.
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .title = "Crash at start",
+        .remove_labels = &.{"ui"},
+    }, .{});
+    _ = try t.repo.commentEvent(t.arena, a.id, .{
+        .target = said.tip,
+        .event = .edit,
+        .text = "Same here, on 1.2",
+    }, .{});
+    const late = try t.repo.comment(t.arena, a.id, .{ .text = "Fixed?" }, .{});
+    _ = late;
+    const r3 = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r3.failures.len);
+    try testing.expectEqualStrings("Crash at start", ra.title);
+    try testing.expectEqual(@as(usize, 1), ra.labels.len);
+    try testing.expectEqual(@as(usize, 2), ra.comments.items.len);
+    try testing.expectEqualStrings("Same here, on 1.2", text.strip(ra.comments.items[0].body).text);
+    try testing.expectEqualStrings("Fixed?", text.strip(ra.comments.items[1].body).text);
+    const r4 = try t.run(.{});
+    try testing.expectEqual(@as(u32, 0), r4.writes);
+
+    // A comment deleted here goes there.
+    _ = try t.repo.commentEvent(t.arena, a.id, .{ .target = said.tip, .event = .delete }, .{});
+    _ = try t.run(.{});
+    try testing.expect(ra.comments.items[0].deleted);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a crash after the forge made the issue, or a comment" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(42);
+    const a = try t.repo.create(t.arena, .{ .title = "One" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "First" }, .{});
+    _ = try t.repo.create(t.arena, .{ .title = "Two" }, .{});
+    // check, me, createdBy: the create is call 3.
+    t.forge.fail_at = .{ .call = 3, .err = error.Network, .after = true };
+    const r = try t.run(.{});
+    try testing.expectEqual(error.Network, r.stopped.?);
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    t.forge.fail_at = null;
+    const r2 = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r2.failures.len);
+    try testing.expectEqual(@as(usize, 2), t.forge.count());
+    try testing.expectEqual(@as(u32, 1), r2.done[0].repaired);
+    try testing.expectEqual(@as(usize, 1), (try t.remoteOf(a.id)).comments.items.len);
+
+    // A comment posted, not recorded.
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Second" }, .{});
+    const before = t.forge.calls;
+    // check, me, createdBy, comments (the marker scan), createComment.
+    t.forge.fail_at = .{ .call = before + 4, .err = error.Network, .after = true };
+    _ = try t.run(.{});
+    t.forge.fail_at = null;
+    const r3 = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r3.failures.len);
+    const ra = try t.remoteOf(a.id);
+    try testing.expectEqual(@as(usize, 2), ra.comments.items.len);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a done state without a Reason closes with what its name says" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(48);
+    const c = try t.repo.create(t.arena, .{ .title = "Same as another" }, .{});
+    _ = try t.repo.setState(t.arena, c.id, .{ .state = .{ .other = "duplicate" } }, .{});
+    const d = try t.repo.create(t.arena, .{ .title = "Not doing it" }, .{});
+    _ = try t.repo.setState(t.arena, d.id, .{ .state = .{ .other = "wontfix" } }, .{});
+    _ = try t.run(.{});
+    const rc = try t.remoteOf(c.id);
+    try testing.expectEqual(ic.State.closed, rc.state);
+    try testing.expectEqual(ic.StateReason.duplicate, rc.state_reason.?);
+    try testing.expectEqual(ic.StateReason.not_planned, (try t.remoteOf(d.id)).state_reason.?);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: an issue imported from the forge isn't made again or rewritten" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(43);
+    // Someone opened it on the forge, with a comment.
+    const made = try t.forge.createIssue(t.arena, .{
+        .title = "From the forge",
+        .body = "Theirs.",
+    });
+    const i = t.forge.get(made.number).?;
+    i.author = "ada";
+    _ = try t.forge.createComment(t.arena, made.number, "On the forge");
+    i.comments.items[0].author = "bob";
+    var im = Importer(GitSim, FakeForge).init(t.repo, &t.forge);
+    const p = try im.plan(t.arena, .{ .state = .all });
+    const ir = try im.apply(t.arena, p, null, .{});
+    const id = ir.done[0].id;
+    // Then a comment here.
+    _ = try t.repo.comment(t.arena, id, .{ .text = "From the hub" }, .{});
+    const writes = t.forge.writes;
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    try testing.expectEqualStrings("Theirs.", i.body);
+    try testing.expectEqual(@as(usize, 2), i.comments.items.len);
+    try testing.expectEqualStrings("From the hub", text.strip(i.comments.items[1].body).text);
+    try testing.expectEqual(writes + 1, t.forge.writes);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: upstream's --cross-platform; deletes; a lost state" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(44);
+    const foreign = try t.repo.create(t.arena, .{
+        .title = "From GitHub",
+        .original = .{ .provider_id = "github:acme/app#9" },
+    }, .{});
+    const mine = try t.repo.create(t.arena, .{ .title = "Mine" }, .{});
+    // Exported to another forge (a record, not the root): not skipped.
+    const elsewhere = try t.repo.create(t.arena, .{ .title = "Exported elsewhere" }, .{});
+    _ = try t.repo.recordExport(t.arena, elsewhere.id, .{
+        .forge = "GitHub",
+        .number = 4,
+        .what = .{ .issue = "github:acme/app#4" },
+    }, .{});
+    const r = try t.run(.{ .cross_platform = false });
+    try testing.expectEqual(@as(usize, 1), r.count(.skipped));
+    try testing.expectEqual(@as(usize, 2), t.forge.count());
+    // Gone here, gone there: then only the two issues below.
+    _ = try t.repo.setDeleted(t.arena, elsewhere.id, .{}, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(@as(usize, 2), t.forge.count());
+    const rf = try t.remoteOf(foreign.id);
+    const origin = "on GitHub: https://github.com/acme/app/issues/9";
+    try testing.expect(std.mem.find(u8, rf.body, origin) != null);
+
+    // Lost state: rebuilt from the history and the forge, nothing made twice.
+    try t.repo.backend.updateRefs(&.{.{
+        .name = "refs/issuez-mirror/codeberg",
+        .op = .{ .delete = (try t.repo.backend.resolveRef("refs/issuez-mirror/codeberg")).? },
+    }});
+    const r2 = try t.run(.{});
+    try testing.expectEqual(@as(u32, 0), r2.writes);
+    try testing.expectEqual(@as(usize, 2), t.forge.count());
+
+    // Deleted here: gone there; where the API can't, closed with a note.
+    _ = try t.repo.setDeleted(t.arena, mine.id, .{}, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    t.forge.can_delete = false;
+    _ = try t.repo.setDeleted(t.arena, foreign.id, .{}, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(ic.State.closed, rf.state);
+    try testing.expect(std.mem.find(u8, rf.body, "_Deleted._") != null);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: an assignee the forge refuses; the write budget" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(45);
+    const a = try t.repo.create(t.arena, .{
+        .title = "Assigned",
+        .assignees = &.{.byEmail("eve@noreply.codeberg.org")},
+    }, .{});
+    _ = try t.repo.create(t.arena, .{ .title = "Second" }, .{});
+    _ = try t.repo.create(t.arena, .{ .title = "Third" }, .{});
+    const r = try t.run(.{ .max_writes = 1 });
+    try testing.expectEqual(error.WriteBudget, r.stopped.?);
+    try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    try testing.expectEqual(@as(usize, 0), (try t.remoteOf(a.id)).assignees.len);
+    const r2 = try t.run(.{});
+    try testing.expectEqual(@as(usize, 2), r2.count(.created));
+    try testing.expectEqual(@as(usize, 3), t.forge.count());
+    // The refused one isn't tried again and again.
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export, then import from that forge: nothing new" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(46);
+    const a = try t.repo.create(t.arena, .{
+        .title = "From GitHub",
+        .original = .{ .provider_id = "github:acme/app#9" },
+    }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Hello" }, .{});
+    _ = try t.run(.{});
+    var im = Importer(GitSim, FakeForge).init(t.repo, &t.forge);
+    const p = try im.plan(t.arena, .{ .state = .all });
+    try testing.expectEqual(@as(usize, 1), p.items.len);
+    // Linked, not imported again: no comment to add; only the number
+    // the import gives to an issue without one.
+    const it = p.items[0];
+    try testing.expectEqual(@import("../import/Importer.zig").Action.update, it.action);
+    try testing.expectEqual(@as(?u32, 0), it.new_comments);
+    try testing.expect(it.state == null);
+    try testing.expectEqual(@as(?u64, 1), it.number);
+}
+
+test noreplyLogin {
+    const gh = try ic.Repository.parse("github:o/r");
+    try testing.expectEqualStrings("ada", noreplyLogin(gh, "123+ada@users.noreply.github.com").?);
+    try testing.expectEqualStrings("ada", noreplyLogin(gh, "ada@users.noreply.github.com").?);
+    try testing.expect(noreplyLogin(gh, "ada@example.com") == null);
+    const fj = try ic.Repository.parse("forgejo:o/r");
+    try testing.expectEqualStrings("ada", noreplyLogin(fj, "ada@noreply.codeberg.org").?);
+    try testing.expect(noreplyLogin(fj, "ada@noreply.gitea.com") == null);
+}
+
+test "export: a new forge's link reaches the footers of copies made before" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(47);
+    const a = try t.repo.create(t.arena, .{ .title = "One" }, .{});
+    _ = try t.run(.{});
+    const copy = try t.remoteOf(a.id);
+    try testing.expectEqualStrings("", text.footerOf(copy.body));
+    // Then the issue goes to GitHub too (its record, as a mirror run writes it).
+    _ = try t.repo.recordExport(t.arena, a.id, .{
+        .forge = "GitHub",
+        .number = 5,
+        .what = .{ .issue = "github:acme/app#5" },
+    }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.count(.updated));
+    const f = text.footerOf(copy.body);
+    try testing.expect(std.mem.find(u8, f, "https://github.com/acme/app/issues/5") != null);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}

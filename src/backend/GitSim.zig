@@ -564,6 +564,37 @@ pub fn lfsAvailable(sim: *GitSim, arena: Allocator) Error!bool {
     return !std.mem.eql(u8, v, "false");
 }
 
+/// A file of the repository's own (`.gitissuez`): the world's file of
+/// that name.
+pub fn repoFile(sim: *GitSim, arena: Allocator, path: []const u8) Error!?[]const u8 {
+    _ = arena;
+    return sim.readFile(path);
+}
+
+/// The world's file of that name, made or replaced.
+pub fn writeRepoFile(
+    sim: *GitSim,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Error!bool {
+    _ = arena;
+    const kept = try sim.arena.dupe(u8, data);
+    var files: std.ArrayList(World.File) = .empty;
+    var found = false;
+    for (sim.world.files) |f| {
+        if (std.mem.eql(u8, f.path, path)) {
+            try files.append(sim.arena, .{ .path = f.path, .data = kept });
+            found = true;
+        } else try files.append(sim.arena, f);
+    }
+    if (!found) {
+        try files.append(sim.arena, .{ .path = try sim.arena.dupe(u8, path), .data = kept });
+    }
+    sim.world.files = files.items;
+    return true;
+}
+
 pub fn readFile(sim: *GitSim, path: []const u8) ?[]const u8 {
     for (sim.world.files) |f| if (std.mem.eql(u8, f.path, path)) return f.data;
     return null;

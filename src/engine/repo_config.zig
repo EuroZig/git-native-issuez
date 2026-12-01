@@ -1,0 +1,1065 @@
+//! `.gitissuez`: the repository's own config, committed with the code in
+//! git's config syntax (docs/config.md). It names the forges the issues are
+//! mirrored to, the people behind their logins, the repository's views and
+//! settings everyone shares. git config overrides it. It is repository
+//! content, so it holds nothing executable and no secrets, and a mirror it
+//! names is used only once this clone trusted its URL.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const gitconfig = @import("../format/gitconfig.zig");
+const contract = @import("../backend/contract.zig");
+const ic = @import("../import/contract.zig");
+const settings_mod = @import("settings.zig");
+
+pub const file_name = ".gitissuez";
+
+pub const Mirror = struct {
+    /// The subsection: `[mirror "codeberg"]`.
+    name: []const u8,
+    /// `github:owner/repo`, `forgejo:owner/repo`, `gitea:owner/repo`; on
+    /// another instance than the forge's default, its host first:
+    /// `forgejo:git.example.com/owner/repo`.
+    url: []const u8,
+    /// `[mirrors] primary` names it: `X-Number` comes from this one.
+    primary: bool = false,
+
+    /// The repository `url` names.
+    pub fn repository(m: Mirror) ic.Repository.ParseError!ic.Repository {
+        return ic.Repository.parseUrl(m.url);
+    }
+};
+
+pub const Login = struct {
+    mirror: []const u8,
+    login: []const u8,
+    /// Where `.gitissuez` says it; 0 when made elsewhere.
+    line: u32 = 0,
+};
+
+pub const Person = struct {
+    key: []const u8,
+    name: ?[]const u8 = null,
+    email: ?[]const u8 = null,
+    /// Their login on each mirror, by the mirror's name.
+    logins: []const Login = &.{},
+
+    /// The login there: the first, when several are (an old account).
+    pub fn loginOn(p: Person, mirror: []const u8) ?[]const u8 {
+        for (p.logins) |l| if (std.mem.eql(u8, l.mirror, mirror)) return l.login;
+        return null;
+    }
+};
+
+pub const View = struct {
+    name: []const u8,
+    key: ?u8 = null,
+    view: []const u8 = "list",
+    filter: []const u8 = "",
+    scope: []const u8 = "open",
+    sort: []const u8 = "",
+    reverse: bool = false,
+    then: []const u8 = "",
+    then_reverse: bool = false,
+    tree: bool = false,
+};
+
+pub const Deletions = enum { mirror, hub };
+
+pub const Mirrors = struct {
+    /// The mirror `X-Number` comes from; none: no numbers.
+    primary: ?[]const u8 = null,
+    deletions: Deletions = .mirror,
+    /// More deletes than this in one run wait for `--confirm`.
+    max_deletes: u32 = 10,
+    max_writes: u32 = 500,
+    priority_label: []const u8 = "priority:",
+    workflow_label: []const u8 = "status:",
+    /// The mirror whose numbers commit messages use (`Fixes #12`).
+    commit_numbers: ?[]const u8 = null,
+};
+
+pub const RepoConfig = struct {
+    mirrors: []const Mirror = &.{},
+    settings: Mirrors = .{},
+    people: []const Person = &.{},
+    views: []const View = &.{},
+    /// The `[issue]` settings it may set, as git config entries
+    /// (`issue.workflowstates`), for `settings.fromConfig` under git's.
+    issue: []const contract.ConfigEntry = &.{},
+    /// What was skipped, by line.
+    problems: []const gitconfig.Problem = &.{},
+
+    pub fn mirror(c: RepoConfig, name: []const u8) ?Mirror {
+        for (c.mirrors) |m| if (std.mem.eql(u8, m.name, name)) return m;
+        return null;
+    }
+
+    pub fn primary(c: RepoConfig) ?Mirror {
+        for (c.mirrors) |m| if (m.primary) return m;
+        return null;
+    }
+
+    /// The person with this login on `mirror_name`, any of theirs there.
+    pub fn personOn(c: RepoConfig, mirror_name: []const u8, login: []const u8) ?Person {
+        for (c.people) |p| for (p.logins) |l| {
+            if (!std.mem.eql(u8, l.mirror, mirror_name)) continue;
+            if (std.ascii.eqlIgnoreCase(l.login, login)) return p;
+        };
+        return null;
+    }
+
+    pub fn personByEmail(c: RepoConfig, email: []const u8) ?Person {
+        for (c.people) |p| if (p.email) |e| {
+            if (std.ascii.eqlIgnoreCase(e, email)) return p;
+        };
+        return null;
+    }
+};
+
+/// The `[issue]` keys `.gitissuez` may set; the others stay git config's.
+const shared_issue_keys = [_][]const u8{
+    "workflowstates", "donestates", "workdays", "hoursperday",
+};
+
+const Problems = std.ArrayList(gitconfig.Problem);
+
+pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
+    const p = try gitconfig.parse(arena, text);
+    var problems: Problems = .empty;
+    try problems.appendSlice(arena, p.problems);
+    var mirrors: std.ArrayList(Mirror) = .empty;
+    var people: std.ArrayList(Person) = .empty;
+    var views: std.ArrayList(View) = .empty;
+    var issue: std.ArrayList(contract.ConfigEntry) = .empty;
+    var out: RepoConfig = .{};
+    // Keys that name a mirror, checked once every mirror is known.
+    var names: std.ArrayList(gitconfig.Entry) = .empty;
+    for (p.entries) |e| {
+        const Section = enum { mirror, mirrors, person, view, issue };
+        const section = std.meta.stringToEnum(Section, e.section) orelse {
+            try unknown(arena, &problems, e);
+            continue;
+        };
+        const named = section == .mirror or section == .person or section == .view;
+        if (named != (e.subsection != null)) {
+            const msg = if (named) "this section needs a name" else "this section takes no name";
+            try problems.append(arena, .{ .line = e.line, .message = msg });
+            continue;
+        }
+        switch (section) {
+            .mirror => try mirrorKey(arena, &problems, &mirrors, e),
+            .mirrors => {
+                try mirrorsKey(arena, &problems, &out.settings, e);
+                if (std.mem.eql(u8, e.key, "primary") or std.mem.eql(u8, e.key, "commitnumbers"))
+                    try names.append(arena, e);
+            },
+            .person => try personKey(arena, &people, e),
+            .view => try viewKey(arena, &problems, &views, e),
+            .issue => try issueKey(arena, &problems, &issue, e),
+        }
+    }
+    for (mirrors.items) |m| if (m.url.len == 0)
+        try problems.append(arena, .{ .line = 0, .message = "a mirror without url" });
+    try duplicateLogins(arena, &problems, people.items);
+    for (names.items) |e| {
+        const m = for (mirrors.items) |*m| {
+            if (std.mem.eql(u8, m.name, e.value)) break m;
+        } else {
+            try bad(arena, &problems, e, "the name of a [mirror]");
+            continue;
+        };
+        if (std.mem.eql(u8, e.key, "primary")) {
+            for (mirrors.items) |*x| x.primary = false;
+            m.primary = true;
+        }
+    }
+    out.mirrors = mirrors.items;
+    out.people = people.items;
+    out.views = views.items;
+    out.issue = issue.items;
+    out.problems = problems.items;
+    return out;
+}
+
+fn mirrorKey(
+    arena: Allocator,
+    problems: *Problems,
+    list: *std.ArrayList(Mirror),
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    const m = for (list.items) |*x| {
+        if (std.mem.eql(u8, x.name, e.subsection.?)) break x;
+    } else blk: {
+        try list.append(arena, .{ .name = e.subsection.?, .url = "" });
+        break :blk &list.items[list.items.len - 1];
+    };
+    const Key = enum { url, instance, primary };
+    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
+        .url => m.url = e.value,
+        .instance => return moved(arena, problems, e, "in url, forgejo:<host>/<owner>/<repo>"),
+        .primary => return moved(arena, problems, e, "[mirrors] primary = <name>"),
+    }
+}
+
+fn mirrorsKey(
+    arena: Allocator,
+    problems: *Problems,
+    s: *Mirrors,
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    const Key = enum {
+        primary,
+        remote,
+        deletions,
+        maxdeletes,
+        maxwrites,
+        prioritylabel,
+        workflowlabel,
+        commitnumbers,
+        transport,
+    };
+    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
+        .primary => s.primary = e.value,
+        .deletions => s.deletions = std.meta.stringToEnum(Deletions, e.value) orelse
+            return bad(arena, problems, e, "mirror or hub"),
+        .maxdeletes => s.max_deletes = number(e.value) orelse
+            return bad(arena, problems, e, "a number"),
+        .maxwrites => s.max_writes = number(e.value) orelse
+            return bad(arena, problems, e, "a number"),
+        .prioritylabel => s.priority_label = e.value,
+        .workflowlabel => s.workflow_label = e.value,
+        .commitnumbers => s.commit_numbers = e.value,
+        // This clone's, not the repository's.
+        .remote => return moved(arena, problems, e, "git config issue.remote"),
+        .transport => return moved(arena, problems, e, "git config issue.transport"),
+    }
+}
+
+fn personKey(
+    arena: Allocator,
+    list: *std.ArrayList(Person),
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    const pe = for (list.items) |*x| {
+        if (std.mem.eql(u8, x.key, e.subsection.?)) break x;
+    } else blk: {
+        try list.append(arena, .{ .key = e.subsection.? });
+        break :blk &list.items[list.items.len - 1];
+    };
+    if (std.mem.eql(u8, e.key, "name")) {
+        pe.name = e.value;
+    } else if (std.mem.eql(u8, e.key, "email")) {
+        pe.email = e.value;
+    } else {
+        // Any other key is a mirror's name: the login there.
+        var logins: std.ArrayList(Login) = .empty;
+        try logins.appendSlice(arena, pe.logins);
+        try logins.append(arena, .{ .mirror = e.key, .login = e.value, .line = e.line });
+        pe.logins = logins.items;
+    }
+}
+
+fn viewKey(
+    arena: Allocator,
+    problems: *Problems,
+    list: *std.ArrayList(View),
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    const v = for (list.items) |*x| {
+        if (std.mem.eql(u8, x.name, e.subsection.?)) break x;
+    } else blk: {
+        try list.append(arena, .{ .name = e.subsection.? });
+        break :blk &list.items[list.items.len - 1];
+    };
+    const Key = enum { key, view, filter, scope, sort, reverse, then, thenreverse, tree };
+    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
+        .key => {
+            const ok = e.value.len == 1 and std.ascii.isDigit(e.value[0]);
+            if (!ok) return bad(arena, problems, e, "a digit");
+            v.key = e.value[0];
+        },
+        .view => v.view = e.value,
+        .filter => v.filter = e.value,
+        .scope => v.scope = e.value,
+        .sort => v.sort = e.value,
+        .reverse => v.reverse = isTrue(e.value),
+        .then => v.then = e.value,
+        .thenreverse => v.then_reverse = isTrue(e.value),
+        .tree => v.tree = isTrue(e.value),
+    }
+}
+
+fn issueKey(
+    arena: Allocator,
+    problems: *Problems,
+    list: *std.ArrayList(contract.ConfigEntry),
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    for (shared_issue_keys) |k| if (std.mem.eql(u8, e.key, k)) {
+        try list.append(arena, .{
+            .key = try std.fmt.allocPrint(arena, "issue.{s}", .{k}),
+            .value = e.value,
+        });
+        return;
+    };
+    try problems.append(arena, .{
+        .line = e.line,
+        .message = "only issue.workflowStates, doneStates, workDays and hoursPerDay " ++
+            "may be set here",
+    });
+}
+
+fn bad(
+    arena: Allocator,
+    problems: *Problems,
+    e: gitconfig.Entry,
+    want: []const u8,
+) Allocator.Error!void {
+    try problems.append(arena, .{
+        .line = e.line,
+        .message = try std.fmt.allocPrint(arena, "{s}.{s} is {s}", .{ e.section, e.key, want }),
+    });
+}
+
+/// A login on one mirror under two people: the first one gets it,
+/// which the second's author didn't mean.
+fn duplicateLogins(
+    arena: Allocator,
+    problems: *Problems,
+    people: []const Person,
+) Allocator.Error!void {
+    var owner: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (people) |p| for (p.logins) |l| {
+        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{
+            l.mirror, try std.ascii.allocLowerString(arena, l.login),
+        });
+        const gop = try owner.getOrPut(arena, key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = p.key;
+        } else if (!std.mem.eql(u8, gop.value_ptr.*, p.key)) {
+            try problems.append(arena, .{
+                .line = l.line,
+                .message = try std.fmt.allocPrint(
+                    arena,
+                    "{s} on {s} is [person \"{s}\"]'s already",
+                    .{ l.login, l.mirror, gop.value_ptr.* },
+                ),
+            });
+        }
+    };
+}
+
+/// A key that was here once and is somewhere else now.
+fn moved(
+    arena: Allocator,
+    problems: *Problems,
+    e: gitconfig.Entry,
+    where: []const u8,
+) Allocator.Error!void {
+    try problems.append(arena, .{
+        .line = e.line,
+        .message = try std.fmt.allocPrint(arena, "{s}.{s}: now {s}", .{
+            e.section, e.key, where,
+        }),
+    });
+}
+
+fn unknown(arena: Allocator, problems: *Problems, e: gitconfig.Entry) Allocator.Error!void {
+    try problems.append(arena, .{
+        .line = e.line,
+        .message = try std.fmt.allocPrint(arena, "unknown key {s}.{s}", .{ e.section, e.key }),
+    });
+}
+
+fn isTrue(v: []const u8) bool {
+    for ([_][]const u8{ "true", "yes", "on", "1" }) |t| {
+        if (std.ascii.eqlIgnoreCase(v, t)) return true;
+    }
+    return false;
+}
+
+fn number(v: []const u8) ?u32 {
+    return std.fmt.parseInt(u32, v, 10) catch null;
+}
+
+/// The repository's `.gitissuez`: the work tree's, else `HEAD`'s, through
+/// the backend's `repoFile` (GitProcess, GitSim). Null without one.
+pub fn load(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+) (B.Error || Allocator.Error)!?RepoConfig {
+    if (!@hasDecl(B, "repoFile")) return null;
+    const text = (try backend.repoFile(arena, file_name)) orelse return null;
+    return try parse(arena, text);
+}
+
+/// A change to `.gitissuez` (`editFile`).
+pub const Edit = gitconfig.Edit;
+
+pub const EditFileError = gitconfig.EditError || error{
+    /// A bare clone: there is no `.gitissuez` to write.
+    NoWorkTree,
+};
+
+/// The work tree's `.gitissuez` with `edits`, keeping its comments, order
+/// and spacing (`gitconfig.edit`); made when there is none. Write only
+/// what differs from the defaults: a value equal to one is better unset.
+pub fn editFile(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    edits: []const Edit,
+) (B.Error || EditFileError)!void {
+    if (!@hasDecl(B, "writeRepoFile")) return error.NoWorkTree;
+    const text = (try backend.repoFile(arena, file_name)) orelse "";
+    const out = try gitconfig.edit(arena, text, edits);
+    if (!try backend.writeRepoFile(arena, file_name, out)) return error.NoWorkTree;
+}
+
+/// A name a mirror can have: it names a `[mirror]`, the mirror's state
+/// ref, and a key of each `[person]`, so a letter, then letters, digits
+/// and `-`, at most 64.
+pub fn validMirrorName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64 or !std.ascii.isAlphabetic(name[0])) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    return true;
+}
+
+/// What `proposeMirror` makes of what was typed or pasted.
+pub const Proposal = union(enum) {
+    /// The mirror to add: its `url`, and a name for it.
+    mirror: struct { name: []const u8, url: []const u8 },
+    /// A host no forge is known for: which runs it? Then again, with it.
+    which_forge: []const u8,
+    /// That repository is a mirror already, by this name.
+    already: []const u8,
+};
+
+/// A mirror from a web or git URL (`https://codeberg.org/acme/app`,
+/// `git@github.com:acme/app.git`, `ssh://git@host:2222/acme/app`) or a
+/// mirror URL (`forgejo:acme/app`), with a name from its host (github,
+/// codeberg, gitea, else the host's own) that no mirror has yet.
+pub fn proposeMirror(
+    arena: Allocator,
+    cfg: RepoConfig,
+    input: []const u8,
+    forge_given: ?ic.Forge,
+) (Allocator.Error || error{InvalidUrl})!Proposal {
+    const text = std.mem.trim(u8, input, " \t\r\n");
+    var url: []const u8 = undefined;
+    if (std.mem.find(u8, text, "://") != null or scpLike(text)) {
+        const web = try webRepository(arena, text);
+        const known = knownForge(web.host);
+        const forge = known orelse forge_given orelse return .{ .which_forge = web.host };
+        const default = std.ascii.eqlIgnoreCase(web.host, forge.defaultHost());
+        url = if (default)
+            try std.fmt.allocPrint(arena, "{s}:{s}/{s}", .{ forge.prefix(), web.owner, web.name })
+        else
+            try std.fmt.allocPrint(arena, "{s}:{s}/{s}/{s}", .{
+                forge.prefix(), web.host, web.owner, web.name,
+            });
+    } else url = text;
+    const r = ic.Repository.parseUrl(url) catch return error.InvalidUrl;
+    const want = try r.canonical(arena);
+    for (cfg.mirrors) |m| {
+        const there = m.repository() catch continue;
+        if (std.mem.eql(u8, try there.canonical(arena), want)) return .{ .already = m.name };
+    }
+    return .{ .mirror = .{ .name = try freeName(arena, cfg, hostName(r.host)), .url = url } };
+}
+
+/// `git@host:owner/repo`: scp's form, as git takes it.
+fn scpLike(text: []const u8) bool {
+    const at = std.mem.findScalar(u8, text, '@') orelse return false;
+    const colon = std.mem.findScalarPos(u8, text, at, ':') orelse return false;
+    return std.mem.findScalar(u8, text[0..at], '/') == null and colon + 1 < text.len;
+}
+
+const WebRepository = struct { host: []const u8, owner: []const u8, name: []const u8 };
+
+fn webRepository(
+    arena: Allocator,
+    text: []const u8,
+) (Allocator.Error || error{InvalidUrl})!WebRepository {
+    var host: []const u8 = undefined;
+    var path: []const u8 = undefined;
+    if (std.mem.find(u8, text, "://")) |p| {
+        const ssh = std.ascii.startsWithIgnoreCase(text, "ssh://") or
+            std.ascii.startsWithIgnoreCase(text, "git+ssh://");
+        var rest = text[p + 3 ..];
+        const slash = std.mem.findScalar(u8, rest, '/') orelse return error.InvalidUrl;
+        host = rest[0..slash];
+        path = rest[slash + 1 ..];
+        if (std.mem.findScalarLast(u8, host, '@')) |at| host = host[at + 1 ..];
+        // An ssh URL's port is ssh's, not the web's.
+        if (ssh) if (std.mem.findScalar(u8, host, ':')) |c| {
+            host = host[0..c];
+        };
+    } else {
+        const at = std.mem.findScalar(u8, text, '@').?;
+        const colon = std.mem.findScalarPos(u8, text, at, ':').?;
+        host = text[at + 1 .. colon];
+        path = text[colon + 1 ..];
+    }
+    if (std.mem.findAny(u8, path, "?#")) |q| path = path[0..q];
+    // A link into the repository (an issue, a file): the repository.
+    for ([_][]const u8{ "/-/", "/issues", "/pulls", "/pull/", "/src/", "/tree/", "/blob/" }) |cut| {
+        if (std.mem.find(u8, path, cut)) |c| path = path[0..c];
+    }
+    path = std.mem.trim(u8, path, "/");
+    if (std.mem.endsWith(u8, path, ".git")) path = path[0 .. path.len - 4];
+    const last = std.mem.findScalarLast(u8, path, '/') orelse return error.InvalidUrl;
+    const name = path[last + 1 ..];
+    const before = path[0..last];
+    const owner_at = if (std.mem.findScalarLast(u8, before, '/')) |s| s + 1 else 0;
+    const owner = before[owner_at..];
+    // Anything before the owner is the instance's own path.
+    if (owner_at > 0) {
+        host = try std.fmt.allocPrint(arena, "{s}/{s}", .{ host, before[0 .. owner_at - 1] });
+    }
+    if (host.len == 0 or owner.len == 0 or name.len == 0) return error.InvalidUrl;
+    const lower_host = try arena.dupe(u8, host);
+    for (lower_host) |*c| c.* = std.ascii.toLower(c.*);
+    return .{ .host = lower_host, .owner = owner, .name = name };
+}
+
+fn knownForge(host: []const u8) ?ic.Forge {
+    for ([_]ic.Forge{ .github, .forgejo, .gitea }) |f| {
+        if (std.ascii.eqlIgnoreCase(host, f.defaultHost())) return f;
+    }
+    return null;
+}
+
+/// github, codeberg, gitea; else the host's first word that says more
+/// than `git` or `www`.
+fn hostName(host_in: []const u8) []const u8 {
+    var host = host_in;
+    if (std.mem.findAny(u8, host, ":/")) |c| host = host[0..c];
+    var it = std.mem.splitScalar(u8, host, '.');
+    const first = it.first();
+    if (!std.mem.eql(u8, first, "git") and !std.mem.eql(u8, first, "www") and
+        !std.mem.eql(u8, first, "code")) return first;
+    return it.next() orelse first;
+}
+
+fn freeName(arena: Allocator, cfg: RepoConfig, wish: []const u8) Allocator.Error![]const u8 {
+    var base: std.ArrayList(u8) = .empty;
+    for (wish) |c| {
+        const lc = std.ascii.toLower(c);
+        if (std.ascii.isAlphanumeric(lc) or lc == '-') try base.append(arena, lc);
+    }
+    while (base.items.len > 0 and !std.ascii.isAlphabetic(base.items[0])) _ = base.orderedRemove(0);
+    if (base.items.len == 0) try base.appendSlice(arena, "forge");
+    if (base.items.len > 60) base.shrinkRetainingCapacity(60);
+    var name: []const u8 = base.items;
+    var n: u32 = 2;
+    while (cfg.mirror(name) != null) : (n += 1) {
+        name = try std.fmt.allocPrint(arena, "{s}-{d}", .{ base.items, n });
+    }
+    return name;
+}
+
+/// A `[mirror]` to add.
+pub fn addMirror(name: []const u8, url: []const u8) Edit {
+    return .{ .set = .{ .section = "mirror", .subsection = name, .key = "url", .value = url } };
+}
+
+/// A `[mirror]` to remove, and what names it: `[mirrors]` primary and
+/// commitNumbers, the people's logins on it.
+pub fn removeMirror(
+    arena: Allocator,
+    cfg: RepoConfig,
+    name: []const u8,
+) Allocator.Error![]const Edit {
+    var out: std.ArrayList(Edit) = .empty;
+    try out.append(arena, .{ .remove_section = .{ .section = "mirror", .subsection = name } });
+    if (cfg.settings.primary) |p| if (std.mem.eql(u8, p, name))
+        try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "primary" } });
+    if (cfg.settings.commit_numbers) |c| if (std.mem.eql(u8, c, name))
+        try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "commitNumbers" } });
+    for (cfg.people) |p| if (p.loginOn(name) != null)
+        try out.append(arena, .{
+            .unset = .{ .section = "person", .subsection = p.key, .key = name },
+        });
+    return out.items;
+}
+
+/// A `[mirrors]` setting, with its default.
+pub const Setting = enum {
+    primary,
+    commit_numbers,
+    deletions,
+    max_deletes,
+    max_writes,
+    priority_label,
+    workflow_label,
+
+    pub fn key(s: Setting) []const u8 {
+        return switch (s) {
+            .primary => "primary",
+            .commit_numbers => "commitNumbers",
+            .deletions => "deletions",
+            .max_deletes => "maxDeletes",
+            .max_writes => "maxWrites",
+            .priority_label => "priorityLabel",
+            .workflow_label => "workflowLabel",
+        };
+    }
+
+    /// The value when unset; "" for none (no primary; commit numbers the
+    /// primary's).
+    pub fn default(s: Setting) []const u8 {
+        return switch (s) {
+            .primary, .commit_numbers => "",
+            .deletions => "mirror",
+            .max_deletes => "10",
+            .max_writes => "500",
+            .priority_label => "priority:",
+            .workflow_label => "status:",
+        };
+    }
+
+    /// Its value now, as text ("" for none).
+    pub fn current(s: Setting, arena: Allocator, m: Mirrors) Allocator.Error![]const u8 {
+        return switch (s) {
+            .primary => m.primary orelse "",
+            .commit_numbers => m.commit_numbers orelse "",
+            .deletions => @tagName(m.deletions),
+            .max_deletes => std.fmt.allocPrint(arena, "{d}", .{m.max_deletes}),
+            .max_writes => std.fmt.allocPrint(arena, "{d}", .{m.max_writes}),
+            .priority_label => m.priority_label,
+            .workflow_label => m.workflow_label,
+        };
+    }
+};
+
+/// The setting as `value`: unset when it is the default (so the default
+/// can improve later), else set. InvalidValue: not one it takes.
+pub fn settingEdit(cfg: RepoConfig, s: Setting, value_in: []const u8) error{InvalidValue}!Edit {
+    const value = std.mem.trim(u8, value_in, " \t");
+    switch (s) {
+        .primary, .commit_numbers => if (value.len > 0 and cfg.mirror(value) == null)
+            return error.InvalidValue,
+        .deletions => if (!std.mem.eql(u8, value, "mirror") and !std.mem.eql(u8, value, "hub"))
+            return error.InvalidValue,
+        .max_deletes, .max_writes => {
+            const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidValue;
+            if (s == .max_writes and n == 0) return error.InvalidValue;
+        },
+        .priority_label, .workflow_label => if (value.len == 0 or
+            std.mem.findAny(u8, value, " \t\n,") != null) return error.InvalidValue,
+    }
+    if (std.mem.eql(u8, value, s.default())) {
+        return .{ .unset = .{ .section = "mirrors", .key = s.key() } };
+    }
+    return .{ .set = .{ .section = "mirrors", .key = s.key(), .value = value } };
+}
+
+/// An `[issue]` setting `.gitissuez` may hold (git config overrides it).
+pub const IssueSetting = enum {
+    workflow_states,
+    done_states,
+    work_days,
+    hours_per_day,
+
+    pub fn key(s: IssueSetting) []const u8 {
+        return switch (s) {
+            .workflow_states => "workflowStates",
+            .done_states => "doneStates",
+            .work_days => "workDays",
+            .hours_per_day => "hoursPerDay",
+        };
+    }
+
+    /// As git config lists it: `issue.workflowstates`.
+    pub fn configKey(s: IssueSetting) []const u8 {
+        return switch (s) {
+            .workflow_states => "issue.workflowstates",
+            .done_states => "issue.donestates",
+            .work_days => "issue.workdays",
+            .hours_per_day => "issue.hoursperday",
+        };
+    }
+
+    /// The value when unset; "" for every day.
+    pub fn default(s: IssueSetting) []const u8 {
+        return switch (s) {
+            .workflow_states => "backlog,ready,in-progress,review",
+            .done_states => "wontfix,duplicate",
+            .work_days => "",
+            .hours_per_day => "8",
+        };
+    }
+
+    /// `.gitissuez`'s value; null when it has none.
+    pub fn current(s: IssueSetting, cfg: RepoConfig) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        for (cfg.issue) |e| if (std.mem.eql(u8, e.key, s.configKey())) {
+            found = e.value;
+        };
+        return found;
+    }
+};
+
+/// The `[issue]` setting as `value`: unset when empty or the default,
+/// else set. InvalidValue: not one git issue takes there.
+pub fn issueSettingEdit(
+    arena: Allocator,
+    s: IssueSetting,
+    value_in: []const u8,
+) (Allocator.Error || error{InvalidValue})!Edit {
+    const value = std.mem.trim(u8, value_in, " \t");
+    if (value.len == 0 or std.mem.eql(u8, value, s.default())) {
+        return .{ .unset = .{ .section = "issue", .key = s.key() } };
+    }
+    const st = try settings_mod.fromConfig(arena, &.{.{ .key = s.configKey(), .value = value }});
+    const refused = switch (s) {
+        .workflow_states => st.invalid_workflow_state != null,
+        .done_states => st.invalid_done_state != null,
+        .work_days => st.invalid_work_days != null,
+        .hours_per_day => st.invalid_hours_per_day != null,
+    };
+    if (refused) return error.InvalidValue;
+    return .{ .set = .{ .section = "issue", .key = s.key(), .value = value } };
+}
+
+/// A `[person]` for `name`, its section named after the first word
+/// (lowercase, free).
+pub fn addPerson(
+    arena: Allocator,
+    cfg: RepoConfig,
+    name_in: []const u8,
+) (Allocator.Error || error{InvalidValue})!struct { key: []const u8, edit: Edit } {
+    const name = std.mem.trim(u8, name_in, " \t");
+    if (name.len == 0 or std.mem.findScalar(u8, name, '\n') != null) return error.InvalidValue;
+    var it = std.mem.tokenizeAny(u8, name, " \t");
+    var base: std.ArrayList(u8) = .empty;
+    for (it.next() orelse name) |c| {
+        const lc = std.ascii.toLower(c);
+        if (std.ascii.isAlphanumeric(lc) or lc == '-') try base.append(arena, lc);
+    }
+    if (base.items.len == 0) try base.appendSlice(arena, "person");
+    var key_name: []const u8 = base.items;
+    var n: u32 = 2;
+    while (personNamed(cfg, key_name)) : (n += 1) {
+        key_name = try std.fmt.allocPrint(arena, "{s}-{d}", .{ base.items, n });
+    }
+    return .{ .key = key_name, .edit = .{ .set = .{
+        .section = "person",
+        .subsection = key_name,
+        .key = "name",
+        .value = name,
+    } } };
+}
+
+fn personNamed(cfg: RepoConfig, key_name: []const u8) bool {
+    for (cfg.people) |p| if (std.mem.eql(u8, p.key, key_name)) return true;
+    return false;
+}
+
+/// A person's `name` or `email`; empty unsets it.
+pub fn personField(person: []const u8, field: enum { name, email }, value_in: []const u8) Edit {
+    const value = std.mem.trim(u8, value_in, " \t");
+    const k = @tagName(field);
+    if (value.len == 0) {
+        return .{ .unset = .{ .section = "person", .subsection = person, .key = k } };
+    }
+    return .{ .set = .{ .section = "person", .subsection = person, .key = k, .value = value } };
+}
+
+/// A person's logins on a mirror, in place of the ones there: the first
+/// is the one written to, the others old accounts. Words, any separator.
+pub fn personLogins(
+    arena: Allocator,
+    person: []const u8,
+    mirror_name: []const u8,
+    logins: []const u8,
+) Allocator.Error![]const Edit {
+    var out: std.ArrayList(Edit) = .empty;
+    try out.append(arena, .{
+        .unset = .{ .section = "person", .subsection = person, .key = mirror_name },
+    });
+    var it = std.mem.tokenizeAny(u8, logins, " \t,");
+    while (it.next()) |l| try out.append(arena, .{ .add = .{
+        .section = "person",
+        .subsection = person,
+        .key = mirror_name,
+        .value = l,
+    } });
+    return out.items;
+}
+
+pub fn removePerson(person: []const u8) Edit {
+    return .{ .remove_section = .{ .section = "person", .subsection = person } };
+}
+
+/// This clone trusts the mirror's URL as it is now (`git issue mirror
+/// trust`): local git config `issue.mirror.<name>.trusted`.
+pub fn trust(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    m: Mirror,
+) (B.Error || Allocator.Error)![]const u8 {
+    const key = try trustKey(arena, m.name);
+    const value = try trustValue(arena, m);
+    for (try backend.configGetAll(arena, key)) |o| try backend.configUnsetValue(key, o);
+    try backend.configAdd(key, value);
+    return value;
+}
+
+/// This clone no longer trusts the mirror named `name`.
+pub fn untrust(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    name: []const u8,
+) (B.Error || Allocator.Error)!void {
+    const key = try trustKey(arena, name);
+    for (try backend.configGetAll(arena, key)) |o| try backend.configUnsetValue(key, o);
+}
+
+/// Whether this clone trusts the mirror: local git config
+/// `issue.mirror.<name>.trusted` is its URL.
+pub fn trusted(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    m: Mirror,
+) (B.Error || Allocator.Error)!bool {
+    const key = try trustKey(arena, m.name);
+    const v = (try backend.configGet(arena, key)) orelse return false;
+    return std.mem.eql(u8, v, try trustValue(arena, m));
+}
+
+/// Whether a sync runs the mirrors too: this clone's git config
+/// `issue.mirrorOnSync`, true unless `false` (or `no`, `off`, `0`).
+pub fn mirrorOnSync(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+) (B.Error || Allocator.Error)!bool {
+    const v = (try backend.configGet(arena, "issue.mirroronsync")) orelse return true;
+    for ([_][]const u8{ "false", "no", "off", "0" }) |off| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), off)) return false;
+    }
+    return true;
+}
+
+pub fn trustKey(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "issue.mirror.{s}.trusted", .{name});
+}
+
+/// What trust is given to: the repository, canonical (`forge:host/
+/// owner/repo`), so another spelling of the same `url` stays trusted.
+pub fn trustValue(arena: Allocator, m: Mirror) Allocator.Error![]const u8 {
+    const r = m.repository() catch return m.url;
+    return r.canonical(arena);
+}
+
+const testing = std.testing;
+
+test parse {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try parse(a,
+        \\[mirrors]
+        \\    remote = origin
+        \\    deletions = hub
+        \\    maxDeletes = 3
+        \\    primary = codeberg
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    primary = true
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+        \\[person "ada"]
+        \\    name = Ada Lovelace
+        \\    email = ada@acme.org
+        \\    github = ada
+        \\    codeberg = ada-l
+        \\[issue]
+        \\    workflowStates = backlog,doing
+        \\    remote = evil
+        \\[view "bugs"]
+        \\    key = 5
+        \\    view = board
+        \\    filter = label:bug
+        \\[core]
+        \\    sshCommand = rm -rf /
+    );
+    try testing.expectEqual(@as(usize, 2), c.mirrors.len);
+    try testing.expectEqualStrings("codeberg", c.primary().?.name);
+    try testing.expectEqual(Deletions.hub, c.settings.deletions);
+    try testing.expectEqual(@as(u32, 3), c.settings.max_deletes);
+    const ada = c.personOn("codeberg", "ADA-L").?;
+    try testing.expectEqualStrings("ada@acme.org", ada.email.?);
+    try testing.expectEqualStrings("ada", ada.loginOn("github").?);
+    try testing.expectEqualStrings("Ada Lovelace", c.personByEmail("ada@acme.org").?.name.?);
+    try testing.expectEqual(@as(usize, 1), c.issue.len);
+    try testing.expectEqualStrings("issue.workflowstates", c.issue[0].key);
+    try testing.expectEqual(@as(?u8, '5'), c.views[0].key);
+    try testing.expectEqualStrings("board", c.views[0].view);
+    // mirrors.remote and mirror.primary moved; issue.remote and core.* are refused.
+    try testing.expectEqual(@as(usize, 4), c.problems.len);
+    const want = "mirrors.remote: now git config issue.remote";
+    try testing.expectEqualStrings(want, c.problems[0].message);
+    try testing.expect(!c.mirrors[0].primary);
+}
+
+test "parse: a login under two people is a problem" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try parse(a,
+        \\[person "ada"]
+        \\    github = ada
+        \\    github = ada-old
+        \\[person "bob"]
+        \\    github = ADA
+    );
+    try testing.expectEqual(@as(usize, 1), c.problems.len);
+    try testing.expectEqual(@as(u32, 5), c.problems[0].line);
+    const want = "ADA on github is [person \"ada\"]'s already";
+    try testing.expectEqualStrings(want, c.problems[0].message);
+    try testing.expectEqualStrings("ada", c.personOn("github", "ada-old").?.key);
+}
+
+test "parse: [mirrors] primary and commitNumbers name a mirror" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const none = try parse(a,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+    );
+    try testing.expect(none.primary() == null);
+    const typo = try parse(a,
+        \\[mirrors]
+        \\    primary = githbu
+        \\    commitNumbers = nope
+        \\[mirror "github"]
+        \\    url = github:acme/app
+    );
+    try testing.expect(typo.primary() == null);
+    try testing.expectEqual(@as(usize, 2), typo.problems.len);
+    try testing.expectEqual(@as(u32, 2), typo.problems[0].line);
+    try testing.expectEqualStrings(
+        "mirrors.primary is the name of a [mirror]",
+        typo.problems[0].message,
+    );
+}
+
+test "editFile: the work tree's .gitissuez, edited in place; trust and untrust" {
+    const TestRepo = @import("test_repo.zig").TestRepo;
+    const GitSim = @import("../backend/GitSim.zig");
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const a, const sim, _ = try fx.open(41);
+    try editFile(GitSim, a, sim, &.{
+        .{ .set = .{
+            .section = "mirror",
+            .subsection = "codeberg",
+            .key = "url",
+            .value = "forgejo:acme/app",
+        } },
+        .{ .set = .{ .section = "mirrors", .key = "primary", .value = "codeberg" } },
+    });
+    const cfg = (try load(GitSim, a, sim)).?;
+    try testing.expectEqual(@as(usize, 1), cfg.mirrors.len);
+    try testing.expectEqualStrings("codeberg", cfg.primary().?.name);
+    try testing.expect(!try trusted(GitSim, a, sim, cfg.mirrors[0]));
+    _ = try trust(GitSim, a, sim, cfg.mirrors[0]);
+    try testing.expect(try trusted(GitSim, a, sim, cfg.mirrors[0]));
+    try untrust(GitSim, a, sim, "codeberg");
+    try testing.expect(!try trusted(GitSim, a, sim, cfg.mirrors[0]));
+}
+
+test "proposeMirror: URLs of every kind, a free name, which forge for an unknown host" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cfg = try parse(a, "[mirror \"github\"]\n\turl = github:acme/app\n");
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "https://codeberg.org/acme/app", "codeberg", "forgejo:acme/app" },
+        .{ "git@codeberg.org:acme/app.git", "codeberg", "forgejo:acme/app" },
+        .{ "ssh://git@codeberg.org:2222/acme/app.git", "codeberg", "forgejo:acme/app" },
+        .{ "https://codeberg.org/acme/app/issues/3", "codeberg", "forgejo:acme/app" },
+        .{ "https://github.com/acme/other", "github-2", "github:acme/other" },
+        .{ "https://gitea.com/acme/app.git", "gitea", "gitea:acme/app" },
+        .{ "forgejo:git.example.com/acme/app", "example", "forgejo:git.example.com/acme/app" },
+    };
+    for (cases) |c| {
+        const p = try proposeMirror(a, cfg, c[0], null);
+        try testing.expectEqualStrings(c[1], p.mirror.name);
+        try testing.expectEqualStrings(c[2], p.mirror.url);
+    }
+    const other = try proposeMirror(a, cfg, "https://git.example.com:3000/sub/acme/app", null);
+    try testing.expectEqualStrings("git.example.com:3000/sub", other.which_forge);
+    const known = try proposeMirror(a, cfg, "https://git.example.com:3000/sub/acme/app", .forgejo);
+    try testing.expectEqualStrings("forgejo:git.example.com:3000/sub/acme/app", known.mirror.url);
+    try testing.expectEqualStrings("example", known.mirror.name);
+    const again = try proposeMirror(a, cfg, "https://GitHub.com/acme/app", null);
+    try testing.expectEqualStrings("github", again.already);
+    try testing.expectError(error.InvalidUrl, proposeMirror(a, cfg, "not a url", null));
+    const owner_only = proposeMirror(a, cfg, "https://github.com/acme", null);
+    try testing.expectError(error.InvalidUrl, owner_only);
+    try testing.expect(validMirrorName("codeberg-2"));
+    try testing.expect(!validMirrorName("2nd") and !validMirrorName("a_b"));
+    try testing.expect(!validMirrorName(""));
+}
+
+test "removeMirror and settingEdit: what names it goes; defaults unset" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "[mirrors]\n\tprimary = codeberg\n\tmaxWrites = 100\n" ++
+        "[mirror \"github\"]\n\turl = github:acme/app\n" ++
+        "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n" ++
+        "[person \"ada\"]\n\tname = Ada\n\tgithub = ada\n\tcodeberg = ada-l\n";
+    const cfg = try parse(a, text);
+    const out = try gitconfig.edit(a, text, try removeMirror(a, cfg, "codeberg"));
+    try testing.expectEqualStrings("[mirrors]\n\tmaxWrites = 100\n" ++
+        "[mirror \"github\"]\n\turl = github:acme/app\n" ++
+        "[person \"ada\"]\n\tname = Ada\n\tgithub = ada\n", out);
+    const back = try settingEdit(cfg, .max_writes, "500");
+    try testing.expectEqualStrings("maxWrites", back.unset.key);
+    try testing.expectEqualStrings("hub", (try settingEdit(cfg, .deletions, "hub")).set.value);
+    try testing.expectError(error.InvalidValue, settingEdit(cfg, .deletions, "both"));
+    try testing.expectError(error.InvalidValue, settingEdit(cfg, .max_writes, "0"));
+    try testing.expectError(error.InvalidValue, settingEdit(cfg, .primary, "gitlab"));
+    try testing.expect(try settingEdit(cfg, .primary, "") == .unset);
+    try testing.expectEqualStrings("100", try Setting.max_writes.current(a, cfg.settings));
+}
+
+test "issueSettingEdit, people: defaults unset, bad values refused, sections named" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "[issue]\n\thoursPerDay = 6\n[person \"ada\"]\n\tname = Ada\n";
+    const cfg = try parse(a, text);
+    try testing.expectEqualStrings("6", IssueSetting.hours_per_day.current(cfg).?);
+    try testing.expect(IssueSetting.work_days.current(cfg) == null);
+    try testing.expect(try issueSettingEdit(a, .hours_per_day, "8") == .unset);
+    try testing.expect(try issueSettingEdit(a, .hours_per_day, "") == .unset);
+    try testing.expectEqualStrings("7", (try issueSettingEdit(a, .hours_per_day, "7")).set.value);
+    try testing.expectError(error.InvalidValue, issueSettingEdit(a, .hours_per_day, "25"));
+    try testing.expectError(error.InvalidValue, issueSettingEdit(a, .work_days, "monday-ish"));
+    try testing.expectError(error.InvalidValue, issueSettingEdit(a, .workflow_states, "To Do"));
+    _ = try issueSettingEdit(a, .work_days, "mon,tue,wed,thu,fri");
+    const p = try addPerson(a, cfg, "Ada Byron");
+    try testing.expectEqualStrings("ada-2", p.key);
+    var out = try gitconfig.edit(a, text, &.{p.edit});
+    out = try gitconfig.edit(a, out, try personLogins(a, "ada-2", "github", "ada ada-old"));
+    out = try gitconfig.edit(a, out, &.{personField("ada-2", .email, "ada@acme.org")});
+    const back = try parse(a, out);
+    try testing.expectEqual(@as(usize, 2), back.people.len);
+    try testing.expectEqualStrings("ada", back.people[1].loginOn("github").?);
+    try testing.expectEqual(@as(usize, 2), back.people[1].logins.len);
+    try testing.expectEqualStrings("ada@acme.org", back.people[1].email.?);
+    out = try gitconfig.edit(a, out, &.{removePerson("ada-2")});
+    try testing.expectEqual(@as(usize, 1), (try parse(a, out)).people.len);
+}

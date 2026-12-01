@@ -70,8 +70,8 @@ pub fn writeMain(w: *Writer, spec: completion.Spec) Writer.Error!void {
         \\.SH NOTES
         \\Issues are stored as commits under refs/issues/ in the git-native-issue
         \\format, so this tool and upstream git-native-issue read and write the same
-        \\issues. Provider import and export (GitHub, GitLab, Gitea, Azure DevOps)
-        \\stay with upstream git-native-issue.
+        \\issues. git issue import and export work with GitHub, Gitea and Forgejo;
+        \\provider sync, and GitLab and Azure DevOps, stay with upstream git-native-issue.
         \\
     );
     try w.writeAll(".SH SEE ALSO\n");

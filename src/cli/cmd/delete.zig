@@ -47,7 +47,7 @@ pub fn main(
         .flags = &.{.{ "-m --message", .{ .text = &message } }},
     })) |exit| return exit;
     const p = prefix orelse return common.missing(ctx.err, name, "issue ID is required");
-    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const ref = common.resolveOne(B, repo, ctx.arena, ctx.err, p) orelse
         return common.exit_error;
     const issue = repo.load(ctx.arena, ref) catch |e| return common.repoFailed(B, ctx, e);

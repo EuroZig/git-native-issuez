@@ -77,7 +77,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         };
     }
 
-    var repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    var repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     var skipped = false;
     repo.call.skipped = &skipped;
     const ref = common.resolveOne(B, repo, arena, ctx.err, prefix) orelse return common.exit_error;

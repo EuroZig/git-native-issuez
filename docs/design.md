@@ -378,8 +378,7 @@ hold identical refs: the fuzzer checks exactly that.
   keyed by git's common directory with symlinks resolved, so worktrees
   share them), as ZON in
   `git-issue/tui.zon` in the local configuration folder that
-  [known-folders](https://github.com/ziglibs/known-folders), a lazy
-  dependency of builds with the TUI, finds. Fields are only added, each
+  `src/userdir.zig` finds, beside the auth store's `credentials.zon`. Fields are only added, each
   with a default; unknown ones are skipped on reading, so any version
   reads any file. A file that doesn't parse is never saved over. Saves
   write a temporary file and rename it; each change reads the file again

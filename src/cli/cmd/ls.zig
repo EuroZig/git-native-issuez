@@ -133,15 +133,20 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         kept.append(arena, issue) catch return common.oom(ctx.err);
     }
     const listed = kept.items;
+    // Sent through the forge, not back yet.
+    const waiting = common.waiting(B, ctx, repo);
     if (as_json) {
         var s = json.begin(ctx.out);
-        writeJson(&s, arena, listed, proj.?) catch |e| return json.failed(ctx.err, e);
+        writeJson(&s, arena, listed, proj.?, waiting) catch |e| return json.failed(ctx.err, e);
         json.end(&s) catch |e| return json.failed(ctx.err, e);
         return common.exit_ok;
     }
 
     for (listed) |issue| {
         const short = uuid.shortId(issue.id);
+        defer if (format != .oneline) if (waiting) |w| if (w.of(issue.id) != null) {
+            ctx.out.print("       waiting for {s}: sent, not mirrored yet\n", .{w.site}) catch {};
+        };
         switch (format) {
             .oneline => ctx.out.print(
                 "{s} {s} {s}\n",
@@ -199,8 +204,15 @@ fn writeJson(
     arena: std.mem.Allocator,
     listed: []const issuez.engine.Issue,
     proj: issuez.projection.Projection,
+    waiting: ?common.Waiting,
 ) json.Error!void {
     try s.beginArray();
-    for (listed) |issue| try json.issue(s, arena, issue, .{ .projection = proj });
+    for (listed) |issue| try json.issue(s, arena, issue, .{
+        .projection = proj,
+        .waiting = if (waiting) |w|
+            .{ .site = if (w.of(issue.id) != null) w.site else null }
+        else
+            null,
+    });
     try s.endArray();
 }

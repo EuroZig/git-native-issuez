@@ -363,6 +363,12 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         if (rx.len > 0) try parts.append(f.arena, rx);
         const joined = try std.mem.join(f.arena, " · ", parts.items);
         if (parts.items.len > 0) c.text(0, joined, .{ .fg = palette.muted });
+        // Where it is on forges: every Provider-ID, as a URL (terminals
+        // open those on a click).
+        for (issue.provider_ids) |pid| {
+            const url = (try forgeUrl(f.arena, pid)) orelse continue;
+            c.text(0, f.fmt("on {s}", .{url}), .{ .fg = palette.faint });
+        }
     }
     c.skip(1);
 
@@ -379,6 +385,19 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 .{ .fg = palette.err },
             );
             c.skip(1);
+        } else if (snap.remote.sends_to) |site| {
+            // A clone that sends through the forge.
+            if (snap.remote.waiting.contains(issue.id)) {
+                c.text(0, f.fmt("⧗ sent to {s}, not mirrored back yet: y syncs", .{site}), .{
+                    .fg = palette.muted,
+                });
+                c.skip(1);
+            } else if (snap.remote.unpushed.contains(issue.id)) {
+                c.text(0, f.fmt("↑ not sent to {s} yet: y sends", .{site}), .{
+                    .fg = palette.muted,
+                });
+                c.skip(1);
+            }
         } else if (snap.remote.unpushed.get(issue.id)) |new| {
             const what = if (new) "not" else "these changes aren't";
             const note = f.fmt("↑ {s} on {s} yet: y syncs", .{ what, remote });
@@ -500,6 +519,15 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
 }
 
 /// `:+1: 2  heart 1` for the reactions on `target` (null: the issue).
+/// `github:acme/app#12` as `https://github.com/acme/app/issues/12`.
+fn forgeUrl(a: std.mem.Allocator, pid: []const u8) !?[]const u8 {
+    const contract = issuez.import.contract;
+    const hash = std.mem.findScalarLast(u8, pid, '#') orelse return null;
+    const r = contract.Repository.parse(pid[0..hash]) catch return null;
+    const n = r.numberOf(pid) orelse return null;
+    return try issuez.mirror.exporter.issueUrl(a, r, n);
+}
+
 fn reactionsText(
     f: ui.Frame,
     issue: issuez.engine.Issue,

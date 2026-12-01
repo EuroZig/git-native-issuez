@@ -86,7 +86,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         "error: title must not contain newlines\n",
     );
 
-    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const body_text = std.mem.join(arena, "\n\n", body.items) catch return common.oom(ctx.err);
     const x = ext.resolve(B, ctx, repo) orelse return common.exit_error;
     const ms = ext_flags.resolveMilestone(B, ctx, repo, ext, milestone, null) orelse

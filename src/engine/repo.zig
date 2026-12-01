@@ -197,6 +197,10 @@ pub const CreateSpec = struct {
     rank: ?[]const u8 = null,
     /// `X-Number`, unique in this clone (format.md §3).
     number: ?u64 = null,
+    /// The UUID it gets, canonical: one an issue had in the clone that
+    /// sent it through a forge, so references there stay right. Null: a
+    /// new one. Taken already: ConcurrentModification.
+    id: ?[]const u8 = null,
     /// `X-Locked`, with `lock_reason`: it starts locked.
     locked: bool = false,
     lock_reason: ?[]const u8 = null,
@@ -228,10 +232,20 @@ pub const CommentSpec = struct {
 };
 
 /// Where imported text came from: per-commit `X-Original-Author` and
-/// `X-Original-Id` (format.md §2), not issue fields.
+/// `X-Original-Id` (format.md §2), not issue fields. An import also writes
+/// upstream's bridge trailers (format.md §9): `Provider-ID` names the
+/// issue in its tracker (on the root, and restated on the state changes
+/// the import writes); `Provider-Comment-ID` names an imported comment.
 pub const Original = struct {
     author: ?[]const u8 = null,
     id: ?[]const u8 = null,
+    /// `Provider-ID`, as upstream writes it: `github:owner/repo#12`.
+    provider_id: ?[]const u8 = null,
+    /// `Provider-Comment-ID`: `github:owner/repo#comment-123`.
+    provider_comment_id: ?[]const u8 = null,
+    /// `X-Sent-Commit`: the commit a comment was, in the clone that sent
+    /// it through a forge (its author couldn't push), hex.
+    sent_commit: ?[]const u8 = null,
 
     fn trailerList(
         o: Original,
@@ -240,6 +254,10 @@ pub const Original = struct {
     ) Allocator.Error!void {
         if (o.author) |v| try list.append(arena, .{ .key = "X-Original-Author", .value = v });
         if (o.id) |v| try list.append(arena, .{ .key = "X-Original-Id", .value = v });
+        if (o.provider_comment_id) |v|
+            try list.append(arena, .{ .key = "Provider-Comment-ID", .value = v });
+        if (o.provider_id) |v| try list.append(arena, .{ .key = "Provider-ID", .value = v });
+        if (o.sent_commit) |v| try list.append(arena, .{ .key = "X-Sent-Commit", .value = v });
     }
 };
 
@@ -328,6 +346,27 @@ pub const StateSpec = struct {
     fixed_by: ?[]const u8 = null,
     release: ?[]const u8 = null,
     reason: ?[]const u8 = null,
+    /// Provenance, for imports: `provider_id` marks a state change the
+    /// import made.
+    original: Original = .{},
+    author: ?Signature = null,
+    expect: ?Oid = null,
+};
+
+/// What `recordExport` writes: upstream's record of an export (format.md
+/// §9), an issue's or a comment's.
+pub const ExportRecord = struct {
+    /// The forge's name in the subject: "GitHub", "Forgejo".
+    forge: []const u8,
+    /// The issue's number there.
+    number: u64,
+    what: union(enum) {
+        /// The issue is `Provider-ID` there: "Record export to GitHub #12".
+        issue: []const u8,
+        /// The comment with this commit ID is `Provider-Comment-ID` there:
+        /// "Record export of comment to GitHub #12".
+        comment: struct { oid: Oid, provider_comment_id: []const u8 },
+    },
     author: ?Signature = null,
     expect: ?Oid = null,
 };
@@ -663,6 +702,54 @@ pub fn Repo(comptime B: type) type {
         /// and by the parts built on a repo. Not for callers: pass
         /// `WriteOptions` and read the `Receipt`.
         call: Call = .{},
+        /// What may be written here beyond the format's rules; null:
+        /// anything it allows. A clone that sends through a forge refuses
+        /// what the forge wouldn't take from you (`mirror.sender`).
+        policy: ?Policy = null,
+
+        pub const Policy = struct {
+            context: *anyopaque,
+            /// Why `what` can't be written, or null. `current` is the issue
+            /// as the write finds it; null for a create.
+            check: *const fn (
+                context: *anyopaque,
+                arena: Allocator,
+                current: ?*const Issue,
+                what: PolicyWrite,
+            ) ?Refusal,
+        };
+
+        pub const PolicyWrite = union(enum) {
+            create: *const CreateSpec,
+            update: *const Update,
+        };
+
+        /// The field it's about (a trailer key, or `Issue`, `Comment`), and
+        /// why, in words for the user.
+        pub const Refusal = struct { key: []const u8, why: []const u8 };
+
+        /// `checkPolicy` for a write to the issue `ref_or_id` names.
+        fn checkPolicyOf(
+            self: Self,
+            arena: Allocator,
+            ref_or_id: []const u8,
+            u: Update,
+        ) Error!void {
+            if (self.policy == null) return;
+            const current = try self.findByRefOrId(arena, ref_or_id);
+            try self.checkPolicy(arena, if (current) |*c| c else null, .{ .update = &u });
+        }
+
+        fn checkPolicy(
+            self: Self,
+            arena: Allocator,
+            current: ?*const Issue,
+            what: PolicyWrite,
+        ) Error!void {
+            const p = self.policy orelse return;
+            const r = p.check(p.context, arena, current, what) orelse return;
+            return self.refuse(error.NotAllowedHere, r.key, r.why, null);
+        }
 
         pub const Call = struct {
             /// Where a write says what it refused.
@@ -792,6 +879,10 @@ pub fn Repo(comptime B: type) type {
             MilestoneRetired,
             /// Completing a milestone with open work.
             OpenWorkInMilestone,
+            /// `Repo.policy` refused it: in a clone that sends through a
+            /// forge, something the forge wouldn't take from you there.
+            /// `diagnostics` has the field and why.
+            NotAllowedHere,
         };
 
         /// The repository moved under the write, or there is no identity.
@@ -921,6 +1012,17 @@ pub fn Repo(comptime B: type) type {
         pub fn load(self: Self, arena: Allocator, ref: IssueRef) LoadError!Issue {
             const commits = try self.loadCommits(arena, ref.tip);
             return issue_model.materialize(arena, ref.id(), ref.tip, commits);
+        }
+
+        /// The issue a write names (its ref or full UUID); null when there
+        /// is none or it doesn't load.
+        fn findByRefOrId(self: Self, arena: Allocator, ref_or_id: []const u8) Error!?Issue {
+            const name = try refFor(arena, issue_ref_prefix, ref_or_id);
+            const tip = (try self.backend.resolveRef(name)) orelse return null;
+            return self.load(arena, .{ .name = name, .tip = tip }) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => null,
+            };
         }
 
         /// The issue with this full UUID; null when there is none.
@@ -1235,6 +1337,7 @@ pub fn Repo(comptime B: type) type {
             options: WriteOptions,
         ) Error!Created {
             var self = self_in.withOptions(options);
+            try self.checkPolicy(arena, null, .{ .create = &spec });
             try self.checkLimits();
             try self.checkTextOf("Title", spec.title, self.limits.max_title_bytes);
             try self.notBlank("Title", spec.title);
@@ -1374,7 +1477,9 @@ pub fn Repo(comptime B: type) type {
                 var random: [16]u8 = undefined;
                 self.backend.randomBytes(&random);
                 const id = uuid_fmt.Uuid.fromRandom(random);
-                const name = try refNameOf(arena, id.slice());
+                if (spec.id) |given| if (!uuid_fmt.isCanonical(given)) return error.InvalidValue;
+                const uuid = spec.id orelse id.slice();
+                const name = try refNameOf(arena, uuid);
                 var ops: std.ArrayList(contract.RefUpdate) = .empty;
                 try ops.append(arena, .{ .name = name, .op = .{ .create = oid } });
                 try ops.appendSlice(arena, try guarded.ops(arena, oid));
@@ -1382,11 +1487,15 @@ pub fn Repo(comptime B: type) type {
                 if (self.call.dry_run) return created;
                 try ops.appendSlice(
                     arena,
-                    try self.attachmentRefs(arena, id.slice(), &.{}, oid, images),
+                    try self.attachmentRefs(arena, uuid, &.{}, oid, images),
                 );
                 self.forgetListing();
                 self.backend.updateRefs(ops.items) catch |err| switch (err) {
-                    error.RefConflict => continue,
+                    // Its own UUID taken meanwhile: not another try.
+                    error.RefConflict => if (spec.id != null)
+                        return error.ConcurrentModification
+                    else
+                        continue,
                     else => |e| return e,
                 };
                 if (self.call.retries) |r| r.* = attempt;
@@ -1435,6 +1544,8 @@ pub fn Repo(comptime B: type) type {
             if (spec.fixed_by) |v| try list.append(arena, .{ .key = "Fixed-By", .value = v });
             if (spec.release) |v| try list.append(arena, .{ .key = "Release", .value = v });
             if (spec.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
+            try checkOriginal(spec.original);
+            try spec.original.trailerList(arena, &list);
             for (list.items) |t| try self.checkText(t.value, self.limits.max_trailer_value_bytes);
             const default_subject = switch (state) {
                 .open => "Reopen issue",
@@ -1763,6 +1874,7 @@ pub fn Repo(comptime B: type) type {
             me.call.retries = &retries;
             me.call.skipped = &skipped;
             const e = u.edit;
+            try me.checkPolicyOf(arena, ref_or_id, u);
             const alternatives = @as(u8, @intFromBool(u.reaction != null)) +
                 @intFromBool(u.comment_event != null) + @intFromBool(u.deleted != null);
             if (alternatives > 1) return error.InvalidValue;
@@ -1881,9 +1993,64 @@ pub fn Repo(comptime B: type) type {
                 .fixed_by = spec.fixed_by,
                 .release = spec.release,
                 .reason = spec.reason,
+                .original = spec.original,
                 .author = spec.author,
                 .expect = spec.expect,
             } }, options);
+        }
+
+        /// Upstream's record of an export, a commit of its own: which
+        /// number or comment ID the issue or a comment has on a forge.
+        /// Returns the new tip.
+        pub fn recordExport(
+            self_in: Self,
+            arena: Allocator,
+            ref_or_id: []const u8,
+            rec: ExportRecord,
+            options: WriteOptions,
+        ) Error!Oid {
+            const self = self_in.withOptions(options);
+            const ref_name = try refFor(arena, issue_ref_prefix, ref_or_id);
+            try self.checkLimits();
+            try self.checkText(rec.forge, 64);
+            if (rec.forge.len == 0 or std.mem.findAny(u8, rec.forge, "\r\n") != null)
+                return error.InvalidText;
+            var list: std.ArrayList(trailers.Trailer) = .empty;
+            const subject = switch (rec.what) {
+                .issue => |pid| blk: {
+                    try list.append(arena, .{ .key = "Provider-ID", .value = pid });
+                    break :blk try std.fmt.allocPrint(
+                        arena,
+                        "Record export to {s} #{d}",
+                        .{ rec.forge, rec.number },
+                    );
+                },
+                .comment => |c| blk: {
+                    try list.append(arena, .{
+                        .key = "Provider-Comment-ID",
+                        .value = c.provider_comment_id,
+                    });
+                    const hex = c.oid.hex();
+                    try list.append(arena, .{
+                        .key = "Exported-Commit",
+                        .value = try arena.dupe(u8, hex.slice()),
+                    });
+                    break :blk try std.fmt.allocPrint(
+                        arena,
+                        "Record export of comment to {s} #{d}",
+                        .{ rec.forge, rec.number },
+                    );
+                },
+            };
+            for (list.items) |t| {
+                if (t.value.len == 0 or std.mem.findAny(u8, t.value, "\r\n") != null)
+                    return error.InvalidText;
+                try self.checkText(t.value, self.limits.max_trailer_value_bytes);
+            }
+            const message = try trailers.build(arena, subject, "", list.items);
+            return self.appendCommit(arena, ref_name, rec.author, rec.expect, FixedMessage{
+                .text = message,
+            });
         }
 
         /// Refused while sub-issues aren't deleted.
@@ -1954,6 +2121,7 @@ pub fn Repo(comptime B: type) type {
             var skipped = false;
             me.call.retries = &retries;
             me.call.skipped = &skipped;
+            try me.checkPolicyOf(arena, ref_or_id, .{ .edit = spec });
             const r = try me.writeEdit(arena, ref_or_id, spec);
             const receipt: Receipt = .{
                 .tip = r.tip,
@@ -2171,6 +2339,7 @@ pub fn Repo(comptime B: type) type {
                     e.ref_name,
                 )) return error.DuplicateEdit;
                 out[n].changes = try self.checkEdit(arena, e.spec);
+                try self.checkPolicyOf(arena, e.ref_name, .{ .edit = e.spec });
             }
 
             var attempt: u8 = 0;
@@ -2741,6 +2910,18 @@ pub fn Repo(comptime B: type) type {
                         try list.append(arena, .{ .key = "X-Milestone-Id", .value = "" });
                     try list.append(arena, .{ .key = "X-Milestone-Mode", .value = @tagName(m) });
                 }
+                if (spec.locked) |locked| {
+                    try list.append(
+                        arena,
+                        .{ .key = "X-Locked", .value = if (locked) "true" else "false" },
+                    );
+                    const reason = if (locked) (spec.lock_reason orelse "") else "";
+                    if (reason.len > 0 or current.lock_reason != null)
+                        try list.append(arena, .{ .key = "X-Lock-Reason", .value = reason });
+                }
+                if (EditSpec.textOf(spec.ref)) |v|
+                    try list.append(arena, .{ .key = "X-Ref", .value = v });
+                for (spec.extra) |f| try list.append(arena, .{ .key = f.key, .value = f.value });
                 try spec.attachments.trailerList(arena, &list);
                 if (spec.description) |d| {
                     try list.append(arena, .{
@@ -2758,20 +2939,9 @@ pub fn Repo(comptime B: type) type {
                         "Edit description"
                     else
                         try defaultEditSubject(arena, b.changes);
+                    try spec.original.trailerList(arena, &list);
                     return trailers.build(arena, subject, d, list.items);
                 }
-                if (spec.locked) |locked| {
-                    try list.append(
-                        arena,
-                        .{ .key = "X-Locked", .value = if (locked) "true" else "false" },
-                    );
-                    const reason = if (locked) (spec.lock_reason orelse "") else "";
-                    if (reason.len > 0 or current.lock_reason != null)
-                        try list.append(arena, .{ .key = "X-Lock-Reason", .value = reason });
-                }
-                if (EditSpec.textOf(spec.ref)) |v|
-                    try list.append(arena, .{ .key = "X-Ref", .value = v });
-                for (spec.extra) |f| try list.append(arena, .{ .key = f.key, .value = f.value });
                 const fields_written = list.items.len;
                 try spec.original.trailerList(arena, &list);
                 // Only the number it already has: nothing to write, and a
@@ -3566,7 +3736,7 @@ fn checkHostFields(list: []const HostField) error{ InvalidValue, InvalidText }!v
 }
 
 fn checkOriginal(o: Original) error{InvalidText}!void {
-    for ([_]?[]const u8{ o.author, o.id }) |v| if (v) |x| {
+    for ([_]?[]const u8{ o.author, o.id, o.provider_id, o.provider_comment_id }) |v| if (v) |x| {
         if (x.len == 0 or std.mem.findAny(u8, x, "\r\n") != null) return error.InvalidText;
     };
 }
@@ -4316,6 +4486,89 @@ test "lock and ref" {
         error.InvalidValue,
         repo.edit(arena, ref, .{ .title = "t", .lock_reason = "x" }, .{}),
     );
+}
+
+test "provider trailers of an import" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(14);
+    const octocat: Signature = .{
+        .name = "Octo Cat",
+        .email = "octocat@users.noreply.github.com",
+        .time = 1_600_000_000,
+        .tz_offset_minutes = 0,
+    };
+    const created = try repo.create(arena, .{
+        .title = "Crash",
+        .original = .{ .provider_id = "github:o/r#7" },
+        .author = octocat,
+        .number = 7,
+    }, .{});
+    const ref = try refNameOf(arena, created.id);
+    _ = try repo.comment(arena, ref, .{
+        .text = "Same here",
+        .original = .{ .provider_comment_id = "github:o/r#comment-42" },
+        .author = octocat,
+    }, .{});
+    const closed = try repo.setState(arena, ref, .{
+        .state = .closed,
+        .reason = "completed",
+        .original = .{ .provider_id = "github:o/r#7" },
+        .author = octocat,
+    }, .{});
+    const issue = try repo.load(arena, .{ .name = ref, .tip = closed.tip });
+    try testing.expectEqualStrings("github:o/r#7", issue.field("Provider-ID").?);
+    try testing.expectEqual(@as(i64, 1_600_000_000), issue.author.time);
+    try testing.expectEqual(@as(usize, 2), issue.comments.len);
+    const c = issue.comments[0];
+    try testing.expectEqualStrings("github:o/r#comment-42", c.provider_comment_id.?);
+    try testing.expectEqualStrings("Same here", c.subject);
+    try testing.expectEqual(issue_model.Comment.Kind.comment, c.kind);
+    const s = issue.comments[1];
+    try testing.expectEqualStrings("github:o/r#7", s.provider_id.?);
+    try testing.expectEqualStrings("closed", s.state_change.?.text());
+    try testing.expectEqualStrings("Close issue", s.subject);
+    try testing.expectError(error.InvalidText, repo.comment(arena, ref, .{
+        .text = "x",
+        .original = .{ .provider_comment_id = "a\nb" },
+    }, .{}));
+}
+
+test "export records" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(15);
+    const created = try repo.create(arena, .{
+        .title = "Crash",
+        .original = .{ .provider_id = "github:o/r#7" },
+    }, .{});
+    const said = try repo.comment(arena, created.id, .{ .text = "Same here" }, .{});
+    _ = try repo.recordExport(arena, created.id, .{
+        .forge = "Forgejo",
+        .number = 3,
+        .what = .{ .issue = "forgejo:o/r#3" },
+    }, .{});
+    const tip = try repo.recordExport(arena, created.id, .{
+        .forge = "Forgejo",
+        .number = 3,
+        .what = .{ .comment = .{
+            .oid = said.tip,
+            .provider_comment_id = "forgejo:o/r#comment-9",
+        } },
+    }, .{});
+    const ref = try refNameOf(arena, created.id);
+    const issue = try repo.load(arena, .{ .name = ref, .tip = tip });
+    try testing.expectEqual(@as(usize, 2), issue.provider_ids.len);
+    try testing.expectEqualStrings("forgejo:o/r#3", issue.provider_ids[1]);
+    try testing.expectEqual(@as(usize, 0), issue.conflicts.len);
+    const rec = issue.comments[2];
+    try testing.expectEqual(issue_model.Comment.Kind.update, rec.kind);
+    try testing.expectEqualStrings("Record export of comment to Forgejo #3", rec.subject);
+    const hex = said.tip.hex();
+    try testing.expectEqualStrings(hex.slice(), rec.exported_commit.?);
+    try testing.expectEqualStrings("forgejo:o/r#comment-9", rec.provider_comment_id.?);
+    // Only the comment is text.
+    try testing.expectEqual(issue_model.Comment.Kind.comment, issue.comments[0].kind);
 }
 
 test "host fields and provenance" {
@@ -5170,4 +5423,26 @@ test "editBatch: WriteOptions: a dry run writes nothing, an author ID stamps eve
         .{ .ref_name = edits[0].ref_name, .spec = .{ .add_labels = &.{"a,b"} } },
     }, .{ .diagnostics = &d }));
     try testing.expectEqualStrings("Labels", d.last().?.key);
+}
+
+test "edit: a new description keeps the lock, ref, host fields and provenance beside it" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(4);
+    const created = try repo.create(arena, .{ .title = "T" }, .{});
+    _ = try repo.edit(arena, created.id, .{
+        .description = "New text",
+        .locked = true,
+        .ref = .{ .set = "main" },
+        .extra = &.{.{ .key = "X-Forgejo-Project", .value = "7" }},
+        .original = .{ .author = "Ada (edited on GitHub)" },
+    }, .{});
+    const issue = (try repo.find(arena, created.id)).?;
+    try std.testing.expectEqualStrings("New text", issue.description);
+    try std.testing.expect(issue.locked);
+    try std.testing.expectEqualStrings("main", issue.ref.?);
+    const msg = (try repo.backend.readObject(arena, issue.tip)).?.data;
+    try std.testing.expect(std.mem.find(u8, msg, "X-Forgejo-Project: 7") != null);
+    const note = "X-Original-Author: Ada (edited on GitHub)";
+    try std.testing.expect(std.mem.find(u8, msg, note) != null);
 }

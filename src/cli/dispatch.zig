@@ -29,6 +29,10 @@ const cmd_attach = @import("cmd/attach.zig");
 const cmd_react = @import("cmd/react.zig");
 const cmd_purge = @import("cmd/purge.zig");
 const cmd_push_check = @import("cmd/push_check.zig");
+const cmd_import = @import("cmd/import.zig");
+const cmd_export = @import("cmd/export.zig");
+const cmd_mirror = @import("cmd/mirror.zig");
+const cmd_auth = @import("cmd/auth.zig");
 const completion = @import("completion.zig");
 const manpage = @import("manpage.zig");
 const tui = if (build_options.tui) @import("tui") else struct {};
@@ -48,6 +52,8 @@ pub const Command = enum {
     import,
     @"export",
     sync,
+    mirror,
+    auth,
     merge,
     fsck,
     init,
@@ -188,14 +194,18 @@ pub fn run(
         .sync => if (hasHelp(inv.args))
             cmd_merge.main(B, ctx, inv.args, .sync)
         else if (firstPositional(inv.args)) |target|
-            (if (isProvider(target))
+            (if (std.mem.startsWith(u8, target, "gitlab:"))
                 unsupportedBridge(B, ctx, sub)
+            else if (isProvider(target))
+                cmd_mirror.syncProvider(B, ctx, inv.args)
             else
                 cmd_merge.main(B, ctx, inv.args, .sync))
         else
-            common.missing(ctx.err, sub, "remote or provider is required"),
-        // Always upstream's, with or without a provider or --help.
-        .import, .@"export" => unsupportedBridge(B, ctx, sub),
+            cmd_merge.main(B, ctx, inv.args, .sync),
+        .import => cmd_import.main(B, ctx, inv.args),
+        .@"export" => cmd_export.main(B, ctx, inv.args),
+        .mirror => cmd_mirror.main(B, ctx, inv.args),
+        .auth => cmd_auth.main(B, ctx, inv.args),
     };
 }
 
@@ -223,8 +233,20 @@ fn isProvider(target: []const u8) bool {
     return false;
 }
 
+/// The first argument that isn't an option or an option's value.
 fn firstPositional(args: []const []const u8) ?[]const u8 {
-    for (args) |a| if (a.len == 0 or a[0] != '-') return a;
+    const with_value = [_][]const u8{
+        "--mirror", "--issue", "--max-writes", "--transport", "--state",
+    };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (a.len == 0 or a[0] != '-') return a;
+        for (with_value) |f| if (std.mem.eql(u8, a, f)) {
+            i += 1;
+            break;
+        };
+    }
     return null;
 }
 

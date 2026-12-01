@@ -1,0 +1,231 @@
+//! Images in mirrored text (decision 9 on 39debbe). Here a body or comment
+//! links an attachment as `attachment:<uuid>` (format.md §7); on a forge,
+//! as a URL the forge serves. `rewriteOut` gives each forge its URLs, and
+//! makes an image it has none for a note; `rewriteIn` turns a forge's URLs
+//! back into attachment links. `urls` lists the URLs a text links, and
+//! `ofForge` says which are images a forge hosts.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ic = @import("../import/contract.zig");
+const uuid_fmt = @import("../format/uuid.zig");
+
+const scheme = "attachment:";
+const uuid_len = 36;
+
+pub const Out = struct {
+    context: ?*const anyopaque = null,
+    /// The URL there of an attachment; null: none.
+    call: *const fn (
+        context: ?*const anyopaque,
+        arena: Allocator,
+        uuid: []const u8,
+    ) Allocator.Error!?[]const u8,
+};
+
+pub const In = struct {
+    context: ?*const anyopaque = null,
+    /// The attachment a URL there is; null leaves it.
+    call: *const fn (
+        context: ?*const anyopaque,
+        arena: Allocator,
+        url: []const u8,
+    ) Allocator.Error!?[]const u8,
+};
+
+/// The attachments a text links, in order, each once.
+pub fn attachments(arena: Allocator, t: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, t, i, scheme)) |k| {
+        i = k + scheme.len;
+        const id = uuidAt(t, i) orelse continue;
+        const seen = for (out.items) |x| {
+            if (std.mem.eql(u8, x, id)) break true;
+        } else false;
+        if (!seen) try out.append(arena, id);
+    }
+    return out.items;
+}
+
+fn uuidAt(t: []const u8, i: usize) ?[]const u8 {
+    if (i + uuid_len > t.len) return null;
+    const id = t[i .. i + uuid_len];
+    return if (uuid_fmt.isCanonical(id)) id else null;
+}
+
+pub fn rewriteOut(arena: Allocator, t: []const u8, out: Out) Allocator.Error![]const u8 {
+    if (std.mem.find(u8, t, scheme) == null) return t;
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, t, i, scheme)) |k| {
+        const id = uuidAt(t, k + scheme.len) orelse {
+            try b.appendSlice(arena, t[i .. k + scheme.len]);
+            i = k + scheme.len;
+            continue;
+        };
+        const end = k + scheme.len + uuid_len;
+        if (try out.call(out.context, arena, id)) |url| {
+            try b.appendSlice(arena, t[i..k]);
+            try b.appendSlice(arena, url);
+            i = end;
+            continue;
+        }
+        // `![alt](attachment:…)` with nothing to show there: a note.
+        if (imageStart(t, k, end)) |s| if (s >= i) {
+            const alt = t[s + 2 .. k - 2];
+            try b.appendSlice(arena, t[i..s]);
+            try b.print(arena, "_(image not mirrored: {s})_", .{
+                if (alt.len > 0) alt else "image",
+            });
+            i = end + 1;
+            continue;
+        };
+        try b.appendSlice(arena, t[i..end]);
+        i = end;
+    }
+    try b.appendSlice(arena, t[i..]);
+    return b.items;
+}
+
+/// Where `![alt](` starts, for a link at `k` closed at `end`.
+fn imageStart(t: []const u8, k: usize, end: usize) ?usize {
+    if (k < 4 or end >= t.len or t[end] != ')') return null;
+    if (!std.mem.eql(u8, t[k - 2 .. k], "](")) return null;
+    var s = k - 2;
+    while (s > 0) : (s -= 1) {
+        const c = t[s - 1];
+        if (c == '\n' or c == ']') return null;
+        if (c == '[') break;
+    } else return null;
+    if (s < 2 or t[s - 2] != '!') return null;
+    return s - 2;
+}
+
+/// A URL a text links: as a Markdown target or an HTML `src`/`href`.
+const Span = struct { start: usize, end: usize };
+
+fn nextUrl(t: []const u8, from: usize) ?Span {
+    var best: ?Span = null;
+    for ([_][]const u8{ "](", "src=\"", "href=\"" }) |open| {
+        var i = from;
+        while (std.mem.findPos(u8, t, i, open)) |k| {
+            const s = k + open.len;
+            i = s;
+            if (!std.mem.startsWith(u8, t[s..], "https://") and
+                !std.mem.startsWith(u8, t[s..], "http://")) continue;
+            const stop: []const u8 = if (open[0] == ']') ") \t\r\n" else "\" \t\r\n";
+            var e = s;
+            while (e < t.len and std.mem.findScalar(u8, stop, t[e]) == null) e += 1;
+            if (best == null or s < best.?.start) best = .{ .start = s, .end = e };
+            break;
+        }
+    }
+    return best;
+}
+
+pub fn urls(arena: Allocator, t: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (nextUrl(t, i)) |sp| {
+        try out.append(arena, t[sp.start..sp.end]);
+        i = sp.end;
+    }
+    return out.items;
+}
+
+pub fn rewriteIn(arena: Allocator, t: []const u8, in: In) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var changed = false;
+    while (nextUrl(t, i)) |sp| {
+        try b.appendSlice(arena, t[i..sp.start]);
+        const url = t[sp.start..sp.end];
+        if (try in.call(in.context, arena, url)) |id| {
+            try b.print(arena, scheme ++ "{s}", .{id});
+            changed = true;
+        } else try b.appendSlice(arena, url);
+        i = sp.end;
+    }
+    if (!changed) return t;
+    try b.appendSlice(arena, t[i..]);
+    return b.items;
+}
+
+/// An image the forge hosts for its issues.
+pub fn ofForge(r: ic.Repository, url: []const u8) bool {
+    var rest = url;
+    if (std.mem.find(u8, rest, "://")) |p| rest = rest[p + 3 ..] else return false;
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    const host = rest[0..slash];
+    const path = rest[slash..];
+    return switch (r.forge) {
+        .github => (std.ascii.eqlIgnoreCase(host, r.host) and
+            std.mem.startsWith(u8, path, "/user-attachments/assets/")) or
+            std.ascii.eqlIgnoreCase(host, "user-images.githubusercontent.com") or
+            std.ascii.eqlIgnoreCase(host, "private-user-images.githubusercontent.com"),
+        .gitea, .forgejo => std.ascii.eqlIgnoreCase(host, r.host) and
+            std.mem.find(u8, path, "/attachments/") != null,
+    };
+}
+
+/// The name a download gets: the URL's last part, or "image".
+pub fn nameOf(url: []const u8) []const u8 {
+    var u = url;
+    if (std.mem.findScalar(u8, u, '?')) |q| u = u[0..q];
+    const s = std.mem.findScalarLast(u8, u, '/') orelse return "image";
+    const n = u[s + 1 ..];
+    return if (n.len == 0 or n.len > 200) "image" else n;
+}
+
+const testing = std.testing;
+const id_a = "5b0c4e0e-2b8a-4f5e-9d39-6c1c1f0f2a77";
+const id_b = "6c1d5f1f-3c9b-4a6f-8e4a-7d2d2a1a3b88";
+
+fn testOut(_: ?*const anyopaque, _: Allocator, uuid: []const u8) Allocator.Error!?[]const u8 {
+    return if (std.mem.eql(u8, uuid, id_a)) "https://x.org/a.png" else null;
+}
+
+fn testIn(_: ?*const anyopaque, _: Allocator, url: []const u8) Allocator.Error!?[]const u8 {
+    return if (std.mem.eql(u8, url, "https://x.org/a.png")) id_a else null;
+}
+
+test "out and back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const here = "See ![shot](attachment:" ++ id_a ++ ") and ![](attachment:" ++ id_b ++
+        "), [file](attachment:" ++ id_b ++ ")";
+    const got = try attachments(a, here);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    const there = try rewriteOut(a, here, .{ .call = testOut });
+    try testing.expectEqualStrings(
+        "See ![shot](https://x.org/a.png) and _(image not mirrored: image)_, " ++
+            "[file](attachment:" ++ id_b ++ ")",
+        there,
+    );
+    const t = "![shot](https://x.org/a.png) <img src=\"https://x.org/a.png\">";
+    const back = try rewriteIn(a, t, .{ .call = testIn });
+    try testing.expectEqualStrings(
+        "![shot](attachment:" ++ id_a ++ ") <img src=\"attachment:" ++ id_a ++ "\">",
+        back,
+    );
+    const us = try urls(a, "a ![x](https://h/1.png) <img src=\"https://h/2\"> [l](https://h/3)");
+    try testing.expectEqual(@as(usize, 3), us.len);
+    try testing.expectEqualStrings("https://h/2", us[1]);
+}
+
+test ofForge {
+    const gh = try ic.Repository.parse("github:o/r");
+    try testing.expect(ofForge(gh, "https://github.com/user-attachments/assets/abc"));
+    try testing.expect(!ofForge(gh, "https://github.com/o/r/blob/main/x.png"));
+    const cb: ic.Repository = .{
+        .forge = .forgejo,
+        .host = "codeberg.org",
+        .owner = "o",
+        .name = "r",
+    };
+    try testing.expect(ofForge(cb, "https://codeberg.org/o/r/attachments/1f2e"));
+    try testing.expect(!ofForge(cb, "https://example.org/attachments/1f2e"));
+    try testing.expectEqualStrings("1f2e", nameOf("https://codeberg.org/attachments/1f2e?x=1"));
+}

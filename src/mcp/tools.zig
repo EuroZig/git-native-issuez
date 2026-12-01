@@ -657,9 +657,20 @@ pub fn Handler(comptime Repos: type) type {
             backend: *B,
             repo: Repo,
             settings: issuez.Settings,
+            /// The local rules check of a clone that sends through a forge.
+            policy: ?*issuez.mirror.sender.Policy(B) = null,
 
             /// `fail`, with the repo's limits and git's error output.
             fn fail(s: Session, ctx: *mcp.Context, e: anyerror) anyerror {
+                if (e == error.NotAllowedHere) if (s.policy) |p| if (p.last) |r| {
+                    return ctx.fail(
+                        e,
+                        "this clone sends to the forge instead of pushing, and the forge " ++
+                            "wouldn't take that from you: {s} ({s}); `git issue` with " ++
+                            "--local writes it here only",
+                        .{ r.why, r.key },
+                    );
+                };
                 return failWith(ctx, e, s.repo.limits, issuez.errors.gitDetail(s.backend, e));
             }
 
@@ -690,7 +701,23 @@ pub fn Handler(comptime Repos: type) type {
             // One listing of the issues per call, until a write.
             repo.call.listing = try ctx.arena.create(Repo.Listing);
             repo.call.listing.?.* = .{};
-            return .{ .backend = backend, .repo = repo, .settings = settings };
+            // A clone that sends through a forge: what it wouldn't take
+            // fails at once.
+            var policy: ?*issuez.mirror.sender.Policy(B) = null;
+            const sender = issuez.mirror.sender;
+            if (issuez.sync.defaultRemote(B, ctx.arena, backend) catch null) |remote| {
+                if (sender.configured(B, backend, ctx.arena, remote) == true) {
+                    if (backend.identity(ctx.arena)) |id| {
+                        const mine = try ctx.arena.alloc([]const u8, 1);
+                        mine[0] = id.author.email;
+                        const p = try ctx.arena.create(sender.Policy(B));
+                        p.* = .{ .emails = mine };
+                        repo.policy = p.policy();
+                        policy = p;
+                    } else |_| {}
+                }
+            }
+            return .{ .backend = backend, .repo = repo, .settings = settings, .policy = policy };
         }
 
         fn close(h: *Self, s: Session) void {

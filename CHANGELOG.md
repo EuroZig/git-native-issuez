@@ -8,8 +8,148 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- Without push access, `git issue sync` sends your own issues, comments,
+  edits and reactions to the forge as you (with your token), and the
+  repository's mirror brings them in under the same IDs. A refused push
+  asks once (`issue.<remote>.send`), in the terminal UI in a dialog;
+  what the forge wouldn't take from
+  you fails at once, `--local` writes it here only; `ls`, `show`, `--json`
+  and the terminal UI mark what is waiting; once the remote has the
+  mirror's copy, sync takes it in place of the local one. Library:
+  `mirror.Sender`, `mirror.delivery`, `MergeOptions.delivery` with the
+  `replaced` and `waiting` outcomes, and `Repo.policy`. See
+  [docs/mirror.md](docs/mirror.md#without-push-access).
+
+- With push access, sync posts your own new issues and comments, and
+  edits of them, to the primary mirror's forge as you before each push,
+  so they don't show as the mirror's account there; the push hands the
+  mirror the links. On when this clone trusts the primary mirror and you
+  saved a token for its forge, outside CI; `issue.sendAsMe` false turns
+  it off, true sends with any token. Library: `mirror.sender.asMe`,
+  `link`, `Mode.author`, `PushOptions.delivery`. See
+  [docs/mirror.md](docs/mirror.md#as-yourself-with-push-access).
+
+- Import, export, mirror and sync talk to GitHub, Gitea and Forgejo over
+  HTTP themselves: `gh` and `gt` are no longer needed. A token comes from
+  `--token`, a mirror's `tokenEnv`, `GH_TOKEN` / `GITHUB_TOKEN`,
+  `GH_ENTERPRISE_TOKEN`, `GITEA_TOKEN` / `FORGEJO_TOKEN`, the one
+  `git issue auth login` saved, or git's credential helper; without one,
+  `gh` or `gt` are used as before when installed. `issue.transport`
+  (`auto`, `http`, `cli`) and `--transport` choose. `git issue auth`
+  `login`, `status`, `logout` and `token` manage the saved tokens, kept
+  readable by the user only. In the TUI, an import the forge refuses asks
+  for a token. See [docs/auth.md](docs/auth.md).
+- Library: `issuez.import.Http` (the HTTP transport), `import.connect`
+  (the transport and forge for a repository, `AnyForge`), and
+  `issuez.auth` (`store`, `token.resolve`, `token.verify`).
+- `git issue import` from GitHub (with `gh`), Gitea and Forgejo (with
+  `gt`), with upstream's provider strings (`github:owner/repo`, ...),
+  `--state`, `--dry-run`, `--url` and `--token`, and its output. Without a
+  provider it takes the remote's. Re-running adds new comments and follows
+  a remote close or reopen. It writes upstream's `Provider-ID` and
+  `Provider-Comment-ID`, so either tool re-imports the other's imports
+  without duplicates; imported issues keep their remote number (`#12`)
+  when it is free here. See [docs/import.md](docs/import.md).
+- `git issue export` to GitHub (with `gh`), Gitea and Forgejo (with `gt`),
+  with upstream's provider strings, `--dry-run`, `--cross-platform` and
+  record commits: neither tool's export duplicates the other's. A second
+  run sends only what changed here, comment edits and deletes and deleted
+  issues included; a run that stopped halfway is repaired by the next.
+  `--max-writes`, `--json`, a lock, and exit status 75 for cron. See
+  [docs/mirror.md](docs/mirror.md).
+- In the TUI, `I` imports: the issues of the remote's forge in a picker,
+  open ones marked, Enter imports the marked ones in the background.
+- Library: `issuez.import`, the source contract (comptime, like the
+  backends), GitHub and Gitea REST sources over a transport, the `gh` and
+  `gt` transports, and `Importer` with `plan` and `apply`.
+  `Original.provider_id` and `provider_comment_id` write the bridge
+  trailers; `StateSpec` takes an `Original`; comments report
+  `provider_id`, `provider_comment_id` and `exported_commit`.
+- Library: `issuez.mirror` with `Exporter` (the push half of a mirror),
+  the mirror state in `refs/issuez-mirror/<name>`, and the marker text;
+  `import.assertForge` and `FakeForge`; the GitHub and Gitea sources write
+  too. `Repo.recordExport` writes upstream's records; `Issue.provider_ids`
+  has every Provider-ID, which no longer conflict.
+
+- `git issue sync` keeps this repository, its git remote and several
+  forges (GitHub, Gitea, Forgejo) the same, both ways, from a clone, cron
+  or CI. The forges, the
+  people behind their logins and a few settings go into a committed
+  `.gitissuez` ([docs/config.md](docs/config.md)); a mirror runs only once
+  this clone trusted its URL. Changes on every forge come in in time order
+  (scalars latest-wins, labels and assignees as adds and removes), then
+  every forge gets the hub's: comments, priority and workflow state as
+  labels, milestones as objects, reactions, sub-issues and blockers
+  (Forgejo dependencies), images, `#n` and `@login` rewritten per forge.
+  Careful deletes with a mass guard (`--confirm`), a write budget, a lock,
+  and exit 75 to try again later. A run syncs the git remote `git issue
+  sync` uses before and after (`--no-remote`: none). Each mirror's state
+  ref gets one commit per run, none when nothing changed. `--issue` runs
+  for one issue (its URL, `<mirror>#<n>` or its ID here), read by its
+  number, for an event or webhook. A run lists only what changed on each
+  forge since the last one, every issue once a day or with `--full`.
+  `status`, `trust`, `people` and `link`. See [docs/mirror.md](docs/mirror.md).
+- A mirror trusts a copy's hidden marker only from its own accounts (now
+  or before a token switch, kept in its state); anyone else's marked issue
+  or comment is theirs, so nobody can claim one here by copying a marker.
+  With a GitHub Actions run's own token (which `/user` refuses) the mirror
+  writes as github-actions[bot]. An issue someone sent through a forge from
+  their clone (a marker naming a UUID new here) keeps its UUID; a sent
+  comment carries `X-Sent-Commit`. Locked conversations are mirrored both
+  ways, and new comments on a locked issue wait for the unlock; a comment
+  hidden on GitHub is deleted here and on the other forges, and restored
+  here when unhidden.
+- `git issue sync` is one command for all of it: merge from the remote
+  (the one named, else `issue.remote`, else origin), the mirrors this clone
+  trusts, push; `--mirror <name>` picks mirrors, `--no-remote` leaves the
+  git remote out, `--no-mirror` the forges (`issue.mirrorOnSync`), with
+  `--issue`, `--full`, `--dry-run`, `--confirm`, `--max-writes` and
+  `--json`. `git issue mirror` sets them up: `status`, `trust`, `people`,
+  `link`. `y` in the TUI syncs the same way.
+- `git issue sync github:owner/repo` (and `gitea:`, `forgejo:`), upstream's
+  provider sync: a mirror with that one forge.
+- `.gitissuez`, the repository's own config in git's config syntax: mirrors,
+  people, views, and `workflowStates`, `doneStates`, `workDays`,
+  `hoursPerDay`, which git config overrides.
+- In the TUI, `F` sets up the forges: add one from a git remote or a URL
+  (named and trusted here), the primary, trust, removal and the
+  `[mirrors]` settings; the people (from the logins the forges saw, or by
+  hand) and the `[issue]` settings. Written into `.gitissuez` with its
+  comments and order kept (`repo_config.editFile`, `proposeMirror`,
+  `settingEdit`, `issueSettingEdit`, `mirror.people.edits`).
+- `settings.read` (the TUI, the MCP server, the C library) takes
+  `.gitissuez`'s `[issue]` settings under git config's, as the CLI did.
+- In the TUI, the sync panel lists the mirrors and `m` runs them; an
+  issue's detail lists its URLs on the forges; the repository's views from
+  `.gitissuez` show beside your own (⌂), and a view of yours can be shared
+  into it (only what differs from the view's defaults, without its tab).
+- Library: `issuez.mirror.Mirror` (the hub and its forges), `milestones`,
+  `images`, `refs` and `labels`; the forge contract has timelines,
+  reactions, relations, milestones, image uploads and downloads and
+  editors; `issuez.mirror.sim` is the mirror's property test (`zig build
+  mirror-sim`).
+- Releases carry a signed [packslip](https://packslip.dev) bundle,
+  `packslip.sigstore.json`, and GitHub attestations of the archives:
+  `mise use packslip:EuroZig/git-native-issuez` installs and verifies
+  git-issue, with its completions. `variant = "minimal"` picks the CLI-only
+  flavor.
+
+### Changed
+
+- The terminal UI's state file (`tui.zon`) and the tokens of `git issue
+  auth login` (`credentials.zon`) find the configuration folder with one
+  lookup, `issuez.userdir`, so they are always side by side. Building the
+  terminal UI no longer fetches known-folders. A relative
+  `XDG_CONFIG_HOME`, `HOME` or `LOCALAPPDATA` counts as unset, as the XDG
+  spec has it, so neither file is written under the folder a command runs
+  in; on Windows without `LOCALAPPDATA`, `%USERPROFILE%\AppData\Local`.
+
 ### Fixed
 
+- A description edit dropped the lock, ref, host fields and provenance
+  given with it.
 - `edit --help` printed `--after` and `--parent` on one line, and the shell
   completions, made from the help, offered no `--parent` for `edit`.
 

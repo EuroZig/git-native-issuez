@@ -12,18 +12,34 @@ purpose, with the reason.
 
 ## Provider bridges
 
-`import`, `export` and provider `sync` (GitHub, GitLab, Gitea/Forgejo,
-Azure DevOps) are not reimplemented and currently not planned;
-contributions are welcome though. Until then, `git issue import ...` and
-the others refuse and point to upstream: run its `git-issue-import`,
-`git-issue-export` or `git-issue-sync` in the same repository. Both tools
-share the issue refs. The trailers the bridges write (`Provider-ID`,
-`Provider-Comment-ID`, `Exported-Commit`, `Parent-ID`) are read and kept,
-never written.
+`git issue import` reads GitHub, Gitea and Forgejo (over HTTP with a
+token, or with `gh` and `gt` as upstream does; [auth.md](auth.md)), with
+upstream's provider strings and options, and writes the
+`Provider-ID` and `Provider-Comment-ID` trailers exactly as upstream's
+bridges do: each tool's re-import of the other's import adds nothing.
+What it does differently is in [import.md](import.md). Importing from
+GitLab or Azure DevOps stays upstream's: run its `git-issue-import`.
 
-`git issue sync` exists here, but it syncs with a git remote
-(`git issue sync origin`). A provider argument (`git issue sync github:...`,
-anything with a `:`) is refused with the pointer to upstream.
+`git issue export` writes to GitHub, Gitea and Forgejo, with upstream's
+provider strings, `--dry-run` and `--cross-platform`, and upstream's
+record commits (`Record export to GitHub #12` with `Provider-ID`, `Record
+export of comment ...` with `Provider-Comment-ID` and `Exported-Commit`):
+neither tool's export duplicates the other's. It sends only what changed
+since the last one, and deleted issues and comments too
+([mirror.md](mirror.md)).
+
+Provider `sync` (both ways) is ours for GitHub, Gitea and Forgejo:
+`git issue sync github:owner/repo` mirrors this repository with that forge
+([mirror.md](mirror.md)), and `git issue sync` keeps several the same
+with the git remote, from `.gitissuez`.
+Both write upstream's records, so upstream's `git-issue-sync` and ours see
+the same pairs. GitLab and Azure DevOps stay upstream's; contributions are
+welcome. `Parent-ID` is read and kept, never written.
+
+`git issue sync` without a provider syncs with a git remote
+(`git issue sync origin`, or the default one) and runs the mirrors
+`.gitissuez` names; with one (anything with a `:`), it is the provider
+sync above.
 
 The `git-issue-<command>` entry points installed here never include
 `import`, `export` or `sync`, so upstream's stay reachable when both tools

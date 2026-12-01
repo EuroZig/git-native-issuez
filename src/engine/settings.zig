@@ -12,6 +12,7 @@
 //! `sync.defaultRemote`.
 
 const std = @import("std");
+const repo_config = @import("repo_config.zig");
 const contract = @import("../backend/contract.zig");
 const Allocator = std.mem.Allocator;
 const core_fmt = @import("../format/core.zig");
@@ -172,23 +173,31 @@ pub fn fromConfig(
     return parse(arena, raw);
 }
 
-/// With one `configList` when the backend has it, else two `configGet`s.
+/// `.gitissuez`'s shared `[issue]` keys under git config's, which win:
+/// one `configList` when the backend has it, else a `configGet` a key.
 pub fn read(
     comptime B: type,
     arena: Allocator,
     backend: *B,
 ) (Allocator.Error || B.Error)!Settings {
-    if (@hasDecl(B, "configList")) return fromConfig(
-        arena,
-        try backend.configList(arena),
-    );
-    return parse(arena, .{
-        .done_states = try backend.configGet(arena, done_states_key),
-        .workflow_states = try backend.configGet(arena, workflow_states_key),
-        .work_days = try backend.configGet(arena, work_days_key),
-        .hours_per_day = try backend.configGet(arena, hours_per_day_key),
-        .auto_sync = try backend.configGet(arena, auto_sync_key),
-    });
+    const shared: []const contract.ConfigEntry = if (try repo_config.load(B, arena, backend)) |rc|
+        rc.issue
+    else
+        &.{};
+    if (@hasDecl(B, "configList")) {
+        const config = try backend.configList(arena);
+        const both = try std.mem.concat(arena, contract.ConfigEntry, &.{ shared, config });
+        return fromConfig(arena, both);
+    }
+    var entries: std.ArrayList(contract.ConfigEntry) = .empty;
+    try entries.appendSlice(arena, shared);
+    const keys = [_][]const u8{
+        done_states_key, workflow_states_key, work_days_key, hours_per_day_key, auto_sync_key,
+    };
+    for (keys) |k| if (try backend.configGet(arena, k)) |v| {
+        try entries.append(arena, .{ .key = k, .value = v });
+    };
+    return fromConfig(arena, entries.items);
 }
 
 /// A change to one of the two keys: set it to these states, or unset it

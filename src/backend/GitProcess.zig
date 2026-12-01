@@ -67,7 +67,8 @@ pub const Error = error{
     /// Took longer than its `Timeouts` allow, and was killed.
     GitTimedOut,
     Canceled,
-    /// Reading or writing an LFS store file failed.
+    /// Reading or writing an LFS store file, or a file of the work
+    /// tree's (`writeRepoFile`), failed.
     StoreFailed,
 };
 
@@ -647,6 +648,49 @@ pub const ConfigEntry = contract.ConfigEntry;
 /// Every config entry in git's order, keys as `git config --list` prints
 /// them (section and name lowercase): the contract's optional
 /// `configList`, which reads the settings in one git call.
+/// A file of the repository's own (`.gitissuez`): the work tree's when
+/// there is one, else the blob at `HEAD` (bare clones). Null when neither
+/// has it.
+pub fn repoFile(gp: *GitProcess, arena: Allocator, path: []const u8) Error!?[]const u8 {
+    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    const top = try gp.run(arena, &.{ "git", "rev-parse", "--show-toplevel" }, null);
+    if (top.ok()) {
+        const dir = std.mem.trimEnd(u8, top.stdout, "\n");
+        const full = try std.fs.path.join(arena, &.{ dir, path });
+        if (Io.Dir.cwd().readFileAlloc(gp.io, full, arena, .limited(1 << 20))) |data| {
+            return data;
+        } else |_| {}
+    }
+    const spec = try std.fmt.allocPrint(arena, "HEAD:{s}", .{path});
+    const blob = try gp.run(arena, &.{ "git", "cat-file", "blob", spec }, null);
+    if (!blob.ok()) return null;
+    return blob.stdout;
+}
+
+/// A file of the work tree's own (`.gitissuez`), written whole through a
+/// temporary beside it, so a reader never sees half of it. False when
+/// there is no work tree (a bare clone).
+pub fn writeRepoFile(
+    gp: *GitProcess,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Error!bool {
+    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    const top = try gp.run(arena, &.{ "git", "rev-parse", "--show-toplevel" }, null);
+    if (!top.ok()) return false;
+    const dir = std.mem.trimEnd(u8, top.stdout, "\n");
+    const full = try std.fs.path.join(arena, &.{ dir, path });
+    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp", .{full});
+    const cwd = Io.Dir.cwd();
+    cwd.writeFile(gp.io, .{ .sub_path = tmp, .data = data }) catch return error.StoreFailed;
+    cwd.rename(tmp, cwd, full, gp.io) catch {
+        cwd.deleteFile(gp.io, tmp) catch {};
+        return error.StoreFailed;
+    };
+    return true;
+}
+
 pub fn configList(gp: *GitProcess, arena: Allocator) Error![]const ConfigEntry {
     const out = try gp.runOk(arena, &.{ "git", "config", "--list", "-z" }, null);
     var entries: std.ArrayList(ConfigEntry) = .empty;

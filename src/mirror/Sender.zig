@@ -1,0 +1,1438 @@
+//! Sending your own writes through a forge, as you, for a clone that
+//! can't push to the hub (8e04680). The hub's mirror brings them in: an
+//! issue keeps its UUID (the marker names it), a comment says which
+//! commit it was here (`X-Sent-Commit`), and sync then takes the hub's
+//! copy in place of the local one.
+//!
+//! What goes: what the local view has and the hub's (the remote's issues
+//! as sync fetched them last) doesn't, limited to what the forge lets
+//! someone without write access do:
+//!
+//! - an issue you opened that the hub doesn't have: created, with a
+//!   marker naming its UUID above the description;
+//! - on your own issues: title, description, close and reopen;
+//! - your comments: posted with a marker naming their commit, edited,
+//!   deleted;
+//! - your reactions, on any issue or comment the forge has.
+//!
+//! Labels, assignees, milestones, dates and others' text stay local.
+//! What was sent is recorded (`sent.zig`) after each issue, so nothing
+//! goes twice while the hub hasn't mirrored it; a create whose record a
+//! stopped run didn't write is found by its marker instead of sent again.
+//!
+//! A clone that can push sends too (740d6ca, `Mode.author`, `asMe`):
+//! its own new issues and comments, and edits of what it
+//! posted there, go out as you before the push, `link` records them here
+//! as the mirror records its own posts, and the push hands the hub those
+//! links: its mirror then takes the posts as the copies there instead of
+//! posting its own. Everything else stays with the mirror.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ic = @import("../import/contract.zig");
+const repo_mod = @import("../engine/repo.zig");
+const sync_mod = @import("../engine/sync.zig");
+const issue_model = @import("../model/issue.zig");
+const object = @import("../backend/object.zig");
+const exporter = @import("Exporter.zig");
+const text = @import("text.zig");
+const sent_mod = @import("sent.zig");
+const mirror_mod = @import("Mirror.zig");
+
+const contract = @import("../backend/contract.zig");
+const repo_config = @import("../engine/repo_config.zig");
+const import_cli = @import("../import/cli.zig");
+const token_mod = @import("../auth/token.zig");
+
+const Oid = object.Oid;
+const Issue = issue_model.Issue;
+const Comment = issue_model.Comment;
+const Record = sent_mod.Record;
+const fingerprint = sent_mod.fingerprint;
+const IdMap = std.StringHashMapUnmanaged(u64);
+const StateOf = struct { ic.State, ?ic.StateReason, []const u8 };
+
+pub const Mode = enum {
+    /// Can't push: in place of the push, the hub's mirror brings it in.
+    outsider,
+    /// Pushes too: only new issues and comments of yours and edits of what
+    /// you posted there go, before the push; `link` then records them.
+    author,
+};
+
+pub const Options = struct {
+    mode: Mode = .outsider,
+    /// The remote's key (its name, or `sync.remoteKey` of a URL): what it
+    /// has is what sync fetched last, `refs/issuez-sync/<remote>/seen/`.
+    remote: []const u8,
+    /// Emails that are you besides git's identity (the hub's name for you,
+    /// from the mirror's `[person]`). The forge's noreply address of the
+    /// account is always you.
+    emails: []const []const u8 = &.{},
+    dry_run: bool = false,
+    /// Forge writes in one run; the next run goes on.
+    max_writes: u32 = 200,
+    /// Only these issues, by full ID; null: every one.
+    only: ?[]const []const u8 = null,
+    cancel: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const What = enum {
+    issue,
+    title,
+    description,
+    state,
+    comment,
+    comment_edit,
+    comment_delete,
+    react,
+    unreact,
+};
+
+pub const Sent = struct {
+    id: []const u8,
+    title: []const u8,
+    number: u64,
+    what: What,
+    /// The comment's commit, for comments and their reactions.
+    comment: ?Oid = null,
+    emoji: ?[]const u8 = null,
+    /// Found on the forge by its marker after a run that stopped before
+    /// recording it: recorded now, not sent again.
+    repaired: bool = false,
+};
+
+pub const Held = struct {
+    id: []const u8,
+    title: []const u8,
+    why: Why,
+    /// The comments waiting.
+    comments: u32,
+
+    pub const Why = enum {
+        /// Locked there: only people with write access comment.
+        locked,
+        /// The hub has the issue, but not on this forge yet: its mirror
+        /// hasn't run since it was opened.
+        not_on_forge,
+    };
+};
+
+pub const Failure = struct { id: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
+
+pub const Result = struct {
+    repository: ic.Repository,
+    /// Who it wrote as.
+    account: ic.User,
+    sent: []const Sent,
+    held: []const Held,
+    failures: []const Failure,
+    writes: u32,
+    /// Why it stopped early: the write budget (`error.WriteBudget`), a
+    /// rate limit, the network, Canceled; the next run goes on.
+    stopped: ?anyerror = null,
+    problem: []const u8 = "",
+
+    pub fn count(r: Result, what: What) usize {
+        var n: usize = 0;
+        for (r.sent) |s| n += @intFromBool(s.what == what and !s.repaired);
+        return n;
+    }
+};
+
+/// git config `issue.<remote>.send`: true sends through the forge in
+/// place of a push, false pushes; null when unset (`git issue sync` asks
+/// once a push is refused).
+pub fn configured(comptime B: type, backend: *B, arena: Allocator, remote: []const u8) ?bool {
+    const key = std.fmt.allocPrint(arena, "issue.{s}.send", .{remote}) catch return null;
+    const v = (backend.configGet(arena, key) catch null) orelse return null;
+    for ([_][]const u8{ "true", "yes", "on", "1" }) |t|
+        if (std.ascii.eqlIgnoreCase(v, t)) return true;
+    for ([_][]const u8{ "false", "no", "off", "0" }) |f|
+        if (std.ascii.eqlIgnoreCase(v, f)) return false;
+    return null;
+}
+
+/// git config `issue.sendAsMe`: true, false, or null when unset.
+pub fn sendAsMe(comptime B: type, backend: *B, arena: Allocator) ?bool {
+    const v = (backend.configGet(arena, "issue.sendAsMe") catch null) orelse return null;
+    for ([_][]const u8{ "true", "yes", "on", "1" }) |t|
+        if (std.ascii.eqlIgnoreCase(v, t)) return true;
+    for ([_][]const u8{ "false", "no", "off", "0" }) |f|
+        if (std.ascii.eqlIgnoreCase(v, f)) return false;
+    return null;
+}
+
+/// Where a clone that pushes sends its own new issues and comments as
+/// you first (`Mode.author`), or null for nowhere.
+pub const AsMe = struct {
+    repository: ic.Repository,
+    /// `issue.sendAsMe` is true: without a token, say so. Else it is the
+    /// default, which needs a token you saved, and says nothing.
+    explicit: bool,
+
+    /// Whether the default may use a token from `source`: one you saved
+    /// (`git issue auth login`, git's credentials, upstream's file), not
+    /// the environment's or `--token`, which in CI are a bot's.
+    pub fn takes(source: token_mod.Source) bool {
+        return switch (source) {
+            .env, .flag => false,
+            .store, .git_credential, .upstream_file, .gh, .gt => true,
+        };
+    }
+};
+
+/// `issue.sendAsMe`, or by default: on where `.gitissuez` names a primary
+/// mirror (`config`) this clone trusts, which posts everything there
+/// anyway, so only who posts it changes. Off with `issue.sendAsMe false`, with
+/// `issue.<remote>.send` (that clone can't push), and in CI (`ci`).
+pub fn asMe(
+    comptime B: type,
+    backend: *B,
+    arena: Allocator,
+    remote: []const u8,
+    config: ?*const repo_config.RepoConfig,
+    ci: bool,
+) ?AsMe {
+    if (configured(B, backend, arena, remote) == true) return null;
+    const setting = sendAsMe(B, backend, arena);
+    if (setting == false) return null;
+    if (setting == true) return .{
+        .repository = targetOf(B, backend, arena, remote, config) orelse return null,
+        .explicit = true,
+    };
+    if (ci) return null;
+    const cfg = config orelse return null;
+    const m = cfg.primary() orelse return null;
+    // `.gitissuez` is anyone's commit: only a mirror you trusted here
+    // (`git issue mirror trust`) gets your writes by default.
+    if (!(repo_config.trusted(B, arena, backend, m) catch false)) return null;
+    return .{ .repository = m.repository() catch return null, .explicit = false };
+}
+
+/// Remembers the answer to "send through the forge?" in git config
+/// `issue.<remote>.send`, in place of what was there.
+pub fn remember(
+    comptime B: type,
+    backend: *B,
+    arena: Allocator,
+    remote: []const u8,
+    yes: bool,
+) (B.Error || Allocator.Error)!void {
+    const key = try std.fmt.allocPrint(arena, "issue.{s}.send", .{remote});
+    const old = backend.configGetAll(arena, key) catch &.{};
+    for (old) |v| backend.configUnsetValue(key, v) catch {};
+    try backend.configAdd(key, if (yes) "true" else "false");
+}
+
+/// Records here what was sent to the forge `r` (`Mode.author`), as the
+/// mirror records its own posts: the issue's `Provider-ID` and each
+/// comment's `Provider-Comment-ID`, where the issue doesn't have them
+/// yet. The push then tells the hub's mirror they are there. Returns how
+/// many it wrote.
+pub fn link(
+    comptime B: type,
+    repo: repo_mod.Repo(B),
+    arena: Allocator,
+    remote: []const u8,
+    r: ic.Repository,
+) repo_mod.Repo(B).Error!u32 {
+    const store: sent_mod.Store(B) = .{ .backend = repo.backend, .remote = remote };
+    var n: u32 = 0;
+    for (try store.ids(arena)) |id| {
+        const loaded = try store.load(arena, id);
+        const rec = loaded.record;
+        const number = rec.number orelse continue;
+        // Sent to another forge before: its links are its mirror's.
+        if (rec.provider) |p| {
+            const there = exporter.repositoryOf(p) orelse continue;
+            if (!sameRepository(there, r)) continue;
+        }
+        var issue = (try repo.find(arena, id)) orelse continue;
+        var linked = false;
+        for (issue.provider_ids) |pid| if (r.numberOf(pid) != null) {
+            linked = true;
+        };
+        if (!linked) {
+            _ = try repo.recordExport(arena, id, .{
+                .forge = r.forge.displayName(),
+                .number = number,
+                .what = .{ .issue = try r.providerId(arena, number) },
+            }, .{});
+            n += 1;
+            issue = (try repo.find(arena, id)) orelse continue;
+        }
+        for (rec.comments.items) |c| {
+            if (c.body == null) continue;
+            const done = for (issue.comments) |ic_| {
+                const cid = ic_.provider_comment_id orelse continue;
+                if (exporter.commentNumber(r, cid) == c.id) break true;
+            } else false;
+            if (done) continue;
+            const oid = for (issue.comments) |x| {
+                const hex = x.oid.hex();
+                if (std.mem.eql(u8, hex.slice(), c.oid)) break x.oid;
+            } else continue;
+            _ = try repo.recordExport(arena, id, .{
+                .forge = r.forge.displayName(),
+                .number = number,
+                .what = .{ .comment = .{
+                    .oid = oid,
+                    .provider_comment_id = try r.commentId(arena, c.id),
+                } },
+            }, .{});
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// After a push (`Mode.author`): the records of issues whose links the
+/// remote has now are dropped. The hub has what was sent, and says where.
+pub fn forget(
+    comptime B: type,
+    repo: repo_mod.Repo(B),
+    arena: Allocator,
+    remote: []const u8,
+) repo_mod.Repo(B).Error!void {
+    const store: sent_mod.Store(B) = .{ .backend = repo.backend, .remote = remote };
+    for (try store.ids(arena)) |id| {
+        var loaded = try store.load(arena, id);
+        const local = (try repo.find(arena, id)) orelse continue;
+        // What the push handed over, or a fetch found there since.
+        const there = for ([_]sync_mod.Record{ .pushed, .seen }) |kind| {
+            const name = try sync_mod.recordRef(arena, remote, kind, .issues, id);
+            const tip = (try repo.backend.resolveRef(name)) orelse continue;
+            if (tip.eql(local.tip)) break true;
+        } else false;
+        if (!there) continue;
+        loaded.record = .{};
+        store.save(arena, id, &loaded) catch |e| switch (e) {
+            error.RefConflict => {},
+            else => |x| return x,
+        };
+    }
+}
+
+fn sameRepository(a: ic.Repository, b: ic.Repository) bool {
+    return a.forge == b.forge and std.ascii.eqlIgnoreCase(a.host, b.host) and
+        std.ascii.eqlIgnoreCase(a.owner, b.owner) and std.ascii.eqlIgnoreCase(a.name, b.name);
+}
+
+/// Where sending goes: `.gitissuez`'s primary mirror (`config`), else
+/// the forge the remote's URL names; null when neither says.
+pub fn targetOf(
+    comptime B: type,
+    backend: *B,
+    arena: Allocator,
+    remote: []const u8,
+    config: ?*const repo_config.RepoConfig,
+) ?ic.Repository {
+    if (config) |cfg| if (cfg.primary()) |m| return m.repository() catch null;
+    const url = if (contract.isRemoteUrl(remote)) remote else blk: {
+        const key = std.fmt.allocPrint(arena, "remote.{s}.url", .{remote}) catch return null;
+        break :blk (backend.configGet(arena, key) catch null) orelse return null;
+    };
+    const parsed = (import_cli.parseRemoteUrl(arena, url) catch null) orelse return null;
+    return parsed.repository(parsed.forge orelse return null);
+}
+
+/// The key sync keeps a remote's refs under: its name, or `url-<hash>`.
+pub fn remoteKeyOf(arena: Allocator, remote: []const u8) Allocator.Error![]const u8 {
+    if (contract.isRemoteUrl(remote)) return sync_mod.remoteKey(arena, remote);
+    return remote;
+}
+
+pub const Waiting = struct {
+    id: []const u8,
+    /// The hub doesn't have the issue at all yet.
+    new: bool,
+    /// Comments sent and not in the hub's copy yet: their commits here.
+    comments: []const Oid,
+
+    pub fn hasComment(w: Waiting, oid: Oid) bool {
+        for (w.comments) |c| if (c.eql(oid)) return true;
+        return false;
+    }
+};
+
+/// What was sent through the forge and isn't back in the hub's copy yet
+/// (the remote's issues as sync fetched them last), by issue: what `ls`,
+/// `show` and the TUI mark as waiting. `remote` is the remote's key
+/// (`remoteKeyOf`).
+pub fn waiting(
+    comptime B: type,
+    repo: repo_mod.Repo(B),
+    arena: Allocator,
+    remote: []const u8,
+) repo_mod.Repo(B).Error![]const Waiting {
+    const store: sent_mod.Store(B) = .{ .backend = repo.backend, .remote = remote };
+    var out: std.ArrayList(Waiting) = .empty;
+    for (try store.ids(arena)) |id| {
+        const local = (try repo.find(arena, id)) orelse continue;
+        const name = try sync_mod.recordRef(arena, remote, .seen, .issues, id);
+        const hub_tip = try repo.backend.resolveRef(name);
+        if (hub_tip) |t| if (t.eql(local.tip)) continue;
+        const hub: ?Issue = if (hub_tip) |t|
+            try repo.load(arena, .{ .name = name, .tip = t })
+        else
+            null;
+        const loaded = try store.load(arena, id);
+        var comments: std.ArrayList(Oid) = .empty;
+        for (loaded.record.comments.items) |c| {
+            if (c.body == null) continue;
+            if (hub) |h| if (hubHas(h, c.oid)) continue;
+            for (local.comments) |lc| {
+                const hex = lc.oid.hex();
+                if (std.mem.eql(u8, hex.slice(), c.oid)) try comments.append(arena, lc.oid);
+            }
+        }
+        try out.append(arena, .{ .id = id, .new = hub == null, .comments = comments.items });
+    }
+    return out.items;
+}
+
+fn hubHas(hub: Issue, oid: []const u8) bool {
+    for (hub.comments) |c| {
+        const hex = c.oid.hex();
+        if (std.mem.eql(u8, hex.slice(), oid)) return true;
+        if (c.sent_commit) |s| if (std.mem.eql(u8, s, oid)) return true;
+    }
+    return false;
+}
+
+/// The local rules check of a clone that sends through a forge
+/// (`configured`): what the forge wouldn't take from you fails at once,
+/// instead of staying here unseen. `Repo.policy`; the front ends drop it
+/// for a write the user wants here only (`--local`).
+///
+/// Allowed: new issues with a title and a description; on your own
+/// issues the title, description, close (with a reason) and reopen;
+/// comments on any issue that isn't locked; edits and deletes of your
+/// own comments; reactions.
+pub fn Policy(comptime B: type) type {
+    return struct {
+        const Self = @This();
+        const R = repo_mod.Repo(B);
+
+        /// The emails that are you.
+        emails: []const []const u8,
+        /// The last refusal, for a front end's message.
+        last: ?R.Refusal = null,
+
+        pub fn policy(self: *Self) R.Policy {
+            return .{ .context = self, .check = check };
+        }
+
+        fn isMe(self: *const Self, email: []const u8) bool {
+            for (self.emails) |e| if (std.ascii.eqlIgnoreCase(e, email)) return true;
+            return false;
+        }
+
+        fn no(key: []const u8, why: []const u8) R.Refusal {
+            return .{ .key = key, .why = why };
+        }
+
+        fn check(
+            context: *anyopaque,
+            arena: Allocator,
+            current: ?*const Issue,
+            what: R.PolicyWrite,
+        ) ?R.Refusal {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.last = self.judge(arena, current, what);
+            return self.last;
+        }
+
+        fn judge(
+            self: *const Self,
+            arena: Allocator,
+            current: ?*const Issue,
+            what: R.PolicyWrite,
+        ) ?R.Refusal {
+            _ = arena;
+            const field = "the forge takes only a title and a description from you";
+            switch (what) {
+                .create => |c| {
+                    if (c.labels.len > 0) return no("Labels", field);
+                    if (c.assignees.len > 0) return no("Assignee", field);
+                    if (c.priority != null) return no("Priority", field);
+                    if (c.milestone != null) return no("Milestone", field);
+                    if (c.parent != null) return no("X-Parent", field);
+                    if (c.blocked_by.len > 0) return no("X-Blocked-By", field);
+                    if (c.start_date != null) return no("X-Start-Date", field);
+                    if (c.due_date != null) return no("X-Due-Date", field);
+                    if (c.estimate_minutes != null) return no("X-Estimate", field);
+                    if (c.workflow != null) return no("X-Workflow-State", field);
+                    if (c.number != null) return no("X-Number", field);
+                    if (c.locked) return no("X-Locked", field);
+                    if (c.ref != null) return no("X-Ref", field);
+                    if (c.extra.len > 0) return no(c.extra[0].key, field);
+                    if (c.attachments.len > 0) return no("X-Attachment", no_attachments);
+                    if (c.state != .open) return no("State", "a new issue starts open there");
+                    return null;
+                },
+                .update => |u| {
+                    const issue = current orelse return null;
+                    if (u.deleted != null)
+                        return no("Issue", "only the forge's maintainers delete issues there");
+                    if (u.reaction != null) return null;
+                    const e = u.edit;
+                    if (u.comment_event) |ce| {
+                        for (issue.comments) |c| if (c.oid.eql(ce.target)) {
+                            if (!self.isMe(c.author.email))
+                                return no("Comment", "it's someone else's comment");
+                            return null;
+                        };
+                        return null;
+                    }
+                    var rest = e;
+                    rest.title = null;
+                    rest.description = null;
+                    rest.state = null;
+                    rest.reason = null;
+                    rest.comment = null;
+                    rest.message = null;
+                    rest.expect_edits = null;
+                    if (!rest.isEmpty()) {
+                        const theirs = "on the forge only its maintainers change that";
+                        if (rest.attachments.isEmpty()) return no(firstField(rest), theirs);
+                        return no("X-Attachment", no_attachments);
+                    }
+                    if (e.fixed_by != null) return no("Fixed-By", theirs_field);
+                    if (e.release != null) return no("Release", theirs_field);
+                    const fields_too = e.title != null or e.description != null or e.state != null;
+                    if (fields_too and !self.isMe(issue.author.email))
+                        return no("Issue", "it's someone else's issue: comment instead");
+                    if (e.comment != null and issue.locked)
+                        return no("Comment", "the issue is locked there");
+                    return null;
+                },
+            }
+        }
+    };
+}
+
+const theirs_field = "the forge doesn't keep it";
+const no_attachments = "the forge takes no attachments from here";
+
+/// The first field an edit changes, by its trailer key.
+fn firstField(e: repo_mod.EditSpec) []const u8 {
+    if (e.set_labels != null or e.add_labels.len > 0 or e.remove_labels.len > 0) return "Labels";
+    if (e.set_assignees != null or e.add_assignees.len > 0 or e.remove_assignees.len > 0)
+        return "Assignee";
+    if (e.priority != null) return "Priority";
+    if (e.milestone != null) return "Milestone";
+    if (e.parent != null) return "X-Parent";
+    if (e.set_blocked_by != null or e.add_blocked_by.len > 0 or e.remove_blocked_by.len > 0)
+        return "X-Blocked-By";
+    if (e.start_date != null) return "X-Start-Date";
+    if (e.due_date != null) return "X-Due-Date";
+    if (e.estimate_minutes != null) return "X-Estimate";
+    if (e.workflow != null) return "X-Workflow-State";
+    if (e.rank != null) return "X-Rank";
+    if (e.number != null) return "X-Number";
+    if (e.locked != null) return "X-Locked";
+    if (e.ref != null) return "X-Ref";
+    if (e.extra.len > 0) return e.extra[0].key;
+    return "Issue";
+}
+
+pub fn Sender(comptime B: type, comptime F: type) type {
+    ic.assertForge(F);
+    return struct {
+        const Self = @This();
+        const Repo = repo_mod.Repo(B);
+        const Store = sent_mod.Store(B);
+
+        pub const Error = Repo.Error || ic.SourceError || Store.Error || error{WriteBudget};
+
+        repo: Repo,
+        forge: *F,
+
+        pub fn init(repo: Repo, forge: *F) Self {
+            return .{ .repo = repo, .forge = forge };
+        }
+
+        const Run = struct {
+            self: *Self,
+            arena: Allocator,
+            options: Options,
+            r: ic.Repository,
+            account: ic.User,
+            email: []const u8,
+            store: Store,
+            sent: std.ArrayList(Sent) = .empty,
+            held: std.ArrayList(Held) = .empty,
+            writes: u32 = 0,
+            /// What the account made on the forge, by marker: read once,
+            /// when an issue's create has no record.
+            made: ?IdMap = null,
+
+            fn write(ctx: *Run) Error!void {
+                if (ctx.options.cancel) |c| if (c.load(.acquire)) return error.Canceled;
+                if (ctx.writes >= ctx.options.max_writes) return error.WriteBudget;
+                ctx.writes += 1;
+            }
+
+            fn isMe(ctx: *const Run, email: []const u8) bool {
+                if (std.ascii.eqlIgnoreCase(email, ctx.email)) return true;
+                for (ctx.options.emails) |e| if (std.ascii.eqlIgnoreCase(email, e)) return true;
+                const login = exporter.noreplyLogin(ctx.r, email) orelse return false;
+                return std.ascii.eqlIgnoreCase(login, ctx.account.login);
+            }
+
+            fn byMe(ctx: *const Run, user: ic.User) bool {
+                if (ctx.account.id) |me| if (user.id) |id| return me == id;
+                return std.ascii.eqlIgnoreCase(user.login, ctx.account.login);
+            }
+
+            const Extra = struct {
+                comment: ?Oid = null,
+                emoji: ?[]const u8 = null,
+                repaired: bool = false,
+            };
+
+            fn note(ctx: *Run, issue: Issue, number: u64, what: What, x: Extra) Error!void {
+                try ctx.sent.append(ctx.arena, .{
+                    .id = issue.id,
+                    .title = issue.title,
+                    .number = number,
+                    .what = what,
+                    .comment = x.comment,
+                    .emoji = x.emoji,
+                    .repaired = x.repaired,
+                });
+            }
+
+            /// The issue on the remote, as sync fetched it last.
+            fn hubOf(ctx: *Run, id: []const u8) Error!?Issue {
+                const remote = ctx.options.remote;
+                const name = try sync_mod.recordRef(ctx.arena, remote, .seen, .issues, id);
+                const tip = (try ctx.self.repo.backend.resolveRef(name)) orelse return null;
+                return try ctx.self.repo.load(ctx.arena, .{ .name = name, .tip = tip });
+            }
+
+            fn numberOf(ctx: *const Run, issue: Issue) ?u64 {
+                for (issue.provider_ids) |pid| if (ctx.r.numberOf(pid)) |n| return n;
+                return null;
+            }
+
+            /// Issues the account opened with a marker: uuid → number.
+            fn madeByMarker(ctx: *Run, since: i64) Error!IdMap {
+                if (ctx.made) |m| return m;
+                var found: IdMap = .empty;
+                const list = try ctx.self.forge.createdBy(ctx.arena, ctx.account.login, .{
+                    .seconds = since - 600,
+                });
+                for (list) |m| {
+                    const mk = text.strip(m.body).marker orelse continue;
+                    if (mk == .issue) try found.put(ctx.arena, mk.issue, m.number);
+                }
+                ctx.made = found;
+                return found;
+            }
+
+            fn sendIssue(ctx: *Run, issue: Issue) Error!void {
+                const arena = ctx.arena;
+                const hub = try ctx.hubOf(issue.id);
+                var loaded = try ctx.store.load(arena, issue.id);
+                const rec = &loaded.record;
+                rec.account = ctx.account.login;
+                const before = ctx.sent.items.len;
+                const mine = ctx.isMe(issue.author.email);
+                var number = ctx.numberOf(issue) orelse rec.number;
+                // Made by this run: no comments there to look through.
+                var fresh = false;
+                if (number == null) {
+                    if (hub != null) {
+                        // Pushed already: the hub's mirror posts it.
+                        if (ctx.options.mode == .author) return;
+                        const pending = try ctx.myNewComments(issue, hub, rec);
+                        if (pending > 0) try ctx.held.append(arena, .{
+                            .id = issue.id,
+                            .title = issue.title,
+                            .why = .not_on_forge,
+                            .comments = pending,
+                        });
+                        return;
+                    }
+                    if (!mine) return;
+                    number = try ctx.create(issue, rec);
+                    if (number == null) return; // a dry run
+                    fresh = true;
+                    if (!ctx.options.dry_run) try ctx.store.save(arena, issue.id, &loaded);
+                }
+                const n = number.?;
+                rec.number = n;
+                rec.provider = try ctx.r.providerId(arena, n);
+                if (mine) try ctx.fields(issue, hub, rec, n, fresh);
+                try ctx.comments(issue, hub, rec, n, fresh);
+                // A pusher's reactions go with the mirror's.
+                if (ctx.options.mode == .outsider) try ctx.reactions(issue, hub, rec, n);
+                // A record only for what something was sent for: it's what
+                // sync takes the hub's copy by.
+                const sent_some = ctx.sent.items.len > before;
+                if (!ctx.options.dry_run and (sent_some or loaded.blob != null))
+                    try ctx.store.save(arena, issue.id, &loaded);
+            }
+
+            fn create(ctx: *Run, issue: Issue, rec: *Record) Error!?u64 {
+                if (ctx.options.dry_run) {
+                    try ctx.note(issue, 0, .issue, .{});
+                    return null;
+                }
+                const made = try ctx.madeByMarker(issue.created);
+                if (made.get(issue.id)) |n| {
+                    rec.number = n;
+                    rec.provider = try ctx.r.providerId(ctx.arena, n);
+                    rec.title = fingerprint(issue.title);
+                    rec.body = fingerprint(issue.description);
+                    try ctx.note(issue, n, .issue, .{
+                        .repaired = true,
+                    });
+                    return n;
+                }
+                try ctx.write();
+                const m = try ctx.self.forge.createIssue(ctx.arena, .{
+                    .title = issue.title,
+                    .body = try text.sentIssue(ctx.arena, issue.id, issue.description),
+                });
+                rec.number = m.number;
+                rec.provider = try ctx.r.providerId(ctx.arena, m.number);
+                rec.title = fingerprint(issue.title);
+                rec.body = fingerprint(issue.description);
+                rec.state = "open";
+                try ctx.note(issue, m.number, .issue, .{});
+                return m.number;
+            }
+
+            fn stateOf(ctx: *Run, issue: Issue) StateOf {
+                if (!ctx.self.repo.isDone(issue)) return .{ .open, null, "open" };
+                const named = switch (issue.state) {
+                    .other => |o| o,
+                    else => null,
+                };
+                const closed: StateOf = .{ .closed, null, "closed" };
+                const rs = issue.field("Reason") orelse named orelse return closed;
+                if (std.mem.eql(u8, rs, "completed"))
+                    return .{ .closed, .completed, "closed completed" };
+                if (std.mem.eql(u8, rs, "duplicate"))
+                    return .{ .closed, .duplicate, "closed duplicate" };
+                if (std.mem.eql(u8, rs, "wontfix") or std.mem.eql(u8, rs, "invalid"))
+                    return .{ .closed, .not_planned, "closed not_planned" };
+                return .{ .closed, null, "closed" };
+            }
+
+            /// Title, description and state of your own issue.
+            fn fields(
+                ctx: *Run,
+                issue: Issue,
+                hub: ?Issue,
+                rec: *Record,
+                number: u64,
+                fresh: bool,
+            ) Error!void {
+                var patch: ic.IssuePatch = .{};
+                const want_title = fingerprint(issue.title);
+                const hub_title = if (hub) |h| fingerprint(h.title) else null;
+                if (!same(want_title, rec.title) and !same(want_title, hub_title))
+                    patch.title = issue.title;
+                const want_body = fingerprint(issue.description);
+                const hub_body = if (hub) |h| fingerprint(h.description) else null;
+                if (!same(want_body, rec.body) and !same(want_body, hub_body)) {
+                    // The marker stays until the hub has the issue: it's
+                    // what the hub takes it by.
+                    patch.body = if (hub == null)
+                        try text.sentIssue(ctx.arena, issue.id, issue.description)
+                    else
+                        issue.description;
+                }
+                const st, const reason, const label = ctx.stateOf(issue);
+                const hub_state = if (hub) |h| ctx.stateOf(h)[2] else null;
+                const rec_same = if (rec.state) |s| std.mem.eql(u8, s, label) else false;
+                const hub_same = if (hub_state) |s| std.mem.eql(u8, s, label) else false;
+                // A new issue starts open there.
+                const as_made = rec.state == null and hub == null and st == .open;
+                if (!rec_same and !hub_same and !as_made) {
+                    patch.state = st;
+                    patch.state_reason = reason;
+                }
+                if (patch.isEmpty()) return;
+                // A pusher's issue the mirror posted is the mirror's to edit.
+                if (ctx.options.mode == .author and !fresh and rec.title == null) {
+                    const there = try ctx.self.forge.issue(ctx.arena, number);
+                    if (!ctx.byMe(there.author)) return;
+                }
+                if (!ctx.options.dry_run) {
+                    try ctx.write();
+                    _ = try ctx.self.forge.editIssue(ctx.arena, number, patch);
+                }
+                if (patch.title != null) {
+                    rec.title = want_title;
+                    try ctx.note(issue, number, .title, .{});
+                }
+                if (patch.body != null) {
+                    rec.body = want_body;
+                    try ctx.note(issue, number, .description, .{});
+                }
+                if (patch.state != null) {
+                    rec.state = label;
+                    try ctx.note(issue, number, .state, .{});
+                }
+            }
+
+            /// The forge's ID of each comment, by commit (hex), from the
+            /// local view's records and imports, and what was sent.
+            fn forgeIds(ctx: *Run, issue: Issue, rec: *const Record) Error!IdMap {
+                var ids: IdMap = .empty;
+                for (issue.comments) |c| {
+                    const cid = c.provider_comment_id orelse continue;
+                    const id = exporter.commentNumber(ctx.r, cid) orelse continue;
+                    if (c.exported_commit) |target| {
+                        try ids.put(ctx.arena, target, id);
+                    } else {
+                        const hex = c.oid.hex();
+                        try ids.put(ctx.arena, try ctx.arena.dupe(u8, hex.slice()), id);
+                        if (c.sent_commit) |s| try ids.put(ctx.arena, s, id);
+                    }
+                }
+                for (rec.comments.items) |c| {
+                    const gop = try ids.getOrPut(ctx.arena, c.oid);
+                    if (!gop.found_existing) gop.value_ptr.* = c.id;
+                }
+                return ids;
+            }
+
+            /// The hub's copy of a comment: the same commit, or the one it
+            /// imported from what was sent.
+            fn hubComment(hub: ?Issue, oid: []const u8) ?Comment {
+                const h = hub orelse return null;
+                for (h.comments) |c| {
+                    const hex = c.oid.hex();
+                    if (std.mem.eql(u8, hex.slice(), oid)) return c;
+                    if (c.sent_commit) |s| if (std.mem.eql(u8, s, oid)) return c;
+                }
+                return null;
+            }
+
+            fn myNewComments(ctx: *Run, issue: Issue, hub: ?Issue, rec: *const Record) Error!u32 {
+                var n: u32 = 0;
+                for (issue.comments) |c| {
+                    if (!isText(c) or c.deleted or c.purged or !ctx.isMe(c.author.email)) continue;
+                    const hex = c.oid.hex();
+                    const oid = hex.slice();
+                    if (hubComment(hub, oid) != null or rec.comment(oid) != null) continue;
+                    n += 1;
+                }
+                return n;
+            }
+
+            fn comments(
+                ctx: *Run,
+                issue: Issue,
+                hub: ?Issue,
+                rec: *Record,
+                number: u64,
+                fresh: bool,
+            ) Error!void {
+                const arena = ctx.arena;
+                const forge = ctx.self.forge;
+                const ids = try ctx.forgeIds(issue, rec);
+                var posted: ?IdMap = null;
+                // A pusher's comments there that are theirs, not the
+                // mirror's copies: read once, when one has an edit.
+                var own: ?std.AutoHashMapUnmanaged(u64, void) = null;
+                const author = ctx.options.mode == .author;
+                var held: u32 = 0;
+                for (issue.comments) |c| {
+                    if (!isText(c) or !ctx.isMe(c.author.email)) continue;
+                    const hex = c.oid.hex();
+                    const oid = try arena.dupe(u8, hex.slice());
+                    const there = hubComment(hub, oid);
+                    const sent = rec.comment(oid);
+                    const id = ids.get(oid);
+                    if (c.deleted or c.purged) {
+                        const cid = id orelse continue;
+                        if (sent) |s| if (s.body == null) continue;
+                        if (there) |t| if (t.deleted) continue;
+                        if (sent == null and there == null) continue;
+                        if (author and sent == null and !(try ctx.ownThere(&own, number, cid)))
+                            continue;
+                        if (!ctx.options.dry_run) {
+                            try ctx.write();
+                            forge.deleteComment(arena, number, cid) catch |err| switch (err) {
+                                error.NotFound => {},
+                                else => return err,
+                            };
+                            try rec.setComment(arena, .{ .oid = oid, .id = cid, .body = null });
+                        }
+                        try ctx.note(issue, number, .comment_delete, .{
+                            .comment = c.oid,
+                        });
+                        continue;
+                    }
+                    const body = commentText(arena, c) catch return error.OutOfMemory;
+                    const want = fingerprint(body);
+                    if (id) |cid| {
+                        const sent_same = if (sent) |s| same(want, s.body) else false;
+                        const hub_same = if (there) |t|
+                            same(want, fingerprint(try commentText(arena, t)))
+                        else
+                            false;
+                        if (sent_same or hub_same) continue;
+                        if (sent == null and there == null) continue;
+                        if (author and sent == null and !(try ctx.ownThere(&own, number, cid)))
+                            continue;
+                        const out = if (there == null)
+                            try text.sentComment(arena, oid, body)
+                        else
+                            body;
+                        if (!ctx.options.dry_run) {
+                            try ctx.write();
+                            const edited = forge.editComment(arena, number, cid, out);
+                            _ = edited catch |err| switch (err) {
+                                error.NotFound => continue,
+                                else => return err,
+                            };
+                            try rec.setComment(arena, .{ .oid = oid, .id = cid, .body = want });
+                        }
+                        try ctx.note(issue, number, .comment_edit, .{
+                            .comment = c.oid,
+                        });
+                        continue;
+                    }
+                    if (there != null) continue; // on the hub, not on this forge yet
+                    // Someone who can push comments on a locked issue too.
+                    if (issue.locked and !author) {
+                        held += 1;
+                        continue;
+                    }
+                    if (ctx.options.dry_run) {
+                        try ctx.note(issue, number, .comment, .{
+                            .comment = c.oid,
+                        });
+                        continue;
+                    }
+                    if (posted == null)
+                        posted = if (fresh) .empty else try ctx.postedByMarker(number);
+                    if (posted.?.get(oid)) |cid| {
+                        try rec.setComment(arena, .{ .oid = oid, .id = cid, .body = want });
+                        try ctx.note(issue, number, .comment, .{
+                            .comment = c.oid,
+                            .repaired = true,
+                        });
+                        continue;
+                    }
+                    try ctx.write();
+                    const out = try text.sentComment(arena, oid, body);
+                    const made = try forge.createComment(arena, number, out);
+                    try rec.setComment(arena, .{ .oid = oid, .id = made.id, .body = want });
+                    try ctx.note(issue, number, .comment, .{
+                        .comment = c.oid,
+                    });
+                }
+                if (held > 0) try ctx.held.append(arena, .{
+                    .id = issue.id,
+                    .title = issue.title,
+                    .why = .locked,
+                    .comments = held,
+                });
+            }
+
+            fn ownThere(
+                ctx: *Run,
+                own: *?std.AutoHashMapUnmanaged(u64, void),
+                number: u64,
+                id: u64,
+            ) Error!bool {
+                if (own.* == null) {
+                    var found: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                    for (try ctx.self.forge.comments(ctx.arena, number)) |rc| {
+                        if (ctx.byMe(rc.author)) try found.put(ctx.arena, rc.id, {});
+                    }
+                    own.* = found;
+                }
+                return own.*.?.contains(id);
+            }
+
+            fn postedByMarker(ctx: *Run, number: u64) Error!IdMap {
+                var found: IdMap = .empty;
+                for (try ctx.self.forge.comments(ctx.arena, number)) |rc| {
+                    if (!ctx.byMe(rc.author)) continue;
+                    const mk = text.strip(rc.body).marker orelse continue;
+                    if (mk == .comment) try found.put(ctx.arena, mk.comment, rc.id);
+                }
+                return found;
+            }
+
+            /// Your reactions: those the local view has and neither the
+            /// hub nor the record does go out; those the record or the
+            /// hub has and the local view doesn't are taken back.
+            fn reactions(ctx: *Run, issue: Issue, hub: ?Issue, rec: *Record, n: u64) Error!void {
+                const number = n;
+                const arena = ctx.arena;
+                const ids = try ctx.forgeIds(issue, rec);
+                var want: std.ArrayList(sent_mod.Reaction) = .empty;
+                for (issue.reactions) |x| {
+                    if (!ctx.anyMe(x.users)) continue;
+                    const target = try targetHex(arena, x.target);
+                    const emoji = mirror_mod.forgeEmoji(x.emoji) orelse continue;
+                    try want.append(arena, .{ .target = target, .emoji = emoji });
+                }
+                var have: std.ArrayList(sent_mod.Reaction) = .empty;
+                try have.appendSlice(arena, rec.reactions.items);
+                if (hub) |h| for (h.reactions) |x| {
+                    if (!ctx.anyMe(x.users)) continue;
+                    const target = try targetHex(arena, x.target);
+                    const emoji = mirror_mod.forgeEmoji(x.emoji) orelse continue;
+                    try have.append(arena, .{ .target = target, .emoji = emoji });
+                };
+                for (want.items) |x| {
+                    if (contains(have.items, x)) continue;
+                    const cid: ?u64 = if (x.target) |t| ids.get(t) orelse continue else null;
+                    if (!ctx.options.dry_run) {
+                        try ctx.write();
+                        try ctx.self.forge.react(arena, number, cid, x.emoji);
+                        try rec.setReaction(arena, x, true);
+                    }
+                    try ctx.note(issue, number, .react, .{
+                        .comment = try oidOf(x.target, issue),
+                        .emoji = x.emoji,
+                    });
+                }
+                for (have.items, 0..) |x, k| {
+                    if (contains(want.items, x)) continue;
+                    if (contains(have.items[0..k], x)) continue;
+                    const cid: ?u64 = if (x.target) |t| ids.get(t) orelse continue else null;
+                    if (!ctx.options.dry_run) {
+                        try ctx.write();
+                        try ctx.self.forge.unreact(arena, number, cid, x.emoji);
+                        try rec.setReaction(arena, x, false);
+                    }
+                    try ctx.note(issue, number, .unreact, .{
+                        .comment = try oidOf(x.target, issue),
+                        .emoji = x.emoji,
+                    });
+                }
+            }
+
+            fn anyMe(ctx: *const Run, users: []const issue_model.ReactionUser) bool {
+                for (users) |u| if (ctx.isMe(u.email)) return true;
+                return false;
+            }
+        };
+
+        pub fn run(self: *Self, arena: Allocator, options: Options) Error!Result {
+            const ident = try self.repo.backend.identity(arena);
+            const account = try self.forge.me(arena);
+            var ctx: Run = .{
+                .self = self,
+                .arena = arena,
+                .options = options,
+                .r = self.forge.repository(),
+                .account = account,
+                .email = ident.author.email,
+                .store = .{ .backend = self.repo.backend, .remote = options.remote },
+            };
+            var failures: std.ArrayList(Failure) = .empty;
+            var stopped: ?anyerror = null;
+            const all = try self.repo.loadAll(arena);
+            std.mem.sort(Issue, all, {}, byCreated);
+            for (all) |issue| {
+                if (options.only) |only| if (!isIn(only, issue.id)) continue;
+                ctx.sendIssue(issue) catch |err| {
+                    if (stops(err)) {
+                        stopped = err;
+                        break;
+                    }
+                    try failures.append(arena, .{
+                        .id = issue.id,
+                        .number = ctx.numberOf(issue),
+                        .err = err,
+                        .problem = try arena.dupe(u8, self.forge.problem()),
+                    });
+                };
+            }
+            return .{
+                .repository = ctx.r,
+                .account = account,
+                .sent = ctx.sent.items,
+                .held = ctx.held.items,
+                .failures = failures.items,
+                .writes = ctx.writes,
+                .stopped = stopped,
+                .problem = if (stopped != null) try arena.dupe(u8, self.forge.problem()) else "",
+            };
+        }
+
+        fn byCreated(_: void, a: Issue, b: Issue) bool {
+            if (a.created != b.created) return a.created < b.created;
+            return std.mem.lessThan(u8, a.id, b.id);
+        }
+
+        fn stops(err: anyerror) bool {
+            return switch (err) {
+                error.WriteBudget,
+                error.RateLimited,
+                error.Network,
+                error.NotSignedIn,
+                error.ToolMissing,
+                error.Canceled,
+                error.OutOfMemory,
+                => true,
+                else => false,
+            };
+        }
+    };
+}
+
+fn same(a: sent_mod.Fingerprint, b: ?sent_mod.Fingerprint) bool {
+    const x = b orelse return false;
+    return std.mem.eql(u8, &a, &x);
+}
+
+fn isText(c: Comment) bool {
+    return c.kind == .comment and !c.is_merge;
+}
+
+/// The comment's whole text: subject, blank line, body.
+fn commentText(arena: Allocator, c: Comment) Allocator.Error![]const u8 {
+    if (c.history.len > 0) return c.history[c.history.len - 1].text;
+    if (c.body.len == 0) return c.subject;
+    const body = try std.mem.join(arena, "\n", c.body);
+    return std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ c.subject, body });
+}
+
+fn targetHex(arena: Allocator, target: ?Oid) Allocator.Error!?[]const u8 {
+    const t = target orelse return null;
+    const hex = t.hex();
+    return try arena.dupe(u8, hex.slice());
+}
+
+fn oidOf(target: ?[]const u8, issue: Issue) Allocator.Error!?Oid {
+    const t = target orelse return null;
+    for (issue.comments) |c| {
+        const hex = c.oid.hex();
+        if (std.mem.eql(u8, hex.slice(), t)) return c.oid;
+    }
+    return null;
+}
+
+fn contains(list: []const sent_mod.Reaction, x: sent_mod.Reaction) bool {
+    for (list) |y| {
+        if ((x.target == null) != (y.target == null)) continue;
+        if (x.target) |t| if (!std.mem.eql(u8, t, y.target.?)) continue;
+        if (std.mem.eql(u8, x.emoji, y.emoji)) return true;
+    }
+    return false;
+}
+
+fn isIn(list: []const []const u8, id: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, id)) return true;
+    return false;
+}
+
+const testing = std.testing;
+const GitSim = @import("../backend/GitSim.zig");
+const FakeForge = @import("../import/FakeForge.zig");
+const TestRepo = @import("../engine/test_repo.zig").TestRepo;
+
+const Fixture = struct {
+    fx: TestRepo = .{},
+    forge: FakeForge = undefined,
+    arena: Allocator = undefined,
+    repo: repo_mod.Repo(GitSim) = undefined,
+
+    const bob: object.Signature = .{
+        .name = "Bob",
+        .email = "bob@example.org",
+        .time = 1_700_000_000,
+        .tz_offset_minutes = 0,
+    };
+
+    fn setUp(t: *Fixture, seed: u64) !void {
+        t.arena, _, t.repo = try t.fx.open(seed);
+        t.forge = .init(t.arena);
+        t.forge.account = .{ .login = "ada", .id = 7, .name = "Ada" };
+    }
+
+    fn run(t: *Fixture, options: Options) !Result {
+        var s = Sender(GitSim, FakeForge).init(t.repo, &t.forge);
+        var o = options;
+        if (o.remote.len == 0) o.remote = "origin";
+        return s.run(t.arena, o);
+    }
+
+    /// The hub has the issue as it is here now: sync fetched it.
+    fn fetched(t: *Fixture, id: []const u8) !void {
+        const issue = (try t.repo.find(t.arena, id)).?;
+        const name = try sync_mod.recordRef(t.arena, "origin", .seen, .issues, id);
+        const old = try t.repo.backend.resolveRef(name);
+        try t.repo.backend.updateRefs(&.{.{
+            .name = name,
+            .op = if (old) |o|
+                .{ .update = .{ .new = issue.tip, .old = o } }
+            else
+                .{ .create = issue.tip },
+        }});
+    }
+};
+
+test "send: your new issue, comments and reactions go once, as you; others' stay" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(71);
+    const a = try t.repo.create(t.arena, .{
+        .title = "Crash on start",
+        .body = "It crashes.",
+    }, .{});
+    const said = try t.repo.comment(t.arena, a.id, .{ .text = "Same here" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Bob's", .author = Fixture.bob }, .{});
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "+1" }, .{});
+    _ = try t.repo.create(t.arena, .{ .title = "Bob's idea", .author = Fixture.bob }, .{});
+
+    const dry = try t.run(.{ .remote = "", .dry_run = true });
+    try testing.expectEqual(@as(usize, 1), dry.count(.issue));
+    try testing.expectEqual(@as(usize, 0), t.forge.count());
+
+    const r = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 1), r.count(.issue));
+    try testing.expectEqual(@as(usize, 1), r.count(.comment));
+    try testing.expectEqual(@as(usize, 1), r.count(.react));
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    const ra = t.forge.get(1).?;
+    try testing.expectEqualStrings("ada", ra.author);
+    try testing.expectEqualStrings(a.id, text.strip(ra.body).marker.?.issue);
+    try testing.expectEqualStrings("It crashes.", text.withoutMarker(ra.body));
+    try testing.expectEqual(@as(usize, 1), ra.comments.items.len);
+    const hex = said.tip.hex();
+    const c0 = &ra.comments.items[0];
+    try testing.expectEqualStrings(hex.slice(), text.strip(c0.body).marker.?.comment);
+    try testing.expectEqualStrings("Same here", text.withoutMarker(c0.body));
+    try testing.expectEqual(@as(usize, 1), ra.reactions.items.len);
+
+    const again = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(u32, 0), again.writes);
+    try testing.expectEqual(@as(usize, 0), again.sent.len);
+
+    // Edits before the hub has it keep the markers.
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .title = "Crash on start-up",
+        .description = "Always.",
+    }, .{});
+    _ = try t.repo.commentEvent(t.arena, a.id, .{
+        .target = said.tip,
+        .event = .edit,
+        .text = "Same here, on 2.0",
+    }, .{});
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "+1", .present = false }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "completed" }, .{});
+    const e = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), e.failures.len);
+    try testing.expectEqual(@as(usize, 1), e.count(.title));
+    try testing.expectEqual(@as(usize, 1), e.count(.description));
+    try testing.expectEqual(@as(usize, 1), e.count(.state));
+    try testing.expectEqual(@as(usize, 1), e.count(.comment_edit));
+    try testing.expectEqual(@as(usize, 1), e.count(.unreact));
+    try testing.expectEqualStrings("Crash on start-up", ra.title);
+    try testing.expectEqualStrings(a.id, text.strip(ra.body).marker.?.issue);
+    try testing.expectEqualStrings("Always.", text.withoutMarker(ra.body));
+    try testing.expectEqual(ic.State.closed, ra.state);
+    try testing.expectEqual(ic.StateReason.completed, ra.state_reason.?);
+    try testing.expectEqualStrings("Same here, on 2.0", text.withoutMarker(c0.body));
+    try testing.expect(text.strip(c0.body).marker != null);
+    try testing.expectEqual(@as(usize, 0), ra.reactions.items.len);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{ .remote = "" })).writes);
+
+    _ = try t.repo.commentEvent(t.arena, a.id, .{ .target = said.tip, .event = .delete }, .{});
+    const d = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 1), d.count(.comment_delete));
+    try testing.expect(ra.comments.items[0].deleted);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{ .remote = "" })).writes);
+}
+
+test "send: a create whose record a stopped run didn't write is found by its marker" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(72);
+    const a = try t.repo.create(t.arena, .{ .title = "One" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "First" }, .{});
+    // me, createdBy, createIssue: the create lands, its answer doesn't.
+    t.forge.fail_at = .{ .call = t.forge.calls + 2, .err = error.Network, .after = true };
+    const r = try t.run(.{ .remote = "" });
+    try testing.expectEqual(error.Network, r.stopped.?);
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    t.forge.fail_at = null;
+    const again = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), again.failures.len);
+    try testing.expectEqual(@as(usize, 1), t.forge.count());
+    try testing.expectEqual(@as(usize, 1), again.sent.len - again.count(.comment));
+    try testing.expect(again.sent[0].repaired);
+    try testing.expectEqual(@as(usize, 1), again.count(.comment));
+
+    // The same for a comment.
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Second" }, .{});
+    // me, createComment (postedByMarker reads first: comments).
+    t.forge.fail_at = .{ .call = t.forge.calls + 2, .err = error.Network, .after = true };
+    _ = try t.run(.{ .remote = "" });
+    t.forge.fail_at = null;
+    const c = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(u32, 0), c.writes);
+    try testing.expectEqual(@as(usize, 2), t.forge.get(1).?.comments.items.len);
+}
+
+test "send: what the hub has isn't sent; an issue on the hub but not on the forge waits" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(73);
+    // On the hub, not mirrored to the forge yet.
+    const a = try t.repo.create(t.arena, .{ .title = "Pushed before" }, .{});
+    try t.fetched(a.id);
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "New here" }, .{});
+    const r = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), r.sent.len);
+    try testing.expectEqual(@as(usize, 1), r.held.len);
+    try testing.expectEqual(Held.Why.not_on_forge, r.held[0].why);
+    try testing.expectEqual(@as(usize, 0), t.forge.count());
+
+    // Mirrored since: the hub records its number there. Only the new
+    // comment goes; the title the hub has doesn't.
+    const n = try t.forge.openBy("mirror-bot", "Pushed before", "");
+    _ = try t.repo.recordExport(t.arena, a.id, .{
+        .forge = "Forgejo",
+        .number = n,
+        .what = .{ .issue = try t.forge.repo.providerId(t.arena, n) },
+    }, .{});
+    const s = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), s.failures.len);
+    try testing.expectEqual(@as(usize, 1), s.sent.len);
+    try testing.expectEqual(@as(usize, 1), s.count(.comment));
+
+    // Locked there: comments wait.
+    _ = try t.repo.edit(t.arena, a.id, .{ .locked = true }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Held" }, .{});
+    const l = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), l.sent.len);
+    try testing.expectEqual(Held.Why.locked, l.held[0].why);
+}
+
+test "policy: what the forge wouldn't take from you fails at once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(74);
+    const mine = try t.repo.create(t.arena, .{ .title = "Mine" }, .{});
+    const theirs = try t.repo.create(t.arena, .{ .title = "Bob's", .author = Fixture.bob }, .{});
+    const said = try t.repo.comment(t.arena, theirs.id, .{
+        .text = "Bob says",
+        .author = Fixture.bob,
+    }, .{});
+    var p: Policy(GitSim) = .{ .emails = &.{"sim@example.invalid"} };
+    var repo = t.repo;
+    repo.policy = p.policy();
+
+    // Yours: title, description, close; a label isn't.
+    _ = try repo.edit(t.arena, mine.id, .{ .title = "Mine, better", .description = "Now." }, .{});
+    _ = try repo.setState(t.arena, mine.id, .{ .state = .closed, .reason = "completed" }, .{});
+    try testing.expectError(
+        error.NotAllowedHere,
+        repo.edit(t.arena, mine.id, .{ .add_labels = &.{"bug"} }, .{}),
+    );
+    try testing.expectError(
+        error.NotAllowedHere,
+        repo.create(t.arena, .{ .title = "Labeled", .labels = &.{"bug"} }, .{}),
+    );
+    _ = try repo.create(t.arena, .{ .title = "Plain", .body = "Text." }, .{});
+    try testing.expectError(error.NotAllowedHere, repo.setDeleted(t.arena, mine.id, .{}, .{}));
+
+    // Someone else's: comments and reactions, not their fields or text.
+    _ = try repo.comment(t.arena, theirs.id, .{ .text = "Me too" }, .{});
+    _ = try repo.react(t.arena, theirs.id, .{ .target = said.tip, .emoji = "+1" }, .{});
+    try testing.expectError(
+        error.NotAllowedHere,
+        repo.edit(t.arena, theirs.id, .{ .title = "Renamed" }, .{}),
+    );
+    try testing.expectError(error.NotAllowedHere, repo.commentEvent(t.arena, theirs.id, .{
+        .target = said.tip,
+        .event = .edit,
+        .text = "Not mine",
+    }, .{}));
+
+    // Locked there: no comments.
+    _ = try t.repo.edit(t.arena, theirs.id, .{ .locked = true }, .{});
+    try testing.expectError(
+        error.NotAllowedHere,
+        repo.comment(t.arena, theirs.id, .{ .text = "Again" }, .{}),
+    );
+    // Without the policy (`--local`): written here.
+    _ = try t.repo.comment(t.arena, theirs.id, .{ .text = "Here only" }, .{});
+}
+
+test "waiting: what was sent and isn't back in the hub's copy" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(75);
+    const a = try t.repo.create(t.arena, .{ .title = "New" }, .{});
+    const b = try t.repo.create(t.arena, .{ .title = "On the hub" }, .{});
+    try t.fetched(b.id);
+    const n = try t.forge.openBy("mirror-bot", "On the hub", "");
+    _ = try t.repo.recordExport(t.arena, b.id, .{
+        .forge = "Forgejo",
+        .number = n,
+        .what = .{ .issue = try t.forge.repo.providerId(t.arena, n) },
+    }, .{});
+    try t.fetched(b.id);
+    const said = try t.repo.comment(t.arena, b.id, .{ .text = "Sent" }, .{});
+    try testing.expectEqual(@as(usize, 0), (try waiting(GitSim, t.repo, t.arena, "origin")).len);
+    _ = try t.run(.{ .remote = "" });
+    const w = try waiting(GitSim, t.repo, t.arena, "origin");
+    try testing.expectEqual(@as(usize, 2), w.len);
+    for (w) |x| {
+        if (std.mem.eql(u8, x.id, a.id)) try testing.expect(x.new);
+        if (std.mem.eql(u8, x.id, b.id)) {
+            try testing.expect(!x.new);
+            try testing.expect(x.hasComment(said.tip));
+        }
+    }
+    // Back: the hub's copy is the local one.
+    try t.fetched(b.id);
+    try testing.expectEqual(@as(usize, 1), (try waiting(GitSim, t.repo, t.arena, "origin")).len);
+}
+
+test "as me: by default only to a trusted primary mirror, outside CI; issue.sendAsMe decides" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(73);
+    const b = t.repo.backend;
+    const a = t.arena;
+    try b.configAdd("remote.origin.url", "https://github.com/acme/app.git");
+    const cfg = try repo_config.parse(a,
+        \\[mirrors]
+        \\    primary = codeberg
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+    );
+    // No mirror named: nothing by default.
+    try testing.expect(asMe(GitSim, b, a, "origin", null, false) == null);
+    // Named, not trusted here: nothing.
+    try testing.expect(asMe(GitSim, b, a, "origin", &cfg, false) == null);
+    _ = try repo_config.trust(GitSim, a, b, cfg.primary().?);
+    const on = asMe(GitSim, b, a, "origin", &cfg, false).?;
+    try testing.expect(!on.explicit);
+    try testing.expectEqualStrings("codeberg.org", on.repository.host);
+    try testing.expect(asMe(GitSim, b, a, "origin", &cfg, true) == null);
+    try testing.expect(AsMe.takes(.store) and !AsMe.takes(.env) and !AsMe.takes(.flag));
+    // Off.
+    try b.configAdd("issue.sendAsMe", "false");
+    try testing.expect(asMe(GitSim, b, a, "origin", &cfg, false) == null);
+    // On: the remote's forge too, any token, in CI too.
+    try b.configUnsetValue("issue.sendAsMe", "false");
+    try b.configAdd("issue.sendAsMe", "true");
+    const url = asMe(GitSim, b, a, "origin", null, true).?;
+    try testing.expect(url.explicit);
+    try testing.expectEqualStrings("github.com", url.repository.host);
+    // A clone that can't push sends in place of the push instead.
+    try b.configAdd("issue.origin.send", "true");
+    try testing.expect(asMe(GitSim, b, a, "origin", &cfg, false) == null);
+}

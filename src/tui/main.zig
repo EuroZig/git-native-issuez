@@ -14,6 +14,7 @@ const sync_job = @import("sync_job.zig");
 const star = @import("star.zig");
 const user_state = @import("user_state.zig");
 const custom_view = @import("custom_view.zig");
+const import_job = @import("import_job.zig");
 const local_time = issuez.local_time;
 
 const GitProcess = issuez.backend.GitProcess;
@@ -51,6 +52,12 @@ const Event = union(enum) {
     star_checked,
     /// The star was given: `StarWorker.outcome`.
     star_done,
+    /// The import's plan is read: `ImportWorker.rows`.
+    import_planned,
+    /// The import is over, or its plan failed: `ImportWorker.summary`.
+    import_done,
+    /// The mirror run is over: `MirrorWorker.text`.
+    mirror_done,
 };
 
 /// Syncs as a task of their own with a git of their own, so the UI
@@ -82,6 +89,8 @@ const SyncWorker = struct {
     phase: std.atomic.Value(u8) = .init(0),
     /// Written by the task before it posts `sync_done`.
     summary: sync_job.Summary = .{},
+    /// The task's git, while it runs: what sending reads.
+    job_git: ?*GitProcess = null,
 
     /// error.SyncRunning when one runs already.
     fn start(
@@ -145,9 +154,139 @@ const SyncWorker = struct {
             return out;
         };
         defer git.close();
+        w.job_git = &git;
+        defer w.job_git = null;
         return sync_job.run(GitProcess, &git, a, remote, w.kind, w.auto, w.fetched, .{
             .context = w,
             .phase = onPhase,
+        }, .{ .context = w, .run = send, .author = sendAsMe, .offer = offer });
+    }
+
+    const connect = issuez.import.connect;
+
+    /// The forge sending goes to, connected with your token; null after
+    /// failing `out` (`quiet`: leaves `out` as it is).
+    fn forgeFor(
+        w: *SyncWorker,
+        a: std.mem.Allocator,
+        git: *GitProcess,
+        remote: []const u8,
+        out: *sync_job.Summary,
+        quiet: bool,
+    ) ?struct { connect.Connection, issuez.import.contract.Repository } {
+        const sender = issuez.mirror.sender;
+        const cfg = issuez.repo_config.load(GitProcess, a, git) catch null;
+        const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
+        const r = sender.targetOf(GitProcess, git, a, remote, cfg_ptr) orelse {
+            if (!quiet) out.fail("can't tell which forge to send to for {s}", .{remote});
+            return null;
+        };
+        const conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
+            .tokens = tokenOptionsOf(w.io, a, w.environ_map, git),
+        }) catch {
+            if (!quiet) out.fail("out of memory", .{});
+            return null;
+        };
+        return .{ conn, r };
+    }
+
+    /// Before the push, where `sender.asMe` says: your new issues and
+    /// comments go to the forge as you, and are linked here.
+    fn sendAsMe(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        remote: []const u8,
+        out: *sync_job.Summary,
+    ) void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        const git = w.job_git orelse return;
+        const sender = issuez.mirror.sender;
+        const cfg = issuez.repo_config.load(GitProcess, a, git) catch null;
+        const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
+        const ci = w.environ_map.get("CI") != null;
+        const as_me = sender.asMe(GitProcess, git, a, remote, cfg_ptr, ci) orelse return;
+        const r = as_me.repository;
+        var conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
+            .tokens = tokenOptionsOf(w.io, a, w.environ_map, git),
+        }) catch return;
+        defer conn.deinit();
+        if (as_me.explicit) {
+            if (conn.credential == null and conn.kind == .http) return;
+        } else {
+            const cred = conn.credential orelse return;
+            if (!sender.AsMe.takes(cred.source)) return;
+        }
+        const repo = issuez.Repo(GitProcess).open(a, git) catch return;
+        var s = issuez.mirror.Sender(GitProcess, connect.AnyForge).init(repo, &conn.forge);
+        const key = sender.remoteKeyOf(a, remote) catch remote;
+        const res = s.run(a, .{ .remote = key, .mode = .author }) catch return;
+        for (res.sent) |x| out.as_me += @intFromBool(!x.repaired);
+        _ = sender.link(GitProcess, repo, a, key, r) catch {};
+    }
+
+    /// After a refused push: whether the forge says you can't push there;
+    /// then the TUI asks whether to send through it.
+    fn offer(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        remote: []const u8,
+        out: *sync_job.Summary,
+    ) void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        const git = w.job_git orelse return;
+        var conn, const r = w.forgeFor(a, git, remote, out, true) orelse return;
+        defer conn.deinit();
+        const site = r.forge.displayName();
+        const forge = &conn.forge;
+        const can = forge.canPush(a) catch null;
+        if (can == null) {
+            if (conn.credential == null and conn.kind == .http) out.fail(
+                "can't push to {s}. Without push access, your issues and comments can go " ++
+                    "to {s} as you: git issue auth login --host {s}, then y again",
+                .{ remote, site, r.host },
+            );
+            return;
+        }
+        if (can.?) return;
+        const me = forge.me(a) catch return;
+        out.setOffer("Send your issues and comments to {s} ({s}/{s}) as @{s}?", .{
+            site, r.owner, r.name, me.login,
+        });
+    }
+
+    /// In place of a push, with `issue.<remote>.send`: your writes go to
+    /// the forge as you.
+    fn send(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        remote: []const u8,
+        out: *sync_job.Summary,
+    ) void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        const git = w.job_git orelse return;
+        const sender = issuez.mirror.sender;
+        var conn, const r = w.forgeFor(a, git, remote, out, false) orelse return;
+        defer conn.deinit();
+        if (conn.credential == null and conn.kind == .http) return out.fail(
+            "sending to {s} takes your token: git issue auth login --host {s}",
+            .{ r.forge.displayName(), r.host },
+        );
+        const repo = issuez.Repo(GitProcess).open(a, git) catch |e|
+            return out.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
+        var s = issuez.mirror.Sender(GitProcess, connect.AnyForge).init(repo, &conn.forge);
+        const key = sender.remoteKeyOf(a, remote) catch remote;
+        const res = s.run(a, .{ .remote = key }) catch |e|
+            return out.fail("sending to {s}: {s}", .{ r.forge.displayName(), @errorName(e) });
+        var n: u32 = 0;
+        for (res.sent) |x| n += @intFromBool(!x.repaired);
+        out.outgoing = n;
+        if (res.failures.len > 0) {
+            const f = res.failures[0];
+            out.fail("{d} not sent to {s}: {s} {s}", .{
+                res.failures.len, r.forge.displayName(), @errorName(f.err), f.problem,
+            });
+        } else if (res.stopped) |e| out.fail("sending to {s} stopped: {s} {s}", .{
+            r.forge.displayName(), @errorName(e), res.problem,
         });
     }
 
@@ -216,7 +355,7 @@ const ViewsFile = struct {
         var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return;
+        const file = user_state.path(a, vf.environ_map) orelse return;
         const state = user_state.load(vf.io, a, file) orelse
             return s.fail("your views couldn't be read: {s} isn't as it should be", .{file});
         _ = custom_view.load(s, user_state.viewsOf(state, vf.project)) catch
@@ -228,7 +367,7 @@ const ViewsFile = struct {
         var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return false;
+        const file = user_state.path(a, vf.environ_map) orelse return false;
         return user_state.update(vf.io, a, file, .{ vf.project, views }, struct {
             fn set(
                 c: struct { []const u8, []const custom_view.Saved },
@@ -240,9 +379,44 @@ const ViewsFile = struct {
         }.set);
     }
 
+    /// A view into the work tree's `.gitissuez`, with `git config -f`,
+    /// which keeps the file's comments and order: only what differs from
+    /// the view's defaults; a key left from sharing it before goes.
+    fn share(context: *anyopaque, v: custom_view.Saved) bool {
+        const vf: *ViewsFile = @ptrCast(@alignCast(context));
+        var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const top = std.process.run(a, vf.io, .{
+            .argv = &.{ "git", "rev-parse", "--show-toplevel" },
+            .environ_map = vf.environ_map,
+        }) catch return false;
+        if (top.term != .exited or top.term.exited != 0) return false;
+        const file = std.fmt.allocPrint(a, "{s}/.gitissuez", .{
+            std.mem.trim(u8, top.stdout, " \r\n"),
+        }) catch return false;
+        for (custom_view.sharedFields(v)) |f| {
+            const key = std.fmt.allocPrint(a, "view.{s}.{s}", .{ v.name, f.key }) catch
+                return false;
+            const argv: []const []const u8 = if (f.value) |value|
+                &.{ "git", "config", "-f", file, key, value }
+            else
+                &.{ "git", "config", "-f", file, "--unset-all", key };
+            const r = std.process.run(a, vf.io, .{
+                .argv = argv,
+                .environ_map = vf.environ_map,
+            }) catch return false;
+            if (r.term != .exited) return false;
+            // 5: --unset-all of a key that isn't there.
+            const ok = r.term.exited == 0 or (f.value == null and r.term.exited == 5);
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     fn templates(context: *anyopaque, a: std.mem.Allocator) ?[]const user_state.Template {
         const vf: *ViewsFile = @ptrCast(@alignCast(context));
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return null;
+        const file = user_state.path(a, vf.environ_map) orelse return null;
         const state = user_state.load(vf.io, a, file) orelse return null;
         return state.templates;
     }
@@ -252,7 +426,7 @@ const ViewsFile = struct {
         var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return false;
+        const file = user_state.path(a, vf.environ_map) orelse return false;
         return user_state.update(vf.io, a, file, .{ name, views }, struct {
             fn set(
                 c: struct { []const u8, ?[]const custom_view.Saved },
@@ -334,6 +508,352 @@ const StarWorker = struct {
     }
 
     fn stop(w: *StarWorker) void {
+        w.stopping.store(true, .release);
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+    }
+};
+
+/// Imports as a task of their own, with a git of their own and the
+/// forge's CLI (`gh`, `gt`), which never prompts. The plan, the git and
+/// the source live from the plan to its apply, or to the next plan.
+const ImportWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    task: ?std.Io.Future(void) = null,
+    /// Set before cancelling: the task posts nothing more.
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// Stops a running import between requests and writes.
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// What the plan needs until its apply; reset by the next plan.
+    arena: std.heap.ArenaAllocator,
+    git: ?GitProcess = null,
+    conn: ?connect.Connection = null,
+    forge: connect.AnyForge = undefined,
+    job: ?import_job.Job(GitProcess, connect.AnyForge) = null,
+    what: enum { plan, apply, sign_in } = .plan,
+    source_text: []const u8 = "",
+    /// For `sign_in`: the token to check, in the worker's own memory.
+    token_buf: [512]u8 = undefined,
+    token_len: usize = 0,
+    selected: []const bool = &.{},
+    /// Written by the task before it posts.
+    rows: []const import_job.Row = &.{},
+    items: u32 = 0,
+    summary: import_job.Summary = .{},
+
+    const connect = issuez.import.connect;
+    const auth = issuez.auth;
+
+    fn plan(context: *anyopaque, text: []const u8) anyerror!void {
+        const w: *ImportWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.ImportRunning;
+        w.reset();
+        w.source_text = try w.arena.allocator().dupe(u8, text);
+        w.what = .plan;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    /// Again the last plan's source, with `token` checked and saved.
+    fn signIn(context: *anyopaque, token: []const u8) anyerror!void {
+        const w: *ImportWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.ImportRunning;
+        if (token.len > w.token_buf.len) return error.TokenTooLong;
+        const source = try w.gpa.dupe(u8, w.source_text);
+        defer w.gpa.free(source);
+        w.reset();
+        w.source_text = try w.arena.allocator().dupe(u8, source);
+        @memcpy(w.token_buf[0..token.len], token);
+        w.token_len = token.len;
+        w.what = .sign_in;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn apply(context: *anyopaque, selected: []const bool) anyerror!void {
+        const w: *ImportWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.ImportRunning;
+        w.selected = try w.arena.allocator().dupe(bool, selected);
+        w.what = .apply;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    /// The last plan's git and source go.
+    fn reset(w: *ImportWorker) void {
+        w.job = null;
+        if (w.conn) |*c| c.deinit();
+        w.conn = null;
+        if (w.git) |*g| g.close();
+        w.git = null;
+        _ = w.arena.reset(.retain_capacity);
+        w.rows = &.{};
+        w.items = 0;
+        w.summary = .{};
+    }
+
+    fn work(w: *ImportWorker) void {
+        switch (w.what) {
+            .plan => if (w.planned()) w.post(.import_planned) else w.post(.import_done),
+            .sign_in => {
+                const token = w.token_buf[0..w.token_len];
+                defer @memset(&w.token_buf, 0);
+                if (!w.saveToken(token)) return w.post(.import_done);
+                if (w.planned()) w.post(.import_planned) else w.post(.import_done);
+            },
+            .apply => {
+                var scratch: std.heap.ArenaAllocator = .init(w.gpa);
+                defer scratch.deinit();
+                // The plan's own memory holds what apply reads.
+                w.summary = if (w.job) |*j| j.apply(w.arena.allocator(), w.selected) else blk: {
+                    var out: import_job.Summary = .{};
+                    out.fail("nothing planned", .{});
+                    break :blk out;
+                };
+                w.post(.import_done);
+            },
+        }
+    }
+
+    fn planned(w: *ImportWorker) bool {
+        const a = w.arena.allocator();
+        w.summary = .{ .planning = true };
+        const r = import_job.parseSource(w.source_text) catch {
+            w.summary.fail("not a provider: {s}", .{w.source_text});
+            return false;
+        };
+        w.summary.setSource(r);
+        // Without the terminal, as the sync's git.
+        w.git = GitProcess.open(w.io, w.gpa, .{
+            .path = ".",
+            .environ_map = w.environ_map,
+            .no_terminal = true,
+        }) catch |e| {
+            w.summary.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
+            return false;
+        };
+        const repo = issuez.Repo(GitProcess).open(a, &w.git.?) catch |e| {
+            w.summary.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
+            return false;
+        };
+        w.conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
+            .preference = w.preference(a),
+            .tokens = w.tokenOptions(a),
+            .cancel = &w.cancel,
+        }) catch {
+            w.summary.fail("out of memory", .{});
+            return false;
+        };
+        w.forge = w.conn.?.forge;
+        w.job = .init(repo, &w.forge);
+        w.job.?.cancel = &w.cancel;
+        const rows = w.job.?.planRows(a, &w.summary);
+        if (w.job.?.plan) |p| w.items = @intCast(p.items.len);
+        w.rows = rows orelse return false;
+        return true;
+    }
+
+    /// `issue.transport`, as `git issue import` reads it.
+    fn preference(w: *ImportWorker, a: std.mem.Allocator) connect.Preference {
+        if (w.git) |*g| {
+            const v = (g.configGet(a, "issue.transport") catch null) orelse return .auto;
+            return connect.Preference.parse(v) orelse .auto;
+        }
+        return .auto;
+    }
+
+    /// Where tokens come from, as for `git issue import`.
+    fn tokenOptions(w: *ImportWorker, a: std.mem.Allocator) auth.token.Options {
+        return tokenOptionsOf(w.io, a, w.environ_map, if (w.git) |*g| g else null);
+    }
+
+    /// The token checked with the source's forge and saved; false, with
+    /// why in the summary, when it isn't.
+    fn saveToken(w: *ImportWorker, token: []const u8) bool {
+        const a = w.arena.allocator();
+        w.summary = .{ .planning = true };
+        const r = import_job.parseSource(w.source_text) catch {
+            w.summary.fail("not a provider: {s}", .{w.source_text});
+            return false;
+        };
+        w.summary.setSource(r);
+        var t = issuez.import.Http.init(w.io, w.gpa, w.environ_map, .{
+            .forge = r.forge,
+            .host = r.host,
+            .token = token,
+            .timeout = .fromSeconds(30),
+            .cancel = &w.cancel,
+        }) catch {
+            w.summary.fail("out of memory", .{});
+            return false;
+        };
+        defer t.deinit();
+        const who = auth.token.verify(&t, a, r.forge) catch |e| {
+            if (e == error.NotSignedIn) {
+                w.summary.signed_out = true;
+                w.summary.fail("{s} refused the token", .{r.host});
+            } else w.summary.fail("can't check the token: {s}", .{
+                if (t.problem().len > 0) t.problem() else @errorName(e),
+            });
+            return false;
+        };
+        if (who.missing) |m| {
+            w.summary.fail("the token lacks the scope {s}", .{m});
+            return false;
+        }
+        const path = (auth.store.path(a, w.environ_map) catch null) orelse {
+            w.summary.fail("no config folder to save the token in", .{});
+            return false;
+        };
+        const old = auth.store.load(w.io, a, path) catch |e| {
+            w.summary.fail("can't read {s}: {t}", .{ path, e });
+            return false;
+        };
+        const ns = std.Io.Clock.real.now(w.io).nanoseconds;
+        const file = auth.store.put(a, old, .{
+            .host = r.host,
+            .login = who.login,
+            .token = token,
+            .scopes = who.scopes,
+            .saved = @intCast(@divFloor(ns, std.time.ns_per_s)),
+        }) catch {
+            w.summary.fail("out of memory", .{});
+            return false;
+        };
+        auth.store.save(w.io, a, path, file) catch |e| {
+            w.summary.fail("can't save {s}: {t}", .{ path, e });
+            return false;
+        };
+        return true;
+    }
+
+    fn sourceName(w: *const ImportWorker) []const u8 {
+        return w.summary.source();
+    }
+
+    /// Like `SyncWorker.post`.
+    fn post(w: *ImportWorker, e: Event) void {
+        if (w.stopping.load(.acquire)) return;
+        w.loop.postEvent(e) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    /// After it posted: the task is over.
+    fn finish(w: *ImportWorker) void {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+    }
+
+    /// Quitting: an import still running stops, and is over before what
+    /// it uses goes.
+    fn stop(w: *ImportWorker) void {
+        w.stopping.store(true, .release);
+        w.cancel.store(true, .release);
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+        w.reset();
+        w.arena.deinit();
+    }
+};
+
+/// Runs `git issue sync --json` as a process of its own: the same lock,
+/// trust and visibility checks, and git remote sync, as a cron run.
+const MirrorWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    task: ?std.Io.Future(void) = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    ok: bool = true,
+    text_buf: [400]u8 = undefined,
+    text_len: usize = 0,
+
+    fn start(context: *anyopaque) anyerror!void {
+        const w: *MirrorWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.MirrorRunning;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn text(w: *const MirrorWorker) []const u8 {
+        return w.text_buf[0..w.text_len];
+    }
+
+    fn say(w: *MirrorWorker, ok: bool, comptime format: []const u8, args: anytype) void {
+        w.ok = ok;
+        const t = std.fmt.bufPrint(&w.text_buf, format, args) catch w.text_buf[0..];
+        w.text_len = t.len;
+    }
+
+    fn work(w: *MirrorWorker) void {
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        w.run(a) catch |e| w.say(false, "mirror failed: {t}", .{e});
+        if (w.stopping.load(.acquire)) return;
+        w.loop.postEvent(.mirror_done) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    fn run(w: *MirrorWorker, a: std.mem.Allocator) !void {
+        const self_exe = try mainBinary(a, try std.process.executablePathAlloc(w.io, a));
+        const r = try std.process.run(a, w.io, .{
+            .argv = &.{ self_exe, "sync", "--json" },
+            .environ_map = w.environ_map,
+        });
+        const code: u8 = switch (r.term) {
+            .exited => |c| c,
+            else => 255,
+        };
+        if (code != 0 and code != 1) {
+            // Setup, held deletes, the lock or a rate limit: its own words.
+            var lines = std.mem.splitScalar(u8, std.mem.trim(u8, r.stderr, " \t\r\n"), '\n');
+            const first = lines.next() orelse "";
+            const why = if (first.len > 0) first else "exit code";
+            if (code == 75) return w.say(false, "mirror: try again later: {s}", .{why});
+            return w.say(false, "mirror: {s}", .{why});
+        }
+        w.summarize(a, r.stdout, code == 0) catch w.say(code == 0, "mirrored", .{});
+    }
+
+    /// "mirrored: github 2 in, 1 out · codeberg 0 in, 3 out".
+    fn summarize(w: *MirrorWorker, a: std.mem.Allocator, out: []const u8, ok: bool) !void {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{});
+        var b: std.Io.Writer.Allocating = .init(a);
+        const bw = &b.writer;
+        try bw.writeAll(if (ok) "mirrored:" else "mirrored, with failures:");
+        const pulled = v.object.get("pulled").?.array.items;
+        const pushed = v.object.get("pushed").?.array.items;
+        for (pulled, 0..) |p, i| {
+            const o = p.object;
+            const in = o.get("imported").?.integer + o.get("applied").?.integer;
+            const writes = if (i < pushed.len) pushed[i].object.get("writes").?.integer else 0;
+            try bw.print("{s} {s} {d} in, {d} out", .{
+                if (i == 0) "" else " ·",
+                o.get("target").?.string,
+                in,
+                writes,
+            });
+        }
+        if (v.object.get("problem")) |pr| if (pr == .string) try bw.print(": {s}", .{pr.string});
+        w.say(ok, "{s}", .{b.written()});
+    }
+
+    /// `git-issue`, also when this runs as an entry point's copy
+    /// (`git-issue-tui.exe`), which would take `mirror` as its argument.
+    fn mainBinary(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+        const sep = std.mem.findLastAny(u8, path, "/\\");
+        const dir = if (sep) |i| path[0 .. i + 1] else "";
+        const base = path[dir.len..];
+        if (!std.mem.startsWith(u8, base, "git-issue-")) return path;
+        const exe = std.ascii.endsWithIgnoreCase(base, ".exe");
+        return std.fmt.allocPrint(a, "{s}git-issue{s}", .{ dir, if (exe) ".exe" else "" });
+    }
+
+    fn finish(w: *MirrorWorker) void {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+    }
+
+    fn stop(w: *MirrorWorker) void {
         w.stopping.store(true, .release);
         if (w.task) |*t| t.cancel(w.io);
         w.task = null;
@@ -527,11 +1047,13 @@ fn run(
         .project = project,
     };
     views_file.load(&app.state);
+    app.loadTeamViews();
     app.views_store = .{
         .context = &views_file,
         .save = ViewsFile.save,
         .templates = ViewsFile.templates,
         .set_template = ViewsFile.setTemplate,
+        .share = ViewsFile.share,
     };
     defer app.views_store = null;
     // Now and then, a star on GitHub.
@@ -553,6 +1075,34 @@ fn run(
     defer {
         app.star_runner = null;
         star_worker.stop();
+    }
+    var import_worker: ImportWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .arena = .init(gpa),
+    };
+    app.import_runner = .{
+        .context = &import_worker,
+        .plan = ImportWorker.plan,
+        .apply = ImportWorker.apply,
+        .sign_in = ImportWorker.signIn,
+    };
+    defer {
+        app.import_runner = null;
+        import_worker.stop();
+    }
+    var mirror_worker: MirrorWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+    };
+    app.mirror_runner = .{ .context = &mirror_worker, .start = MirrorWorker.start };
+    defer {
+        app.mirror_runner = null;
+        mirror_worker.stop();
     }
     var ticker: Ticker = .{ .io = io, .loop = &loop };
     ticker.thread = std.Thread.spawn(.{}, Ticker.run, .{&ticker}) catch null;
@@ -609,6 +1159,22 @@ fn run(
                 app.starDone(star_worker.outcome);
                 break :blk null;
             },
+            .import_planned => blk: {
+                import_worker.finish();
+                const w = &import_worker;
+                app.importPlanned(w.sourceName(), w.rows, w.items);
+                break :blk null;
+            },
+            .import_done => blk: {
+                import_worker.finish();
+                app.importDone(import_worker.summary);
+                break :blk null;
+            },
+            .mirror_done => blk: {
+                mirror_worker.finish();
+                app.mirrorDone(mirror_worker.ok, mirror_worker.text());
+                break :blk null;
+            },
         };
         if (input) |in| if (!try app.handle(in, nowMs(io))) break;
         if (live.take()) |change| app.changedElsewhere(change.config);
@@ -630,9 +1196,29 @@ test {
     _ = @import("timeline_view.zig");
     _ = @import("timeline_draft.zig");
     _ = @import("sync_job.zig");
+    _ = import_job;
     _ = star;
     _ = user_state;
     _ = custom_view;
     _ = app_mod;
     _ = @import("app_test.zig");
+}
+
+/// Where tokens come from, as for `git issue import`.
+fn tokenOptionsOf(
+    io: std.Io,
+    a: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    git: ?*GitProcess,
+) issuez.auth.token.Options {
+    const auth = issuez.auth;
+    var o: auth.token.Options = .{};
+    if (git) |g| {
+        if (g.configGet(a, "issue.gh") catch null) |v| o.gh = v;
+        if (g.configGet(a, "issue.gt") catch null) |v| o.gt = v;
+    }
+    const path = (auth.store.path(a, environ_map) catch null) orelse return o;
+    o.store_path = path;
+    o.store = auth.store.load(io, a, path) catch null;
+    return o;
 }

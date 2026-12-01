@@ -11,6 +11,9 @@ pub const engine = issuez.engine;
 pub const exit_ok: u8 = 0;
 pub const exit_error: u8 = 1;
 pub const exit_fatal: u8 = 128;
+/// sysexits' EX_TEMPFAIL: try again later (a rate limit, a held lock, a
+/// run's write budget), for cron and schedulers.
+pub const exit_tempfail: u8 = 75;
 
 pub const Args = struct {
     list: []const []const u8,
@@ -99,12 +102,14 @@ pub fn parseArgs(ctx: anytype, argv: []const []const u8, spec: ArgSpec) ?u8 {
 /// For a command with flags a table can't say: it handles what `next` returns,
 /// then checks `exit`. `spec.flags` must outlive the parser.
 pub fn argParser(ctx: anytype, argv: []const []const u8, spec: ArgSpec) ArgParser {
+    const Ctx = @typeInfo(@TypeOf(ctx)).pointer.child;
     return .{
         .args = .{ .list = argv },
         .out = ctx.out,
         .err = ctx.err,
         .arena = ctx.arena,
         .spec = spec,
+        .local = if (@hasField(Ctx, "local_only")) &ctx.local_only else null,
     };
 }
 
@@ -114,6 +119,8 @@ pub const ArgParser = struct {
     err: *std.Io.Writer,
     arena: std.mem.Allocator,
     spec: ArgSpec,
+    /// `--local`, which every command takes: the context's `local_only`.
+    local: ?*bool = null,
     /// Set when parsing stopped early: help was shown or an argument refused.
     exit: ?u8 = null,
 
@@ -127,6 +134,8 @@ pub const ArgParser = struct {
             } else if (isHelp(arg)) {
                 p.out.writeAll(p.spec.help) catch {};
                 p.exit = exit_ok;
+            } else if (p.local != null and std.mem.eql(u8, arg, "--local")) {
+                p.local.?.* = true;
             } else {
                 const flag = for (p.spec.flags) |f| {
                     if (isFlag(arg, f[0])) break f;
@@ -330,7 +339,18 @@ pub fn openRepo(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
         return null;
     };
     warnUnsafeRefspecs(ctx.arena, config, ctx.err);
-    const settings = issuez.settings.fromConfig(ctx.arena, config) catch {
+    // `.gitissuez`'s shared settings first: git config's come after and win.
+    const repo_config = issuez.repo_config.load(B, ctx.arena, backend) catch null;
+    ctx.repo_config = repo_config;
+    const Entry = issuez.backend.contract.ConfigEntry;
+    const layered = if (repo_config) |rc| if (rc.issue.len > 0)
+        std.mem.concat(ctx.arena, Entry, &.{ rc.issue, config }) catch {
+            _ = oom(ctx.err);
+            return null;
+        }
+    else
+        config else config;
+    const settings = issuez.settings.fromConfig(ctx.arena, layered) catch {
         _ = oom(ctx.err);
         return null;
     };
@@ -349,6 +369,60 @@ pub fn openRepo(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
     };
     repo.call.listing.?.* = .{};
     return repo;
+}
+
+/// `openRepo` for a command that writes what the user typed: in a clone
+/// that sends through a forge (`issue.<remote>.send`), with the local
+/// rules check, unless `--local`.
+pub fn openRepoForWrite(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
+    var repo = openRepo(B, ctx) orelse return null;
+    if (ctx.local_only) return repo;
+    const sender = issuez.mirror.sender;
+    const arena = ctx.arena;
+    const remote = (issuez.sync.defaultRemote(B, arena, repo.backend) catch null) orelse
+        return repo;
+    if (sender.configured(B, repo.backend, arena, remote) != true) return repo;
+    const emails = arena.alloc([]const u8, 1) catch return repo;
+    emails[0] = (repo.backend.identity(arena) catch return repo).author.email;
+    const p = arena.create(sender.Policy(B)) catch return repo;
+    p.* = .{ .emails = emails };
+    repo.policy = p.policy();
+    ctx.send_policy = p;
+    const cfg: ?*const issuez.repo_config.RepoConfig = if (ctx.repo_config) |*c| c else null;
+    const site = sender.targetOf(B, repo.backend, arena, remote, cfg);
+    ctx.send_site = if (site) |r| std.fmt.allocPrint(arena, "{s} ({s}/{s})", .{
+        r.forge.displayName(), r.owner, r.name,
+    }) catch "the forge" else "the forge";
+    return repo;
+}
+
+/// In a clone that sends through a forge: what was sent and isn't back
+/// from the remote yet, and the forge's repository ("octo/demo") for the
+/// marks. Null elsewhere.
+pub const Waiting = struct {
+    site: []const u8,
+    list: []const issuez.mirror.sender.Waiting,
+
+    pub fn of(w: Waiting, id: []const u8) ?issuez.mirror.sender.Waiting {
+        for (w.list) |x| if (std.mem.eql(u8, x.id, id)) return x;
+        return null;
+    }
+};
+
+pub fn waiting(comptime B: type, ctx: *context.Context(B), repo: engine.Repo(B)) ?Waiting {
+    const sender = issuez.mirror.sender;
+    const arena = ctx.arena;
+    const remote = (issuez.sync.defaultRemote(B, arena, repo.backend) catch null) orelse
+        return null;
+    if (sender.configured(B, repo.backend, arena, remote) != true) return null;
+    const key = sender.remoteKeyOf(arena, remote) catch return null;
+    const list = sender.waiting(B, repo, arena, key) catch return null;
+    const cfg: ?*const issuez.repo_config.RepoConfig = if (ctx.repo_config) |*c| c else null;
+    const site = if (sender.targetOf(B, repo.backend, arena, remote, cfg)) |r|
+        std.fmt.allocPrint(arena, "{s}/{s}", .{ r.owner, r.name }) catch remote
+    else
+        remote;
+    return .{ .site = site, .list = list };
 }
 
 /// For `init`, which deals with the refspec itself.
@@ -507,6 +581,15 @@ pub fn reportEngineError(err: *std.Io.Writer, e: anyerror) void {
 /// Also prints git's own stderr when a git command failed, so users see
 /// e.g. "Permission denied".
 pub fn reportRepoError(comptime B: type, ctx: *context.Context(B), e: anyerror) void {
+    if (e == error.NotAllowedHere) if (ctx.send_policy) |p| if (p.last) |r| {
+        ctx.err.print(
+            "error: {s} wouldn't take that from you: {s} ({s})\n" ++
+                "       this clone sends to {s} instead of pushing; with --local it is " ++
+                "written here only\n",
+            .{ ctx.send_site, r.why, r.key, ctx.send_site },
+        ) catch {};
+        return;
+    };
     // Before reportMissingIdentity runs git again.
     const detail = gitDetail(B, ctx, e);
     if (e == error.IdentityUnknown) if (reportMissingIdentity(B, ctx)) return;

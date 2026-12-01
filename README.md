@@ -43,13 +43,14 @@ It reads and writes the format of
   - [Terminal UI](#terminal-ui)
   - [Coding agents (MCP)](#coding-agents-mcp)
   - [Scripts and other tools](#scripts-and-other-tools)
-  - [Importing from GitHub, GitLab and others](#importing-from-github-gitlab-and-others)
+  - [GitHub, Gitea and Forgejo](#github-gitea-and-forgejo)
 - [Using the library](#using-the-library)
 - [Docs](#docs)
 - [Installing in detail](#installing-in-detail)
   - [Flavors and archives](#flavors-and-archives)
   - [install.sh](#installsh)
   - [Homebrew](#homebrew)
+  - [mise](#mise)
   - [From source](#from-source)
 - [Development](#development)
 - [License](#license)
@@ -66,8 +67,8 @@ brew trust eurozig/tap
 brew install git-native-issuez
 ```
 
-Windows archives, the CLI-only flavor, the installer's options and building
-from source: [Installing in detail](#installing-in-detail).
+Windows archives, the CLI-only flavor, the installer's options, [mise](#mise)
+and building from source: [Installing in detail](#installing-in-detail).
 
 ## Quick start
 
@@ -253,13 +254,38 @@ Setup, with `git-issue` on the PATH: `git issue mcp install`, or
 - [lazygit](https://github.com/jesseduffield/lazygit): an issues menu under
   one key ([docs/lazygit.md](docs/lazygit.md)).
 
-### Importing from GitHub, GitLab and others
+### GitHub, Gitea and Forgejo
 
-Import, export and sync with GitHub, GitLab and Gitea/Forgejo, and import
-from Azure DevOps, come from upstream: install
+```sh
+git issue auth login                # a token for github.com; --host codeberg.org
+git issue import                    # the issues of the remote's forge
+git issue import github:owner/repo --state all
+git issue import forgejo:owner/repo --url https://git.example.com
+git issue export forgejo:owner/repo # these issues there; again sends what changed
+git issue sync github:owner/repo    # both ways with one forge
+git issue sync                      # the remote and every forge .gitissuez names
+```
+
+They talk to the forges over HTTP with a token: the one `git issue auth
+login` saved, or `GH_TOKEN` / `GITEA_TOKEN` (cron), or git's credential
+helper's. Without a token they use `gh` (GitHub's CLI) or `gt` (Gitea's,
+for Gitea and Forgejo) when installed and signed in
+([docs/auth.md](docs/auth.md)). Running it again adds new comments and follows a remote close or reopen. In the
+terminal UI, `I` lists the issues to pick. Imported issues keep their
+remote number when it is free, and carry upstream's `Provider-ID`, so
+either tool re-imports the other's imports without duplicates. Export
+creates what isn't there, then sends edits, new, edited and deleted
+comments and deleted issues; neither tool's export duplicates the
+other's. `git issue sync` keeps this repository, its git remote and
+several forges the same, both ways: the forges go into a committed
+`.gitissuez` ([docs/config.md](docs/config.md)), and a clone, cron or CI
+runs it; in the terminal UI, `Y` then `m`. Details: [docs/import.md](docs/import.md),
+[docs/mirror.md](docs/mirror.md).
+
+GitLab and Azure DevOps come from upstream: install
 [git-native-issue](https://github.com/remenoscodes/git-native-issue) next to
-this one and run its `git-issue-import`, `git-issue-export` and
-`git-issue-sync` in the same repository. Both share the issue refs, so
+this one and run its `git-issue-sync`, `git-issue-import` and
+`git-issue-export` in the same repository. Both share the issue refs, so
 imported issues work here as they are. Install upstream first: both install
 `git-issue` and its `git-issue-<command>` entry points, so upstream
 installed after this one into the same prefix overwrites ours (run
@@ -295,8 +321,7 @@ for (open) |issue| std.debug.print("{s} {s}\n", .{ issue.state.text(), issue.tit
   `GitSim` is an in-memory repository for tests, or bring your own
   ([docs/design.md](docs/design.md)).
 - As a dependency the package builds only the library: libvaxis,
-  known-folders, blitzmcp, nightwatch, markdownz and uucode are never
-  fetched. Pass `.tui = true` or `.mcp = true` to build them into
+  blitzmcp, nightwatch, markdownz and uucode are never fetched. Pass `.tui = true` or `.mcp = true` to build them into
   `git-issue`.
 
 | Example                                           | Shows                                                                                  | Run                                        |
@@ -321,6 +346,8 @@ own, with `go get github.com/EuroZig/git-native-issuez-go/issuez`:
 - [docs/attachments.md](docs/attachments.md): attachments in the CLI and the
   library.
 - [docs/json.md](docs/json.md): the `--json` output.
+- [docs/contributing-issues.md](docs/contributing-issues.md): issues from
+  people without push access, through the forge.
 - [docs/lazygit.md](docs/lazygit.md): an issues menu for lazygit.
 - [docs/mcp.md](docs/mcp.md): the MCP server for coding agents.
 - [docs/design.md](docs/design.md): how the library is put together.
@@ -381,6 +408,23 @@ only loads formulae from taps outside its own once you trust them, so
 `brew trust eurozig/tap` is needed once; after that, `brew upgrade` keeps
 git-native-issuez up to date with your other packages. A Homebrew without
 `brew trust` doesn't need that line.
+
+### mise
+
+[mise](https://mise.jdx.dev) installs the release archives with its
+`github` backend. Name the archive in `mise.toml`: a release also has
+`libissuez` archives, which mise would otherwise pick.
+
+```toml
+[tools."github:EuroZig/git-native-issuez"]
+version = "latest"
+asset_pattern = "git-native-issuez-*-full-{{ arch(x64='x86_64', arm64='aarch64') }}-{{ os() }}.tar.gz"
+```
+
+Then `mise install`. Write `minimal` for `full` for the CLI only. mise puts
+the archive's `bin/` on `PATH`, `git-issue-<command>` entry points included,
+and `mise upgrade` keeps it up to date. This works on Linux and macOS; for
+Windows, take the `.zip` archive.
 
 ### From source
 

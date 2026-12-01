@@ -1,0 +1,124 @@
+# Signing in to the forges
+
+`git issue import`, `export`, `mirror` and `sync <provider>` talk to GitHub,
+Gitea and Forgejo over HTTP themselves, with a token. Without a token of
+their own they use the forges' CLIs (`gh`, `gt`) when those are installed
+and signed in, as before. Nothing needs installing for a cron host, a
+container or Windows: a token in the environment is enough.
+
+```
+export GH_TOKEN=github_pat_...           # github.com
+export GITEA_TOKEN=...                   # Codeberg, or another Gitea/Forgejo
+git issue sync
+```
+
+Or save a token once, for every repository on this machine:
+
+```
+git issue auth login                     # github.com, or the remote's forge
+git issue auth login --host codeberg.org
+git issue auth status                    # who each token is, and its scopes
+```
+
+## Which token a host gets
+
+The first one found:
+
+1. `--token <token>`; then the variable a mirror names
+   (`git config issue.mirror.<name>.tokenEnv MY_VAR`);
+2. the environment:
+   - github.com: `GH_TOKEN`, then `GITHUB_TOKEN` (in GitHub Actions, the
+     run's own token: what it writes shows as github-actions[bot]);
+   - other GitHub hosts (Enterprise): `GH_ENTERPRISE_TOKEN`, then
+     `GITHUB_ENTERPRISE_TOKEN`;
+   - Gitea and Forgejo: `GITEA_TOKEN`, then `FORGEJO_TOKEN`. These name no
+     instance, so when `GITEA_INSTANCE_URL` or `GITEA_CLI_HOST` is set they
+     go to that instance only. With two such forges, give each mirror its
+     own variable with `tokenEnv`;
+   - Gitea and Forgejo also read git-native-issue's token files,
+     `~/.config/git-native-issue/<forge>-token`;
+3. the token `git issue auth login` saved for the host;
+4. git's credential helper for the host (`git credential fill`), never
+   prompting: a helper that holds a forge token, like Git Credential
+   Manager's, works as it is;
+5. with `issue.transport = http` only: `gh auth token`, `gt auth token`.
+
+None: public repositories can still be read, anonymously; writes and
+private repositories fail with what to set.
+
+## Which way: HTTP or the CLIs
+
+`git config issue.transport`, or `--transport` on the command (each clone
+its own, so not in `.gitissuez`):
+
+| Value | What |
+| --- | --- |
+| `auto` (default) | HTTP when steps 1 to 4 find a token; else `gh` or `gt` when installed, with their own login; else HTTP without a token |
+| `http` | always HTTP, with any token found, `gh`'s and `gt`'s too |
+| `cli` | always `gh` or `gt`; Gitea and Forgejo get the token found, in `gt`'s environment |
+
+`git issue mirror status` says which way each mirror goes and where its
+token comes from.
+
+## The tokens to make
+
+A personal access token, made on the forge's page:
+
+| Forge | Page | Scopes |
+| --- | --- | --- |
+| GitHub | `https://github.com/settings/tokens` (classic) or fine-grained tokens | classic: `repo` (`public_repo` is enough for public repositories); fine-grained: the repository, with Issues read and write, Metadata read, Contents read |
+| Gitea, Forgejo | `https://<host>/user/settings/applications` | `write:issue`, `write:repository`, `read:user` |
+
+For a mirror, make the token on a dedicated account: the forge shows every
+issue and comment as written by it.
+
+## `git issue auth`
+
+- `git issue auth login [--host <host>] [--forge <forge>] [--with-token]`:
+  says where to make a token and which scopes it needs, reads it (hidden;
+  with `--with-token` from stdin, for scripts), asks the forge who it is
+  (`GET /user`), and saves it. A GitHub classic token without `repo` or
+  `public_repo` is refused. Without `--host`, the forge of the remote that
+  sync uses, else github.com; `--forge` names the kind of a host git issue
+  can't tell (it asks `/api/v1/version`, else takes GitHub Enterprise).
+- `git issue auth status [--host <host>]`: every host with a saved token,
+  github.com when `GH_TOKEN` or `GITHUB_TOKEN` is set, and the forges
+  `.gitissuez` mirrors to: the account, where the token comes from, its
+  scopes. Each token is checked; the exit status is 1 when one fails.
+- `git issue auth logout [--host <host>] [--login <login>]`: forgets the
+  saved token. It keeps working until revoked on the forge's page.
+- `git issue auth token [--host <host>]`: prints the token a host gets,
+  for scripts.
+
+In the terminal UI, an import the forge refuses asks for a token, checks
+it and saves it the same way.
+
+## Where tokens are saved
+
+`credentials.zon` in `git-issue/` of the user's configuration folder, next
+to the terminal UI's `tui.zon`: `$XDG_CONFIG_HOME` (default `~/.config`) on
+Linux and the BSDs, `~/Library/Application Support` on macOS,
+`%LOCALAPPDATA%` (else `%USERPROFILE%\AppData\Local`) on Windows. A
+variable that is empty or not an absolute path counts as unset, so the
+file never lands in the folder a command runs in. `GIT_ISSUE_CREDENTIALS`
+names another file.
+
+It holds the tokens as text, like `gh`'s and `gt`'s own files: it is
+written readable by you only (mode 0600, in a 0700 folder), and git issue
+refuses to read it once others may. Keep it out of backups you share;
+`logout` and revoking the token on the forge undo a login.
+
+## Over HTTP
+
+- The API's address: `https://api.github.com`, `https://<host>/api/v3` for
+  GitHub Enterprise, `https://<host>/api/v1` for Gitea and Forgejo.
+  `GIT_ISSUE_API_URL` replaces it for every host (tests, an instance served
+  over plain HTTP).
+- The token goes only to the API's host and the instance's, over HTTPS.
+  Redirects of reads are followed; a hop to another host (GitHub's image
+  storage) goes without it.
+- TLS against the system's certificates. `HTTPS_PROXY`, `HTTP_PROXY` and
+  `ALL_PROXY` are used unless `NO_PROXY` names the host.
+- A request that answers 502, 503 or 504, or a rate limit with a short
+  `Retry-After`, is tried once more; longer limits stop the run (exit
+  status 75 for a mirror, so cron tries again later).

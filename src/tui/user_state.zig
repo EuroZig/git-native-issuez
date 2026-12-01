@@ -1,8 +1,8 @@
 //! What the TUI keeps for the user between sessions, in one ZON file
 //! outside every repository: `git-issue/tui.zon` in the user's local
-//! configuration folder, as known-folders has it (`$XDG_CONFIG_HOME`, by
-//! default `~/.config`; `~/Library/Application Support` on macOS;
-//! `%LOCALAPPDATA%` on Windows).
+//! configuration folder, beside the tokens of `git issue auth login`
+//! (issuez.userdir: `$XDG_CONFIG_HOME`, by default `~/.config`;
+//! `~/Library/Application Support` on macOS; `%LOCALAPPDATA%` on Windows).
 //!
 //! Fields are only ever added, each with a default, so any version reads
 //! any file: what a file lacks is the default, what a version doesn't know
@@ -12,7 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
-const known_folders = @import("known-folders");
+const userdir = @import("issuez").userdir;
 
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
@@ -97,13 +97,8 @@ const header =
 ;
 
 /// Where the file is; null without a folder to keep it in.
-pub fn path(io: std.Io, a: Allocator, environ_map: *const Environ.Map) ?[]const u8 {
-    const dir = known_folders.getPath(io, a, environ_map, .local_configuration) catch |e| {
-        // Quitting: whoever waits on the task must see it too.
-        if (e == error.Canceled) io.recancel();
-        return null;
-    } orelse return null;
-    return std.fs.path.join(a, &.{ dir, "git-issue", "tui.zon" }) catch null;
+pub fn path(a: Allocator, environ_map: *const Environ.Map) ?[]const u8 {
+    return userdir.configFile(a, environ_map, "tui.zon") catch null;
 }
 
 /// What reading takes at most: views of hundreds of repositories, and

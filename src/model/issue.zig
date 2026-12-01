@@ -103,6 +103,18 @@ pub const Comment = struct {
     /// `X-Original-Id`): its author and ID in the other tracker.
     original_author: ?[]const u8 = null,
     original_id: ?[]const u8 = null,
+    /// Upstream's bridge trailers on this commit (format.md §9):
+    /// `Provider-Comment-ID` names an imported comment, `Provider-ID` an
+    /// imported issue, restated on the state changes an import writes.
+    provider_comment_id: ?[]const u8 = null,
+    provider_id: ?[]const u8 = null,
+    /// `Exported-Commit`: this is an export record (format.md §9), saying
+    /// that the comment with this commit ID is `provider_comment_id`
+    /// on a forge.
+    exported_commit: ?[]const u8 = null,
+    /// `X-Sent-Commit`: an imported comment its author sent through the
+    /// forge from their clone, where it was this commit.
+    sent_commit: ?[]const u8 = null,
     /// `X-Purged: true`: a purge took its text, attachments and origin
     /// (format.md §10). Its fields stay.
     purged: bool = false,
@@ -269,6 +281,11 @@ pub const Issue = struct {
     description_history: []const Revision = &.{},
     /// The fields the root commit set.
     created_changes: []const Change = &.{},
+    /// Every `Provider-ID` of its history, the root's first: the issue's
+    /// numbers on the forges it came from or went to (format.md §9).
+    provider_ids: []const []const u8 = &.{},
+    /// The root's `Provider-ID`: the forge an import brought it from.
+    origin_provider_id: ?[]const u8 = null,
     /// An imported issue's author and ID in the other tracker, from the
     /// root commit.
     original_author: ?[]const u8 = null,
@@ -738,7 +755,9 @@ pub fn materialize(
     stableSort([]const u8, keys, {}, lessThan);
     for (keys) |k| {
         const c = final.scalars.get(k).?;
-        if (c.lost) |lost| try conflicts.append(arena, .{
+        // An issue on two forges has a Provider-ID of each: that is no
+        // conflict (`provider_ids` has them all).
+        if (c.lost) |lost| if (!std.mem.eql(u8, k, provider_id_key)) try conflicts.append(arena, .{
             .target = conflictTarget(k, root_node.input.oid.object_format),
             .value = c.value,
             .lost = lost,
@@ -810,10 +829,30 @@ pub fn materialize(
         .commit_count = nodes.len,
     };
     issue.setExtensions(ext);
+    issue.provider_ids = try providerIds(arena, root_node.block, issue.comments);
+    issue.origin_provider_id = trailers.lastValue(root_node.block, provider_id_key);
     issue.priority = core_fmt.Priority.parse(issue.field("Priority") orelse "");
     issue.milestone = issue.field("Milestone");
     return issue;
 }
+
+/// Every distinct `Provider-ID` of the history, the root's first.
+fn providerIds(
+    arena: Allocator,
+    root: trailers.Block,
+    list: []const Comment,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (trailers.lastValue(root, provider_id_key)) |v| try out.append(arena, v);
+    for (list) |c| if (c.provider_id) |v| {
+        for (out.items) |have| {
+            if (std.mem.eql(u8, have, v)) break;
+        } else try out.append(arena, v);
+    };
+    return out.items;
+}
+
+pub const provider_id_key = "Provider-ID";
 
 fn authorIdIn(block: trailers.Block) ?[]const u8 {
     const v = trailers.lastValue(block, author_id_key) orelse return null;
@@ -1007,7 +1046,7 @@ const Ctx = struct {
 /// came last. `Provider-ID` names the issue and stays a field.
 pub const per_commit_keys = [_][]const u8{
     "Provider-Comment-ID", "Exported-Commit",  "X-Message",  "X-Original-Author", "X-Original-Id",
-    "X-Purged",            "X-Rewritten-From", "X-Reaction", author_id_key,
+    "X-Purged",            "X-Rewritten-From", "X-Reaction", author_id_key,       "X-Sent-Commit",
 };
 
 /// The host's UUID of a commit's author (format.md §3): the identity
@@ -1546,7 +1585,8 @@ fn canonicalKey(key: []const u8) []const u8 {
 /// as trailers too (`Version: 2.3.1`); those are none of these.
 fn isToolKey(key: []const u8) bool {
     if (isHostKey(key)) return true;
-    for (scalar_keys ++ set_keys ++ [_][]const u8{"Exported-Commit"}) |k| {
+    // Upstream's export records: "Record export to GitHub #12" is no text.
+    for (scalar_keys ++ set_keys ++ [_][]const u8{ "Exported-Commit", provider_id_key }) |k| {
         if (std.ascii.eqlIgnoreCase(k, key)) return true;
     }
     return false;
@@ -1814,6 +1854,10 @@ fn comments(
             .deleted = visible != null and std.mem.eql(u8, visible.?.value, "0"),
             .original_author = trailers.lastValue(node.block, "X-Original-Author"),
             .original_id = trailers.lastValue(node.block, "X-Original-Id"),
+            .provider_comment_id = trailers.lastValue(node.block, "Provider-Comment-ID"),
+            .provider_id = trailers.lastValue(node.block, "Provider-ID"),
+            .exported_commit = trailers.lastValue(node.block, "Exported-Commit"),
+            .sent_commit = trailers.lastValue(node.block, "X-Sent-Commit"),
             .purged = if (trailers.lastValue(node.block, "X-Purged")) |v|
                 std.mem.eql(u8, v, "true")
             else
@@ -2257,6 +2301,31 @@ test "per-commit trailers" {
     try testing.expect(i.field("Exported-Commit") == null);
     try testing.expect(i.field("provider-comment-id") == null);
     try testing.expectEqual(@as(usize, 2), i.comments.len);
+    try testing.expectEqualStrings("github:o/r#comment-42", i.comments[0].provider_comment_id.?);
+    try testing.expectEqualStrings("github:o/r#comment-43", i.comments[1].provider_comment_id.?);
+    try testing.expect(i.comments[0].provider_id == null);
+    try testing.expectEqualStrings("0123abc", i.comments[1].exported_commit.?);
+}
+
+test "Provider-ID on two forges: both, and no conflict" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const root = try d.add(
+        &.{},
+        100,
+        "Crash\n\nState: open\nProvider-ID: github:o/r#7\nFormat-Version: 1\n",
+    );
+    const a = try d.add(
+        &.{root},
+        200,
+        "Record export to forgejo #3\n\nProvider-ID: forgejo:o/r#3\n",
+    );
+    const b = try d.add(&.{root}, 210, "Record export to gitea #5\n\nProvider-ID: gitea:o/r#5\n");
+    const merge = try d.add(&.{ a, b }, 300, "Merge issue\n\nProvider-ID: gitea:o/r#5\n");
+    const i = try d.issue(merge);
+    try testing.expectEqual(@as(usize, 3), i.provider_ids.len);
+    try testing.expectEqualStrings("github:o/r#7", i.provider_ids[0]);
+    try testing.expectEqual(@as(usize, 0), i.conflicts.len);
 }
 
 test "invalid extension values" {

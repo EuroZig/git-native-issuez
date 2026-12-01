@@ -1,6 +1,8 @@
 //! The user's own views: the filter and sort of the list, the board, the
 //! milestones or the timeline under a name, on a key of 5 to 0, next to
-//! the four views' 1 to 4. Kept in the TUI's state file.
+//! the four views' 1 to 4. Kept in the TUI's state file. The repository's
+//! views, `[view "<name>"]` in `.gitissuez`, show beside them (`shared`):
+//! the user's own win on the same key or name.
 //!
 //! A view shown puts its filter and sort into its default view's query;
 //! the default's own wait in `Stash` until another tab is chosen.
@@ -88,6 +90,8 @@ pub const View = struct {
     issues: filter.Query = .{},
     /// The milestones view's.
     milestones: milestone_filter.Query = .{},
+    /// The repository's, from `.gitissuez`: not written to the state file.
+    shared: bool = false,
 
     pub fn deinit(v: *View, gpa: Allocator) void {
         gpa.free(v.name);
@@ -124,7 +128,7 @@ pub const View = struct {
     }
 
     /// Strings are the view's.
-    fn toSaved(v: *const View, slot: u8) Saved {
+    pub fn toSaved(v: *const View, slot: u8) Saved {
         var out: Saved = .{
             .name = v.name,
             .key = keys[slot] - '0',
@@ -190,6 +194,37 @@ pub fn load(s: *AppState, saved: []const Saved) Allocator.Error!usize {
     return count(s);
 }
 
+/// The repository's views, in place of those there were, on the keys
+/// the user's own leave free; a view of theirs with the same name hides
+/// one. How many there are now.
+pub fn loadShared(s: *AppState, team: []const Saved) Allocator.Error!usize {
+    for (&s.views, 0..) |*slot, n| if (slot.*) |*v| if (v.shared) {
+        if (s.custom == @as(u8, @intCast(n))) leave(s);
+        v.deinit(s.gpa);
+        slot.* = null;
+    };
+    var added: usize = 0;
+    for (team) |sv| {
+        const taken = for (s.views) |maybe| {
+            const v = maybe orelse continue;
+            if (std.mem.eql(u8, v.name, sv.name)) break true;
+        } else false;
+        if (taken) continue;
+        const n = if (sv.key) |key| blk: {
+            if (key > 9) continue;
+            break :blk slotOf('0' + @as(u21, key)) orelse continue;
+        } else for (s.views, 0..) |v, k| {
+            if (v == null) break @as(u8, @intCast(k));
+        } else continue;
+        if (s.views[n] != null) continue;
+        var v = try View.fromSaved(s.gpa, sv) orelse continue;
+        v.shared = true;
+        s.views[n] = v;
+        added += 1;
+    }
+    return added;
+}
+
 /// How many views of the user's there are.
 pub fn count(s: *const AppState) usize {
     var n: usize = 0;
@@ -201,7 +236,7 @@ pub fn count(s: *const AppState) usize {
 pub fn toSaved(s: *const AppState, a: Allocator) Allocator.Error![]const Saved {
     var out: std.ArrayList(Saved) = .empty;
     for (&s.views, 0..) |*slot, n| if (slot.*) |*v| {
-        try out.append(a, v.toSaved(@intCast(n)));
+        if (!v.shared) try out.append(a, v.toSaved(@intCast(n)));
     };
     return out.items;
 }
@@ -307,6 +342,47 @@ fn apply(s: *AppState, v: *const View) Allocator.Error!void {
     }
 }
 
+/// What a view on `base` is with nothing set: what `.gitissuez` leaves out.
+pub fn defaultSaved(base: Base) Saved {
+    var v: View = .{ .name = "", .base = base, .filter = "" };
+    if (base != .milestones) v.issues = base.defaults();
+    var out = v.toSaved(0);
+    out.key = null;
+    return out;
+}
+
+/// A `[view]` key of `.gitissuez` and its value; null: at its default,
+/// so not in the file.
+pub const Field = struct { key: []const u8, value: ?[]const u8 };
+
+/// The keys of `[view "<name>"]` for `saved`, in the file's order: the
+/// view always, the rest only where they differ from the view's
+/// defaults. The tab's digit is the sharer's own, never written.
+pub fn sharedFields(saved: Saved) [8]Field {
+    const d = defaultSaved(std.meta.stringToEnum(Base, saved.view) orelse .list);
+    const Text = struct {
+        fn of(v: []const u8, default: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, v, default)) null else v;
+        }
+        fn flag(v: bool, default: bool) ?[]const u8 {
+            return if (v == default) null else if (v) "true" else "false";
+        }
+    };
+    return .{
+        .{ .key = "view", .value = saved.view },
+        .{ .key = "filter", .value = Text.of(saved.filter, d.filter) },
+        .{ .key = "scope", .value = Text.of(saved.scope, d.scope) },
+        .{ .key = "sort", .value = Text.of(saved.sort, d.sort) },
+        .{ .key = "reverse", .value = Text.flag(saved.reverse, d.reverse) },
+        .{ .key = "then", .value = Text.of(saved.then, d.then) },
+        .{
+            .key = "thenReverse",
+            .value = if (saved.then.len == 0) null else Text.flag(saved.then_reverse, false),
+        },
+        .{ .key = "tree", .value = Text.flag(saved.tree, d.tree) },
+    };
+}
+
 /// The filter and sort shown now as the view on `slot`, named `name`,
 /// in place of the one there: then it is the one shown. Only from one of
 /// the four views.
@@ -407,4 +483,36 @@ test "names: one line, not blank, at most 32 bytes" {
     try testing.expect(!validName("   "));
     try testing.expect(!validName("a\nb"));
     try testing.expect(!validName("abcdefghijklmnopqrstuvwxyz0123456"));
+}
+
+test "shared fields: the view, and what differs from its defaults" {
+    const Want = struct { []const u8, ?[]const u8 };
+    const check = struct {
+        fn run(saved: Saved, want: []const Want) !void {
+            const got = sharedFields(saved);
+            for (got) |f| {
+                const w: ?[]const u8 = for (want) |x| {
+                    if (std.mem.eql(u8, x[0], f.key)) break x[1];
+                } else null;
+                if (w) |text| {
+                    try testing.expectEqualStrings(text, f.value.?);
+                } else try testing.expect(f.value == null);
+            }
+        }
+    }.run;
+    // A list view as it starts, with one filter: two lines.
+    var v = defaultSaved(.list);
+    v.filter = "label:bug";
+    v.key = 5;
+    try check(v, &.{ .{ "view", "list" }, .{ "filter", "label:bug" } });
+    // A board's own default sort is no difference; another is.
+    var b = defaultSaved(.board);
+    try check(b, &.{.{ "view", "board" }});
+    b.sort = if (std.mem.eql(u8, b.sort, "due")) "updated" else "due";
+    b.reverse = true;
+    b.then = "rank";
+    try check(b, &.{
+        .{ "view", "board" }, .{ "sort", b.sort }, .{ "reverse", "true" }, .{ "then", "rank" },
+    });
+    try check(defaultSaved(.milestones), &.{.{ "view", "milestones" }});
 }

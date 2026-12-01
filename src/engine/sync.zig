@@ -43,12 +43,17 @@ pub const Reason = enum {
     rewound,
     /// Fails the integrity checks, see `fsck`.
     invalid_issue,
+    /// Sent through the forge (`MergeOptions.delivery`), but with local
+    /// changes the forge can't carry (labels, others' issues): taking the
+    /// remote's copy would lose them.
+    not_deliverable,
 
     pub fn describe(r: Reason) []const u8 {
         return switch (r) {
             .unrelated_history => "remote issue has unrelated history",
             .rewound => "remote history was rewritten since the last merge",
             .invalid_issue => "remote issue fails integrity checks",
+            .not_deliverable => "local changes the forge didn't take from you",
         };
     }
 };
@@ -63,6 +68,41 @@ pub const Outcome = union(enum) {
     /// A tombstone purged the whole issue (format.md §10): the remote's
     /// copy is ignored, and the next push deletes it.
     purged,
+    /// What was sent through the forge came back in the remote's copy:
+    /// the local issue is now the remote's. The local tip it replaced is
+    /// kept under `replacedRef`.
+    replaced: Oid,
+    /// Sent through the forge, not all back in the remote's copy yet: the
+    /// local issue stays as it is until it is.
+    waiting,
+};
+
+/// For a clone that sends its writes through a forge instead of pushing
+/// (`mirror.Sender`): whether the remote's copy of an issue carries the
+/// commits only the local one has.
+pub const Delivery = enum {
+    /// Nothing of it was sent: merged as usual.
+    not_sent,
+    /// Every local-only commit came back: the remote's copy replaces the
+    /// local one, so nothing is there twice.
+    delivered,
+    /// Some haven't come back yet.
+    waiting,
+    /// A local-only commit the forge can't carry: quarantined.
+    not_deliverable,
+};
+
+pub const DeliveryCheck = struct {
+    context: *anyopaque,
+    /// `local_only`: the local issue's commits the remote's doesn't have,
+    /// merges left out.
+    check: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        local: issue_model.Issue,
+        remote: issue_model.Issue,
+        local_only: []const Oid,
+    ) anyerror!Delivery,
 };
 
 /// `attachments` is fetched and pushed but never merged: the derived refs
@@ -116,6 +156,8 @@ pub const PushOptions = struct {
     /// `seen/` is current, so the push doesn't fetch again.
     fetch: bool = true,
     progress: ?Progress = null,
+    /// For the merges a refused push makes: `MergeOptions.delivery`.
+    delivery: ?DeliveryCheck = null,
 };
 
 /// Where a merge or push is, for a front end to show.
@@ -204,6 +246,9 @@ pub const MergeOptions = struct {
     /// Report only, change nothing.
     check: bool = false,
     progress: ?Progress = null,
+    /// Issues that diverged from or are unrelated to the remote's copy
+    /// are asked about first: see `Delivery`.
+    delivery: ?DeliveryCheck = null,
 };
 
 pub const MergeReport = struct {
@@ -533,7 +578,38 @@ pub fn Sync(comptime B: type) type {
                 else
                     try self.b().resolveRef(local_name);
                 var new_tip: ?Oid = null;
-                const outcome: Outcome = switch (try self.relate(arena, local_tip, remote_tip)) {
+                const relation = try self.relate(arena, local_tip, remote_tip);
+                const asked = ns == .issues and options.delivery != null;
+                const delivery: Delivery = switch (relation) {
+                    .unrelated, .diverged => if (asked) try self.deliveryOf(
+                        arena,
+                        options.delivery.?,
+                        local_name,
+                        local_tip.?,
+                        loaded,
+                    ) else .not_sent,
+                    else => .not_sent,
+                };
+                switch (delivery) {
+                    .not_sent => {},
+                    .waiting => return .{ .id = id, .title = title, .outcome = .waiting },
+                    .not_deliverable => return q.quarantine(
+                        title,
+                        remote_tip,
+                        .not_deliverable,
+                        options,
+                    ),
+                    .delivered => if (!options.check) {
+                        // Kept before the local ref moves.
+                        const backup = try replacedRef(arena, remote, ns, id, local_tip.?);
+                        if (try self.b().resolveRef(backup) == null)
+                            try self.setRef(arena, backup, local_tip.?);
+                    },
+                }
+                const outcome: Outcome = if (delivery == .delivered) blk: {
+                    new_tip = remote_tip;
+                    break :blk .{ .replaced = local_tip.? };
+                } else switch (relation) {
                     .unrelated => return q.quarantine(
                         title,
                         remote_tip,
@@ -594,6 +670,35 @@ pub fn Sync(comptime B: type) type {
                 };
             }
             return error.ConcurrentModification;
+        }
+
+        /// Asks `check` about an issue whose local and remote copies went
+        /// apart, with the local-only commits.
+        fn deliveryOf(
+            self: Self,
+            arena: Allocator,
+            check: DeliveryCheck,
+            local_name: []const u8,
+            local_tip: Oid,
+            remote: issue_model.Issue,
+        ) Error!Delivery {
+            const commits = self.history(arena, local_tip) catch |e| switch (e) {
+                error.CorruptIssue, error.HistoryTooLong => return .not_sent,
+                else => |x| return x,
+            };
+            const theirs = (try self.ancestry(arena, remote.tip)) orelse return .not_sent;
+            var only: std.ArrayList(Oid) = .empty;
+            for (commits) |c| {
+                if (c.parents.len > 1 or theirs.contains(c.oid.bytes)) continue;
+                try only.append(arena, c.oid);
+            }
+            if (only.items.len == 0) return .not_sent;
+            const local = try self.repo.load(arena, .{ .name = local_name, .tip = local_tip });
+            return check.check(check.context, arena, local, remote, only.items) catch |e|
+                switch (e) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => .not_sent,
+                };
         }
 
         /// What a merge reads once per namespace instead of per issue, by
@@ -1380,7 +1485,10 @@ pub fn Sync(comptime B: type) type {
             remote: []const u8,
             options: PushOptions,
         ) Error!SyncReport {
-            const merged = try self.merge(arena, remote, .{ .progress = options.progress });
+            const merged = try self.merge(arena, remote, .{
+                .progress = options.progress,
+                .delivery = options.delivery,
+            });
             var after_merge = options;
             after_merge.fetch = false;
             return .{ .merge = merged, .push = try self.push(arena, remote, after_merge) };
@@ -1441,7 +1549,9 @@ pub fn Sync(comptime B: type) type {
             // A lease replaces the remote's history: first merge what it
             // has that we don't, or the replace would drop it.
             if (try self.leaseWouldLose(arena, &view) or try self.tombstonesBehind(&view)) {
-                try merges.append(arena, try self.merge(arena, remote, .{}));
+                try merges.append(arena, try self.merge(arena, remote, .{
+                    .delivery = options.delivery,
+                }));
                 view = try self.readView(arena, remote);
             }
 
@@ -1517,7 +1627,9 @@ pub fn Sync(comptime B: type) type {
                     return report;
                 }
                 // The remote has changes we don't. Merge, then retry.
-                try merges.append(arena, try self.merge(arena, remote, .{}));
+                try merges.append(arena, try self.merge(arena, remote, .{
+                    .delivery = options.delivery,
+                }));
                 view = try self.readView(arena, remote);
             }
             return error.PushRoundsExhausted;

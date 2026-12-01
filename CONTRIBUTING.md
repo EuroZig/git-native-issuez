@@ -49,9 +49,12 @@ a replay command for that case
   differ from upstream when that is better; record the difference in
   [docs/compatibility.md](docs/compatibility.md).
 - **Provider bridges are open for contributions.** Import, export and
-  provider sync (GitHub, GitLab, Gitea/Forgejo, Azure DevOps) aren't
-  implemented here and the maintainers don't plan to, but contributions are
-  welcome. Until then the CLI refuses them and points to upstream's tools.
+  mirroring for GitHub, Gitea and Forgejo are here (`git issue import`,
+  `export`, `mirror` and `sync <provider>`, through the source and forge
+  contracts of [docs/import.md](docs/import.md) and
+  [docs/mirror.md](docs/mirror.md)); another tracker, or an HTTP
+  transport, plugs into the same contracts. A change to the mirror keeps
+  its simulation passing (`src/mirror/sim.zig`, `zig build mirror-sim`).
   Upstream installs `git-issue-import`, `git-issue-export` and
   `git-issue-sync`, so names reserved for them
   (`src/cli/entry_points.zig`) are a question to settle in the issue first.

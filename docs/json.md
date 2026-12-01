@@ -88,6 +88,10 @@ Conventions:
   `issue.doneStates`) and when: `{ "author": { "name", "email" },
   "author_id", "date", "commit" }`, the last commit that set a done state.
   `null` for an issue that isn't done, or was created done.
+- `waiting` is there only in a clone that sends through the forge instead
+  of pushing (`issue.<remote>.send`, mirror.md): the forge's repository
+  (`"octo/demo"`) while what was sent isn't mirrored back yet, else `null`.
+  It comes after `closed`.
 - `progress` counts the issue's leaves; it is `null` for an issue without
   sub-issues that aren't deleted. `closed` counts done leaves (`closed` and
   `issue.doneStates`).
@@ -223,6 +227,112 @@ bytes themselves come from `git issue attach cat`.
 `kind` is `issue` or `milestone`. `reason` is `unrelated_history`,
 `rewound` or `invalid_issue`, or `null` when the quarantine clears on the
 next merge.
+
+## Import
+
+`git issue import --json`, with `--dry-run` the plan:
+
+```json
+{
+  "repository": "github:octo/demo",
+  "host": "github.com",
+  "dry_run": true,
+  "pull_requests": 1,
+  "items": [
+    {
+      "number": 12,
+      "title": "Crash on start",
+      "action": "create",
+      "id": null,
+      "new_comments": 2,
+      "state": null,
+      "state_diverged": false,
+      "x_number": 12,
+      "number_taken": false
+    }
+  ]
+}
+```
+
+`action` is `create`, `update` or `unchanged`; `id` the issue here, for
+updates; `state` the remote close (`closed`) or reopen (`open`) an update
+follows, and `state_diverged` true when it differs but was changed here;
+`x_number` the number it gets.
+
+Without `--dry-run`, what it did:
+
+```json
+{
+  "repository": "github:octo/demo",
+  "host": "github.com",
+  "dry_run": false,
+  "pull_requests": 1,
+  "unchanged": 4,
+  "done": [
+    {
+      "number": 12,
+      "id": "bd787fc5-d633-489d-b44f-c93a8f1dba8a",
+      "title": "Crash on start",
+      "action": "create",
+      "comments": 2,
+      "comments_skipped": 0,
+      "state": null,
+      "x_number": 12,
+      "number_taken": false,
+      "labels_dropped": []
+    }
+  ],
+  "failures": [{ "number": 13, "id": null, "error": "TooLong" }],
+  "stopped": null,
+  "problem": null,
+  "not_reached": 0
+}
+```
+
+`stopped` names the source's error that ended the run early
+(`RateLimited`, `Network`, ...), with `problem` its words and
+`not_reached` the issues left; the exit status is 1 then, or with any
+failure.
+
+## Export
+
+`git issue export --json`:
+
+```json
+{
+  "repository": "github:octo/demo",
+  "host": "github.com",
+  "dry_run": false,
+  "writes": 4,
+  "done": [
+    {
+      "id": "bd787fc5-d633-489d-b44f-c93a8f1dba8a",
+      "title": "Crash on start",
+      "number": 12,
+      "action": "created",
+      "fields": [],
+      "comments_posted": 1,
+      "comments_edited": 0,
+      "comments_deleted": 0,
+      "repaired": 0,
+      "unassigned": []
+    }
+  ],
+  "failures": [],
+  "stopped": null,
+  "problem": null,
+  "not_reached": 0
+}
+```
+
+`action` is `created`, `updated`, `deleted`, `unchanged` or `skipped`
+(imported from another provider, without `--cross-platform`); `fields`
+what an update sent (`title`, `body`, `state`, `labels`, `assignees`,
+`milestone`); `repaired` what a run that stopped had made and this one
+recorded; `unassigned` the assignees with no login there. `stopped` is
+`WriteBudget`, `RateLimited`, `Network`, ... when the run ended early,
+with `not_reached` issues left (exit status 75 for a rate limit or the
+budget, 1 otherwise).
 
 ## Milestone
 

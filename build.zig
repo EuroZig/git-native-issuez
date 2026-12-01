@@ -13,6 +13,7 @@
 //!                                  and the TUI's live updates on pseudo-terminals
 //!   zig build test-tui-e2e         only the TUI's
 //!   zig build ci [-Dseed=N]        what CI runs
+//!   zig build mirror-sim [-Dseed=N]  the mirror's simulation, long (part of ci)
 //!   zig build examples             library examples (examples/*.zig)
 //!   zig build example-<name>       run one (quickstart, sync, attachments, real-repo -- <path> ls)
 //!   zig build update-snapshots     rewrite examples/*.out
@@ -297,6 +298,23 @@ pub fn build(b: *std.Build) void {
         });
         addShards(b, t, 8, test_step);
     }
+    {
+        const opts = b.addOptions();
+        opts.addOptionPath("git_issue_exe", exe.getEmittedBin());
+        const t = b.addTest(.{
+            .name = "forge_http",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/forge_http.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "paths", .module = opts.createModule() },
+                    .{ .name = "issuez", .module = issuez },
+                },
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
 
     // A smoke run: the same cases every time, so it catches regressions.
     // `ci` adds a long run on a fresh seed, which finds new bugs.
@@ -394,6 +412,24 @@ pub fn build(b: *std.Build) void {
         long_trailers.setEnvironmentVariable("ISSUEZ_TRAILER_CASES", "5000");
         long_trailers.setEnvironmentVariable("ISSUEZ_TRAILER_SEED", seed);
         ci_step.dependOn(&long_trailers.step);
+
+        // The mirror's simulation, long, on the seed.
+        const mirror_sim = b.addTest(.{
+            .name = "mirror_sim",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/mirror_sim.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "issuez", .module = issuez }},
+            }),
+        });
+        const long_mirror = b.addRunArtifact(mirror_sim);
+        long_mirror.setEnvironmentVariable("ISSUEZ_MIRROR_SEED", seed);
+        long_mirror.setEnvironmentVariable("ISSUEZ_MIRROR_ROUNDS", "120");
+        long_mirror.setEnvironmentVariable("ISSUEZ_MIRROR_SEEDS", "10");
+        ci_step.dependOn(&long_mirror.step);
+        const sim_step_long = b.step("mirror-sim", "Run the mirror's long simulation (-Dseed=<n>)");
+        sim_step_long.dependOn(&long_mirror.step);
 
         // After the long fuzz run, so the two do not share the CPU.
         addPerfRuns(b, perf_runner, perf_exes, false, &long_fuzz.step, ci_step);
@@ -1159,8 +1195,6 @@ const Cli = struct {
                 .external_uucode = true,
             }) orelse break :blk null;
             vaxis.module("vaxis").addImport("uucode", uucode orelse break :blk null);
-            const known_folders = b.lazyDependency("known_folders", cli.dependencyArgs()) orelse
-                break :blk null;
             break :blk b.createModule(.{
                 .root_source_file = b.path("src/tui/main.zig"),
                 .target = cli.target,
@@ -1168,7 +1202,6 @@ const Cli = struct {
                 .imports = &.{
                     .{ .name = "issuez", .module = cli.issuez },
                     .{ .name = "vaxis", .module = vaxis.module("vaxis") },
-                    .{ .name = "known-folders", .module = known_folders.module("known-folders") },
                     .{ .name = "RepoWatcher", .module = watch_module orelse break :blk null },
                     .{ .name = "markdown-term", .module = markdown_module orelse break :blk null },
                 },

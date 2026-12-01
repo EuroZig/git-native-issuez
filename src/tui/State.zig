@@ -80,6 +80,13 @@ pub const Action = union(enum) {
     leave_timeline: struct { apply: bool, then: timeline_view.edit.Leave },
     /// With the remote, in the background.
     sync: sync_job.Kind,
+    /// The answer to "send through the forge?" after a refused push:
+    /// remembered in `issue.<remote>.send`; yes sends now.
+    send_through_forge: bool,
+    /// Run the mirrors of `.gitissuez` (`git issue sync`).
+    mirror_run,
+    /// The forges' setup (F): open it, or change `.gitissuez`.
+    mirror_setup: @import("mirror_setup.zig").Op,
     open_sync_panel,
     /// A quarantined issue or milestone, by full ID.
     resolve: struct { id: Id, how: issuez.sync.Resolution },
@@ -91,6 +98,8 @@ pub const Action = union(enum) {
     /// is in the modal arena.
     save_view: struct { slot: u8, name: []const u8 },
     delete_view: u8,
+    /// Into the work tree's `.gitissuez`, for everyone who clones it.
+    share_view: u8,
     /// The templates of views, in a menu: `App` reads them.
     templates_menu,
     /// The views of this repository as the template `name` (in the modal
@@ -100,6 +109,23 @@ pub const Action = union(enum) {
     /// once the user said yes to replacing them.
     load_template: struct { name: []const u8, confirmed: bool = false },
     delete_template: []const u8,
+    /// The import prompt, prefilled from the remote: `App` reads its URL.
+    import_open,
+    /// Read what the prompt names into a plan, in the background; the
+    /// text is in the modal arena.
+    import_plan: []const u8,
+    /// Write these items of the plan (indices into it), in the background.
+    import_apply: []const u32,
+    /// Check and save this token for the refused import's forge, then
+    /// read its issues again; in the modal arena.
+    import_sign_in: []const u8,
+};
+
+/// An import running in the background.
+pub const ImportUi = struct {
+    phase: ?enum { planning, applying } = null,
+    /// The plan's items, for `import_apply`.
+    items: u32 = 0,
 };
 
 /// Where syncing stands, for the badge and the panel.
@@ -186,6 +212,7 @@ today: issuez.format.fields.Date = .{ .year = 1970, .month = 1, .day = 1 },
 /// changes with summer time.
 utc_offset_s: i32 = 0,
 sync: SyncUi = .{},
+import: ImportUi = .{},
 star: star_mod.Ui = .{},
 /// Unix seconds of the last frame drawn.
 now_s: i64 = 0,
@@ -706,7 +733,11 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         for (s.views, 0..) |maybe, n| if (maybe) |v| {
             const slot: u8 = @intCast(n);
             const shown = custom_view.shown(s, slot);
-            const label = f.fmt("{c} {s}", .{ custom_view.keys[slot], v.name });
+            // ⌂: the repository's, from `.gitissuez`.
+            const label = if (v.shared)
+                f.fmt("{c} ⌂ {s}", .{ custom_view.keys[slot], v.name })
+            else
+                f.fmt("{c} {s}", .{ custom_view.keys[slot], v.name });
             const w = bar.gwidth(label) + 3 + if (shown) bar.gwidth("×") + 2 else 0;
             if (!fits(&l, w, keep)) {
                 l.text("…", .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg });
@@ -1018,6 +1049,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     }
     if (k.matches('y', .{})) return .{ .sync = .sync };
     if (k.matches('Y', .{})) return .open_sync_panel;
+    if (k.matches('F', .{})) return .{ .mirror_setup = .open };
+    if (k.matches('I', .{})) return .import_open;
     if (k.matches('?', .{}) or k.matches(K.f1, .{})) {
         s.openModal(.{ .help = .{} });
         return .none;

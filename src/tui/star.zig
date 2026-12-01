@@ -113,7 +113,7 @@ pub fn check(
     now_s: i64,
     t: Timing,
 ) Check {
-    const file = user_state.path(io, a, environ_map) orelse return .off;
+    const file = user_state.path(a, environ_map) orelse return .off;
     const state = user_state.load(io, a, file) orelse return .off;
     var r = state.star;
     switch (decide(r, now_s, t)) {
@@ -155,7 +155,7 @@ pub fn decline(io: std.Io, a: Allocator, environ_map: *const Environ.Map) void {
 }
 
 fn setDone(io: std.Io, a: Allocator, environ_map: *const Environ.Map, done: Record.Done) void {
-    const file = user_state.path(io, a, environ_map) orelse return;
+    const file = user_state.path(a, environ_map) orelse return;
     const state = user_state.load(io, a, file) orelse return;
     var r = state.star;
     r.done = done;

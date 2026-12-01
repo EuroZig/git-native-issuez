@@ -46,6 +46,18 @@ pub const Summary = struct {
     quarantined: u32 = 0,
     /// Merged with fields still in conflict.
     conflicts: u32 = 0,
+    /// Sent through the forge in place of a push (`issue.<remote>.send`):
+    /// `outgoing` counts the writes there.
+    sent: bool = false,
+    /// Sent, not back from the remote yet.
+    waiting: u32 = 0,
+    /// Posted to the forge as you before the push (`sender.asMe`).
+    as_me: u32 = 0,
+    /// A push refused where the forge says you can't push: the question
+    /// to ask ("Send your issues and comments to GitHub as @ada?"), and
+    /// what `issue.<remote>.send` then says.
+    offer_buf: [200]u8 = undefined,
+    offer_len: u8 = 0,
 
     pub fn remote(s: *const Summary) []const u8 {
         return s.remote_buf[0..s.remote_len];
@@ -53,6 +65,16 @@ pub const Summary = struct {
 
     pub fn message(s: *const Summary) []const u8 {
         return s.message_buf[0..s.message_len];
+    }
+
+    pub fn offer(s: *const Summary) []const u8 {
+        return s.offer_buf[0..s.offer_len];
+    }
+
+    pub fn setOffer(s: *Summary, comptime format: []const u8, args: anytype) void {
+        var w: std.Io.Writer = .fixed(&s.offer_buf);
+        w.print(format, args) catch return;
+        s.offer_len = @intCast(w.end);
     }
 
     pub fn setRemote(s: *Summary, name: []const u8) void {
@@ -77,10 +99,11 @@ pub const Summary = struct {
 
     fn add(s: *Summary, r: sync.MergeReport) void {
         for (r.entries) |e| switch (e.outcome) {
-            .created, .fast_forwarded, .merged => s.incoming += 1,
+            .created, .fast_forwarded, .merged, .replaced => s.incoming += 1,
             .quarantined => if (!e.kept_local) {
                 s.quarantined += 1;
             },
+            .waiting => s.waiting += 1,
             .up_to_date, .local_ahead, .purged => {},
         };
         for (r.entries) |e| {
@@ -188,6 +211,29 @@ pub fn sshSharesSafely(version: []const u8) bool {
 /// merged anyway.
 pub const fetch_fresh_s = 60;
 
+/// Sending through the forge as you: the front end connects to the forge
+/// and runs `issuez.mirror.Sender`.
+pub const Send = struct {
+    pub const Hook = *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        remote: []const u8,
+        out: *Summary,
+    ) void;
+
+    context: *anyopaque,
+    /// In place of a push, for a clone that can't push
+    /// (`issue.<remote>.send`): sets `outgoing`, or fails `out`.
+    run: Hook,
+    /// Before the push, where `issuez.mirror.sender.asMe` says: sends as
+    /// you and links what went (`Sender.link`); sets `as_me`. Never fails
+    /// the sync.
+    author: ?Hook = null,
+    /// After a refused push, with `issue.<remote>.send` unset: asks the
+    /// forge, and sets the offer when you can't push there.
+    offer: ?Hook = null,
+};
+
 /// Runs `kind` against `remote` on `backend`. Never fails: errors are in
 /// the summary, with git's own words when it has some. `fetched` says the
 /// last fetch from `remote` is fresh: a push then doesn't fetch again.
@@ -200,43 +246,92 @@ pub fn run(
     auto: bool,
     fetched: bool,
     progress: ?sync.Progress,
+    send: ?Send,
 ) Summary {
     var out: Summary = .{ .kind = kind, .auto = auto };
     out.setRemote(remote);
     const s = issuez.Sync(B).init(backend);
+    const sender = issuez.mirror.sender;
+    const sending = sender.configured(B, backend, arena, remote);
+    // What was sent through the forge comes back in the remote's copy.
+    var emails: [1][]const u8 = .{""};
+    const id_email = if (backend.identity(arena)) |id| id.author.email else |_| "";
+    emails[0] = id_email;
+    const key = sender.remoteKeyOf(arena, remote) catch remote;
+    const mine = emails[0..@intFromBool(id_email.len > 0)];
+    var checker = issuez.mirror.delivery.Checker(B).init(backend, key, mine);
+    // One that can push sends its own new issues and comments as you first.
+    const cfg = issuez.repo_config.load(B, arena, backend) catch null;
+    const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
+    const as_me = sender.asMe(B, backend, arena, remote, cfg_ptr, false) != null;
+    checker.author = as_me;
+    const merge_options: sync.MergeOptions = .{
+        .progress = progress,
+        .delivery = checker.delivery(),
+    };
     const err: anyerror = blk: {
+        if (sending == true and kind != .merge) {
+            if (kind == .sync) {
+                out.add(s.merge(arena, remote, merge_options) catch |e| break :blk e);
+                out.fetched = true;
+            }
+            out.sent = true;
+            const hook = send orelse {
+                out.fail("sending to the forge for {s}: run git issue sync {s} in a terminal", .{
+                    remote, remote,
+                });
+                return out;
+            };
+            hook.run(hook.context, arena, remote, &out);
+            return out;
+        }
         switch (kind) {
             .sync => {
-                const merged = s.merge(
-                    arena,
-                    remote,
-                    .{ .progress = progress },
-                ) catch |e| break :blk e;
+                const merged = s.merge(arena, remote, merge_options) catch |e| break :blk e;
                 out.add(merged);
                 out.fetched = true;
-                const pushed = s.push(
-                    arena,
-                    remote,
-                    .{ .progress = progress, .fetch = false },
-                ) catch |e| break :blk e;
+                if (as_me) if (send) |h| if (h.author) |f| f(h.context, arena, remote, &out);
+                const pushed = s.push(arena, remote, .{
+                    .progress = progress,
+                    .fetch = false,
+                    .delivery = merge_options.delivery,
+                }) catch |e| break :blk e;
                 out.outgoing = @intCast(pushed.pushed);
                 for (pushed.merges) |m| out.add(m);
+                if (as_me) forget(B, backend, arena, key);
             },
             .merge => {
-                out.add(s.merge(arena, remote, .{ .progress = progress }) catch |e| break :blk e);
+                out.add(s.merge(arena, remote, merge_options) catch |e| break :blk e);
                 out.fetched = true;
             },
             .push => {
-                const options: sync.PushOptions = .{ .progress = progress, .fetch = !fetched };
+                if (as_me) if (send) |h| if (h.author) |f| f(h.context, arena, remote, &out);
+                const options: sync.PushOptions = .{
+                    .progress = progress,
+                    .fetch = !fetched,
+                    .delivery = merge_options.delivery,
+                };
                 const pushed = s.push(arena, remote, options) catch |e| break :blk e;
                 out.outgoing = @intCast(pushed.pushed);
                 for (pushed.merges) |m| out.add(m);
+                if (as_me) forget(B, backend, arena, key);
             },
         }
         return out;
     };
     describe(B, backend, &out, err, remote);
+    if (err == error.PushFailed and sending == null) {
+        // Maybe it can't push there: the forge says, and the TUI asks.
+        if (send) |h| if (h.offer) |f| f(h.context, arena, remote, &out);
+    }
     return out;
+}
+
+/// After a push that sent as you first: what the remote has now needs no
+/// record.
+fn forget(comptime B: type, backend: *B, arena: Allocator, key: []const u8) void {
+    const repo = issuez.Repo(B).open(arena, backend) catch return;
+    issuez.mirror.sender.forget(B, repo, arena, key) catch {};
 }
 
 fn describe(comptime B: type, backend: *B, out: *Summary, err: anyerror, remote: []const u8) void {
@@ -360,9 +455,54 @@ pub fn report(buf: []u8, s: *const Summary) []const u8 {
         .merge => "fetched from",
         .push => "pushed to",
     };
-    w.print("{s} {s}: {d} in, {d} out", .{ verb, s.remote(), s.incoming, s.outgoing }) catch {};
+    w.print("{s} {s}: {d} in, {d} {s}", .{
+        verb,
+        s.remote(),
+        s.incoming,
+        s.outgoing,
+        if (s.sent) "sent to the forge" else "out",
+    }) catch {};
+    if (s.as_me > 0) w.print(" · {d} posted as you", .{s.as_me}) catch {};
+    if (s.waiting > 0) w.print(" · {d} waiting to come back", .{s.waiting}) catch {};
     if (s.quarantined > 0) w.print(" · {d} quarantined", .{s.quarantined}) catch {};
     if (s.conflicts > 0) w.print(" · {d} in conflict", .{s.conflicts}) catch {};
     if (s.quarantined > 0 or s.conflicts > 0) w.writeAll(" (Y)") catch {};
     return w.buffered();
+}
+
+test "with issue.<remote>.send, a sync sends through the forge in place of a push" {
+    const GitSim = issuez.backend.GitSim;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var world: GitSim.World = .{ .seed = 5, .clones = &.{
+        .{ .name = "me", .config = &.{
+            .{ .key = "remote.origin.url", .value = "sim:hub" },
+            .{ .key = "issue.origin.send", .value = "true" },
+        } },
+        .{ .name = "hub" },
+    } };
+    var sim = try GitSim.init(a, &world, 0);
+    const Hook = struct {
+        calls: u32 = 0,
+        fn run(context: *anyopaque, _: Allocator, _: []const u8, out: *Summary) void {
+            const h: *@This() = @ptrCast(@alignCast(context));
+            h.calls += 1;
+            out.outgoing = 2;
+        }
+    };
+    var hook: Hook = .{};
+    const s = run(GitSim, &sim, a, "origin", .sync, false, false, null, .{
+        .context = &hook,
+        .run = Hook.run,
+    });
+    try std.testing.expect(s.ok);
+    try std.testing.expect(s.sent);
+    try std.testing.expectEqual(@as(u32, 1), hook.calls);
+    var buf: [200]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, report(&buf, &s), "2 sent to the forge") != null);
+    // Without a front end that can send: it says where.
+    const t = run(GitSim, &sim, a, "origin", .push, false, true, null, null);
+    try std.testing.expect(!t.ok);
+    try std.testing.expect(std.mem.find(u8, t.message(), "in a terminal") != null);
 }

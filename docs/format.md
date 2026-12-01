@@ -20,6 +20,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-sync/<remote>/<kind>/{issues,milestones,attachments}/<uuid>` | sync bookkeeping, local only (§8) |
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
+| `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -59,6 +60,10 @@ or `refs/attachments/` directly.
   from: its author and ID in the tracker it was imported from. They
   describe their commit (the root for the issue, a comment for the
   comment), like the provider bridges' trailers, and are not fields.
+- `X-Sent-Commit: <commit ID>` on a comment: the commit it was in the
+  clone of someone who couldn't push and sent it through a forge (see
+  [mirror.md](mirror.md)), so that clone can tell it arrived. It describes
+  its commit and is not a field; upstream ignores it.
 - `X-Author-Id: <uuid>` is the host's identity of the commit's author:
   the user behind the name and email, which may change. A host writes it
   on every commit its users make; readers report it as the author's user
@@ -512,9 +517,29 @@ the next sync. Milestones have the same refs, with `milestones` in place of
   later edit on one branch carries an older clock than a concurrent edit
   on the other, and in criss-cross histories. Either tool's merge commit
   restates its result, so the other tool then shows the same value.
-- Provider bridges (import and export) are upstream's for now. Their
-  trailers (`Provider-ID`, `Provider-Comment-ID`, `Exported-Commit`,
-  `Parent-ID`) are kept and never written here.
+- Both tools import (this one from GitHub, Gitea and Forgejo) and write
+  the bridges' `Provider-ID` (`github:owner/repo#12`) on an imported
+  issue's root and `Provider-Comment-ID` (`github:owner/repo#comment-34`)
+  on each imported comment, so each re-imports the other's imports
+  without duplicates. This tool also restates `Provider-ID` on the state
+  changes its import writes: a re-import follows a remote close only when
+  the state was last set so.
+- An exported issue gets upstream's record commits: `Record export to
+  GitHub #12` with `Provider-ID`, and per comment `Record export of
+  comment to GitHub #12` with `Provider-Comment-ID` and `Exported-Commit:
+  <the comment's commit ID>`. An issue on several forges has a
+  `Provider-ID` of each in its history; this tool reads them all as the
+  issue's forge IDs, and two `Provider-ID` values on concurrent branches
+  are no conflict. `Parent-ID` is kept and never written here.
+- A mirror ([mirror.md](mirror.md)) writes nothing else into the format:
+  changes it takes from a forge are ordinary commits by their author (a
+  description edit whose editor the forge doesn't name carries
+  `X-Original-Author: <name> (edited on <Forge>)`), images become
+  `X-Attachment`s, and pairing lives in the records above and in
+  `refs/issuez-mirror/*`. An issue someone sent from their clone through
+  a forge (a marker of theirs naming a UUID new here) is imported under
+  that UUID, its root as any import's; a comment sent so carries
+  `X-Sent-Commit`.
 
 ## 10. Purge
 

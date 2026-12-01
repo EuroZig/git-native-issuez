@@ -1,0 +1,24 @@
+[
+  {
+    "id": 70, "number": 7,
+    "user": {"id": 11, "login": "ada", "full_name": "Ada Lovelace", "email": "ada@noreply.codeberg.org"},
+    "original_author": "", "original_author_id": 0,
+    "title": "Dark mode", "body": "Please.",
+    "labels": [{"id": 1, "name": "enhancement", "color": "84b6eb"}],
+    "milestone": {"id": 3, "title": "1.0", "state": "open"},
+    "assignee": {"id": 12, "login": "bob", "full_name": "Bob", "email": "bob@example.org"},
+    "assignees": [{"id": 12, "login": "bob", "full_name": "Bob", "email": "bob@example.org"}],
+    "state": "open", "is_locked": false, "comments": 1,
+    "created_at": "2024-01-01T11:00:00+01:00", "updated_at": "2024-01-02T11:00:00+01:00",
+    "closed_at": null, "due_date": null, "pull_request": null
+  },
+  {
+    "id": 60, "number": 6,
+    "user": {"id": 13, "login": "carol", "full_name": "", "email": ""},
+    "title": "Old bug", "body": "",
+    "labels": [], "milestone": null, "assignee": null, "assignees": null,
+    "state": "closed", "comments": 0,
+    "created_at": "2023-12-01T11:00:00+01:00", "updated_at": "2023-12-02T11:00:00+01:00",
+    "closed_at": "2023-12-02T11:00:00+01:00", "pull_request": null
+  }
+]

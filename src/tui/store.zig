@@ -104,6 +104,11 @@ pub const RemoteState = struct {
     /// Not pushed yet, by ID: true when never pushed.
     unpushed: std.StringHashMapUnmanaged(bool) = .empty,
     quarantined: std.StringHashMapUnmanaged(void) = .empty,
+    /// This clone sends through a forge instead of pushing
+    /// (`issue.<remote>.send`): its repository, "octo/demo"; null when not.
+    sends_to: ?[]const u8 = null,
+    /// Sent there and not mirrored back yet, by ID.
+    waiting: std.StringHashMapUnmanaged(void) = .empty,
     /// Why the remote, or what isn't pushed or is quarantined, couldn't
     /// be read; empty when all was.
     problem: []const u8 = "",
@@ -193,6 +198,11 @@ pub fn Store(comptime B: type) type {
         /// The remote picked for this session, over `sync.chooseRemote`.
         remote_buf: [256]u8 = undefined,
         remote_len: u16 = 0,
+        /// The local rules check of a clone that sends through a forge,
+        /// set again by every reload (git config may have changed).
+        send_policy: issuez.mirror.sender.Policy(B) = .{ .emails = &.{} },
+        send_email: [1][]const u8 = .{""},
+        send_email_buf: [256]u8 = undefined,
 
         pub fn init(gpa: Allocator, backend: *B) Self {
             return .{
@@ -212,7 +222,9 @@ pub fn Store(comptime B: type) type {
             self.* = undefined;
         }
 
-        fn repo(self: *Self) Repo {
+        /// Its settings and backend, for writes the store doesn't make
+        /// itself (the tests' imports).
+        pub fn repo(self: *Self) Repo {
             return self.live.repo();
         }
 
@@ -225,6 +237,26 @@ pub fn Store(comptime B: type) type {
             const sync_refs = try self.readSyncRefs(a);
             _ = try self.live.refresh();
             self.adopt(next, sync_refs);
+            self.setPolicy();
+        }
+
+        /// With `issue.<remote>.send`: what the forge wouldn't take from
+        /// you fails at once.
+        fn setPolicy(self: *Self) void {
+            self.live.policy = null;
+            var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+            defer tmp.deinit();
+            const a = tmp.allocator();
+            const sender = issuez.mirror.sender;
+            const remote = self.snap.remote.name orelse return;
+            if (sender.configured(B, self.backend, a, remote) != true) return;
+            const id = self.backend.identity(a) catch return;
+            const email = id.author.email;
+            if (email.len > self.send_email_buf.len) return;
+            @memcpy(self.send_email_buf[0..email.len], email);
+            self.send_email[0] = self.send_email_buf[0..email.len];
+            self.send_policy = .{ .emails = &self.send_email };
+            self.live.policy = self.send_policy.policy();
         }
 
         fn readSyncRefs(self: *Self, a: Allocator) !issuez.changes.RefState {
@@ -283,6 +315,18 @@ pub fn Store(comptime B: type) type {
         fn readCounts(self: *Self, a: Allocator, name: []const u8, out: *RemoteState) !void {
             const s = issuez.Sync(B).init(self.backend);
             for (try s.unpushed(a, name)) |u| try out.unpushed.put(a, u.id, u.new);
+            const sender = issuez.mirror.sender;
+            if (sender.configured(B, self.backend, a, name) == true) {
+                const cfg = issuez.repo_config.load(B, a, self.backend) catch null;
+                const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
+                out.sends_to = if (sender.targetOf(B, self.backend, a, name, cfg_ptr)) |r|
+                    try std.fmt.allocPrint(a, "{s}/{s}", .{ r.owner, r.name })
+                else
+                    name;
+                const writes = self.live.repo();
+                const key = try sender.remoteKeyOf(a, name);
+                for (try sender.waiting(B, writes, a, key)) |w| try out.waiting.put(a, w.id, {});
+            }
             for (issuez.sync.namespaces) |ns| {
                 const prefix = try issuez.sync.recordRef(a, name, .quarantined, ns, "");
                 for (try self.backend.listRefs(a, prefix)) |m| try out.quarantined.put(
@@ -321,6 +365,61 @@ pub fn Store(comptime B: type) type {
             self.remote_len = @intCast(@min(name.len, self.remote_buf.len));
             @memcpy(self.remote_buf[0..self.remote_len], name[0..self.remote_len]);
             try self.reload();
+        }
+
+        /// A mirror of `.gitissuez`, as its state ref has it: a cron run's
+        /// shows too.
+        pub const MirrorInfo = struct {
+            name: []const u8,
+            url: []const u8,
+            trusted: bool,
+            /// Seconds since 1970; 0 for never.
+            last_run: i64,
+            /// Issues here that are there.
+            linked: usize,
+        };
+
+        /// The mirrors `.gitissuez` names; none without one.
+        pub fn mirrors(self: *Self, a: Allocator) ![]const MirrorInfo {
+            const rc = issuez.repo_config;
+            const cfg = (try rc.load(B, a, self.backend)) orelse return &.{};
+            var out: std.ArrayList(MirrorInfo) = .empty;
+            for (cfg.mirrors) |m| {
+                const r = m.repository() catch null;
+                var last: i64 = 0;
+                if (issuez.mirror.state.Store(B).init(self.backend, m.name)) |store_v| {
+                    var store_m = store_v;
+                    if (store_m.load(a, null) catch null) |st| last = st.last_run;
+                } else |_| {}
+                var linked: usize = 0;
+                if (r) |there| for (self.snap.issues) |issue| {
+                    for (issue.provider_ids) |pid| if (there.numberOf(pid) != null) {
+                        linked += 1;
+                        break;
+                    };
+                };
+                try out.append(a, .{
+                    .name = m.name,
+                    .url = m.url,
+                    .trusted = rc.trusted(B, a, self.backend, m) catch false,
+                    .last_run = last,
+                    .linked = linked,
+                });
+            }
+            return out.items;
+        }
+
+        /// Whether a sync runs the mirrors after it: `issue.mirrorOnSync`
+        /// isn't off and this clone trusts one `.gitissuez` names.
+        pub fn mirrorsOnSync(self: *Self) bool {
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            const rc = issuez.repo_config;
+            if (!(rc.mirrorOnSync(B, a, self.backend) catch true)) return false;
+            const list = self.mirrors(a) catch return false;
+            for (list) |m| if (m.trusted) return true;
+            return false;
         }
 
         /// What a sync panel shows, read now from local refs.
@@ -596,6 +695,11 @@ pub fn Store(comptime B: type) type {
                 error.UnknownWorkflowState => w.print("not one of the workflow states ({s})", .{
                     std.mem.join(self.begin(), ", ", self.snap.settings.workflow_states) catch "",
                 }) catch {},
+                error.NotAllowedHere => if (self.send_policy.last) |r| w.print(
+                    "the forge this clone sends to wouldn't take that from you: {s} ({s}); " ++
+                        "git issue with --local writes it here only",
+                    .{ r.why, r.key },
+                ) catch {} else w.writeAll(issuez.errors.describe(err) orelse "refused") catch {},
                 error.VersionMismatch => w.writeAll(
                     "it changed meanwhile; reloaded, try again",
                 ) catch {},

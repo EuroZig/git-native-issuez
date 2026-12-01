@@ -359,6 +359,28 @@ test "config lookup" {
     try testing.expect(try git.configGet(arena_state.allocator(), "issue.doesNotExist") == null);
 }
 
+test "the work tree's own file: written whole, read back; none in a bare clone" {
+    const gpa = testing.allocator;
+    var repo = try Repo.init(gpa, &.{});
+    defer repo.deinit(gpa);
+    var git = try repo.open(gpa);
+    defer git.close();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expect(try git.repoFile(a, ".gitissuez") == null);
+    try testing.expect(try git.writeRepoFile(a, ".gitissuez", "[mirrors]\n\tprimary = github\n"));
+    try testing.expectEqualStrings(
+        "[mirrors]\n\tprimary = github\n",
+        (try git.repoFile(a, ".gitissuez")).?,
+    );
+    var bare = try Repo.init(gpa, &.{"--bare"});
+    defer bare.deinit(gpa);
+    var bare_git = try bare.open(gpa);
+    defer bare_git.close();
+    try testing.expect(!try bare_git.writeRepoFile(a, ".gitissuez", "x"));
+}
+
 test "GitSim agrees with git" {
     const gpa = testing.allocator;
     for ([_]object.ObjectFormat{ .sha1, .sha256 }) |format| {
