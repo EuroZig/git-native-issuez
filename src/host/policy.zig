@@ -18,6 +18,7 @@
 //!     create          create an issue
 //!     comment         comment on an issue
 //!     react           react to an issue or a comment
+//!     moderate        edit, delete or restore someone else's comment
 //!     description     edit an issue's description
 //!     field:<Key>     change a field, `field:*` for every field
 //!     locked          write to a locked issue
@@ -29,7 +30,8 @@
 //!     all             every action
 //!
 //! `own:` limits an action to the issues whose root the pusher's ID
-//! authored (comment, react, description, field, locked, attachments).
+//! authored (comment, react, moderate, description, field, locked,
+//! attachments). Editing one's own comment is `comment`.
 //! An action is allowed when an `allow` rule of the role matches and no
 //! `deny` rule does. A role with no rules in the file keeps its defaults
 //! (`defaults` below); the first rule for a role replaces them all.
@@ -49,6 +51,7 @@ pub const Action = union(enum) {
     create,
     comment,
     react,
+    moderate,
     description,
     /// A trailer key, compared ignoring case. In a rule, null is `field:*`.
     field: ?[]const u8,
@@ -79,7 +82,7 @@ pub const Action = union(enum) {
     /// May a rule limit it to the pusher's own issues?
     fn ownable(a: Action) bool {
         return switch (a) {
-            .comment, .react, .description, .field, .locked, .attachments => true,
+            .comment, .react, .moderate, .description, .field, .locked, .attachments => true,
             else => false,
         };
     }
@@ -362,10 +365,13 @@ test "the defaults" {
     try testing.expect(!p.allows(.user, field("Labels"), true));
     try testing.expect(!p.allows(.user, .attachments, true));
     try testing.expect(!p.allows(.user, .locked, true));
+    try testing.expect(!p.allows(.user, .moderate, true));
     try testing.expect(!p.allows(.user, .register, false));
 
-    for ([_]Action{ .create, .purge, .refs, .numbers, field("Labels"), .locked }) |a|
-        try testing.expect(p.allows(.admin, a, false));
+    const admin_actions = [_]Action{
+        .create, .purge, .refs, .numbers, field("Labels"), .locked, .moderate,
+    };
+    for (admin_actions) |a| try testing.expect(p.allows(.admin, a, false));
 }
 
 test "a role's rules replace its defaults, deny wins" {
