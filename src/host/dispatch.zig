@@ -4,6 +4,8 @@
 const std = @import("std");
 const context = @import("context.zig");
 const Context = context.Context;
+const shell = @import("shell.zig");
+const keys_command = @import("keys_command.zig");
 
 pub const program = "issuez-host";
 
@@ -23,7 +25,7 @@ pub const Command = enum {
 };
 
 pub const usage =
-    \\usage: issuez-host <command> [<args>]
+    \\usage: issuez-host [--data <dir>] <command> [<args>]
     \\
     \\The server side of issuez hosting over SSH. sshd, git and the container
     \\run these commands. People reach them through `ssh git@<host>`.
@@ -36,6 +38,11 @@ pub const usage =
     \\   setup                           Prepare the data directory
     \\   version                         Print the version
     \\   help                            Show this help
+    \\
+    \\Options:
+    \\   --data <dir>                    The data directory: sshd runs commands
+    \\                                   with a bare environment, so keys-command
+    \\                                   passes it on to the shell this way
     \\
     \\Environment:
     \\   ISSUEZ_HOST_DATA                The data directory (default /data)
@@ -54,7 +61,13 @@ pub fn resolve(argv0: []const u8, args: []const []const u8) Invocation {
     return .{ .command = args[0], .args = args[1..] };
 }
 
-pub fn run(ctx: *Context, argv0: []const u8, args: []const []const u8) u8 {
+pub fn run(ctx: *Context, argv0: []const u8, all_args: []const []const u8) u8 {
+    var args = all_args;
+    if (args.len > 0 and std.mem.eql(u8, args[0], "--data")) {
+        if (args.len < 2 or args[1].len == 0) return ctx.fail("--data needs a directory", .{});
+        ctx.layout = .{ .root = args[1] };
+        args = args[2..];
+    }
     const inv = resolve(argv0, args);
     const name = inv.command orelse {
         ctx.err.writeAll(usage) catch {};
@@ -72,7 +85,9 @@ pub fn run(ctx: *Context, argv0: []const u8, args: []const []const u8) u8 {
                 return context.exit_error;
             return context.exit_ok;
         },
-        .shell, .@"keys-command", .@"pre-receive", .setup => notBuilt(ctx, name),
+        .shell => shell.main(ctx, inv.args),
+        .@"keys-command" => keys_command.main(ctx, inv.args),
+        .@"pre-receive", .setup => notBuilt(ctx, name),
     };
 }
 
@@ -87,9 +102,9 @@ test resolve {
     const none = resolve("issuez-host", &.{});
     try t.expectEqual(null, none.command);
 
-    const shell = resolve("/usr/bin/issuez-host", &.{ "shell", "SHA256:x" });
-    try t.expectEqualStrings("shell", shell.command.?);
-    try t.expectEqual(1, shell.args.len);
+    const sh = resolve("/usr/bin/issuez-host", &.{ "shell", "SHA256:x" });
+    try t.expectEqualStrings("shell", sh.command.?);
+    try t.expectEqual(1, sh.args.len);
 
     const hook = resolve("/data/hooks/pre-receive", &.{});
     try t.expectEqualStrings("pre-receive", hook.command.?);
@@ -143,6 +158,14 @@ test run {
         "error: 'nonsense' is not an issuez-host command. Run 'issuez-host help'.\n",
         c.err.written(),
     );
+
+    c.init(arena);
+    try t.expectEqual(context.exit_error, run(&c.ctx, "issuez-host", &.{"--data"}));
+    try t.expectEqualStrings("error: --data needs a directory\n", c.err.written());
+
+    c.init(arena);
+    try t.expectEqual(context.exit_ok, run(&c.ctx, "issuez-host", &.{ "--data", "/srv", "help" }));
+    try t.expectEqualStrings("/srv", c.ctx.layout.root);
 
     c.init(arena);
     try t.expectEqual(context.exit_fatal, run(&c.ctx, "/hooks/pre-receive", &.{}));

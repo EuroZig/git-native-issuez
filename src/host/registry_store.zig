@@ -14,6 +14,7 @@ const Oid = object.Oid;
 const Tree = object.Tree;
 const registry_mod = @import("registry.zig");
 const tree_file = @import("tree_file.zig");
+const GitProcess = issuez.backend.GitProcess;
 const Registry = registry_mod.Registry;
 
 pub const branch = "refs/heads/main";
@@ -129,6 +130,26 @@ pub fn Store(comptime B: type) type {
     };
 }
 
+/// The registry in `registry.git` at `path`, read with git; null when
+/// there is no such repository yet (a server before setup).
+pub fn loadFromDisk(
+    io: std.Io,
+    gpa: Allocator,
+    arena: Allocator,
+    environ_map: *const std.process.Environ.Map,
+    path: []const u8,
+    diag: *registry_mod.Diagnostic,
+) (GitProcess.Error || Store(GitProcess).LoadError)!?Registry {
+    var git = GitProcess.open(io, gpa, .{ .path = path, .environ_map = environ_map }) catch |e|
+        switch (e) {
+            error.NotARepository => return null,
+            else => |other| return other,
+        };
+    defer git.close();
+    const snap = try Store(GitProcess).init(&git).load(arena, diag);
+    return snap.registry;
+}
+
 /// Waits for the registry lock, which every repository on the server
 /// shares. Closing the file releases it, as does the process ending.
 pub fn lock(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
@@ -139,7 +160,6 @@ pub fn lock(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
 
 const t = std.testing;
 const GitSim = issuez.backend.GitSim;
-const GitProcess = issuez.backend.GitProcess;
 
 fn expectRoundTrip(comptime B: type, backend: *B, arena: Allocator) !void {
     const store: Store(B) = .init(backend);
