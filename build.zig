@@ -327,6 +327,22 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
+    {
+        const opts = b.addOptions();
+        opts.addOptionPath("git_issue_exe", exe.getEmittedBin());
+        opts.addOptionPath("issuez_host_exe", host_exe.getEmittedBin());
+        const t = b.addTest(.{
+            .name = "host_git",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/host_git.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "paths", .module = opts.createModule() }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
     // A smoke run: the same cases every time, so it catches regressions.
     // `ci` adds a long run on a fresh seed, which finds new bugs.
     const fuzz_run = b.addRunArtifact(fuzz_exe);

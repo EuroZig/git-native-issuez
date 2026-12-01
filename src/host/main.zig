@@ -44,4 +44,5 @@ test {
     _ = @import("evaluator.zig");
     _ = @import("shell.zig");
     _ = @import("keys_command.zig");
+    _ = @import("hook.zig");
 }
