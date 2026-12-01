@@ -50,7 +50,7 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
         ),
         else => return ctx.fatal("can't read {s}: {t}", .{ registry_path, e }),
     };
-    if (registry) |r| if (r.idOfKey(fingerprint) == .banned) return context.exit_ok;
+    if (registry) |r| if (r.registry.idOfKey(fingerprint) == .banned) return context.exit_ok;
 
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_len = std.process.executablePath(ctx.io, &exe_buf) catch |e|

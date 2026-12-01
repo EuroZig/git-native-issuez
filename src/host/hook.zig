@@ -32,6 +32,9 @@ const registry_store = @import("registry_store.zig");
 const policy_mod = @import("policy.zig");
 const evaluator = @import("evaluator.zig");
 const shell = @import("shell.zig");
+const admin = @import("admin.zig");
+const repos = @import("repos.zig");
+const tree_file = @import("tree_file.zig");
 
 pub const help =
     \\usage: issuez-host pre-receive
@@ -125,6 +128,11 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
         return ctx.fatal("can't read the push: {t}", .{e});
     const emails = authorEmails(arena, first) catch return ctx.oom();
 
+    const marked = std.Io.Dir.cwd().access(ctx.io, repos.import_mark, .{});
+    const new_repo = if (marked) true else |_| false;
+    if (new_repo)
+        return importPush(ctx, &served, &store, &snap, fingerprint, updates, first, emails);
+
     var created = false;
     if (id == .anonymous) {
         if (!policy.allows(.anonymous, .register, false))
@@ -175,18 +183,7 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
     const check_policy = evaluator.pushCheckPolicy(policy, role, pusher_emails.items);
     const verdicts = check.check(arena, updates, check_policy) catch |e|
         return ctx.fatal("can't check the push: {t}", .{e});
-    var refused = false;
-    for (verdicts) |v| for (v.problems) |p| {
-        const hex = if (p.commit) |c| c.hex() else null;
-        ctx.err.print("{s}: {s}: {s}{s}{s}\n", .{
-            if (p.rejects) "error" else "warning",
-            v.update.ref,
-            p.message,
-            if (hex != null) " in " else "",
-            if (hex) |h| h.slice()[0..12] else "",
-        }) catch {};
-        if (p.rejects) refused = true;
-    };
+    var refused = printProblems(ctx, verdicts);
     const pusher: evaluator.Pusher = .{ .role = role, .id = id, .registry = &snap.registry };
     const denials = evaluator.evaluate(
         GitProcess,
@@ -207,6 +204,114 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
         refused = true;
     }
     if (refused) return ctx.fail("push refused", .{});
+    // Who may push the policy came first; now what it says must parse, or
+    // it would refuse every later push.
+    if (checkPushedPolicy(ctx, &served, updates)) |code| return code;
+    return finish(ctx, &store, &snap, created, id, fingerprint, emails);
+}
+
+/// The first push into a repository push-to-create made: a registry
+/// admin's, checked for the format only (its history has many authors),
+/// whose unclaimed authors get banned, as setup does.
+fn importPush(
+    ctx: *Context,
+    served: *GitProcess,
+    store: *const registry_store.Store(GitProcess),
+    snap: *registry_store.Store(GitProcess).Snapshot,
+    fingerprint: []const u8,
+    updates: []const push_check.Update,
+    verdicts: []const push_check.Verdict,
+    emails: []const []const u8,
+) u8 {
+    const arena = ctx.arena;
+    var diag: registry_mod.Diagnostic = .{};
+    const policy_text = store.readFile(arena, snap.*, registry_store.policy_file) catch |e|
+        return ctx.fatal("can't read the registry policy: {t}", .{e});
+    const reg_policy = policy_mod.Policy.parse(arena, policy_text orelse "", &diag) catch |e|
+        return ctx.fatal("the registry policy is invalid: {t} (line {d}: {s})", .{
+            e, diag.line, diag.message,
+        });
+    const is_admin = admin.isRegistryAdmin(arena, &snap.registry, reg_policy, fingerprint) catch
+        return ctx.oom();
+    if (!is_admin) return ctx.fail("only a registry admin may import into a new repository", .{});
+    if (printProblems(ctx, verdicts)) return ctx.fail("push refused", .{});
+    if (checkPushedPolicy(ctx, served, updates)) |code| return code;
+
+    var banned: std.ArrayList([]const u8) = .empty;
+    for (emails) |email| {
+        if (snap.registry.ownerOfEmail(email) != null) continue;
+        snap.registry.giveEmail(.banned, email) catch |e| switch (e) {
+            error.OutOfMemory => return ctx.oom(),
+            else => continue, // not an email anyone can claim
+        };
+        banned.append(arena, email) catch return ctx.oom();
+    }
+    if (banned.items.len > 0) {
+        _ = store.saveRegistry(arena, snap.*, "Ban the unclaimed authors of an import") catch |e|
+            return ctx.fatal("can't save the registry: {t}", .{e});
+        ctx.err.writeAll(
+            \\warning: these authors' emails had no ID, so they are banned: nobody can
+            \\warning: claim them with a first push. Lift a ban, or give the email to its
+            \\warning: owner's ID, once you know whose key it is.
+            \\
+        ) catch {};
+        for (banned.items) |a| ctx.err.print("warning:   {s}\n", .{a}) catch {};
+    }
+    std.Io.Dir.cwd().deleteFile(ctx.io, repos.import_mark) catch |e|
+        return ctx.fatal("can't clear the import mark: {t}", .{e});
+    ctx.err.writeAll("Imported. From now on, pushes here are checked as usual.\n") catch {};
+    return context.exit_ok;
+}
+
+/// Prints the format check's problems; true when any refuses the push.
+fn printProblems(ctx: *Context, verdicts: []const push_check.Verdict) bool {
+    var refused = false;
+    for (verdicts) |v| for (v.problems) |p| {
+        const hex = if (p.commit) |c| c.hex() else null;
+        ctx.err.print("{s}: {s}: {s}{s}{s}\n", .{
+            if (p.rejects) "error" else "warning",
+            v.update.ref,
+            p.message,
+            if (hex != null) " in " else "",
+            if (hex) |h| h.slice()[0..12] else "",
+        }) catch {};
+        if (p.rejects) refused = true;
+    };
+    return refused;
+}
+
+/// An exit code when a pushed `refs/meta/public-policy` doesn't parse.
+fn checkPushedPolicy(ctx: *Context, served: *GitProcess, updates: []const push_check.Update) ?u8 {
+    for (updates) |u| {
+        if (!std.mem.eql(u8, u.ref, policy_mod.ref)) continue;
+        const new = u.new orelse continue;
+        const files = tree_file.filesAt(GitProcess, served, ctx.arena, new) catch
+            return ctx.fail("{s} must be a commit with a file named policy", .{policy_mod.ref});
+        const found = tree_file.read(GitProcess, served, ctx.arena, files, policy_mod.file) catch
+            null;
+        const text = found orelse
+            return ctx.fail("{s} must be a commit with a file named policy", .{policy_mod.ref});
+        var diag: registry_mod.Diagnostic = .{};
+        _ = policy_mod.Policy.parse(ctx.arena, text, &diag) catch |e| return switch (e) {
+            error.OutOfMemory => ctx.oom(),
+            error.InvalidPolicy => ctx.fail("the pushed policy is invalid: line {d}: {s}", .{
+                diag.line, diag.message,
+            }),
+        };
+    }
+    return null;
+}
+
+fn finish(
+    ctx: *Context,
+    store: *const registry_store.Store(GitProcess),
+    snap: *registry_store.Store(GitProcess).Snapshot,
+    created: bool,
+    id: registry_mod.Id,
+    fingerprint: []const u8,
+    emails: []const []const u8,
+) u8 {
+    const arena = ctx.arena;
 
     if (created) {
         const message = std.fmt.allocPrint(
@@ -214,7 +319,7 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
             "Register ID {f} for {s}\n\nKey {s}",
             .{ id, emails[0], fingerprint },
         ) catch return ctx.oom();
-        _ = store.saveRegistry(arena, snap, message) catch |e|
+        _ = store.saveRegistry(arena, snap.*, message) catch |e|
             return ctx.fatal("can't save the registry: {t}", .{e});
         ctx.err.print("Registered your key as ID {f}, with {s}.\n", .{ id, emails[0] }) catch {};
     }

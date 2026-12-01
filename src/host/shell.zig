@@ -20,6 +20,9 @@ const registry_mod = @import("registry.zig");
 const registry_store = @import("registry_store.zig");
 const layout_mod = @import("layout.zig");
 const manage = @import("manage.zig");
+const admin = @import("admin.zig");
+const repos = @import("repos.zig");
+const policy_mod = @import("policy.zig");
 
 /// The environment variable the hook reads the pusher's key from.
 pub const key_env = "ISSUEZ_KEY";
@@ -107,12 +110,18 @@ pub const Plan = union(enum) {
     refuse: []const u8,
     /// A management command on the registry (`manage.zig`).
     manage: []const []const u8,
+    /// `repo ...` (`repos.zig`).
+    repo: []const []const u8,
+    /// Push-to-create: make the repository, then receive the push.
+    create: []const u8,
 };
 
+/// `is_admin`: the key is a registry admin's.
 pub fn plan(
     ctx: *Context,
     request: Request,
     key_id: registry_mod.Id,
+    is_admin: bool,
 ) Allocator.Error!Plan {
     if (key_id == .banned) return .{ .refuse = "this key is banned" };
     switch (request) {
@@ -121,6 +130,7 @@ pub fn plan(
         },
         .manage => |words| {
             if (std.mem.eql(u8, words[0], "help")) return .{ .print = user_help };
+            if (std.mem.eql(u8, words[0], "repo")) return .{ .repo = words };
             for (manage.commands) |c| if (std.mem.eql(u8, words[0], c)) return .{ .manage = words };
             return .{ .refuse = try std.fmt.allocPrint(
                 ctx.arena,
@@ -131,7 +141,11 @@ pub fn plan(
         .upload_pack, .receive_pack => |name| {
             const upload = request == .upload_pack;
             const path = try ctx.layout.repo(ctx.arena, name) orelse return notFound(ctx, name);
-            std.Io.Dir.cwd().access(ctx.io, path, .{}) catch return notFound(ctx, name);
+            std.Io.Dir.cwd().access(ctx.io, path, .{}) catch {
+                // Only registry admins learn that a name is free.
+                if (!upload and is_admin) return .{ .create = name };
+                return notFound(ctx, name);
+            };
             const argv = try ctx.arena.dupe([]const u8, &.{
                 "git",
                 if (upload) "upload-pack" else "receive-pack",
@@ -186,9 +200,24 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
         ),
         else => return ctx.fatal("can't read the server's registry: {t}", .{e}),
     };
-    const key_id: registry_mod.Id = if (registry) |r| r.idOfKey(fingerprint) else .anonymous;
+    const key_id: registry_mod.Id = if (registry) |r|
+        r.registry.idOfKey(fingerprint)
+    else
+        .anonymous;
+    const is_admin = if (registry) |r| blk: {
+        const policy = policy_mod.Policy.parse(ctx.arena, r.policy orelse "", &diag) catch |e|
+            switch (e) {
+                error.OutOfMemory => return ctx.oom(),
+                error.InvalidPolicy => return ctx.fatal(
+                    "the registry policy is invalid (line {d}: {s})",
+                    .{ diag.line, diag.message },
+                ),
+            };
+        break :blk admin.isRegistryAdmin(ctx.arena, &r.registry, policy, fingerprint) catch
+            return ctx.oom();
+    } else false;
 
-    const p = plan(ctx, request, key_id) catch return ctx.oom();
+    const p = plan(ctx, request, key_id, is_admin) catch return ctx.oom();
     switch (p) {
         .print => |text| {
             ctx.out.writeAll(text) catch return context.exit_error;
@@ -196,22 +225,32 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
         },
         .refuse => |why| return ctx.fail("{s}", .{why}),
         .manage => |words| return manage.main(ctx, fingerprint, words),
-        .exec => |e| {
-            // sshd's environment is bare: the hook learns the key and the
-            // data directory from these.
-            if (e.set_key) {
-                ctx.environ_map.put(key_env, fingerprint) catch return ctx.oom();
-                ctx.environ_map.put(layout_mod.env_root, ctx.layout.root) catch return ctx.oom();
-            }
-            ctx.out.flush() catch {};
-            ctx.err.flush() catch {};
-            const err = std.process.replace(ctx.io, .{
-                .argv = e.argv,
-                .environ_map = ctx.environ_map,
-            });
-            return ctx.fatal("can't run git: {t}", .{err});
+        .repo => |words| return repos.main(ctx, is_admin, words),
+        .create => |name| {
+            const path = repos.create(ctx, name, fingerprint, &registry.?.registry) catch |e|
+                switch (e) {
+                    error.OutOfMemory => return ctx.oom(),
+                    error.Reported => return context.exit_fatal,
+                };
+            const argv = ctx.arena.dupe([]const u8, &.{ "git", "receive-pack", path }) catch
+                return ctx.oom();
+            return execGit(ctx, fingerprint, argv, true);
         },
+        .exec => |e| return execGit(ctx, fingerprint, e.argv, e.set_key),
     }
+}
+
+/// Replaces this process with git. For a push, the hook learns the key and
+/// the data directory from the environment: sshd's is bare.
+fn execGit(ctx: *Context, fingerprint: []const u8, argv: []const []const u8, set_key: bool) u8 {
+    if (set_key) {
+        ctx.environ_map.put(key_env, fingerprint) catch return ctx.oom();
+        ctx.environ_map.put(layout_mod.env_root, ctx.layout.root) catch return ctx.oom();
+    }
+    ctx.out.flush() catch {};
+    ctx.err.flush() catch {};
+    const err = std.process.replace(ctx.io, .{ .argv = argv, .environ_map = ctx.environ_map });
+    return ctx.fatal("can't run git: {t}", .{err});
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -278,29 +317,37 @@ test plan {
     };
     const user: registry_mod.Id = .{ .number = 1 };
 
-    const fetch = try plan(&ctx, .{ .upload_pack = "project.git" }, .anonymous);
+    const fetch = try plan(&ctx, .{ .upload_pack = "project.git" }, .anonymous, false);
     try testing.expectEqualStrings("upload-pack", fetch.exec.argv[1]);
     try testing.expect(std.mem.endsWith(u8, fetch.exec.argv[2], "/repos/project.git"));
     try testing.expect(!fetch.exec.set_key);
 
-    const push = try plan(&ctx, .{ .receive_pack = "project.git" }, user);
+    const push = try plan(&ctx, .{ .receive_pack = "project.git" }, user, false);
     try testing.expectEqualStrings("receive-pack", push.exec.argv[1]);
     try testing.expect(push.exec.set_key);
 
     // Missing and invalid names read alike.
-    const missing = try plan(&ctx, .{ .upload_pack = "nope.git" }, user);
+    const missing = try plan(&ctx, .{ .upload_pack = "nope.git" }, user, false);
     try testing.expectEqualStrings("repository 'nope.git' not found", missing.refuse);
-    const outside = try plan(&ctx, .{ .upload_pack = "../registry.git" }, user);
+    const outside = try plan(&ctx, .{ .upload_pack = "../registry.git" }, user, false);
     try testing.expectEqualStrings("repository '../registry.git' not found", outside.refuse);
 
-    const banned = try plan(&ctx, .{ .upload_pack = "project.git" }, .banned);
+    const banned = try plan(&ctx, .{ .upload_pack = "project.git" }, .banned, false);
     try testing.expectEqualStrings("this key is banned", banned.refuse);
 
     const words = [_][]const u8{"help"};
-    try testing.expectEqualStrings(user_help, (try plan(&ctx, .{ .manage = &words }, user)).print);
-    try testing.expect(try plan(&ctx, .interactive, user) == .refuse);
+    const shown = try plan(&ctx, .{ .manage = &words }, user, false);
+    try testing.expectEqualStrings(user_help, shown.print);
+    try testing.expect(try plan(&ctx, .interactive, user, false) == .refuse);
+    // Push-to-create: a registry admin's push to a free name; others,
+    // and fetches, learn nothing.
+    const create = try plan(&ctx, .{ .receive_pack = "new.git" }, user, true);
+    try testing.expectEqualStrings("new.git", create.create);
+    try testing.expect(try plan(&ctx, .{ .receive_pack = "new.git" }, user, false) == .refuse);
+    try testing.expect(try plan(&ctx, .{ .upload_pack = "new.git" }, user, true) == .refuse);
+    try testing.expect(try plan(&ctx, .{ .receive_pack = "../x.git" }, user, true) == .refuse);
     const whoami = [_][]const u8{"whoami"};
-    try testing.expect(try plan(&ctx, .{ .manage = &whoami }, .anonymous) == .manage);
+    try testing.expect(try plan(&ctx, .{ .manage = &whoami }, .anonymous, false) == .manage);
     const repo = [_][]const u8{ "repo", "list" };
-    try testing.expect(try plan(&ctx, .{ .manage = &repo }, user) == .refuse);
+    try testing.expect(try plan(&ctx, .{ .manage = &repo }, user, false) == .repo);
 }

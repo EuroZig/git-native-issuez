@@ -372,3 +372,64 @@ test "ssh commands: add an email, then push with it; sign up without a push" {
     try testing.expectEqualStrings(registered, signed.stdout);
     try expectContains(try s.registryText(), "3 mail:bob@example.org primary\n");
 }
+
+test "push-to-create: an admin's push makes the repository and imports its history" {
+    var s = try Server.init();
+    defer s.deinit();
+    const a = s.sb.arena();
+    // An existing project's issues, in the sandbox's own repository.
+    try expectSuccess(try s.sb.tool(paths.git_issue_exe, &.{ "create", "Old bug" }));
+    const push_all = [_][]const u8{
+        "git", "push", "-q", "git@host:new.git", "refs/issues/*:refs/issues/*",
+    };
+
+    // Nobody else learns that the name is free.
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    const by_alice = try Sandbox.exec(a, s.sb.repo, &push_all, alice.env);
+    try expectRefused(by_alice, "repository 'new.git' not found");
+
+    var carol = try s.user("carol", carol_email, carol_fp);
+    const imported = try Sandbox.exec(a, s.sb.repo, &push_all, carol.env);
+    try expectSuccess(imported);
+    try expectContains(imported.stderr, "Created new.git");
+    try expectContains(imported.stderr, "Imported.");
+    try expectContains(imported.stderr, "warning:   " ++ Sandbox.identity_email);
+    try expectContains(try s.registryText(), "banned mail:" ++ Sandbox.identity_email ++ "\n");
+
+    const listed = try carol.ssh("repo list");
+    try expectSuccess(listed);
+    try testing.expectEqualStrings("new.git\np.git\n", listed.stdout);
+    try expectRefused(try alice.ssh("repo list"), "only registry admins");
+
+    // After the import, pushes are checked as usual.
+    const new_clone = try std.fmt.allocPrint(a, "{s}-alice-new", .{s.sb.repo});
+    const clone = [_][]const u8{ "git", "clone", "-q", "git@host:new.git", new_clone };
+    try expectSuccess(try Sandbox.exec(a, ".", &clone, alice.env));
+    alice.dir = new_clone;
+    _ = try alice.create("New bug");
+    const pushed = try alice.push();
+    try expectSuccess(pushed);
+    try expectContains(pushed.stderr, "Registered your key as ID 2");
+
+    try expectRefused(try carol.ssh("repo delete new.git"), "--yes");
+    const deleted = try carol.ssh("repo delete new.git --yes");
+    try expectSuccess(deleted);
+    try testing.expectEqualStrings("p.git\n", (try carol.ssh("repo list")).stdout);
+}
+
+test "a pushed policy must parse" {
+    var s = try Server.init();
+    defer s.deinit();
+    var carol = try s.user("carol", carol_email, carol_fp);
+    const fetch = [_][]const u8{ "git", "fetch", "-q", "origin", "refs/meta/public-policy" };
+    try expectSuccess(try carol.run(&fetch));
+    try expectSuccess(try carol.run(&.{ "git", "checkout", "-q", "FETCH_HEAD" }));
+    const policy = try std.fmt.allocPrint(s.sb.arena(), "{s}/policy", .{carol.dir});
+    const typo = "user allow shout\n";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = policy, .data = typo });
+    try expectSuccess(try carol.run(&.{ "git", "commit", "-q", "-am", "Typo" }));
+    try expectRefused(
+        try carol.run(&.{ "git", "push", "-q", "origin", "HEAD:refs/meta/public-policy" }),
+        "the pushed policy is invalid: line 1: not an action: shout",
+    );
+}
