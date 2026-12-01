@@ -4,6 +4,7 @@
 //!     <data>/repos/<name>.git   the served repositories (bare)
 //!     <data>/registry.git       the registry and the registry policy
 //!     <data>/ssh/               sshd's host keys
+//!     <data>/registry.lock      the registry lock, shared by all repositories
 //!
 //! The data directory is `$ISSUEZ_HOST_DATA`, else `/data`.
 
@@ -16,6 +17,7 @@ pub const env_root = "ISSUEZ_HOST_DATA";
 pub const repos_dir = "repos";
 pub const registry_repo = "registry.git";
 pub const host_keys_dir = "ssh";
+pub const registry_lock = "registry.lock";
 
 /// The longest repository name, `.git` included.
 pub const max_repo_name = 100;
@@ -34,6 +36,10 @@ pub const Layout = struct {
 
     pub fn registry(l: Layout, arena: Allocator) Allocator.Error![]const u8 {
         return std.fs.path.join(arena, &.{ l.root, registry_repo });
+    }
+
+    pub fn registryLock(l: Layout, arena: Allocator) Allocator.Error![]const u8 {
+        return std.fs.path.join(arena, &.{ l.root, registry_lock });
     }
 
     pub fn hostKeys(l: Layout, arena: Allocator) Allocator.Error![]const u8 {
@@ -96,6 +102,7 @@ test Layout {
     try t.expectEqualStrings("/srv/issues/repos", try l.repos(arena));
     try t.expectEqualStrings("/srv/issues/registry.git", try l.registry(arena));
     try t.expectEqualStrings("/srv/issues/ssh", try l.hostKeys(arena));
+    try t.expectEqualStrings("/srv/issues/registry.lock", try l.registryLock(arena));
     try t.expectEqualStrings("/srv/issues/repos/p.git", (try l.repo(arena, "p.git")).?);
     try t.expectEqual(null, try l.repo(arena, "../registry.git"));
 }

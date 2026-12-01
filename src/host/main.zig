@@ -38,4 +38,6 @@ pub fn main(init: std.process.Init) u8 {
 test {
     _ = dispatch;
     _ = @import("layout.zig");
+    _ = @import("registry.zig");
+    _ = @import("registry_store.zig");
 }
