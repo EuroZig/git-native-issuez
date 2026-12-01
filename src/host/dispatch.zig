@@ -1,0 +1,150 @@
+//! `issuez-host <command> [args]`. git runs hooks by name from
+//! `core.hooksPath`, so a link named `pre-receive` runs the hook.
+
+const std = @import("std");
+const context = @import("context.zig");
+const Context = context.Context;
+
+pub const program = "issuez-host";
+
+/// The version `issuez-host version` prints: the library's.
+pub const version: []const u8 = @import("issuez").version;
+
+pub const Command = enum {
+    shell,
+    @"keys-command",
+    @"pre-receive",
+    setup,
+    version,
+    @"--version",
+    help,
+    @"--help",
+    @"-h",
+};
+
+pub const usage =
+    \\usage: issuez-host <command> [<args>]
+    \\
+    \\The server side of issuez hosting over SSH. sshd, git and the container
+    \\run these commands. People reach them through `ssh git@<host>`.
+    \\
+    \\Commands:
+    \\   shell <fingerprint>             sshd's forced command for one key
+    \\   keys-command <type> <key> <fp>  sshd's AuthorizedKeysCommand
+    \\   pre-receive                     git's pre-receive hook (also run as a
+    \\                                   link named pre-receive)
+    \\   setup                           Prepare the data directory
+    \\   version                         Print the version
+    \\   help                            Show this help
+    \\
+    \\Environment:
+    \\   ISSUEZ_HOST_DATA                The data directory (default /data)
+    \\
+;
+
+pub const Invocation = struct {
+    command: ?[]const u8,
+    args: []const []const u8,
+};
+
+pub fn resolve(argv0: []const u8, args: []const []const u8) Invocation {
+    if (std.mem.eql(u8, std.fs.path.basename(argv0), "pre-receive"))
+        return .{ .command = "pre-receive", .args = args };
+    if (args.len == 0) return .{ .command = null, .args = args };
+    return .{ .command = args[0], .args = args[1..] };
+}
+
+pub fn run(ctx: *Context, argv0: []const u8, args: []const []const u8) u8 {
+    const inv = resolve(argv0, args);
+    const name = inv.command orelse {
+        ctx.err.writeAll(usage) catch {};
+        return context.exit_error;
+    };
+    const cmd = std.meta.stringToEnum(Command, name) orelse
+        return ctx.fail("'{s}' is not an issuez-host command. Run 'issuez-host help'.", .{name});
+    return switch (cmd) {
+        .help, .@"--help", .@"-h" => {
+            ctx.out.writeAll(usage) catch return context.exit_error;
+            return context.exit_ok;
+        },
+        .version, .@"--version" => {
+            ctx.out.print(program ++ " version {s}\n", .{version}) catch
+                return context.exit_error;
+            return context.exit_ok;
+        },
+        .shell, .@"keys-command", .@"pre-receive", .setup => notBuilt(ctx, name),
+    };
+}
+
+/// The commands the skeleton names but doesn't have yet. Fatal: a server
+/// that runs one is set up for a later version.
+fn notBuilt(ctx: *Context, name: []const u8) u8 {
+    return ctx.fatal("'{s}' is not built yet in this version of issuez-host", .{name});
+}
+
+test resolve {
+    const t = std.testing;
+    const none = resolve("issuez-host", &.{});
+    try t.expectEqual(null, none.command);
+
+    const shell = resolve("/usr/bin/issuez-host", &.{ "shell", "SHA256:x" });
+    try t.expectEqualStrings("shell", shell.command.?);
+    try t.expectEqual(1, shell.args.len);
+
+    const hook = resolve("/data/hooks/pre-receive", &.{});
+    try t.expectEqualStrings("pre-receive", hook.command.?);
+    try t.expectEqual(0, hook.args.len);
+}
+
+const Captured = struct {
+    out: std.Io.Writer.Allocating,
+    err: std.Io.Writer.Allocating,
+    env: std.process.Environ.Map,
+    ctx: Context,
+
+    fn init(c: *Captured, arena: std.mem.Allocator) void {
+        c.out = .init(arena);
+        c.err = .init(arena);
+        c.env = .init(arena);
+        c.ctx = .{
+            .io = std.testing.io,
+            .gpa = arena,
+            .arena = arena,
+            .out = &c.out.writer,
+            .err = &c.err.writer,
+            .environ_map = &c.env,
+            .layout = .{ .root = "/nonexistent" },
+        };
+    }
+};
+
+test run {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var c: Captured = undefined;
+    c.init(arena);
+    try t.expectEqual(context.exit_ok, run(&c.ctx, "issuez-host", &.{"version"}));
+    try t.expect(std.mem.startsWith(u8, c.out.written(), "issuez-host version "));
+
+    c.init(arena);
+    try t.expectEqual(context.exit_ok, run(&c.ctx, "issuez-host", &.{"--help"}));
+    try t.expect(std.mem.startsWith(u8, c.out.written(), "usage: issuez-host"));
+
+    c.init(arena);
+    try t.expectEqual(context.exit_error, run(&c.ctx, "issuez-host", &.{}));
+    try t.expect(std.mem.startsWith(u8, c.err.written(), "usage: issuez-host"));
+
+    c.init(arena);
+    try t.expectEqual(context.exit_error, run(&c.ctx, "issuez-host", &.{"nonsense"}));
+    try t.expectEqualStrings(
+        "error: 'nonsense' is not an issuez-host command. Run 'issuez-host help'.\n",
+        c.err.written(),
+    );
+
+    c.init(arena);
+    try t.expectEqual(context.exit_fatal, run(&c.ctx, "/hooks/pre-receive", &.{}));
+    try t.expect(std.mem.startsWith(u8, c.err.written(), "fatal: 'pre-receive' is not built"));
+}
