@@ -42,7 +42,7 @@ pub fn apply(
     words: []const []const u8,
 ) Allocator.Error!Outcome {
     const me = registry.idOfKey(fingerprint);
-    if (!try isAdmin(arena, registry, registry_policy, fingerprint, me))
+    if (!try isRegistryAdmin(arena, registry, registry_policy, fingerprint))
         return refuse("only registry admins may run admin commands");
     if (words.len == 0) return .{ .out = usage };
     const cmd = words[0];
@@ -92,13 +92,14 @@ pub fn apply(
     return refuse("not an admin command. Run 'ssh git@<host> admin' for the list.");
 }
 
-fn isAdmin(
+/// Does the registry policy name this key, or one of its ID's emails?
+pub fn isRegistryAdmin(
     arena: Allocator,
     registry: *const Registry,
     policy: policy_mod.Policy,
     fingerprint: []const u8,
-    me: Id,
 ) Allocator.Error!bool {
+    const me = registry.idOfKey(fingerprint);
     if (me != .number) return false;
     var emails: std.ArrayList([]const u8) = .empty;
     for (try registry.emailsOf(arena, me)) |e| if (e.isExactMail() and !registry.isDormant(e))

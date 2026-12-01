@@ -168,8 +168,15 @@ pub fn serverEnviron(
 pub const server_name = "issuez-host";
 pub const server_email = "issuez-host@invalid";
 
-/// The registry in `registry.git` at `path`, read with git; null when
-/// there is no such repository yet (a server before setup).
+/// What the shell and keys-command read of `registry.git`.
+pub const Loaded = struct {
+    registry: Registry,
+    /// The registry policy's text; null without one.
+    policy: ?[]const u8,
+};
+
+/// `registry.git` at `path`, read with git; null when there is no such
+/// repository yet (a server before setup).
 pub fn loadFromDisk(
     io: std.Io,
     gpa: Allocator,
@@ -177,15 +184,20 @@ pub fn loadFromDisk(
     environ_map: *const std.process.Environ.Map,
     path: []const u8,
     diag: *registry_mod.Diagnostic,
-) (GitProcess.Error || Store(GitProcess).LoadError)!?Registry {
-    var git = GitProcess.open(io, gpa, .{ .path = path, .environ_map = environ_map }) catch |e|
+) (GitProcess.Error || Store(GitProcess).LoadError)!?Loaded {
+    const env = try serverEnviron(arena, environ_map);
+    var git = GitProcess.open(io, gpa, .{ .path = path, .environ_map = env }) catch |e|
         switch (e) {
             error.NotARepository => return null,
             else => |other| return other,
         };
     defer git.close();
-    const snap = try Store(GitProcess).init(&git).load(arena, diag);
-    return snap.registry;
+    const store = Store(GitProcess).init(&git);
+    const snap = try store.load(arena, diag);
+    return .{
+        .registry = snap.registry,
+        .policy = try store.readFile(arena, snap, policy_file),
+    };
 }
 
 /// Waits for the registry lock, which every repository on the server

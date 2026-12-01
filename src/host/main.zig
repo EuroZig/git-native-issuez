@@ -48,4 +48,5 @@ test {
     _ = @import("setup.zig");
     _ = @import("manage.zig");
     _ = @import("admin.zig");
+    _ = @import("repos.zig");
 }
