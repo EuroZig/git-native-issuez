@@ -5,6 +5,8 @@
 //!   zig build test                 unit, backend, simulator/oracle and fuzz smoke tests
 //!   zig build simulator            git-issue-sim
 //!   zig build host                 issuez-host, the SSH hosting server
+//!   zig build container            its image (container/, needs docker)
+//!   zig build test-container       the image, driven over ssh (needs docker)
 //!   zig build -Dfuzz               also install git-issue-fuzz
 //!   zig build release              both flavors and libissuez, every target, in zig-out/release/
 //!   zig build test-interop         tests against upstream (fetched lazily)
@@ -122,6 +124,54 @@ pub fn build(b: *std.Build) void {
     });
     const host_step = b.step("host", "Build issuez-host, the SSH hosting server");
     host_step.dependOn(&b.addInstallArtifact(host_exe, .{}).step);
+
+    // Its container (container/): issuez-host cross-compiled here, static,
+    // for Linux on the host's CPU (-Dcontainer-arch for another), copied into
+    // the image with the Dockerfile's other files. Then a smoke test over
+    // real ssh.
+    const container_arch = b.option(
+        std.Target.Cpu.Arch,
+        "container-arch",
+        "The CPU of the issuez-host image (default: this machine's)",
+    ) orelse b.graph.host.result.cpu.arch;
+    const container_target = b.resolveTargetQuery(.{
+        .cpu_arch = container_arch,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const container_exe = b.addExecutable(.{
+        .name = "issuez-host",
+        .root_module = hostModule(b, container_target, .safe, b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = container_target,
+            .optimize = .safe,
+            .imports = &.{versionImport(b, version)},
+        })),
+    });
+    const container_context = b.addWriteFiles();
+    _ = container_context.addCopyFile(container_exe.getEmittedBin(), "issuez-host");
+    for ([_][]const u8{ "Dockerfile", "sshd_config", "entrypoint.sh" }) |name|
+        _ = container_context.addCopyFile(b.path(b.fmt("container/{s}", .{name})), name);
+    const container = b.addSystemCommand(&.{
+        "docker",
+        "build",
+        "--platform",
+        b.fmt("linux/{s}", .{dockerArch(container_arch)}),
+        "-t",
+        "issuez-host:latest",
+    });
+    container.addDirectoryArg(container_context.getDirectory());
+    container.has_side_effects = true;
+    container.stdio = .inherit;
+    b.step("container", "Build the issuez-host image (needs docker)").dependOn(&container.step);
+    const smoke = b.addSystemCommand(&.{ "sh", "container/smoke.sh" });
+    smoke.setCwd(b.path("."));
+    smoke.addArtifactArg(exe);
+    smoke.has_side_effects = true;
+    smoke.stdio = .inherit;
+    smoke.step.dependOn(&container.step);
+    b.step("test-container", "Build the image and drive it over ssh (needs docker)")
+        .dependOn(&smoke.step);
 
     const test_step = b.step("test", "Run unit, backend, simulator/oracle and fuzz smoke tests");
     // Lines stay within 100 columns (CONTRIBUTING.md).
@@ -856,6 +906,19 @@ fn installManPages(b: *std.Build, exe: *std.Build.Step.Compile) void {
 }
 
 /// The `version` import of `src/root.zig`, which is `issuez.version`.
+/// Docker's name for a CPU (`linux/<this>`).
+fn dockerArch(arch: std.Target.Cpu.Arch) []const u8 {
+    return switch (arch) {
+        .x86_64 => "amd64",
+        .aarch64 => "arm64",
+        .arm => "arm",
+        .riscv64 => "riscv64",
+        .s390x => "s390x",
+        .powerpc64le => "ppc64le",
+        else => @tagName(arch),
+    };
+}
+
 fn versionImport(b: *std.Build, version: []const u8) std.Build.Module.Import {
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);

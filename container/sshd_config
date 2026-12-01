@@ -1,0 +1,38 @@
+# sshd for issuez-host: one login, `git`, by key only. Every key is
+# accepted (anyone may read), and runs `issuez-host shell <fingerprint>`
+# and nothing else; issuez-host decides what the key may do.
+
+Port 22
+# Made by `issuez-host setup` and kept in the volume.
+HostKey /data/ssh/ssh_host_ed25519_key
+HostKey /data/ssh/ssh_host_ecdsa_key
+
+AllowUsers git
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+HostbasedAuthentication no
+# No keys from files: issuez-host's registry answers for every key.
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/bin/issuez-host keys-command %t %k %f
+AuthorizedKeysCommandUser git
+
+# What the `restrict` of every key line says, here too.
+DisableForwarding yes
+PermitTunnel no
+PermitTTY no
+PermitUserEnvironment no
+PermitUserRC no
+X11Forwarding no
+Subsystem sftp none
+
+PrintMotd no
+PrintLastLog no
+LoginGraceTime 30
+MaxAuthTries 6
+MaxStartups 30:50:100
+ClientAliveInterval 60
+ClientAliveCountMax 3
+LogLevel INFO
