@@ -41,4 +41,5 @@ test {
     _ = @import("registry.zig");
     _ = @import("registry_store.zig");
     _ = @import("policy.zig");
+    _ = @import("evaluator.zig");
 }
