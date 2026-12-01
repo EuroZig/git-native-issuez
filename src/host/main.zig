@@ -47,4 +47,5 @@ test {
     _ = @import("hook.zig");
     _ = @import("setup.zig");
     _ = @import("manage.zig");
+    _ = @import("admin.zig");
 }

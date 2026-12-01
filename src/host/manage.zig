@@ -23,6 +23,7 @@ const Registry = registry_mod.Registry;
 const Id = registry_mod.Id;
 const policy_mod = @import("policy.zig");
 const registry_store = @import("registry_store.zig");
+const admin = @import("admin.zig");
 const GitProcess = @import("issuez").backend.GitProcess;
 
 /// What a command did. `message` is the registry commit's, when it changed
@@ -34,7 +35,7 @@ pub const Outcome = struct {
     message: ?[]const u8 = null,
 };
 
-pub const commands = [_][]const u8{ "whoami", "keys", "emails" };
+pub const commands = [_][]const u8{ "whoami", "keys", "emails", "admin" };
 
 /// Runs `words` (the command and its arguments) for the key `fingerprint`
 /// on `registry`, which it changes when the command does. `stdin_key` is
@@ -47,6 +48,8 @@ pub fn apply(
     words: []const []const u8,
     stdin_key: ?[]const u8,
 ) Allocator.Error!Outcome {
+    if (std.mem.eql(u8, words[0], "admin"))
+        return admin.apply(arena, registry, registry_policy, fingerprint, words[1..]);
     const id = registry.idOfKey(fingerprint);
     const cmd = words[0];
     const sub: []const u8 = if (words.len > 1) words[1] else "list";
