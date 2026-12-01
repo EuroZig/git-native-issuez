@@ -8,6 +8,15 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `issuez-host` serves repositories over SSH, from a container (`zig build
+  container`). Anyone can read. A key's first push registers it with the one
+  email of its commits, and the pre-receive hook applies each repository's
+  policy to every push: who may create, comment, change which fields, and so
+  on. People manage their keys and emails over ssh, and admins ban emails and
+  domains. See [docs/hosting.md](docs/hosting.md).
+
 ### Changed
 
 - An import from a forge instance other than the provider's default

@@ -701,7 +701,9 @@ and nothing is written. A push is accepted when every update is.
 
 Each update `<old> <new> <ref>` gets a verdict:
 - refs outside `refs/issues/`, `refs/milestones/`, `refs/attachments/` and
-  `refs/issuez-*` are ignored: they are the host's business;
+  `refs/issuez-*` are ignored: they are the host's business. `issuez-host`
+  keeps a repository's policy in one, `refs/meta/public-policy`
+  ([hosting.md](hosting.md));
 - the local-only refs (`refs/issuez-*` other than `refs/issuez-purged/`)
   and names under these prefixes that aren't a canonical UUID are
   rejected;

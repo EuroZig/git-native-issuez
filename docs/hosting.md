@@ -1,0 +1,367 @@
+# Hosting
+
+`issuez-host` serves issuez repositories over SSH. Anyone can read the
+issues. People who are not maintainers can create issues and comment, under
+rules that each repository sets. The pre-receive hook (the git hook that runs
+before a push is accepted) applies those rules to every push.
+
+The server is a container: OpenSSH with one login, `git`, and
+`issuez-host` as the only program a key can run.
+
+## Run the server
+
+1. Build the image. This needs docker:
+
+   ```
+   zig build container
+   ```
+
+   `zig build` cross-compiles `issuez-host` for Linux on this machine's CPU.
+   To build for another CPU, add `-Dcontainer-arch=aarch64` (or another).
+2. Start it with a volume for its data, and with your email and public key
+   as the first admin:
+
+   ```
+   docker run -d --name issues -p 2222:22 -v issues-data:/data \
+     -e ISSUEZ_ADMIN_EMAIL=you@example.org \
+     -e ISSUEZ_ADMIN_KEY="$(cat ~/.ssh/id_ed25519.pub)" \
+     issuez-host
+   ```
+
+   On the first start, the volume has no registry, and setup reads the admin
+   variables. Later starts ignore them.
+3. Create a repository: push to a name that does not exist yet. The URL is
+   `ssh://git@<host>:2222/<name>.git`.
+
+   ```
+   git push ssh://git@issues.example.org:2222/project.git 'refs/issues/*:refs/issues/*'
+   ```
+
+`zig build test-container` builds the image, starts it with a new volume and
+drives it over real ssh.
+
+On every start, the container runs `issuez-host setup` and then sshd. Setup
+is safe to run again. It makes the host keys only once. Thus the server keeps
+its identity after you replace the image.
+
+## Use it
+
+People need an SSH key, and git with `git issue`. They do not register first.
+
+1. Clone a repository:
+
+   ```
+   git clone ssh://git@issues.example.org:2222/project.git
+   cd project
+   git issue sync origin
+   ```
+2. Create issues and comments as usual, then push them:
+
+   ```
+   git issue create "Crash on start"
+   git issue sync origin
+   ```
+
+The first push registers the key, with the one email that the push's commits
+use. `git push` shows the server's answer,
+`Registered your key as ID 7, with you@example.org.` `git issue sync` shows
+the server's messages only when it refuses a push. `whoami` shows the ID.
+
+The email in `git config user.email` is the account. The name is only for
+display. To commit with another email, add it first:
+
+```
+ssh -p 2222 git@issues.example.org emails add you@home.example
+```
+
+`ssh git@<host> help` lists the commands. `whoami` shows the ID, its keys and
+its emails.
+
+## Identities
+
+An ID is a set of entries that belong to one person. The server gives it a
+number. Commits never carry the number: the git email in a commit is what
+identifies its author.
+
+An entry has a type:
+
+- `ssh:` is an SSH key fingerprint, as `ssh-keygen -lf` shows it.
+- `mail:` is an email, or `*@<domain>` for every email of a domain (a
+  wildcard).
+
+These rules apply:
+
+- A key and an email belong to one ID only.
+- An ID can have many keys and many emails. One email can be its primary.
+- Emails compare without regard to ASCII case. `you+tag@` is another email
+  than `you@`.
+- Anybody can claim an email that no ID has.
+- Only registry admins add wildcards. A wildcard wins over the exact emails
+  that it covers. Those emails stay in the registry, dormant. If the
+  wildcard goes, they become active again.
+- A removed email goes back to the pool at once, so that a person can move it
+  to another ID.
+- When an ID loses its last key, the ID goes, and all its emails go back to
+  the pool.
+
+Two IDs have names, not numbers. `anonymous` is every key that no ID has: it
+can read and register, and nothing else. `banned` holds banned emails,
+domains and keys. Nobody can claim them, and no commit can use them.
+
+Warning: a freed email keeps its old commits. Whoever claims it next becomes
+the author of those commits for every rule of the policy. For example, they
+own the issues that the email opened. For this reason, `emails remove` and
+removing the last key need `--yes`.
+
+## The registry
+
+The registry holds the IDs. It is private: the server does not publish keys
+or emails through it. One registry serves every repository on the server, so
+a person registers once.
+
+It is the file `registry` on the branch `main` of `/data/registry.git`. Each
+change is a commit, so the history shows who changed what. One entry is on
+each line:
+
+```
+# issuez-host registry: <id> <type>:<value> [primary]
+next 8
+1 ssh:SHA256:MNbl9IHFNMvUvOn80iFI+nX2hIdzye1sJTvPphRiy8k
+1 mail:carol@example.org primary
+7 ssh:SHA256:Xq3TbQ6r3hKqvHJNTwcB8O9nW1QmVL0Eb+QI1yq2y0o
+7 mail:alice@example.org primary
+7 mail:alice@old-job.example
+banned mail:*@spam.example
+```
+
+`next` is the number the next ID gets. Numbers are never used again. Other
+entry types are kept and ignored, so that later versions can add types.
+
+Beside the registry, `registry.git` holds a policy file, `policy`. The admins
+that it names are the registry admins. Its other rules are not used, except
+`anonymous allow register` or `deny register`. That rule decides whether a key
+can sign up with `emails add`.
+
+## The policy
+
+Each repository has its own policy: the file `policy` in the ref
+`refs/meta/public-policy`. Only the repository's admins can push it. A pushed
+policy must parse, else the push is refused.
+
+```
+admin mail:carol@example.org
+admin ssh:SHA256:MNbl9IHFNMvUvOn80iFI+nX2hIdzye1sJTvPphRiy8k
+
+user allow create comment react
+user allow own:description own:field:Title own:field:State
+user deny field:X-Locked
+```
+
+An `admin` line names one admin by email or by key. If an `admin` line names
+the pusher's key or one of their emails, the pusher is an admin.
+
+The roles are `anonymous` (a key that no ID has), `user` (an ID) and `admin`.
+A rule line is `<role> allow <actions>` or `<role> deny <actions>`. These are
+the actions:
+
+- `register`: a first push, or `emails add`, creates an ID. Only `anonymous`
+  has this action.
+- `create`: create an issue.
+- `comment`: comment, or edit, delete and restore one's own comment.
+- `react`: react to an issue or a comment.
+- `moderate`: edit, delete or restore another person's comment.
+- `description`: edit an issue's description.
+- `field:<Key>`: change a field, for example `field:Labels`. `field:*` is
+  every field.
+- `locked`: write to a locked issue.
+- `attachments`: add, rename or remove attachments.
+- `milestones`: push milestones.
+- `numbers`: give issue numbers (`X-Number`).
+- `purge`: push tombstones (format.md §10).
+- `refs`: push refs outside the issue namespaces, for example code.
+- `all`: every action.
+
+`own:` limits an action to the pusher's own issues: the issues whose first
+commit has an email of the pusher's ID. It applies to `comment`, `react`,
+`moderate`, `description`, `field`, `locked` and `attachments`.
+
+If an `allow` rule of the role matches an action and no `deny` rule matches
+it, the action is allowed. A role that the file does not mention keeps its
+defaults:
+
+```
+anonymous allow register
+user allow create comment react
+user allow own:description own:field:Title own:field:State
+admin allow all
+```
+
+The first rule for a role replaces all its defaults. To close sign-ups,
+write `anonymous deny register`. Attachments are off for users until the
+server stores LFS objects.
+
+## What a push must pass
+
+The hook takes these steps for each push:
+
+1. It locks the registry, which every repository shares.
+2. It finds the ID of the pusher's key. A banned key is refused.
+3. It reads the author emails of the push's new commits.
+4. For a key that no ID has, the push must have exactly one email. Nobody can
+   have it, and it cannot be banned. The policy must let anonymous users
+   register. The key and the email become a new ID.
+5. For a key that has an ID, every author email must be the ID's own. A push
+   never adds an email to an ID that exists.
+6. It runs the format check, `git issue push-check`, with every author
+   enforced (format.md §11). The policy decides whether the pusher can give
+   numbers and push tombstones.
+7. It applies the policy to each new commit.
+8. If the push passes, it saves a new ID to the registry.
+
+The hook prints each problem, so the pusher sees why a push was refused:
+
+```
+remote: error: refs/issues/…: the policy doesn't let users do field:State on someone else's issue in 3f9a1c2d8b0e
+remote: error: push refused
+```
+
+What a commit does decides which actions it needs:
+
+- The first commit of an issue is `create`, and a field action for each field
+  that it sets.
+- A description edit is `description`, and a reaction is `react`.
+- An edit, delete or restore of a comment is `comment` for one's own comment,
+  and `moderate` for another person's.
+- A commit whose text is a comment (format.md §2) is `comment`.
+- Each field trailer is `field:<Key>`. `X-Number` is `numbers`.
+  `X-Attachment` and `X-Attachment-Removed` are `attachments`.
+- Any commit to an issue that was locked before the push is also `locked`.
+
+A trailer that repeats a field's current value counts as a change to that
+field. `git issue` writes only real changes.
+
+## Commands
+
+People run these as `ssh git@<host> <command>`. A command works on the ID of
+the key that connects.
+
+```
+help
+whoami
+keys   list | add <type> <base64> [comment] | remove <fingerprint> [--yes]
+emails list | add <email> | remove <email> [--yes] | primary <email>
+```
+
+`keys add` without a key reads it from stdin:
+
+```
+ssh git@<host> keys add < ~/.ssh/id_ed25519.pub
+```
+
+If the registry policy lets anonymous users register, a key without an ID
+can sign up with `emails add <email>`.
+
+Registry admins also have these commands:
+
+```
+admin show <ID | email | fingerprint>
+admin ban <email | *@domain>
+admin unban <email | *@domain>
+admin wildcard add <ID> <domain>
+admin wildcard remove <domain>
+admin give <email> <ID>
+repo list
+repo delete <name> [--yes]
+```
+
+`admin ban` of an email takes it from its ID. `admin unban` frees it. `admin
+give` moves an exact email to an ID, or to `banned`. Each change is a registry
+commit that names the admin.
+
+## Repositories
+
+A registry admin creates a repository with a push to a name that does not
+exist. A name has only `a-z`, `0-9`, `.`, `_` and `-`, and ends in `.git`.
+When anybody else pushes to a free name, or fetches it, the answer is
+`repository '<name>' not found`. Only admins learn which names are free.
+
+The server creates the repository with a policy that names the pusher as its
+admin. The first push into it is an import:
+
+- Only a registry admin can make it.
+- The format check applies. The author rules and the policy do not, because
+  an existing project's history has commits by many people. A pushed
+  `refs/meta/public-policy` replaces the first policy.
+- After the import, the server bans every author email of the history that no
+  ID has. It lists them, so that the admin can lift each ban or give each
+  email to its owner's ID. Without the bans, anybody can claim a maintainer's
+  email with a first push and own the maintainer's issues.
+
+Every later push gets the usual checks. If the import is refused, the next
+push is an import again.
+
+`setup` does the same for the repositories that are in the volume at the
+start. A repository without a policy gets one that names the registry admins.
+Then setup bans the emails of its history that no ID has.
+
+## The data directory
+
+All of the server's data is in one directory, `/data` in the container. To use
+another directory, set `ISSUEZ_HOST_DATA` or give `issuez-host --data <dir>`.
+
+```
+/data/repos/<name>.git    the repositories (bare)
+/data/registry.git        the registry and the registry policy
+/data/registry.lock       the registry lock
+/data/hooks/pre-receive   a link to issuez-host, for core.hooksPath
+/data/ssh/                sshd's host keys
+```
+
+To back up the server, copy this directory while the container is stopped.
+
+## Security
+
+The design trusts only what sshd proves: that the person who connects has
+the private key of a public key.
+
+A person with a key can do these things:
+
+- Read every repository. Reads are public.
+- Register once, with one email that nobody has.
+- Write as their ID's emails, and only as the policy allows.
+
+A person with a key cannot do these things:
+
+- Run a shell or any program other than `issuez-host`. sshd runs the forced
+  command for every key, with `restrict`. sshd allows no forwarding, no
+  tunnel, no TTY, no user environment and no sftp.
+- Author a commit with another person's email. The hook refuses it.
+- Change history. The format check refuses rewrites and deletes, except
+  tombstones from people that the policy lets purge.
+- Learn which repository names are free, or read the registry.
+
+These risks remain:
+
+- Emails are not verified. A person can claim any email that nobody has,
+  including an email that is not theirs. To protect a domain, give it to an
+  ID with `admin wildcard add`, or ban it.
+- An email that goes back to the pool brings its old commits to the next
+  person who claims it (see Identities).
+- Sign-ups cost nothing, so one person can make many IDs. The server has no
+  rate limits or IP bans yet.
+- Email comparison ignores the case of the whole address. RFC 5321 lets the
+  part before the `@` be case-sensitive. This server treats `Alice@` and
+  `alice@` as one email.
+- A key that someone steals acts as its ID until somebody removes it with
+  `keys remove`, or bans it.
+
+## Not built yet
+
+- A terminal UI over SSH: sign-up and key management, then the issuez TUI,
+  read-only for anonymous keys.
+- Issue numbers that the server gives (`X-Number`).
+- Attachments: for these, the server must store LFS objects over SSH.
+- Reads and pushes over HTTP.
+- Rate limits, IP bans, and links to GitHub accounts by their published keys.
+- Sync between several servers.
+- Wildcards for subdomains (`*@*.example.org`).
