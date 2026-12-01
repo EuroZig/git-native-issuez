@@ -138,8 +138,9 @@ pub fn plan(
                 .{words[0]},
             ) };
         },
-        .upload_pack, .receive_pack => |name| {
+        .upload_pack, .receive_pack => |typed| {
             const upload = request == .upload_pack;
+            const name = try layout_mod.fullRepoName(ctx.arena, typed);
             const path = try ctx.layout.repo(ctx.arena, name) orelse return notFound(ctx, name);
             std.Io.Dir.cwd().access(ctx.io, path, .{}) catch {
                 // Only registry admins learn that a name is free.
@@ -325,6 +326,12 @@ test plan {
     const push = try plan(&ctx, .{ .receive_pack = "project.git" }, user, false);
     try testing.expectEqualStrings("receive-pack", push.exec.argv[1]);
     try testing.expect(push.exec.set_key);
+
+    // `.git` is optional.
+    const bare = try plan(&ctx, .{ .upload_pack = "project" }, .anonymous, false);
+    try testing.expect(std.mem.endsWith(u8, bare.exec.argv[2], "/repos/project.git"));
+    const new = try plan(&ctx, .{ .receive_pack = "new" }, user, true);
+    try testing.expectEqualStrings("new.git", new.create);
 
     // Missing and invalid names read alike.
     const missing = try plan(&ctx, .{ .upload_pack = "nope.git" }, user, false);
