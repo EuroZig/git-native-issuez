@@ -4,6 +4,7 @@
 //!   zig build -Dtui=false          without the TUI; -Dmcp=false without the MCP server
 //!   zig build test                 unit, backend, simulator/oracle and fuzz smoke tests
 //!   zig build simulator            git-issue-sim
+//!   zig build host                 issuez-host, the SSH hosting server
 //!   zig build -Dfuzz               also install git-issue-fuzz
 //!   zig build release              both flavors and libissuez, every target, in zig-out/release/
 //!   zig build test-interop         tests against upstream (fetched lazily)
@@ -114,6 +115,14 @@ pub fn build(b: *std.Build) void {
     const fuzz_exe = test_cli.exe("git-issue-fuzz", "src/cli/main_fuzz.zig", optimize, .{});
     if (fuzz) b.installArtifact(fuzz_exe);
 
+    // The hosting server. Not part of the default install: only servers need it.
+    const host_exe = b.addExecutable(.{
+        .name = "issuez-host",
+        .root_module = hostModule(b, target, optimize, cli.issuez),
+    });
+    const host_step = b.step("host", "Build issuez-host, the SSH hosting server");
+    host_step.dependOn(&b.addInstallArtifact(host_exe, .{}).step);
+
     const test_step = b.step("test", "Run unit, backend, simulator/oracle and fuzz smoke tests");
     // Lines stay within 100 columns (CONTRIBUTING.md).
     if (isRootPackage(b) and hasPath(b, "tools")) {
@@ -138,6 +147,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "issuez", .module = issuez },
         .{ .name = "oracle", .module = oracle },
         .{ .name = "cli", .module = test_cli.module("src/cli/main.zig", optimize, test_extras) },
+        .{ .name = "host", .module = hostModule(b, target, optimize, issuez) },
     };
     for (unit_roots) |u| {
         const t = b.addTest(.{ .name = u.name, .root_module = u.module });
@@ -1111,6 +1121,20 @@ const Extras = struct {
 };
 
 /// The modules `git-issue` is built from, for one target.
+fn hostModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.OptimizeMode,
+    issuez: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/host/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "issuez", .module = issuez }},
+    });
+}
+
 const Cli = struct {
     b: *std.Build,
     target: std.Build.ResolvedTarget,
