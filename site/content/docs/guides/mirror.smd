@@ -95,7 +95,9 @@ GitHub Actions or Forgejo Actions. One step per kind of run:
 ```yaml
 name: issuez
 on:
-  issues:
+  issues:                          # what the mirror carries, not pins or types
+    types: [opened, edited, deleted, transferred, closed, reopened, labeled, unlabeled,
+            assigned, unassigned, milestoned, demilestoned, locked, unlocked]
   issue_comment:
   schedule:
     - cron: "17 * * * *"           # hourly
@@ -161,6 +163,11 @@ shows as written by the token's account.
   (`acme-mirror`) with a token limited to the repository (issues and
   repository write). Such a token can't say which account it is; the
   mirror learns it from its first write.
+
+One change on GitHub can be several events (an issue opened with labels
+sends `opened` and a `labeled` per label): the `concurrency` group runs
+the first and the last of them, and the ones in between show as
+cancelled without having run.
 
 A push of `refs/issues/*` starts no workflow on GitHub (only branches and
 tags do), so issues written in clones arrive with the hourly run. Codeberg's
