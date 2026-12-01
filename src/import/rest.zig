@@ -205,6 +205,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
             };
             const r = try self.get(arena, target);
             const v = try self.parse(arena, target, r.body);
+            if (v == .null) return .{ .issues = &.{}, .next = null };
             if (v != .array) return self.fail(error.BadResponse, "{s}: not a list: {s}", .{
                 target, snippet(r.body),
             });
@@ -247,6 +248,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 );
                 const r = try self.get(arena, target);
                 const v = try self.parse(arena, target, r.body);
+                if (v == .null) break; // Forgejo's empty list
                 if (v != .array) return self.fail(error.BadResponse, "{s}: not a list", .{target});
                 for (v.array.items) |item| {
                     const id = int(field(item, "id")) orelse
@@ -321,6 +323,9 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
             while (pages < max_comment_pages) : (pages += 1) {
                 const r = try self.get(arena, target);
                 const v = try self.parse(arena, target, r.body);
+                // Forgejo answers `null` for an empty list (an issue's
+                // reactions, say).
+                if (v == .null) break;
                 if (v != .array) return self.fail(error.BadResponse, "{s}: not a list", .{target});
                 try out.appendSlice(arena, v.array.items);
                 target = r.next orelse break;
@@ -1431,6 +1436,25 @@ test "me: a GitHub Actions token, which /user refuses, is github-actions[bot]" {
     try testing.expectEqual(@as(?u64, 41898282), me.id);
     var gt = Gitea(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
     try testing.expectError(error.Forbidden, gt.me(arena));
+}
+
+test "Gitea: an empty list may be null (Codeberg's reactions)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: FixtureTransport = .{ .answers = &.{
+        .{
+            .target = "repos/o/r/issues/41/reactions",
+            .response = .{ .status = 200, .body = "null\n" },
+        },
+        .{
+            .target = "repos/o/r/issues/41/comments",
+            .response = .{ .status = 200, .body = "null" },
+        },
+    } };
+    var gt = Gitea(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
+    try testing.expectEqual(@as(usize, 0), (try gt.reactions(arena, 41, null)).len);
+    try testing.expectEqual(@as(usize, 0), (try gt.comments(arena, 41)).len);
 }
 
 test "issues since a time: GitHub's and Gitea's since=" {
