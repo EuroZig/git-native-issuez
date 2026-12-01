@@ -12,9 +12,12 @@
   blockers, dates, estimates and milestones.
 - [Syncing]($link.page('docs/guides/sync')): sharing issues through a git
   remote.
+- [Mirroring forges]($link.page('docs/guides/mirror')): the issues here, on
+  GitHub, Gitea and Forgejo kept the same, from a clone or CI.
 - [Attachments]($link.page('docs/guides/attachments')): images on issues,
   stored with git-lfs.
 - [Coding agents]($link.page('docs/guides/agents')): the MCP server.
 - [lazygit]($link.page('docs/guides/lazygit')): an issues menu under one key.
 - [Importing from GitHub and others]($link.page('docs/guides/import')):
-  upstream's provider bridges.
+  import and export with GitHub, Gitea and Forgejo; GitLab and Azure DevOps
+  through upstream.

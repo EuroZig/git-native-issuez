@@ -1,0 +1,208 @@
+---
+.title = "Mirroring forges",
+.description = "Keep the issues here, on GitHub, Gitea and Forgejo the same, both ways.",
+.date = .date("2026-12-01T00:00:00"),
+.layout = "docs.shtml",
+---
+
+A repository's issues live in git. With mirrors, `git issue sync` also
+keeps them the same as the issues on GitHub, Gitea and Forgejo
+(Codeberg), both ways: what changed on each forge comes in, then each
+forge gets what it lacks. People keep using each forge's issues as they
+are; nothing on the forges needs changing.
+
+# [Set it up]($heading.id('set-it-up'))
+
+Name the forges in a `.gitissuez` file, committed with the code. The
+primary is the forge whose issue numbers this repository follows:
+
+```ini
+[mirrors]
+	primary = github
+[mirror "github"]
+	url = github:acme/app
+[mirror "codeberg"]
+	url = forgejo:acme/app
+```
+
+Then, in the clone that runs the mirrors:
+
+```console
+$ git issue auth login                       # github.com
+$ git issue auth login --host codeberg.org
+$ git issue mirror trust                     # trust the URLs .gitissuez names
+$ git issue sync --dry-run                   # what would change on the forges
+$ git issue sync
+```
+
+A mirror runs only once this clone trusts its URL: a pull request could
+otherwise point one at someone else's repository. In the terminal UI, `F`
+sets it all up.
+
+# [Run it]($heading.id('run-it'))
+
+`git issue sync` merges from the git remote, runs every mirror this clone
+trusts, then pushes:
+
+```console
+$ git issue sync                             # the remote and every mirror
+$ git issue sync --mirror codeberg           # only some (repeatable)
+$ git issue sync --no-remote                 # the forges only
+$ git issue sync --no-mirror                 # the git remote only
+$ git issue sync --issue https://github.com/acme/app/issues/12
+$ git issue sync --full                      # list every issue, not only what changed
+$ git issue sync --json
+```
+
+A run lists only what changed on each forge since the last run, and every
+issue once a day: deletes, transfers and reactions there move no issue's
+update time. Exit status: 0 done, 1 something failed (what landed stays),
+2 the setup or held deletes, 75 try again later (a rate limit, the write
+budget, another run). `git issue mirror status` shows each mirror's last
+change and what it holds.
+
+# [What is mirrored]($heading.id('what-is-mirrored'))
+
+Titles, descriptions, state, labels, assignees, milestones, comments
+(new, edited, deleted), reactions, sub-issues and blockers, images, locks
+and comments hidden by a moderator. Priority and workflow state become
+labels (`priority:high`, `status:review`). A person is one identity
+across forges: `[person]` sections in `.gitissuez` map their logins, and
+`git issue mirror people` lists the logins seen that no section names.
+
+Changes on different forges are taken in time order: for a title or a
+state the latest wins, for labels and assignees each add and remove
+counts. On a forge, a copy says who wrote it and where:
+
+```
+_Opened by **Ada Lovelace** on GitHub: https://github.com/acme/app/issues/12_
+```
+
+A hidden marker pairs each copy with its issue here. It counts only on
+what the mirror's own account wrote, so nobody can claim an issue by
+copying it.
+
+>[]($block.attrs('note'))
+>More than `mirrors.maxDeletes` (10) deletes in one run wait for
+>`--confirm`, and a run writes at most `mirrors.maxWrites` (500) times per
+>forge: a big repository takes several runs.
+
+# [In CI]($heading.id('in-ci'))
+
+[issuez-sync](https://github.com/EuroZig/issuez-sync) runs the mirrors in
+GitHub Actions or Forgejo Actions. One step per kind of run:
+
+```yaml
+name: issuez
+on:
+  issues:
+  issue_comment:
+  schedule:
+    - cron: "17 * * * *"           # hourly
+    - cron: "41 3 * * *"           # daily
+  workflow_dispatch:
+    inputs:
+      mode: { type: choice, options: [incremental, full, issue], default: incremental }
+      dry-run: { type: boolean, default: true }
+
+permissions:
+  contents: write                  # push refs/issues/* and the mirror states
+  issues: write                    # the GitHub mirror, with the job's token
+
+concurrency:
+  group: issuez-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The event's issue
+        if: >-
+          github.event_name == 'issues' ||
+          (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
+        uses: EuroZig/issuez-sync@v1
+        with:
+          mode: issue
+          issue: ${{ github.event.issue.html_url }}
+          tokens: |
+            codeberg: ${{ secrets.CODEBERG_TOKEN }}
+      - name: Hourly, what changed
+        if: github.event.schedule == '17 * * * *'
+        uses: EuroZig/issuez-sync@v1
+        with:
+          mode: incremental
+          tokens: |
+            codeberg: ${{ secrets.CODEBERG_TOKEN }}
+      - name: Daily, every issue
+        if: github.event.schedule == '41 3 * * *'
+        uses: EuroZig/issuez-sync@v1
+        with:
+          mode: full
+          tokens: |
+            codeberg: ${{ secrets.CODEBERG_TOKEN }}
+      - name: By hand
+        if: github.event_name == 'workflow_dispatch'
+        uses: EuroZig/issuez-sync@v1
+        with:
+          mode: ${{ inputs.mode }}
+          dry-run: ${{ inputs.dry-run }}
+          tokens: |
+            codeberg: ${{ secrets.CODEBERG_TOKEN }}
+```
+
+In CI the mirror writes as a bot, never as a person: every copy on a forge
+shows as written by the token's account.
+
+- On GitHub, the job's own token: its writes show as github-actions[bot],
+  need no secret and start no workflow, so nothing loops.
+- On Codeberg and other Forgejo instances, a dedicated account
+  (`acme-mirror`) with a token limited to the repository (issues and
+  repository write). Such a token can't say which account it is; the
+  mirror learns it from its first write.
+
+A push of `refs/issues/*` starts no workflow on GitHub (only branches and
+tags do), so issues written in clones arrive with the hourly run. Codeberg's
+issue events can start a run for their issue through a
+`repository_dispatch`: the issuez-sync README has the workflow for the
+Codeberg side.
+
+# [Without push access]($heading.id('without-push-access'))
+
+Someone who can't push to the repository works in their clone as usual.
+When their push is refused, `git issue sync` asks once whether to send
+their own issues, comments and reactions to the primary forge instead, as
+them, with their token. The mirror brings them in under the same IDs, and
+the next sync takes its copy in place of theirs. What the forge wouldn't
+take from them (labels, others' issues) fails at once; `--local` keeps it
+in their clone only.
+
+# [As yourself, with push access]($heading.id('as-yourself'))
+
+Someone who can push, has saved a token for the primary forge and trusts
+its mirror posts their own new issues and comments there as themselves,
+before each push. The mirror links those posts instead of posting copies.
+`git config issue.sendAsMe false` turns it off. It never happens in CI.
+
+# [Tokens]($heading.id('tokens'))
+
+| Forge | Where | Scopes |
+| --- | --- | --- |
+| GitHub | Settings, Developer settings, tokens | classic: `repo` (`public_repo` for public repositories); fine-grained: Issues read and write, Metadata and Contents read |
+| Gitea, Forgejo | `https://<host>/user/settings/applications` | `write:issue`, `write:repository`, `read:user`; limited to the repository: `write:issue`, `write:repository` |
+
+A token comes from `git issue auth login`, from `GH_TOKEN` (GitHub) or
+`GITEA_TOKEN` (Gitea, Forgejo), from the variable a mirror names with
+`git config issue.mirror.<name>.tokenEnv`, or from git's credential
+helper. Without one, `gh` or `gt` is used when installed and signed in.
+
+# [More]($heading.id('more'))
+
+[docs/mirror.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/mirror.md)
+covers the hub, who wins, pairing, safety and the limits;
+[docs/auth.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/auth.md)
+the tokens;
+[docs/contributing-issues.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/contributing-issues.md)
+what it means for people on the web, people using git issue, and
+maintainers.

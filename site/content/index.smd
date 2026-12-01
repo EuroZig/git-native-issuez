@@ -23,13 +23,14 @@
 - Open source, MIT
 - Compatible with git-native-issue format 1
 - Linux, macOS and Windows (untested)
-- Works offline, syncs through any git remote
+- Works offline, syncs through any git remote and with GitHub, Gitea, Forgejo
 - Supported by EuroZig e.V. (in founding) and Staffinity
 
 # [No server, no database]($section.id('feature-git').data('icon','git-branch'))
 Issues are commit chains under `refs/issues/<uuid>`. `git issue sync`
 fetches, merges and pushes them through the remotes you already have, and
-never force-pushes or drops a version.
+never force-pushes or drops a version. With mirrors, it keeps the issues
+on GitHub, Gitea and Forgejo the same too, both ways.
 
 # [Drop-in compatible]($section.id('feature-compat').data('icon','shield-check'))
 Reads and writes the format of

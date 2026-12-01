@@ -1,9 +1,9 @@
 # Signing in to the forges
 
-`git issue import`, `export`, `mirror` and `sync <provider>` talk to GitHub,
-Gitea and Forgejo over HTTP themselves, with a token. Without a token of
-their own they use the forges' CLIs (`gh`, `gt`) when those are installed
-and signed in, as before. Nothing needs installing for a cron host, a
+`git issue import`, `export` and `sync` (with mirrors, or a provider) talk
+to GitHub, Gitea and Forgejo over HTTP themselves, with a token. Without a
+token of their own they use the forges' CLIs (`gh`, `gt`) when those are
+installed and signed in, as before. Nothing needs installing for a cron host, a
 container or Windows: a token in the environment is enough.
 
 ```
@@ -69,8 +69,16 @@ A personal access token, made on the forge's page:
 | GitHub | `https://github.com/settings/tokens` (classic) or fine-grained tokens | classic: `repo` (`public_repo` is enough for public repositories); fine-grained: the repository, with Issues read and write, Metadata read, Contents read |
 | Gitea, Forgejo | `https://<host>/user/settings/applications` | `write:issue`, `write:repository`, `read:user`; a token limited to the repository: `write:issue`, `write:repository` (below) |
 
-For a mirror, make the token on a dedicated account: the forge shows every
-issue and comment as written by it.
+For a mirror, the token is a bot's, never a person's: the forge shows
+every copy as written by the token's account, so with a person's token
+everything mirrored there, other people's comments too, shows as theirs,
+fills their notifications and profile, and depends on them staying. On
+GitHub, in GitHub Actions, the run's own token is the bot
+(github-actions[bot]): no secret, and its writes start no workflow. On
+other forges, make a dedicated account (`acme-mirror`) and give it a
+token limited to the repository. A person's own token is for trying it
+out. People post as themselves from their own clones, not from CI
+([mirror.md](mirror.md#as-yourself-with-push-access)).
 
 ### Tokens limited to one repository
 

@@ -73,8 +73,9 @@ pub const sync_help =
     \\   --full              List every issue on every forge, not only what changed
     \\                       since the last run (done at least once a day: deletes,
     \\                       transfers and reactions there show only then)
-    \\   --dry-run           Show what would change, change nothing (nothing is sent
-    \\                       or pushed)
+    \\   --dry-run           Show what would change on the forges, change nothing
+    \\                       there; the remote's issues are merged here as usual
+    \\                       (the comparison needs them), nothing is sent or pushed
     \\   --confirm           Let through deletes held by mirrors.maxDeletes
     \\   --max-writes <n>    At most n writes per forge (default mirrors.maxWrites, 500)
     \\   --transport <t>     auto, http or cli (default: issue.transport, else auto)
@@ -270,12 +271,14 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
         const checker = cmd_send.checker(B, ctx, repo.backend, name, as_me != null);
         if (checker) |c| delivery = c.delivery();
         const report = s.merge(arena, name, .{
-            .check = dry_run,
+            // Merged for real also in a dry run: the forges are compared
+            // with what the remote has, and a fresh clone (CI) has nothing.
+            .check = false,
             .delivery = delivery,
         }) catch |e| return syncError(B, ctx, e, name);
         merged = report;
         if (!quiet or mergeMoved(report))
-            output.printMerge(text_out, ctx.err, name, report, dry_run);
+            output.printMerge(text_out, ctx.err, name, report, false);
         // A clone that can't push sends through the forge instead.
         if (sending and !dry_run) return cmd_send.run(B, ctx, repo, name);
         if (as_me) |x| cmd_send.asAuthor(B, ctx, repo, name, x);

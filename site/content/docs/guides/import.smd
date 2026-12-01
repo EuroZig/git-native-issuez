@@ -1,25 +1,67 @@
 ---
 .title = "Importing from GitHub and others",
-.description = "Provider bridges come from upstream git-native-issue.",
-.date = .date("2026-11-27T00:00:00"),
+.description = "Import from and export to GitHub, Gitea and Forgejo; GitLab and Azure DevOps through upstream.",
+.date = .date("2026-12-01T00:00:00"),
 .layout = "docs.shtml",
 ---
 
-Import, export and sync with GitHub, GitLab and Gitea/Forgejo, and import
-from Azure DevOps, come from upstream
+git-native-issuez talks to GitHub, Gitea and Forgejo (Codeberg) over HTTP
+itself, with a token. GitLab and Azure DevOps come from upstream
 [git-native-issue](https://github.com/remenoscodes/git-native-issue).
-git-native-issuez doesn't reimplement them.
 
-# [Using upstream's bridges]($heading.id('using-upstreams-bridges'))
+# [Sign in]($heading.id('sign-in'))
 
-1. Install upstream first, then git-native-issuez. Both install `git-issue`
-   and its `git-issue-<command>` entry points, so upstream installed
-   afterwards into the same prefix overwrites ours (run
-   `update-git-native-issuez` again to fix it).
-2. Run upstream's `git-issue-import`, `git-issue-export` or
-   `git-issue-sync` in the repository.
+```console
+$ git issue auth login                       # github.com, or the remote's forge
+$ git issue auth login --host codeberg.org
+$ git issue auth status                      # who each token is, and its scopes
+```
 
-Both tools share the issue refs, so imported issues work here as they are.
+A token in `GH_TOKEN` (GitHub) or `GITEA_TOKEN` (Gitea, Forgejo) works
+too, which is all a cron host or a container needs. Without a token,
+`gh` or `gt` is used when installed and signed in.
+
+# [Import]($heading.id('import'))
+
+```console
+$ git issue import                           # the forge of the remote's URL
+$ git issue import github:owner/repo --state all
+$ git issue import forgejo:owner/repo        # codeberg.org
+$ git issue import forgejo:owner/repo --url https://git.example.com
+$ git issue import gitea:owner/repo --dry-run
+```
+
+Each issue lands with its comments, labels, assignees, milestone and
+close, written by their authors at their times. Imported issues keep the
+forge's number when it is free. Running it again adds what is new. In the
+terminal UI, `I` imports and lets you pick the issues.
+
+# [Export]($heading.id('export'))
+
+```console
+$ git issue export                           # the forge of the remote's URL
+$ git issue export github:owner/repo --dry-run
+```
+
+Export creates what isn't there, then sends edits, new, edited and
+deleted comments, and deleted issues. A run that stops goes on with the
+next.
+
+# [Both ways]($heading.id('both-ways'))
+
+`git issue sync github:owner/repo` keeps this repository and one forge the
+same, both ways, as upstream's provider sync does. For several forges,
+and from CI, see [Mirroring forges]($link.page('docs/guides/mirror')).
+
+# [With upstream]($heading.id('with-upstream'))
+
+Both tools write the same records (`Provider-ID`), so each re-imports and
+re-exports the other's issues without duplicates. For GitLab and Azure
+DevOps, install upstream next to git-native-issuez and run its
+`git-issue-import`, `git-issue-export` or `git-issue-sync`. Install
+upstream first: both install `git-issue` and its `git-issue-<command>`
+entry points, so upstream installed afterwards into the same prefix
+overwrites ours (run `update-git-native-issuez` again to fix it).
 Upstream's
 [Platform Bridges](https://github.com/remenoscodes/git-native-issue#platform-bridges)
-cover providers, tokens and options.
+cover its providers, tokens and options.

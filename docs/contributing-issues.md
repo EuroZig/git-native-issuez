@@ -78,12 +78,14 @@ push is refused, and sends the same way.
    `issue_comment` runs `git issue sync --issue <the event's issue>`,
    plus a scheduled full run for everything else
    ([mirror.md](mirror.md#one-issue-from-an-event)).
-3. Pick the account the mirror writes as:
+3. Let the mirror write as a bot, not as a person (a person's token makes
+   every copy look like theirs; [auth.md](auth.md#the-tokens-to-make)):
    - GitHub Actions' own token works with `issues: write`; the mirror's
      posts then show as github-actions[bot], and they start no workflow,
      so nothing loops.
-   - A dedicated account's token shows that account, and its writes do
-     start workflows: skip them in the workflow's `if`.
+   - On other forges, a dedicated account (`acme-mirror`) with a token
+     limited to the repository. Its writes start that forge's workflows:
+     skip them in their `if` (`github.actor != 'acme-mirror'`).
 
    Switching between the two is safe: the mirror remembers every account
    it wrote as.

@@ -291,14 +291,16 @@ pub fn run(
                 return common.exit_error;
             },
         };
-    if (remote) |name| if (!flags.dry_run) {
+    // Also in a dry run: the forges are compared with what the remote has,
+    // and a fresh clone (CI) has nothing yet. Nothing goes back.
+    if (remote) |name| {
         if (flags.caller_syncs == null) {
             const s = issuez.sync.Sync(B).fromRepo(repo);
             _ = s.merge(arena, name, .{}) catch |e| return failed(B, ctx, "merging from", name, e);
         }
         _ = issuez.mirror.state.fetchStates(B, arena, repo.backend, name) catch |e|
             return failed(B, ctx, "fetching the mirror states from", name, e);
-    };
+    }
 
     var m = M.init(repo, targets.items);
     m.config = cfg;

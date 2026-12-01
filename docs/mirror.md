@@ -93,7 +93,7 @@ git issue sync                   # the remote and every mirror trusted here
 git issue sync --mirror github   # only some (repeatable)
 git issue sync --no-remote       # the forges only, no git remote
 git issue sync --no-mirror       # the git remote only
-git issue sync --dry-run         # what would change
+git issue sync --dry-run         # what would change on the forges
 git issue mirror status          # trusted here, last change, what is there
 git issue mirror trust           # trust the URLs .gitissuez names
 git issue mirror people          # logins no [person] names yet
@@ -389,6 +389,19 @@ stopped (`stopped`, `problem`), and the git remote's part (`remote`:
 Codeberg allows few new issues in a short time (17 in 5 minutes): the
 first run of a big repository stops with 75 and the next ones go on.
 
+### In CI
+
+[issuez-sync](https://github.com/EuroZig/issuez-sync) runs it in GitHub
+Actions or Forgejo Actions: an issue's event mirrors that issue
+(`--issue`), an hourly run what changed, a daily one every issue
+(`--full`), and a run by hand takes a mode and `--dry-run`. A run in CI
+starts from a fresh clone: `git issue sync` merges the remote's issues
+and fetches the mirror states first, also in a dry run, so it compares
+the forges with the hub. The mirror writes as a bot there: GitHub's run
+token, and on other forges a dedicated account with a token limited to
+the repository ([auth.md](auth.md#the-tokens-to-make)). `CI` being set,
+nothing is posted as a person.
+
 ### One issue, from an event
 
 A run lists what changed on every forge. When a forge says which issue
@@ -414,7 +427,7 @@ workflow, which only branches and tags do: the scheduled run takes those.
 
 The sync panel (`Y`) lists the mirrors with their last change, how many
 issues are there and whether they are trusted here; `m` runs `git issue
-mirror`, and so does a sync (`y`). `F` opens the forges' setup: the
+sync` with them, and so does a sync (`y`). `F` opens the forges' setup: the
 mirrors with their URL, primary (★) and trust, the `[mirrors]` settings
 with their defaults, the people (`[person]`) and the `[issue]` settings.
 `a` adds a forge, `p` makes one the primary, `t` trusts it here or stops,
