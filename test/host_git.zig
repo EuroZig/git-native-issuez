@@ -304,6 +304,17 @@ test "setup: a repository with history gets the hook, a policy and bans" {
     _ = try mallory.create("Mine now");
     try expectRefused(try mallory.push(), maint ++ " is banned");
 
+    // The admin lifts the ban; then the maintainer's first push registers.
+    try expectRefused(try mallory.ssh("admin unban " ++ maint), "only registry admins");
+    var carol = try s.user("carol", carol_email, carol_fp);
+    const unbanned = try carol.ssh("admin unban " ++ maint);
+    try expectSuccess(unbanned);
+    try expectContains(unbanned.stdout, "Unbanned " ++ maint);
+    var maintainer = try s.user("maint", maint, "SHA256:maint");
+    _ = try maintainer.create("Mine indeed");
+    try expectSuccess(try maintainer.push());
+    try expectContains(try s.registryText(), "mail:" ++ maint ++ " primary\n");
+
     // Again: nothing changes.
     const count = [_][]const u8{ "git", "-C", s.registry, "rev-list", "--count", "main" };
     const before = try s.sb.run(&count);

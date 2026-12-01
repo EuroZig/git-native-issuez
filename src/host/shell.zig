@@ -39,7 +39,8 @@ pub const user_help =
     \\   whoami    Show your ID, keys and emails
     \\   keys      List, add or remove your SSH keys
     \\   emails    List, add or remove your git emails
-    \\   repo      Create, list or delete repositories (registry admins)
+    \\   admin     Bans, wildcards and emails of others (registry admins)
+    \\   repo      List or delete repositories (registry admins)
     \\
     \\Clone with `git clone git@<host>:<name>.git`. Anyone may read. Your
     \\first push registers your key, with the one email your commits use.
@@ -55,7 +56,7 @@ pub const Request = union(enum) {
     manage: []const []const u8,
 };
 
-const management = [_][]const u8{ "help", "whoami", "keys", "emails", "repo" };
+const management = [_][]const u8{ "help", "whoami", "keys", "emails", "admin", "repo" };
 
 pub const ParseError = error{ NotAllowed, BadPath } || Allocator.Error;
 
