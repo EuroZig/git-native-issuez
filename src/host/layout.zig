@@ -5,6 +5,7 @@
 //!     <data>/registry.git       the registry and the registry policy
 //!     <data>/ssh/               sshd's host keys
 //!     <data>/registry.lock      the registry lock, shared by all repositories
+//!     <data>/hooks/pre-receive  a link to issuez-host, for core.hooksPath
 //!
 //! The data directory is `$ISSUEZ_HOST_DATA`, else `/data`.
 
@@ -18,6 +19,7 @@ pub const repos_dir = "repos";
 pub const registry_repo = "registry.git";
 pub const host_keys_dir = "ssh";
 pub const registry_lock = "registry.lock";
+pub const hooks_dir = "hooks";
 
 /// The longest repository name, `.git` included.
 pub const max_repo_name = 100;
@@ -40,6 +42,10 @@ pub const Layout = struct {
 
     pub fn registryLock(l: Layout, arena: Allocator) Allocator.Error![]const u8 {
         return std.fs.path.join(arena, &.{ l.root, registry_lock });
+    }
+
+    pub fn hooks(l: Layout, arena: Allocator) Allocator.Error![]const u8 {
+        return std.fs.path.join(arena, &.{ l.root, hooks_dir });
     }
 
     pub fn hostKeys(l: Layout, arena: Allocator) Allocator.Error![]const u8 {

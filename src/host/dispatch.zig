@@ -7,6 +7,7 @@ const Context = context.Context;
 const shell = @import("shell.zig");
 const keys_command = @import("keys_command.zig");
 const hook = @import("hook.zig");
+const setup = @import("setup.zig");
 
 pub const program = "issuez-host";
 
@@ -89,14 +90,8 @@ pub fn run(ctx: *Context, argv0: []const u8, all_args: []const []const u8) u8 {
         .shell => shell.main(ctx, inv.args),
         .@"keys-command" => keys_command.main(ctx, inv.args),
         .@"pre-receive" => hook.main(ctx, inv.args),
-        .setup => notBuilt(ctx, name),
+        .setup => setup.main(ctx, inv.args),
     };
-}
-
-/// The commands the skeleton names but doesn't have yet. Fatal: a server
-/// that runs one is set up for a later version.
-fn notBuilt(ctx: *Context, name: []const u8) u8 {
-    return ctx.fatal("'{s}' is not built yet in this version of issuez-host", .{name});
 }
 
 test resolve {
@@ -169,9 +164,6 @@ test run {
     try t.expectEqual(context.exit_ok, run(&c.ctx, "issuez-host", &.{ "--data", "/srv", "help" }));
     try t.expectEqualStrings("/srv", c.ctx.layout.root);
 
-    c.init(arena);
-    try t.expectEqual(context.exit_fatal, run(&c.ctx, "issuez-host", &.{"setup"}));
-    try t.expect(std.mem.startsWith(u8, c.err.written(), "fatal: 'setup' is not built"));
 
     // As the hook link, without the shell's key.
     c.init(arena);

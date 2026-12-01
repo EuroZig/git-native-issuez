@@ -96,39 +96,77 @@ pub fn Store(comptime B: type) type {
             changes: []const File,
             message: []const u8,
         ) CommitError!Oid {
-            var entries: std.ArrayList(Tree.Entry) = .empty;
-            for (snap.files) |f| {
-                for (changes) |c| {
-                    if (std.mem.eql(u8, c.name, f.name)) break;
-                } else try entries.append(arena, f);
-            }
-            for (changes) |c| try entries.append(arena, .{
-                .name = c.name,
-                .oid = try s.backend.writeObject(.blob, c.data),
-            });
-            const tree_data = try Tree.serializeAlloc(arena, entries.items);
-            const tree = try s.backend.writeObject(.tree, tree_data);
-            const who = try s.backend.identity(arena);
-            const parents: []const Oid = if (snap.tip) |p| &.{p} else &.{};
-            const c: object.Commit = .{
-                .tree = tree,
-                .parents = try arena.dupe(Oid, parents),
-                .author = who.author,
-                .committer = who.committer,
-                .message = try std.fmt.allocPrint(arena, "{s}\n", .{
-                    std.mem.trimEnd(u8, message, "\n"),
-                }),
-            };
-            const new = try s.backend.writeObject(.commit, try c.serializeAlloc(arena));
-            const op: issuez.backend.contract.RefUpdate.Op = if (snap.tip) |old|
-                .{ .update = .{ .new = new, .old = old } }
-            else
-                .{ .create = new };
-            try s.backend.updateRefs(&.{.{ .name = branch, .op = op }});
-            return new;
+            return commitFiles(B, s.backend, arena, branch, snap.tip, snap.files, changes, message);
         }
     };
 }
+
+/// One commit at `ref` on `tip` (null: a new ref) whose tree is `files`
+/// with `changes` added or replacing theirs. The ref moves only from
+/// `tip`: RefConflict otherwise.
+pub fn commitFiles(
+    comptime B: type,
+    backend: *B,
+    arena: Allocator,
+    ref: []const u8,
+    tip: ?Oid,
+    files: []const Tree.Entry,
+    changes: []const File,
+    message: []const u8,
+) (B.Error || Allocator.Error || error{ RefConflict, IdentityUnknown })!Oid {
+    var entries: std.ArrayList(Tree.Entry) = .empty;
+    for (files) |f| {
+        for (changes) |c| {
+            if (std.mem.eql(u8, c.name, f.name)) break;
+        } else try entries.append(arena, f);
+    }
+    for (changes) |c| try entries.append(arena, .{
+        .name = c.name,
+        .oid = try backend.writeObject(.blob, c.data),
+    });
+    const tree = try backend.writeObject(.tree, try Tree.serializeAlloc(arena, entries.items));
+    const who = try backend.identity(arena);
+    const parents: []const Oid = if (tip) |p| &.{p} else &.{};
+    const c: object.Commit = .{
+        .tree = tree,
+        .parents = try arena.dupe(Oid, parents),
+        .author = who.author,
+        .committer = who.committer,
+        .message = try std.fmt.allocPrint(arena, "{s}\n", .{
+            std.mem.trimEnd(u8, message, "\n"),
+        }),
+    };
+    const new = try backend.writeObject(.commit, try c.serializeAlloc(arena));
+    const op: issuez.backend.contract.RefUpdate.Op = if (tip) |old|
+        .{ .update = .{ .new = new, .old = old } }
+    else
+        .{ .create = new };
+    try backend.updateRefs(&.{.{ .name = ref, .op = op }});
+    return new;
+}
+
+/// The server's own git environment: none of a push's `GIT_*` variables
+/// (its GIT_DIR, its quarantine), and the server's commit identity.
+pub fn serverEnviron(
+    arena: Allocator,
+    environ_map: *const std.process.Environ.Map,
+) Allocator.Error!*std.process.Environ.Map {
+    const env = try arena.create(std.process.Environ.Map);
+    env.* = try environ_map.clone(arena);
+    var git_vars: std.ArrayList([]const u8) = .empty;
+    for (env.keys()) |k| if (std.mem.startsWith(u8, k, "GIT_"))
+        try git_vars.append(arena, try arena.dupe(u8, k));
+    for (git_vars.items) |k| _ = env.swapRemove(k);
+    try env.put("GIT_AUTHOR_NAME", server_name);
+    try env.put("GIT_AUTHOR_EMAIL", server_email);
+    try env.put("GIT_COMMITTER_NAME", server_name);
+    try env.put("GIT_COMMITTER_EMAIL", server_email);
+    return env;
+}
+
+/// Who the server's own commits (registry, policies) are by.
+pub const server_name = "issuez-host";
+pub const server_email = "issuez-host@invalid";
 
 /// The registry in `registry.git` at `path`, read with git; null when
 /// there is no such repository yet (a server before setup).

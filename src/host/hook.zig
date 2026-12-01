@@ -45,10 +45,6 @@ pub const help =
 /// What sync's merges are written by (format.md §4).
 const merge_email = "git-issue@invalid";
 
-/// The identity of the registry's commits.
-const registry_name = "issuez-host";
-const registry_email = "issuez-host@invalid";
-
 const max_input = 16 << 20;
 
 pub fn main(ctx: *Context, args: []const []const u8) u8 {
@@ -88,7 +84,7 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
 
     // The registry is another repository: none of this push's git
     // environment may reach it.
-    const reg_env = registryEnviron(arena, ctx.environ_map) catch return ctx.oom();
+    const reg_env = registry_store.serverEnviron(arena, ctx.environ_map) catch return ctx.oom();
     const lock_path = ctx.layout.registryLock(arena) catch return ctx.oom();
     const lock = registry_store.lock(ctx.io, lock_path) catch |e|
         return ctx.fatal("can't lock {s}: {t}", .{ lock_path, e });
@@ -242,26 +238,6 @@ fn authorEmails(
     return out.items;
 }
 
-/// The hook's environment without git's variables for the served
-/// repository (its GIT_DIR, its quarantine), and with the registry's
-/// commit identity.
-fn registryEnviron(
-    arena: Allocator,
-    environ_map: *const std.process.Environ.Map,
-) Allocator.Error!*std.process.Environ.Map {
-    const env = try arena.create(std.process.Environ.Map);
-    env.* = try environ_map.clone(arena);
-    var git_vars: std.ArrayList([]const u8) = .empty;
-    for (env.keys()) |k| if (std.mem.startsWith(u8, k, "GIT_"))
-        try git_vars.append(arena, try arena.dupe(u8, k));
-    for (git_vars.items) |k| _ = env.swapRemove(k);
-    try env.put("GIT_AUTHOR_NAME", registry_name);
-    try env.put("GIT_AUTHOR_EMAIL", registry_email);
-    try env.put("GIT_COMMITTER_NAME", registry_name);
-    try env.put("GIT_COMMITTER_EMAIL", registry_email);
-    return env;
-}
-
 const ParseUpdatesError = error{BadLine} || Allocator.Error;
 
 fn parseUpdates(
@@ -311,7 +287,7 @@ test parseUpdates {
     try testing.expectError(error.BadLine, parseUpdates(arena, .sha1, zero ++ " " ++ a ++ "\n"));
 }
 
-test registryEnviron {
+test "the server's environment" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -320,10 +296,10 @@ test registryEnviron {
     try env.put("GIT_QUARANTINE_PATH", "/q");
     try env.put("GIT_OBJECT_DIRECTORY", "/q");
     try env.put("PATH", "/usr/bin");
-    const clean = try registryEnviron(arena, &env);
+    const clean = try registry_store.serverEnviron(arena, &env);
     try testing.expectEqual(null, clean.get("GIT_DIR"));
     try testing.expectEqual(null, clean.get("GIT_QUARANTINE_PATH"));
     try testing.expectEqual(null, clean.get("GIT_OBJECT_DIRECTORY"));
     try testing.expectEqualStrings("/usr/bin", clean.get("PATH").?);
-    try testing.expectEqualStrings(registry_email, clean.get("GIT_AUTHOR_EMAIL").?);
+    try testing.expectEqualStrings(registry_store.server_email, clean.get("GIT_AUTHOR_EMAIL").?);
 }

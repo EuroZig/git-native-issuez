@@ -10,6 +10,12 @@ const Sandbox = @import("sandbox.zig");
 
 const expectSuccess = Sandbox.expectSuccess;
 
+/// The admin's key, and its fingerprint as `ssh-keygen -lf` gives it.
+const carol_email = "carol@example.org";
+const carol_key_line =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC5S7VLGxBa94NJU+CZCwjgXs/jUKxruM8HuREZ6SI2H carol";
+const carol_fp = "SHA256:MNbl9IHFNMvUvOn80iFI+nX2hIdzye1sJTvPphRiy8k";
+
 /// The server's data directory, users and their clones.
 const Server = struct {
     sb: Sandbox,
@@ -18,8 +24,14 @@ const Server = struct {
     served: []const u8,
     fake_ssh: []const u8,
 
-    /// Carol is ID 1 and the repository's admin. Nobody else is listed.
+    /// Carol is ID 1 and the admin, from `issuez-host setup`. Nobody
+    /// else is listed. `prepare` runs before setup, on the empty served
+    /// repository (to give it a history).
     fn init() !Server {
+        return initWith(null);
+    }
+
+    fn initWith(prepare: ?*const fn (*Sandbox, []const u8) anyerror!void) !Server {
         var sb = try Sandbox.init(.{});
         errdefer sb.deinit();
         const a = sb.arena();
@@ -29,23 +41,15 @@ const Server = struct {
         const served = try std.fmt.allocPrint(a, "{s}/repos/p.git", .{data});
         const host = try sb.exe(paths.issuez_host_exe);
 
-        // registry.git and the repository's policy, before the hook.
-        try sb.git(&.{ "init", "-q", "--bare", registry });
         try sb.git(&.{ "init", "-q", "--bare", served });
-        try commitFiles(&sb, registry, "refs/heads/main", &.{
-            .{ "registry", "next 2\n1 ssh:SHA256:carol\n1 mail:carol@example.org primary\n" },
-            .{ "policy", "admin mail:carol@example.org\n" },
+        if (prepare) |f| try f(&sb, served);
+        const out = try sb.tool(paths.issuez_host_exe, &.{
+            "--data",        data,
+            "setup",         "--admin-email",
+            carol_email,     "--admin-key",
+            carol_key_line,
         });
-        try commitFiles(&sb, served, "refs/meta/public-policy", &.{
-            .{ "policy", "admin mail:carol@example.org\n" },
-        });
-
-        // The hook, as the container installs it.
-        const hooks = try std.fmt.allocPrint(a, "{s}/hooks", .{data});
-        try std.Io.Dir.cwd().createDirPath(testing.io, hooks);
-        const link = try std.fmt.allocPrint(a, "{s}/pre-receive", .{hooks});
-        try expectSuccess(try sb.runIn(root, &.{ "ln", "-s", host, link }));
-        try sb.git(&.{ "-C", served, "config", "core.hooksPath", hooks });
+        try expectSuccess(out);
 
         // ssh <fingerprint> [options] <host> <command>, as sshd would run
         // the forced command: a bare environment and SSH_ORIGINAL_COMMAND.
@@ -137,26 +141,6 @@ const User = struct {
     }
 };
 
-/// One commit with `files` at `ref` of the bare repository `repo`.
-fn commitFiles(
-    sb: *Sandbox,
-    repo: []const u8,
-    ref: []const u8,
-    files: []const struct { []const u8, []const u8 },
-) !void {
-    const a = sb.arena();
-    const work = try std.fmt.allocPrint(a, "{s}-work-{d}", .{ repo, files.len });
-    try sb.git(&.{ "init", "-q", work });
-    for (files) |f| {
-        const path = try std.fs.path.join(a, &.{ work, f[0] });
-        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = f[1] });
-    }
-    try expectSuccess(try sb.runIn(work, &.{ "git", "add", "." }));
-    try expectSuccess(try sb.runIn(work, &.{ "git", "commit", "-q", "-m", "Set up" }));
-    const spec = try std.fmt.allocPrint(a, "HEAD:{s}", .{ref});
-    try expectSuccess(try sb.runIn(work, &.{ "git", "push", "-q", repo, spec }));
-}
-
 fn expectRefused(out: Sandbox.Output, why: []const u8) !void {
     if (out.code == 0 or std.mem.indexOf(u8, out.stderr, why) == null) {
         std.debug.print("expected a refusal with '{s}', got ({d}): {s}\n", .{
@@ -247,7 +231,7 @@ test "the policy: comments for all, closing for owners and admins" {
     try expectSuccess(try bob.issue(&.{ "comment", id, "-m", "Same here" }));
     try expectSuccess(try bob.push());
 
-    var carol = try s.user("carol", "carol@example.org", "SHA256:carol");
+    var carol = try s.user("carol", carol_email, carol_fp);
     try carol.fetch();
     try expectSuccess(try carol.issue(&.{ "edit", id, "--add-label", "bug" }));
     try expectSuccess(try carol.push());
@@ -282,7 +266,50 @@ test "refs outside the issues are the admins'" {
         "only admins may push the policy",
     );
 
-    var carol = try s.user("carol", "carol@example.org", "SHA256:carol");
+    var carol = try s.user("carol", carol_email, carol_fp);
     try expectSuccess(try carol.run(&.{ "git", "commit", "-q", "--allow-empty", "-m", "code" }));
     try expectSuccess(try carol.run(&.{ "git", "push", "-q", "origin", "HEAD:refs/heads/main" }));
+}
+
+/// A maintainer's issue, pushed straight into the repository before the
+/// server is set up.
+fn oldHistory(sb: *Sandbox, served: []const u8) anyerror!void {
+    try expectSuccess(try sb.tool(paths.git_issue_exe, &.{ "create", "Old bug" }));
+    try sb.git(&.{ "push", "-q", served, "refs/issues/*:refs/issues/*" });
+}
+
+test "setup: a repository with history gets the hook, a policy and bans" {
+    var s = try Server.initWith(&oldHistory);
+    defer s.deinit();
+    const maint = Sandbox.identity_email;
+
+    try expectContains(try s.registryText(), "banned mail:" ++ maint ++ "\n");
+    const show = [_][]const u8{ "git", "-C", s.served, "show", "refs/meta/public-policy:policy" };
+    const policy = try s.sb.run(&show);
+    try expectSuccess(policy);
+    try expectContains(policy.stdout, "admin mail:" ++ carol_email ++ "\n");
+    const hooks = try s.sb.run(&.{ "git", "-C", s.served, "config", "core.hooksPath" });
+    try expectContains(hooks.stdout, "/data/hooks");
+
+    // Nobody can claim the maintainer's email.
+    var mallory = try s.user("mallory", maint, "SHA256:mallory");
+    _ = try mallory.create("Mine now");
+    try expectRefused(try mallory.push(), maint ++ " is banned");
+
+    // Again: nothing changes.
+    const count = [_][]const u8{ "git", "-C", s.registry, "rev-list", "--count", "main" };
+    const before = try s.sb.run(&count);
+    const again = try s.sb.tool(paths.issuez_host_exe, &.{ "--data", s.data, "setup" });
+    try expectSuccess(again);
+    try testing.expectEqualStrings("Ready: 1 repositories\n", again.stdout);
+    try testing.expectEqualStrings(before.stdout, (try s.sb.run(&count)).stdout);
+}
+
+test "setup: a new server needs its admin" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const data = try std.fmt.allocPrint(sb.arena(), "{s}-data", .{sb.repo});
+    const out = try sb.tool(paths.issuez_host_exe, &.{ "--data", data, "setup" });
+    try testing.expectEqual(128, out.code);
+    try expectContains(out.stderr, "a new server needs --admin-email and --admin-key");
 }

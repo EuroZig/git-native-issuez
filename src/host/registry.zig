@@ -496,6 +496,23 @@ pub fn validFingerprint(fp: []const u8) bool {
     return true;
 }
 
+/// OpenSSH's fingerprint of a public key, `SHA256:` and the unpadded
+/// base64 of the SHA-256 of the key's bytes. Null when `key` (the base64
+/// of an authorized_keys line) isn't base64.
+pub fn fingerprintOf(key: []const u8, buf: *[50]u8) ?[]const u8 {
+    const b64 = std.base64.standard;
+    var raw: [16 * 1024]u8 = undefined;
+    const n = b64.Decoder.calcSizeForSlice(key) catch return null;
+    if (n > raw.len or n == 0) return null;
+    b64.Decoder.decode(raw[0..n], key) catch return null;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw[0..n], &digest, .{});
+    const prefix = "SHA256:";
+    @memcpy(buf[0..prefix.len], prefix);
+    const out = std.base64.standard_no_pad.Encoder.encode(buf[prefix.len..], &digest);
+    return buf[0 .. prefix.len + out.len];
+}
+
 /// `<local>@<domain>`, split at the last `@`, with no spaces or control
 /// characters. Not RFC 5321 in full: what git accepts in an identity.
 pub fn validEmail(email: []const u8) bool {
@@ -760,6 +777,15 @@ test "unknown entry types are kept and don't count as keys or emails" {
     try t.expectEqual(1, (try r.keysOf(arena, .{ .number = 1 })).len);
     try t.expectEqual(0, (try r.emailsOf(arena, .{ .number = 1 })).len);
     try t.expect(std.mem.indexOf(u8, try r.writeAlloc(arena), "1 github:alice\n") != null);
+}
+
+test fingerprintOf {
+    var buf: [50]u8 = undefined;
+    const key = "AAAAC3NzaC1lZDI1NTE5AAAAIC5S7VLGxBa94NJU+CZCwjgXs/jUKxruM8HuREZ6SI2H";
+    // `ssh-keygen -lf` of this key.
+    const want = "SHA256:MNbl9IHFNMvUvOn80iFI+nX2hIdzye1sJTvPphRiy8k";
+    try t.expectEqualStrings(want, fingerprintOf(key, &buf).?);
+    try t.expectEqual(null, fingerprintOf("not base64!", &buf));
 }
 
 test "syntax" {
