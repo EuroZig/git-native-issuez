@@ -24,6 +24,9 @@ account: contract.User = .{ .login = "mirror-bot", .id = 900, .name = "Mirror Bo
 /// `me` is refused: a Forgejo token limited to the repository, which
 /// can't read its own account.
 me_refused: bool = false,
+/// Deleting an issue is refused (403): Forgejo and Gitea delete for
+/// repository admins only.
+delete_forbidden: bool = false,
 /// Who may be assigned.
 collaborators: []const []const u8 = &.{ "ada", "bob", "mirror-bot" },
 /// Seconds; every write moves it on.
@@ -670,6 +673,7 @@ pub fn editIssue(
 pub fn deleteIssue(self: *FakeForge, arena: Allocator, number: u64) Error!bool {
     _ = arena;
     const call = try self.before();
+    if (self.delete_forbidden) return error.Forbidden;
     if (!self.can_delete) return false;
     const i = self.find(number) orelse return self.notFound();
     i.deleted = true;

@@ -479,6 +479,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             would_link: []std.StringHashMapUnmanaged(u64),
             /// A stopped export must not mutate that forge in later phases.
             export_stopped: []bool,
+            /// Per target: deletes made here held, more than `max_deletes`.
+            hub_deletes_held: []bool = &.{},
             /// Per target, where it was migrated from.
             original: []?[]const u8,
             /// Per target, comments whose reactions to read: issue uuid →
@@ -698,6 +700,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (result.stopped == null and !options.dry_run) try imagesIn(&ctx);
             ctx.hub = try self.repo.loadAll(arena);
             try indexAttachments(&ctx);
+            if (result.stopped == null) {
+                const hub_held = try holdHubDeletes(&ctx);
+                if (hub_held.len > 0) {
+                    result.held = try std.mem.concat(arena, Held, &.{ result.held, hub_held });
+                }
+            }
 
             // Push. Copies made on a later forge add links to the headers on
             // the earlier ones, and uploaded images are linked only once
@@ -1465,7 +1473,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .repositories = repositories,
                     .dry_run = options.dry_run,
                     .budget = &ctx.budgets[idx],
-                    .deletions = options.deletions,
+                    .deletions = options.deletions and !ctx.hub_deletes_held[idx],
                     .cancel = options.cancel,
                     .only = if (ctx.scope) |*sc| sc else null,
                     .hold = &ctx.held_ids[idx],
@@ -1815,7 +1823,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             while (it.next()) |e| {
                 var ri = e.value_ptr.*;
                 if (linked.get(ri.number)) |h| {
-                    try pullLinked(ctx, i, h, ri);
+                    // Deleted here: its copy there is closed or gone, and
+                    // nothing of it comes back (no snapshot either, else the
+                    // push would close it again on every run).
+                    if (!h.deleted) try pullLinked(ctx, i, h, ri);
                     continue;
                 }
                 // Marked by someone else: theirs, opened there. Sent from
@@ -2259,6 +2270,51 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 .id = rc.id,
                 .body = fingerprint(text.strip(rc.body).text),
             };
+        }
+
+        /// The mass guard for deletes made here: per target, the issues and
+        /// comments deleted here that are still there. More than
+        /// `max_deletes`, without `confirm`: none of them go out this run.
+        fn holdHubDeletes(ctx: *Ctx) Error![]const Held {
+            const arena = ctx.arena;
+            const n = ctx.self.targets.len;
+            ctx.hub_deletes_held = try arena.alloc(bool, n);
+            @memset(ctx.hub_deletes_held, false);
+            var held: std.ArrayList(Held) = .empty;
+            if (!ctx.options.deletions or ctx.options.confirm) return held.items;
+            for (ctx.self.targets, 0..) |t, i| {
+                var these: std.ArrayList(Held) = .empty;
+                for (ctx.hub) |h| {
+                    if (!ctx.inScope(h.id)) continue;
+                    const snap = ctx.states[i].find(h.id) orelse continue;
+                    const number = numberOn(ctx, i, h) orelse snap.number;
+                    if (h.deleted) {
+                        try these.append(arena, .{
+                            .target = t.name,
+                            .number = number,
+                            .what = "deleted here",
+                        });
+                        continue;
+                    }
+                    for (h.comments) |c| {
+                        if (c.kind != .comment or !(c.deleted or c.purged)) continue;
+                        const hex = c.oid.hex();
+                        for (snap.comments) |k| if (std.mem.eql(u8, k.oid, hex.slice())) {
+                            try these.append(arena, .{
+                                .target = t.name,
+                                .number = number,
+                                .what = "comment deleted here",
+                            });
+                            break;
+                        };
+                    }
+                }
+                if (these.items.len <= ctx.options.max_deletes) continue;
+                ctx.hub_deletes_held[i] = true;
+                ctx.unsettled[i] = true;
+                try held.appendSlice(arena, these.items);
+            }
+            return held.items;
         }
 
         // --- Apply.
@@ -3071,6 +3127,51 @@ test "mirror: hub edits go out; deletes there come in; the mass guard holds" {
     try testing.expect(!(try w.repo.find(w.arena, a.id)).?.deleted);
     _ = try w.run(.{ .max_deletes = 0, .confirm = true, .full = true });
     try testing.expect((try w.repo.find(w.arena, a.id)).?.deleted);
+}
+
+test "mirror: deletes made here count against max_deletes too" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(64);
+    const a = try w.repo.create(w.arena, .{ .title = "One" }, .{});
+    const b = try w.repo.create(w.arena, .{ .title = "Two" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    _ = try w.repo.setDeleted(w.arena, a.id, .{}, .{});
+    _ = try w.repo.setDeleted(w.arena, b.id, .{}, .{});
+    // Two deleted here, the guard at 1: held, on both forges.
+    const held = try w.run(.{ .max_deletes = 1 });
+    try testing.expectEqual(@as(usize, 4), held.held.len);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    try testing.expectEqual(ic.State.open, (try w.copy(&w.gh, a.id)).state);
+    // Confirmed: they go.
+    _ = try w.run(.{ .max_deletes = 1, .confirm = true });
+    try testing.expectEqual(@as(usize, 0), w.cb.count());
+    try w.quiet();
+}
+
+test "mirror: a copy of an issue deleted here is left alone by full runs" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(65);
+    w.gh.can_delete = false; // GitHub's API can't
+    const a = try w.repo.create(w.arena, .{ .title = "Gone soon" }, .{});
+    _ = try w.run(.{});
+    _ = try w.repo.setDeleted(w.arena, a.id, .{}, .{});
+    _ = try w.run(.{});
+    // GitHub's API can't delete: closed with a note, and listed by full runs.
+    const on_gh = try w.copy(&w.gh, a.id);
+    try testing.expectEqual(ic.State.closed, on_gh.state);
+    _ = try w.gh.commentBy(on_gh.number, "bob", "Why closed?");
+    on_gh.updated += 5;
+    const gw = w.gh.writes;
+    _ = try w.run(.{ .full = true });
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(gw, w.gh.writes);
+    // Nothing of it comes in.
+    var texts: usize = 0;
+    for ((try w.repo.find(w.arena, a.id)).?.comments) |c| texts += @intFromBool(c.kind == .comment);
+    try testing.expectEqual(@as(usize, 0), texts);
 }
 
 test "mirror: a stopped target does not absorb another target's results" {

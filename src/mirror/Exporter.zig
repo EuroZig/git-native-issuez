@@ -916,6 +916,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const forge = ctx.self.forge;
                 const gone = forge.deleteIssue(ctx.arena, number) catch |err| switch (err) {
                     error.NotFound => true,
+                    // Forgejo and Gitea delete for admins only: closed instead.
+                    error.Forbidden => false,
                     else => return err,
                 };
                 if (!gone) {
@@ -1388,6 +1390,24 @@ test "export: upstream's --cross-platform; deletes; a lost state" {
     _ = try t.run(.{});
     try testing.expectEqual(ic.State.closed, rf.state);
     try testing.expect(std.mem.find(u8, rf.body, "_Deleted._") != null);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a delete the forge refuses (no admin) closes the issue, the next go on" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(49);
+    const a = try t.repo.create(t.arena, .{ .title = "Old" }, .{});
+    _ = try t.run(.{});
+    const copy = try t.remoteOf(a.id);
+    t.forge.delete_forbidden = true;
+    _ = try t.repo.setDeleted(t.arena, a.id, .{}, .{});
+    const b = try t.repo.create(t.arena, .{ .title = "New" }, .{});
+    const r = try t.run(.{});
+    try testing.expect(r.stopped == null);
+    try testing.expectEqual(ic.State.closed, copy.state);
+    try testing.expect(std.mem.find(u8, copy.body, "_Deleted._") != null);
+    _ = try t.remoteOf(b.id);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }
 
