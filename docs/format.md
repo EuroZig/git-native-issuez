@@ -64,6 +64,12 @@ or `refs/attachments/` directly.
   clone of someone who couldn't push and sent it through a forge (see
   [mirror.md](mirror.md)), so that clone can tell it arrived. It describes
   its commit and is not a field; upstream ignores it.
+- `X-Local-Only: true` on a commit written with `--local` by someone who
+  couldn't send it through a forge (see
+  [contributing-issues.md](contributing-issues.md)): forge sync leaves the
+  whole issue alone, since its text may mix that write with others. Git
+  sync carries it like any commit. It describes its commit and is not a
+  field; upstream ignores it.
 - `X-Author-Id: <uuid>` is the host's identity of the commit's author:
   the user behind the name and email, which may change. A host writes it
   on every commit its users make; readers report it as the author's user

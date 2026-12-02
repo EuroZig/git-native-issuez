@@ -15,7 +15,7 @@ The script downloads the latest release for your machine, checks it
 against `SHA256SUMS` and unpacks it into `~/.local`. It doesn't touch your
 shell configuration: if `~/.local/bin` isn't on `PATH`, it says so.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.6.0`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - To read it first, download it and run `sh install.sh`.

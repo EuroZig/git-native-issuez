@@ -8,6 +8,20 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
+One `git issue sync` keeps this repository, its git remote and GitHub,
+Gitea and Forgejo mirrors the same, both ways, from a clone, cron or CI;
+import and export talk to the forges over HTTP themselves, without `gh` or
+`gt`; without push access, sync sends your issues and comments through the
+forge as you. The on-disk format gains refs and trailers only:
+`refs/issuez-mirror/<name>` (a mirror's state, pushed with the issues),
+`X-Sent-Commit` and `X-Local-Only` (format.md §2; `Format-Version` stays 1),
+which upstream ignores. A repository's own settings can live in a committed
+`.gitissuez`. The C API is unchanged, but a C host needs the 0.7.0
+`issuez.h` (before 1.0, the header and the library must have the same minor
+version). Building the terminal UI no longer fetches known-folders.
+
 ### Added
 
 - The terminal UI has a light palette next to the dark one and follows
@@ -20,7 +34,8 @@ versions may change the library API; the on-disk format only ever grows (see
   repository's mirror brings them in under the same IDs. A refused push
   asks once (`issue.<remote>.send`), in the terminal UI in a dialog;
   what the forge wouldn't take from
-  you fails at once, `--local` writes it here only; `ls`, `show`, `--json`
+  you fails at once, `--local` writes it anyway and forge sync leaves
+  that issue alone (`X-Local-Only`, Git sync still carries it); `ls`, `show`, `--json`
   and the terminal UI mark what is waiting; once the remote has the
   mirror's copy, sync takes it in place of the local one. Library:
   `mirror.Sender`, `mirror.delivery`, `MergeOptions.delivery` with the

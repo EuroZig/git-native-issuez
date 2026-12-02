@@ -1,6 +1,6 @@
 .{
     .name = .git_native_issuez,
-    .version = "0.6.0",
+    .version = "0.7.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x7bba8a1d2cbb8815,
     // What the release archives link is in THIRD_PARTY_LICENSES: keep it current.
