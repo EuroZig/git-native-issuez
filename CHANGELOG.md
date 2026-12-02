@@ -24,6 +24,13 @@ version). Building the terminal UI no longer fetches known-folders.
 
 ### Added
 
+- The terminal UI copies to the clipboard (through the terminal, OSC 52):
+  ⧉ on an issue's description and comments copies them as written, a
+  click on its `#ID` or a forge link copies that, a click on the status
+  bar's message copies the message, and `C` offers the selected issue's
+  ID, title, `#id title`, a branch name, description, links and
+  `git issue show` command.
+
 - The terminal UI has a light palette next to the dark one and follows
   the terminal's theme, also when it changes while the UI runs (mode
   2031; otherwise the background color, asked again when the terminal

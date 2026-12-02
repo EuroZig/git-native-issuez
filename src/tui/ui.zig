@@ -54,6 +54,8 @@ pub const Target = union(enum) {
     tl_command: TimelineCommand,
     /// The star notice's buttons.
     star: StarChoice,
+    /// Text to the clipboard.
+    copy: Copy,
     /// Modals.
     modal: ModalTarget,
     /// Anywhere outside the open modal.
@@ -96,6 +98,23 @@ pub const Command = enum {
 };
 
 pub const StarChoice = enum { star, later, never };
+
+/// What a click copies, found when clicked: the issue shown may have
+/// been reloaded since the frame.
+pub const Copy = union(enum) {
+    /// The shown issue's short ID.
+    id,
+    /// The shown issue's description, as written.
+    description,
+    /// A comment of the shown issue, as written, by its position in
+    /// `comments`.
+    comment: u32,
+    /// A link to the shown issue on a forge, by its position in
+    /// `provider_ids`.
+    link: u8,
+    /// The status bar's message.
+    status,
+};
 
 pub const TimelineCommand = enum {
     earlier,

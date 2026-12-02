@@ -448,6 +448,83 @@ test "detail: descriptions and comments as Markdown, r as written" {
     try testing.expect(!h.shows("**"));
 }
 
+test "copy: the detail view's buttons, the ID and the status message" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{ .title = "Doc", .body = "# Plan\n\n**as written**" });
+    try h.app.store.comment(id.slice(), "A *note*\n\nmore text");
+    h.app.state.openIssue(id.slice());
+    try h.draw();
+    const st = &h.app.state;
+    try testing.expectEqual(null, st.takeClipboard());
+    try testing.expect(h.shows("─ ⧉ copy  ✎ edit  e"));
+
+    try h.click(.{ .copy = .description });
+    try testing.expectEqualStrings("# Plan\n\n**as written**", st.takeClipboard().?);
+    try testing.expect(h.shows("copied description"));
+    // Once: the terminal has it.
+    try testing.expectEqual(null, st.takeClipboard());
+
+    const i = h.byTitle("Doc").?;
+    const at = for (h.snap().issues[i].comments, 0..) |cm, n| {
+        if (std.mem.eql(u8, cm.subject, "A *note*")) break n;
+    } else unreachable;
+    try h.click(.{ .copy = .{ .comment = @intCast(at) } });
+    try testing.expectEqualStrings("A *note*\n\nmore text", st.takeClipboard().?);
+
+    try h.click(.{ .copy = .id });
+    try testing.expectEqualStrings(issuez.format.uuid.shortId(id.slice()), st.takeClipboard().?);
+
+    // The message, as it was: not "copied the message".
+    st.fail("run: git issue auth login --host example.com", .{});
+    try h.draw();
+    try h.click(.{ .copy = .status });
+    try testing.expectEqualStrings(
+        "run: git issue auth login --host example.com",
+        st.takeClipboard().?,
+    );
+}
+
+test "copy: C's menu, from the list and in an issue" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{ .title = "Light and dark: palettes", .body = "Body" });
+    const short = issuez.format.uuid.shortId(id.slice());
+    try h.draw();
+    const st = &h.app.state;
+
+    try h.press('C', .{});
+    try testing.expect(st.modal.? == .menu);
+    try testing.expect(h.shows("Copy from #"));
+    // A letter jumps: Branch.
+    try h.press('b', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(st.modal == null);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&buf, "{s}-light-and-dark-palettes", .{short}),
+        st.takeClipboard().?,
+    );
+    try testing.expect(h.shows("copied Branch"));
+
+    try h.press(K.enter, .{});
+    try testing.expect(st.view == .detail);
+    try h.press('C', .{});
+    try h.press('r', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&buf, "#{s} Light and dark: palettes", .{short}),
+        st.takeClipboard().?,
+    );
+
+    // Nothing to copy from on the milestones view.
+    try h.press(K.escape, .{});
+    try h.press('3', .{});
+    try h.press('C', .{});
+    try testing.expect(st.modal == null);
+    try testing.expectEqual(null, st.takeClipboard());
+}
+
 test "board: move cards with keys and by dragging" {
     const h = try Harness.create();
     defer h.destroy();

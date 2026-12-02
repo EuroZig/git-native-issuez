@@ -23,6 +23,7 @@ const sync_job = @import("sync_job.zig");
 const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
+const copy_mod = @import("copy.zig");
 
 const State = @This();
 const Id = store.Id;
@@ -237,6 +238,10 @@ input_arena: std.heap.ArenaAllocator,
 status_buf: [512]u8 = undefined,
 status_len: u16 = 0,
 status_kind: enum { info, err } = .info,
+/// Text for the clipboard, until the frame goes to the terminal
+/// (`takeClipboard`).
+clipboard: std.ArrayList(u8) = .empty,
+clipboard_ready: bool = false,
 last_click: ?Click = null,
 drag: ?Drag = null,
 pasting: bool = false,
@@ -289,6 +294,7 @@ pub fn deinit(s: *State) void {
     s.milestone.deinit(s.gpa);
     s.hits.deinit(s.gpa);
     s.detail.deinit(s.gpa);
+    s.clipboard.deinit(s.gpa);
     s.modal_arena.deinit();
     s.frame_arena.deinit();
     s.input_arena.deinit();
@@ -366,6 +372,32 @@ fn setStatus(
 
 pub fn status(s: *const State) []const u8 {
     return s.status_buf[0..s.status_len];
+}
+
+// Clipboard.
+
+/// Puts `text` on the clipboard with the next frame, and says so. `text`
+/// may be the status message.
+pub fn copyText(s: *State, text: []const u8, what: []const u8) void {
+    s.clipboard.clearRetainingCapacity();
+    s.clipboard.appendSlice(s.gpa, text) catch {
+        s.clipboard_ready = false;
+        return s.fail("out of memory", .{});
+    };
+    s.clipboard_ready = true;
+    if (text.len == 0) return s.info("copied {s}: it is empty", .{what});
+    s.info("copied {s} ({d} {s})", .{
+        what,
+        text.len,
+        if (text.len == 1) "byte" else "bytes",
+    });
+}
+
+/// What `copyText` put there, once: for the terminal.
+pub fn takeClipboard(s: *State) ?[]const u8 {
+    if (!s.clipboard_ready) return null;
+    s.clipboard_ready = false;
+    return s.clipboard.items;
 }
 
 pub fn clearStatus(s: *State) void {
@@ -901,6 +933,8 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             s.status(),
             .{ .fg = fg, .bg = ui.palette.bar_bg, .bold = s.status_kind == .err },
         );
+        // A click copies it: errors name commands to run.
+        try f.hit(bar.child(.{ .x_off = 1, .width = used }), .{ .copy = .status });
         // Beside a message, never over it.
         return s.drawStarNotice(f, bar, 1 + used + 2);
     }
@@ -1053,6 +1087,11 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     if (k.matches('Y', .{})) return .open_sync_panel;
     if (k.matches('F', .{})) return .{ .mirror_setup = .open };
     if (k.matches('I', .{})) return .import_open;
+    if (k.matches('C', .{}) and !(s.view == .timeline and s.timeline.editing)) {
+        const i = s.current() orelse return s.noted("no issue selected to copy from", .{});
+        copy_mod.openMenu(s, i);
+        return .none;
+    }
     if (k.matches('?', .{}) or k.matches(K.f1, .{})) {
         s.openModal(.{ .help = .{} });
         return .none;
@@ -1247,7 +1286,9 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
 
     // A press starts afresh: a drag whose release never came is over.
     s.drag = null;
-    s.clearStatus();
+    // Not when it is the message clicked, to copy it.
+    const on_status = if (found) |h| h.target.eql(.{ .copy = .status }) else false;
+    if (!on_status) s.clearStatus();
     const h = found orelse return .none;
     const double = if (s.last_click) |c|
         c.target.eql(h.target) and now_ms - c.ms <= double_click_ms
@@ -1309,6 +1350,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .tl_zoom => |z| timeline_view.setZoom(s, z),
         .tl_command => |c| timeline_view.command(s, c),
         .star => |c| return .{ .star = c },
+        .copy => |c| copy_mod.clicked(s, c),
         .modal, .backdrop => {},
     }
     return .none;

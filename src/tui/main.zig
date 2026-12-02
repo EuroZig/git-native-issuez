@@ -1451,6 +1451,12 @@ fn run(
             },
         };
         if (input) |in| if (!try app.handle(in, nowMs(io))) break;
+        // To the system clipboard, by the terminal (OSC 52).
+        if (app.state.takeClipboard()) |text| {
+            vx.copyToSystemClipboard(writer, text, gpa) catch |e| {
+                app.state.fail("couldn't copy: {t}", .{e});
+            };
+        }
         if (live.take()) |change| app.changedElsewhere(change.config);
         const now = nowS(io);
         app.state.utc_offset_s = zone.offsetAt(now);
@@ -1463,6 +1469,7 @@ fn run(
 test {
     _ = @import("text.zig");
     _ = @import("markdown.zig");
+    _ = @import("copy.zig");
     _ = @import("filter.zig");
     _ = @import("ui.zig");
     _ = @import("store.zig");

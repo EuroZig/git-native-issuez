@@ -109,6 +109,8 @@ pub const Purpose = union(enum) {
     import,
     /// The forges' setup (F).
     mirror: mirror_setup.Purpose,
+    /// The chosen value to the clipboard (C).
+    copy,
 
     pub const MilestonePart = struct { id: Id, tip: issuez.engine.Oid, what: enum { name, due } };
 
@@ -122,7 +124,7 @@ pub const Purpose = union(enum) {
             .move, .pane_pick, .quick_add, .add_to, .adopt => null,
             .stage_date, .stage_estimate, .stage_ms_due, .stage_milestone, .stage_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
-            .import_source, .import, .import_token, .mirror => null,
+            .import_source, .import, .import_token, .mirror, .copy => null,
         };
     }
 };
@@ -1270,6 +1272,7 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             });
             return .none;
         },
+        .copy => @import("copy.zig").chosen(s, o),
         .view_key => |name| return .{ .save_view = .{
             .slot = custom_view.slotOf(o.value[0]).?,
             .name = name,
@@ -2363,6 +2366,7 @@ const help_lines = [_][]const u8{
     "  M               milestones            p        sync with the remote",
     "  F               forges: where the issues are mirrored to (.gitissuez)",
     "  ?               this help             q        quit (back in an issue)",
+    "  C               copy from the selected issue; a click on a message copies it",
     "  !               star git issue on GitHub, while the status bar asks",
     "  in menus a letter jumps to an option; j k q still move and close",
     "",
@@ -2381,6 +2385,9 @@ const help_lines = [_][]const u8{
     "  s state  w workflow  p priority  u assignee  l labels  m milestone",
     "  P parent  b blocked by  S start  d due  E estimate  o go to parent",
     "  r               Markdown as written / rendered",
+    "  C               copy: ID, title, reference, branch name, description, link",
+    "                  (also in lists and on the board); ⧉ copies a description or",
+    "                  comment, a click on #ID the ID, on a link the link",
     "  esc ← h         back",
     "",
     "Milestones",
