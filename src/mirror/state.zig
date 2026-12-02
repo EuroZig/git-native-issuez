@@ -137,8 +137,15 @@ pub fn exportName(arena: Allocator, r: ic.Repository) Allocator.Error![]const u8
         'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
         else => c.* = '_',
     };
-    return name;
+    if (name.len <= max_name) return name;
+    // Too long for a state name: its start and a digest of the whole.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(name, &digest, .{});
+    return std.fmt.allocPrint(arena, "{s}-{x}", .{ name[0 .. max_name - 17], digest[0..8] });
 }
+
+/// The longest state name (`refs/issuez-mirror/<name>`).
+const max_name = 64;
 
 /// An issue being made on the forge: written before the create, gone with
 /// its record, so a run that stopped in between looks for it by marker.
@@ -509,11 +516,14 @@ pub const State = struct {
         var current: ?*Issue = null;
         var comments: std.ArrayList(Comment) = .empty;
         var labels: std.ArrayList([]const u8) = .empty;
+        // Under a top-level key this version doesn't know.
+        var skipping = false;
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             var words = std.mem.tokenizeScalar(u8, line, ' ');
             const key = words.next() orelse return error.InvalidState;
             if (line[0] == ' ') {
+                if (skipping) continue;
                 const i = current orelse return error.InvalidState;
                 if (std.mem.eql(u8, key, "title")) {
                     i.title = try fp(words.next());
@@ -572,9 +582,11 @@ pub const State = struct {
                         .header = if (words.next()) |h| try fp(h) else null,
                     });
                     i.comments = comments.items;
-                } else return error.InvalidState;
+                }
+                // Any other key: a later version's, skipped (see below).
                 continue;
             }
+            skipping = false;
             current = null;
             if (std.mem.eql(u8, key, "url")) {
                 s.url = try dec(arena, words.next() orelse "");
@@ -671,7 +683,14 @@ pub const State = struct {
                 });
                 current = &s.issues.items[s.issues.items.len - 1];
                 comments = .empty;
-            } else return error.InvalidState;
+            } else {
+                // A key a later version writes: skipped, so a run of this one
+                // keeps the rest of a state it shares with newer hosts instead
+                // of starting over. What older versions must not read gets a
+                // new `version_line`.
+                current = null;
+                skipping = true;
+            }
         }
         return s;
     }
@@ -757,7 +776,8 @@ pub fn Store(comptime B: type) type {
         }
 
         pub fn validName(name: []const u8) bool {
-            if (name.len == 0 or name.len > 64 or name[0] == '.' or name[0] == '-') return false;
+            if (name.len == 0 or name.len > max_name) return false;
+            if (name[0] == '.' or name[0] == '-') return false;
             for (name) |c| switch (c) {
                 'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
                 else => return false,
@@ -1036,10 +1056,31 @@ test "state: round trip" {
     try testing.expectEqual(@as(?u64, null), plain.id);
     try testing.expectEqual(@as(usize, 1), back.pending.items.len);
     for ([_][]const u8{
-        "",                            "issuez-mirror 2\n",
-        "issuez-mirror 1\n title x\n", "issuez-mirror 1\nfoo\n",
+        "", "issuez-mirror 2\n", "issuez-mirror 1\n title x\n",
     }) |bad|
         try testing.expectError(error.InvalidState, State.parse(a, bad));
+}
+
+test "state: keys a later version writes are skipped, the rest kept" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = version_line ++ "\n" ++
+        "url forgejo:acme/app\n" ++
+        "newthing 1 2 3\n" ++
+        " nested under it\n" ++
+        "issue 8a1c 7 0\n" ++
+        " title 00000000000000000000000000000000\n" ++
+        " newfield x\n" ++
+        " comment abcd 9 11111111111111111111111111111111" ++
+        " 22222222222222222222222222222222 extra\n";
+    const s = try State.parse(a, text);
+    try testing.expectEqualStrings("forgejo:acme/app", s.url);
+    try testing.expectEqual(@as(usize, 1), s.issues.items.len);
+    try testing.expectEqual(@as(u64, 7), s.issues.items[0].number);
+    try testing.expectEqual(@as(usize, 1), s.issues.items[0].comments.len);
+    // A different version line still isn't read.
+    try testing.expectError(error.InvalidState, State.parse(a, "issuez-mirror 2\n"));
 }
 
 test "state: built in any order, the same bytes" {
@@ -1109,6 +1150,17 @@ test "store: save, load, compare-and-swap" {
     // `other` loaded before that save: its swap fails.
     try testing.expectError(error.RefConflict, other.save(a, &s, who, "Mirror run\n"));
     try testing.expectError(error.InvalidMirrorName, Store(GitSim).init(sim, "a/b"));
+    // An export's name for a long path is shortened, and still one per repository.
+    const long_a = try ic.Repository.parseUrl(
+        "forgejo:git.example-company.internal/platform-team/infrastructure-automation",
+    );
+    var long_b = long_a;
+    long_b.name = "infrastructure-automation2";
+    const na = try exportName(a, long_a);
+    const nb = try exportName(a, long_b);
+    try testing.expect(na.len <= max_name and nb.len <= max_name);
+    try testing.expect(!std.mem.eql(u8, na, nb));
+    _ = try Store(GitSim).init(sim, na);
 }
 
 test "store: nothing changed but lastrun or listed, nothing written; a run's commits as one" {

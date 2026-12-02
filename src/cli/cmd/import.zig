@@ -185,6 +185,8 @@ pub fn target(
             return null;
         };
     }
+    // Upstream's commands: upstream's IDs, also for another instance.
+    r.upstream_ids = true;
     return .{ .repository = r, .token = token };
 }
 

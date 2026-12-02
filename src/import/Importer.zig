@@ -285,7 +285,7 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                 if (canceled(options)) return error.Canceled;
                 const cs = try self.source.comments(arena, remote.number);
                 it.comments = cs;
-                const new = try countNew(arena, r, cs, local.comment_ids);
+                const new = countNew(r, cs, local.comment_ids);
                 checked += 1;
                 Progress.send(options.progress, .{ .checked = .{
                     .done = checked,
@@ -572,7 +572,7 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                     state_pending = false;
                 }
                 const cid = try r.commentId(arena, c.id);
-                if (contains(have, cid)) continue;
+                if (haveComment(r, have, c.id)) continue;
                 if (std.mem.trim(u8, c.body, " \t\r\n").len == 0) {
                     d.comments_skipped += 1;
                     continue;
@@ -726,16 +726,22 @@ fn contains(list: []const []const u8, s: []const u8) bool {
     return false;
 }
 
+/// Comment `id` of `r` among the recorded IDs: by number, as `r` matches
+/// them (one recorded with another spelling of the owner is the same).
+fn haveComment(r: contract.Repository, have: []const []const u8, id: u64) bool {
+    for (have) |x| if (r.commentNumber(x) == id) return true;
+    return false;
+}
+
 fn countNew(
-    arena: Allocator,
     r: contract.Repository,
     comments: []const contract.Comment,
     have: []const []const u8,
-) Allocator.Error!u32 {
+) u32 {
     var n: u32 = 0;
     for (comments) |c| {
         if (std.mem.trim(u8, c.body, " \t\r\n").len == 0) continue;
-        if (!contains(have, try r.commentId(arena, c.id))) n += 1;
+        if (!haveComment(r, have, c.id)) n += 1;
     }
     return n;
 }

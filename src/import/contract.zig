@@ -119,6 +119,11 @@ pub const Repository = struct {
     host: []const u8,
     owner: []const u8,
     name: []const u8,
+    /// Named the way upstream names it (`import`, `export`, provider
+    /// `sync`, with `--url` for an instance): its IDs are written without
+    /// the instance, as upstream writes them, and such IDs are its own on
+    /// any instance. A mirror's (`.gitissuez`) carry the instance.
+    upstream_ids: bool = false,
 
     pub const ParseError = error{InvalidProvider};
 
@@ -205,7 +210,7 @@ pub const Repository = struct {
     }
 
     fn providerPrefix(r: Repository, arena: Allocator) Allocator.Error![]const u8 {
-        return if (std.ascii.eqlIgnoreCase(r.host, r.forge.defaultHost()))
+        return if (r.upstream_ids or std.ascii.eqlIgnoreCase(r.host, r.forge.defaultHost()))
             std.fmt.allocPrint(arena, "{f}", .{r})
         else
             r.canonical(arena);
@@ -228,18 +233,25 @@ pub const Repository = struct {
 
     /// What follows the `#` of a `Provider-ID` of this repository. One
     /// with a host matches by host and path, as `eql`. One without
-    /// (upstream's) names the forge's default instance, and its owner and
-    /// name exactly as written, as upstream compares them: `forgejo:acme/app`
-    /// isn't Codeberg's `Acme/app`, nor `acme/app` on another instance (a
-    /// receipt for one destination never counts for another).
+    /// (upstream's) names the forge's default instance, or with
+    /// `upstream_ids` this one: GitHub's owner and name ignoring case, as
+    /// github.com does; Gitea's and Forgejo's exactly as written, as upstream
+    /// compares them, since upstream writes them for any instance. So
+    /// `forgejo:acme/app` isn't Codeberg's `Acme/app`, nor a mirror's
+    /// `acme/app` on another instance (a receipt for one destination never
+    /// counts for another).
     fn providerSuffix(r: Repository, id: []const u8) ?[]const u8 {
         const hash = std.mem.findScalar(u8, id, '#') orelse return null;
         const source = parseUrl(id[0..hash]) catch return null;
-        const matches = if (hostless(id[0..hash]))
-            r.eql(source) and std.mem.eql(u8, source.owner, r.owner) and
-                std.mem.eql(u8, source.name, r.name)
-        else
-            r.eql(source);
+        const matches = if (hostless(id[0..hash])) blk: {
+            if (source.forge != r.forge) break :blk false;
+            if (!r.upstream_ids and !std.ascii.eqlIgnoreCase(r.host, source.host)) break :blk false;
+            break :blk if (r.forge == .github)
+                std.ascii.eqlIgnoreCase(source.owner, r.owner) and
+                    std.ascii.eqlIgnoreCase(source.name, r.name)
+            else
+                std.mem.eql(u8, source.owner, r.owner) and std.mem.eql(u8, source.name, r.name);
+        } else r.eql(source);
         if (!matches) return null;
         return id[hash + 1 ..];
     }
@@ -739,6 +751,16 @@ test "Repository: IDs with and without an instance" {
     try testing.expectEqual(@as(?u64, null), codeberg.numberOf("forgejo:acme/app#40"));
     try testing.expectEqual(@as(?u64, 41), codeberg.numberOf("forgejo:Acme/app#41"));
     try testing.expectEqual(@as(?u64, 3), codeberg.commentNumber("forgejo:Acme/app#comment-3"));
+    // Named as upstream names it (`--url`): upstream's IDs, either way.
+    var upstream = own;
+    upstream.upstream_ids = true;
+    try testing.expectEqualStrings("forgejo:acme/app#9", try upstream.providerId(a, 9));
+    try testing.expectEqual(@as(?u64, 40), upstream.numberOf("forgejo:acme/app#40"));
+    try testing.expectEqual(@as(?u64, 7), upstream.numberOf(id));
+    try testing.expectEqual(@as(?u64, null), upstream.numberOf("forgejo:Acme/app#40"));
+    // GitHub's names are one ignoring case.
+    const gh = try Repository.parse("github:octo/hello");
+    try testing.expectEqual(@as(?u64, 5), gh.numberOf("github:Octo/Hello#5"));
     try testing.expectEqualStrings("Codeberg", codeberg.siteName());
     try testing.expectEqualStrings("Forgejo", own.siteName());
 }

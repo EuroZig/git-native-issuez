@@ -686,7 +686,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         if (ctx.since[i] == null) st.full = ctx.now;
                     }
                     const r = t.forge.repository();
-                    if (st.url.len == 0) {
+                    // As spelled now; a run that changed the spelling listed
+                    // everything (`sinceOf`).
+                    const relisted = ctx.scope == null and !ctx.unsettled[i];
+                    if (st.url.len == 0 or (relisted and !sameSpelling(st, r))) {
                         st.url = try std.fmt.allocPrint(arena, "{f}", .{r});
                         st.host = r.host;
                     }
@@ -1689,7 +1692,18 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (ctx.options.full or ctx.options.link or ctx.options.reject) return null;
             if (st.listed == 0 or st.full == 0) return null;
             if (ctx.now - st.full >= ctx.options.full_every) return null;
+            // Its url spelled otherwise since (`Acme/App` for `acme/app`):
+            // records without the instance match it exactly, so every copy
+            // is looked at once and linked again by its marker.
+            if (!sameSpelling(st, ctx.self.targets[i].forge.repository())) return null;
             return st.listed - listing_overlap;
+        }
+
+        fn sameSpelling(st: *const state_mod.State, r: ic.Repository) bool {
+            var buf: [512]u8 = undefined;
+            const url = std.fmt.bufPrint(&buf, "{f}", .{r}) catch return false;
+            return std.mem.eql(u8, st.url, url) and
+                (st.host.len == 0 or std.mem.eql(u8, st.host, r.host));
         }
 
         /// One issue there, as a listing would show it; none when it's
@@ -3217,6 +3231,34 @@ test "mirror: one person behind two addresses is one assignee" {
     const on_gh = try w.copy(&w.gh, a.id);
     try testing.expectEqual(@as(usize, 1), on_gh.assignees.len);
     try testing.expectEqualStrings("ada", on_gh.assignees[0]);
+    try w.quiet();
+}
+
+test "mirror: a url spelled otherwise lists everything once, nothing made twice" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(68);
+    const clock = &w.repo.backend.world.clock;
+    const later = struct {
+        fn by(wd: *World, c: anytype, seconds: i64) void {
+            c.now += seconds;
+            wd.gh.clock = c.now;
+            wd.cb.clock = c.now;
+        }
+    }.by;
+    later(&w, clock, 0);
+    const a = try w.repo.create(w.arena, .{ .title = "One" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    // Hours on, `.gitissuez` says Acme/app: the old records (no instance
+    // in them) are acme/app's, and the copy hasn't changed since.
+    later(&w, clock, 7200);
+    _ = try w.run(.{});
+    w.cb.repo.owner = "Acme";
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 1), r.pulled[1].linked);
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    _ = try w.copy(&w.cb, a.id);
     try w.quiet();
 }
 

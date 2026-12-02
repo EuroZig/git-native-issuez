@@ -1521,6 +1521,10 @@ pub fn Repo(comptime B: type) type {
             try checkOriginal(spec.original);
             var provenance: std.ArrayList(trailers.Trailer) = .empty;
             try spec.original.trailerList(arena, &provenance);
+            // 0.6 and upstream read `X-Sent-Commit` and `X-Local-Only` as
+            // fields: a one-line comment with them would read as an update.
+            if (spec.original.sent_commit != null or self.call.local_only)
+                try provenance.append(arena, .{ .key = message_key, .value = message_comment });
             const split = splitMessage(text);
             const message = try trailers.build(arena, split.subject, split.body, provenance.items);
             return self.appendCommit(arena, ref_name, spec.author, spec.expect, FixedMessage{
@@ -4295,6 +4299,18 @@ test "a comment, a state change and fields in one commit" {
     try testing.expectEqualStrings(
         "Fixed in abc.\n\nState: closed\nFixed-By: abc123\nLabels: done\nX-Message: comment\n",
         c.message,
+    );
+    // A sent comment says it is one: 0.6 and upstream read X-Sent-Commit as
+    // a field, and a one-line comment with a field as the tool's update.
+    const sent_oid = "0123456789abcdef0123456789abcdef01234567";
+    const sent = try repo.comment(arena, task_ref, .{
+        .text = "ok",
+        .original = .{ .sent_commit = sent_oid },
+    }, .{});
+    const sc = try object.Commit.parse(arena, .sha1, (try sim.readObject(arena, sent.tip)).?.data);
+    try testing.expectEqualStrings(
+        "ok\n\nX-Sent-Commit: " ++ sent_oid ++ "\nX-Message: comment\n",
+        sc.message,
     );
 
     try testing.expectError(error.CommentNotAlone, repo.edit(arena, task_ref, .{
