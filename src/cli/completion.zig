@@ -107,8 +107,9 @@ const command_helps = [_]struct { []const u8, []const u8 }{
     .{ "tui", "usage: git issue tui [--dark | --light]\n\nInteractive terminal UI: a list, " ++
         "a kanban board, milestones, a timeline\nand a detail view.\n" ++
         "Press ? inside for the keys; the mouse works everywhere.\n" ++
-        "Colors follow the terminal's light or dark theme, and its changes;\n" ++
-        "P inside picks dark or light instead, kept for the next session.\n\n" ++
+        "Colors follow the terminal's light or dark theme, and its changes\n" ++
+        "(in Ghostty, dark); P inside picks dark or light instead, with their\n" ++
+        "own background, kept for the next session.\n\n" ++
         "Options:\n" ++
         "   --dark        Colors for a dark background, this session\n" ++
         "   --light       Colors for a light background, this session\n" ++

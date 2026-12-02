@@ -228,6 +228,10 @@ pub const Theme = vaxis.Color.Scheme;
 /// still have. Plain text is the terminal's own color (`.default`), so it
 /// follows the terminal's theme by itself; these are what goes with it.
 pub const Palette = struct {
+    /// The background and text of cells that set none, when the colors
+    /// aren't the terminal's own (`paintDefaults`).
+    base_bg: vaxis.Color,
+    base_fg: vaxis.Color,
     accent: vaxis.Color,
     accent_bg: vaxis.Color,
     /// Text on `accent_bg`.
@@ -260,6 +264,8 @@ pub const Palette = struct {
     id: vaxis.Color,
 
     pub const dark: Palette = .{
+        .base_bg = .{ .index = 234 },
+        .base_fg = .{ .index = 252 },
         .accent = .{ .index = 75 },
         .accent_bg = .{ .index = 24 },
         .on_accent = .{ .index = 231 },
@@ -289,6 +295,8 @@ pub const Palette = struct {
 
     /// Grays the other way round, and darker hues that read on white.
     pub const light: Palette = .{
+        .base_bg = .{ .index = 231 },
+        .base_fg = .{ .index = 235 },
         .accent = .{ .index = 25 },
         .accent_bg = .{ .index = 153 },
         .on_accent = .{ .index = 16 },
@@ -332,6 +340,29 @@ pub var theme: Theme = .dark;
 pub fn useTheme(t: Theme) void {
     theme = t;
     palette = .of(t);
+}
+
+/// The palette's background and text in every cell that sets none, which
+/// the terminal would draw in its own: for dark or light colors chosen on
+/// a terminal of the other kind.
+pub fn paintDefaults(cells: []vaxis.Cell) void {
+    for (cells) |*c| {
+        if (c.style.bg == .default) c.style.bg = palette.base_bg;
+        if (c.style.fg == .default) c.style.fg = palette.base_fg;
+    }
+}
+
+test paintDefaults {
+    const saved = palette;
+    defer palette = saved;
+    palette = .light;
+    const colored: vaxis.Style = .{ .fg = .{ .index = 25 }, .bg = .{ .index = 153 } };
+    var cells = [_]vaxis.Cell{ .{}, .{ .style = colored } };
+    paintDefaults(&cells);
+    try std.testing.expect(cells[0].style.bg.eql(Palette.light.base_bg));
+    try std.testing.expect(cells[0].style.fg.eql(Palette.light.base_fg));
+    try std.testing.expect(cells[1].style.bg.eql(.{ .index = 153 }));
+    try std.testing.expect(cells[1].style.fg.eql(.{ .index = 25 }));
 }
 
 /// The theme for a terminal background: light when its luminance is past

@@ -13,6 +13,10 @@ versions may change the library API; the on-disk format only ever grows (see
 - `P` in the terminal UI picks its colors: the terminal's (light or dark,
   as it changes), dark or light. The choice is kept in `tui.zon` for the
   next session; `--dark` and `--light` still pick for one session.
+  Colors of the other kind than the terminal's bring their own
+  background, so light colors in a dark terminal are readable. In Ghostty,
+  whose light or dark answer can't be trusted, the terminal's theme is
+  taken as dark.
 
 ## [0.7.0] - 2026-12-02
 

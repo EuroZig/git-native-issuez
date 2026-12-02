@@ -30,8 +30,9 @@ pub const help =
     \\Interactive terminal UI: a list, a kanban board, milestones, a timeline
     \\and a detail view.
     \\Press ? inside for the keys; the mouse works everywhere.
-    \\Colors follow the terminal's light or dark theme, and its changes;
-    \\P inside picks dark or light instead, kept for the next session.
+    \\Colors follow the terminal's light or dark theme, and its changes
+    \\(in Ghostty, dark); P inside picks dark or light instead, with their
+    \\own background, kept for the next session.
     \\
     \\Options:
     \\   --dark        Colors for a dark background, this session
@@ -178,7 +179,7 @@ const SyncWorker = struct {
         return sync_job.run(GitProcess, &git, a, remote, w.kind, w.auto, w.fetched, .{
             .context = w,
             .phase = onPhase,
-        }, .{ .context = w, .run = send, .author = sendAsMe, .offer = offer });
+        }, .{ .context = w, .run = send, .author = asAuthor, .offer = offer });
     }
 
     const connect = issuez.import.connect;
@@ -209,9 +210,10 @@ const SyncWorker = struct {
         return .{ conn, r };
     }
 
-    /// Before the push, where `sender.asMe` says: your new issues and
-    /// comments go to the forge as you, and are linked here.
-    fn sendAsMe(
+    /// Before the push, where `sender.asMe` says (not by default in CI):
+    /// your new issues and comments go to the forge as you, and are
+    /// linked here.
+    fn asAuthor(
         context: *anyopaque,
         a: std.mem.Allocator,
         remote: []const u8,
@@ -273,8 +275,8 @@ const SyncWorker = struct {
         });
     }
 
-    /// In place of a push, with `issue.<remote>.send`: your writes go to
-    /// the forge as you.
+    /// In place of a refused push, with `issue.<remote>.send` true: your
+    /// writes go to the forge as you.
     fn send(
         context: *anyopaque,
         a: std.mem.Allocator,
@@ -457,6 +459,13 @@ const ViewsFile = struct {
         }.set);
     }
 };
+
+/// Ghostty, by its own variables: inside it, or over ssh with its terminfo.
+fn isGhostty(environ_map: *const std.process.Environ.Map) bool {
+    const program = environ_map.get("TERM_PROGRAM") orelse "";
+    const term = environ_map.get("TERM") orelse "";
+    return std.ascii.eqlIgnoreCase(program, "ghostty") or std.mem.eql(u8, term, "xterm-ghostty");
+}
 
 /// The colors of `choice`: with `.system`, the terminal's, once known.
 fn applyTheme(choice: user_state.Theme, terminal: ?ui.Theme) void {
@@ -1282,10 +1291,12 @@ fn run(
     } else savedTheme(io, gpa, environ_map);
     // The terminal's theme, followed even when not used, for P's System:
     // told now and on every change where it can (mode 2031); otherwise
-    // its background, asked again with the focus.
-    var terminal_theme: ?ui.Theme = null;
+    // its background, asked again with the focus. Ghostty's answers
+    // can't be trusted: there it is dark.
+    const ghostty = isGhostty(environ_map);
+    var terminal_theme: ?ui.Theme = if (ghostty) .dark else null;
     applyTheme(app.state.theme, terminal_theme);
-    if (vx.caps.color_scheme_updates) {
+    if (ghostty) {} else if (vx.caps.color_scheme_updates) {
         try vx.subscribeToColorSchemeUpdates(writer);
     } else try vx.queryColor(writer, .bg);
 
@@ -1440,16 +1451,17 @@ fn run(
                 // Others may have written meanwhile, git config too.
                 app.changedElsewhere(true);
                 // And the terminal's theme may have changed.
-                if (!vx.caps.color_scheme_updates) try vx.queryColor(writer, .bg);
+                if (!ghostty and !vx.caps.color_scheme_updates) try vx.queryColor(writer, .bg);
                 break :blk null;
             },
             .color_scheme => |scheme| blk: {
+                if (ghostty) break :blk null;
                 terminal_theme = scheme;
                 applyTheme(app.state.theme, terminal_theme);
                 break :blk null;
             },
             .color_report => |report| blk: {
-                if (report.kind == .bg) {
+                if (!ghostty and report.kind == .bg) {
                     terminal_theme = ui.themeOf(report.value);
                     applyTheme(app.state.theme, terminal_theme);
                 }
@@ -1518,6 +1530,9 @@ fn run(
         const now = nowS(io);
         app.state.utc_offset_s = zone.offsetAt(now);
         try app.draw(vx.window(), now);
+        // Colors of the other kind than the terminal's (unknown: dark)
+        // bring their own background and text.
+        if (ui.theme != (terminal_theme orelse .dark)) ui.paintDefaults(vx.screen.buf);
         try vx.render(writer);
         try writer.flush();
     }
