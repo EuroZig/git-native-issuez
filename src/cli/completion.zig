@@ -91,10 +91,14 @@ const command_helps = [_]struct { []const u8, []const u8 }{
     .{ "purge", @import("cmd/purge.zig").help },
     .{ "push-check", @import("cmd/push_check.zig").help },
     .{ "completion", help },
-    .{ "tui", "usage: git issue tui\n\nInteractive terminal UI: a list, a kanban board, " ++
-        "milestones, a timeline\nand a detail view.\n" ++
-        "Press ? inside for the keys; the mouse works everywhere.\n\n" ++
-        "Options:\n   -h, --help    Show this help\n" },
+    .{ "tui", "usage: git issue tui [--dark | --light]\n\nInteractive terminal UI: a list, " ++
+        "a kanban board, milestones, a timeline\nand a detail view.\n" ++
+        "Press ? inside for the keys; the mouse works everywhere.\n" ++
+        "Colors follow the terminal's light or dark theme, and its changes.\n\n" ++
+        "Options:\n" ++
+        "   --dark        Colors for a dark background\n" ++
+        "   --light       Colors for a light background\n" ++
+        "   -h, --help    Show this help\n" },
     .{ "mcp", @import("mcp_help").text },
 };
 

@@ -16,7 +16,7 @@ const AppState = @import("State.zig");
 const Id = store.Id;
 const Snapshot = store.Snapshot;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 
 const max_columns = 64;
 const card_height = 4;
@@ -153,7 +153,7 @@ fn drawColumn(s: *AppState, f: ui.Frame, win: ui.Window, c: u16) Allocator.Error
         head.width -| 8,
         0,
         "drop ⤓",
-        .{ .fg = .{ .index = 231 }, .bg = head_bg },
+        .{ .fg = palette.on_accent, .bg = head_bg },
     );
 
     const body = inner.child(.{ .y_off = 2, .height = inner.height -| 2 });

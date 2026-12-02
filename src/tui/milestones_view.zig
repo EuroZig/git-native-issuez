@@ -16,7 +16,7 @@ const AppState = @import("State.zig");
 const Id = store.Id;
 const Snapshot = store.Snapshot;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const shortId = issuez.format.uuid.shortId;
 
 pub const State = struct {

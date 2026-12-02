@@ -24,7 +24,7 @@ const Projection = issuez.projection.Projection;
 const Draft = draft_mod.Draft;
 const Op = draft_mod.Op;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const shortId = issuez.format.uuid.shortId;
 const none = std.math.maxInt(u32);
 
@@ -883,7 +883,7 @@ fn drawHeader(s: *AppState, f: ui.Frame, head: ui.Window, today: Date) Allocator
             1,
             text,
             if (is_today) .{
-                .fg = .{ .index = 231 },
+                .fg = palette.on_accent,
                 .bg = palette.accent_bg,
                 .bold = true,
             } else .{ .fg = palette.muted },

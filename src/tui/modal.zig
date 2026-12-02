@@ -25,7 +25,7 @@ const Id = store.Id;
 const TextArea = text_mod.TextArea;
 const Action = AppState.Action;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const fields_fmt = issuez.format.fields;
 const Date = fields_fmt.Date;
 const core = issuez.format.core;
@@ -2688,7 +2688,7 @@ pub const Form = struct {
             const focused = f.focus == n;
             const rows: u16 = if (n == 1) desc_rows else 1;
             const chosen: ui.Style = .{
-                .fg = .{ .index = 231 },
+                .fg = palette.on_accent,
                 .bg = if (focused) palette.accent_bg else palette.button_bg,
                 .bold = true,
             };

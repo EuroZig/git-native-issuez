@@ -20,7 +20,7 @@ const rc = issuez.repo_config;
 const Forge = issuez.import.contract.Forge;
 const Action = AppState.Action;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 
 /// What the screen does, carried out by `App` (it holds the backend).
 /// Strings are in the modal arena.

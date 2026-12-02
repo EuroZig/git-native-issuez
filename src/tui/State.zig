@@ -830,7 +830,7 @@ fn syncBadge(s: *State, f: ui.Frame) struct { text: []const u8, style: ui.Style 
     return .{
         .text = buf.items,
         .style = .{
-            .fg = if (attention) ui.palette.medium else .{ .index = 252 },
+            .fg = if (attention) ui.palette.medium else ui.palette.button_fg,
             .bg = ui.palette.button_bg,
             .bold = attention,
         },
@@ -841,7 +841,9 @@ fn syncBadge(s: *State, f: ui.Frame) struct { text: []const u8, style: ui.Style 
 /// pending, with the ways out.
 fn drawEditBanner(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
     const t = &s.timeline;
-    const st: ui.Style = .{ .fg = .{ .index = 16 }, .bg = ui.palette.medium, .bold = true };
+    // The same amber in either theme.
+    const banner_bg: vaxis.Color = .{ .index = 220 };
+    const st: ui.Style = .{ .fg = .{ .index = 16 }, .bg = banner_bg, .bold = true };
     bar.fill(.{ .style = st });
     var l: ui.Line = .{ .f = f, .win = bar, .x = 1 };
     l.text("✎ EDIT MODE", st);
@@ -851,19 +853,19 @@ fn drawEditBanner(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         "{d} {s} not applied",
         .{ n, if (n == 1) "change" else "changes" },
     );
-    l.text(what, .{ .fg = .{ .index = 16 }, .bg = ui.palette.medium });
+    l.text(what, .{ .fg = .{ .index = 16 }, .bg = banner_bg });
     if (t.plan) |p| if (p.stale.len > 0) {
         l.x += 2;
         l.text(
             f.fmt("! {d} changed elsewhere", .{p.stale.len}),
-            .{ .fg = .{ .index = 160 }, .bg = ui.palette.medium, .bold = true },
+            .{ .fg = .{ .index = 160 }, .bg = banner_bg, .bold = true },
         );
     };
     if (t.linking) |id| {
         l.x += 2;
         l.text(
             f.fmt("linking #{s}: pick its blocker", .{issuez.format.uuid.shortId(id.slice())}),
-            .{ .fg = .{ .index = 16 }, .bg = ui.palette.medium, .italic = true },
+            .{ .fg = .{ .index = 16 }, .bg = banner_bg, .italic = true },
         );
     }
     const buttons = [_]struct { []const u8, ui.TimelineCommand, bool }{

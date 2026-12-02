@@ -10,6 +10,11 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
+- The terminal UI has a light palette next to the dark one and follows
+  the terminal's theme, also when it changes while the UI runs (mode
+  2031; otherwise the background color, asked again when the terminal
+  gets the focus back). `git issue tui --dark` or `--light` picks one.
+
 - Without push access, `git issue sync` sends your own issues, comments,
   edits and reactions to the forge as you (with your token), and the
   repository's mirror brings them in under the same IDs. A refused push

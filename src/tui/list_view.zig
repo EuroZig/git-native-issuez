@@ -13,7 +13,7 @@ const AppState = @import("State.zig");
 const Id = store.Id;
 const Snapshot = store.Snapshot;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 
 pub const State = struct {
     /// A position in `rows`.

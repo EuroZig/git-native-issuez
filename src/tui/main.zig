@@ -17,6 +17,7 @@ const custom_view = @import("custom_view.zig");
 const import_job = @import("import_job.zig");
 const modal = @import("modal.zig");
 const TextArea = @import("text.zig").TextArea;
+const ui = @import("ui.zig");
 const local_time = issuez.local_time;
 
 const GitProcess = issuez.backend.GitProcess;
@@ -24,13 +25,16 @@ const App = app_mod.App(GitProcess);
 
 /// completion.zig keeps a copy for builds without the TUI.
 pub const help =
-    \\usage: git issue tui
+    \\usage: git issue tui [--dark | --light]
     \\
     \\Interactive terminal UI: a list, a kanban board, milestones, a timeline
     \\and a detail view.
     \\Press ? inside for the keys; the mouse works everywhere.
+    \\Colors follow the terminal's light or dark theme, and its changes.
     \\
     \\Options:
+    \\   --dark        Colors for a dark background
+    \\   --light       Colors for a light background
     \\   -h, --help    Show this help
     \\
 ;
@@ -40,6 +44,10 @@ const Event = union(enum) {
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
     focus_in,
+    /// The terminal's theme, now or after it changed (mode 2031).
+    color_scheme: vaxis.Color.Scheme,
+    /// The terminal's background, for terminals without mode 2031.
+    color_report: vaxis.Color.Report,
     paste_start,
     paste_end,
     /// The watcher saw others write; what they changed is in `Live`.
@@ -1116,13 +1124,26 @@ pub fn main(
     args: []const []const u8,
     sync_command: SyncCommand,
 ) u8 {
+    // Null: the terminal's.
+    var theme: ?ui.Theme = null;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             out.writeAll(help) catch {};
             return 0;
         }
-        err.print("git-issue: tui takes no arguments, not '{s}'\n", .{arg}) catch {};
-        return 2;
+        const t: ui.Theme = if (std.mem.eql(u8, arg, "--dark"))
+            .dark
+        else if (std.mem.eql(u8, arg, "--light"))
+            .light
+        else {
+            err.print("git-issue: tui takes --dark or --light, not '{s}'\n", .{arg}) catch {};
+            return 2;
+        };
+        if (theme != null and theme.? != t) {
+            err.writeAll("git-issue: tui takes --dark or --light, not both\n") catch {};
+            return 2;
+        }
+        theme = t;
     }
     const interactive = (std.Io.File.stdin().isTty(io) catch false) and
         (std.Io.File.stdout().isTty(io) catch false);
@@ -1154,7 +1175,7 @@ pub fn main(
         return 1;
     };
 
-    run(io, gpa, environ_map, app, git.common_dir.?, sync_command) catch |e| {
+    run(io, gpa, environ_map, app, git.common_dir.?, sync_command, theme) catch |e| {
         err.print("git-issue: tui failed: {t}\n", .{e}) catch {};
         return 1;
     };
@@ -1184,6 +1205,8 @@ fn run(
     app: *App,
     git_dir: []const u8,
     sync_command: SyncCommand,
+    /// Null: the terminal's, followed as it changes.
+    forced_theme: ?ui.Theme,
 ) !void {
     var buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &buffer);
@@ -1210,6 +1233,11 @@ fn run(
     try vx.setMouseMode(writer, true);
     try vx.setBracketedPaste(writer, true);
     try vx.setTitle(writer, "git issue");
+    // The terminal's theme: told now and on every change where it can
+    // (mode 2031); otherwise its background, asked again with the focus.
+    if (forced_theme) |t| ui.useTheme(t) else if (vx.caps.color_scheme_updates) {
+        try vx.subscribeToColorSchemeUpdates(writer);
+    } else try vx.queryColor(writer, .bg);
 
     // Without it, what others write shows when the terminal gets the
     // focus back, or on `r`.
@@ -1361,6 +1389,20 @@ fn run(
             .focus_in => blk: {
                 // Others may have written meanwhile, git config too.
                 app.changedElsewhere(true);
+                // And the terminal's theme may have changed.
+                if (forced_theme == null and !vx.caps.color_scheme_updates) {
+                    try vx.queryColor(writer, .bg);
+                }
+                break :blk null;
+            },
+            .color_scheme => |scheme| blk: {
+                if (forced_theme == null) ui.useTheme(scheme);
+                break :blk null;
+            },
+            .color_report => |report| blk: {
+                if (forced_theme == null and report.kind == .bg) {
+                    ui.useTheme(ui.themeOf(report.value));
+                }
                 break :blk null;
             },
             .repo_changed => null,

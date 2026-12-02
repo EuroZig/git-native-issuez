@@ -20,7 +20,7 @@ const Id = store.Id;
 const Snapshot = store.Snapshot;
 const Field = modal.Field;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const shortId = issuez.format.uuid.shortId;
 
 const max_stack = 32;
@@ -328,7 +328,7 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         const badge_bg: vaxis.Color = if (done) palette.done else palette.open;
         l.word(
             f.fmt(" {s} ", .{issue.state.text()}),
-            .{ .fg = .{ .index = 16 }, .bg = badge_bg, .bold = true },
+            .{ .fg = palette.on_color, .bg = badge_bg, .bold = true },
         );
         if (snap.proj.workflow(i)) |wf| l.word(wf, .{ .fg = palette.accent });
         l.word(f.fmt("#{s}", .{shortId(issue.id)}), .{ .fg = palette.id });
@@ -343,11 +343,11 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         if (snap.proj.activelyBlocked(i)) l.word("⊘ blocked", .{ .fg = palette.err, .bold = true });
         if (issue.deleted) l.word(
             " deleted ",
-            .{ .fg = .{ .index = 16 }, .bg = palette.err, .bold = true },
+            .{ .fg = palette.on_color, .bg = palette.err, .bold = true },
         );
         if (issue.locked) l.word(
             " locked ",
-            .{ .fg = .{ .index = 16 }, .bg = palette.medium, .bold = true },
+            .{ .fg = palette.on_color, .bg = palette.medium, .bold = true },
         );
     }
     // What the issue is about, where it came from, who reacted.
@@ -743,7 +743,7 @@ fn drawField(c: *Canvas, cell: ui.Window, i: u32, field: Field, focused: bool) v
             }
             var l: ui.Line = .{ .f = f, .win = v };
             for (issue.labels) |lab| {
-                l.word(f.fmt(" {s} ", .{lab}), .{ .fg = .{ .index = 16 }, .bg = palette.label });
+                l.word(f.fmt(" {s} ", .{lab}), .{ .fg = palette.on_color, .bg = palette.label });
             }
         },
         .milestone => {

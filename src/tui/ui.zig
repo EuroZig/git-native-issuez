@@ -202,34 +202,145 @@ pub const Frame = struct {
     }
 };
 
-// Colors from the 256-color palette, which terminals without truecolor
-// still have.
-pub const palette = struct {
-    pub const accent: vaxis.Color = .{ .index = 75 };
-    pub const accent_bg: vaxis.Color = .{ .index = 24 };
-    pub const bar_bg: vaxis.Color = .{ .index = 236 };
-    pub const panel_bg: vaxis.Color = .{ .index = 235 };
-    pub const input_bg: vaxis.Color = .{ .index = 238 };
-    pub const select_bg: vaxis.Color = .{ .index = 237 };
-    pub const hover_bg: vaxis.Color = .{ .index = 239 };
-    pub const button_bg: vaxis.Color = .{ .index = 240 };
-    pub const muted: vaxis.Color = .{ .index = 245 };
-    pub const faint: vaxis.Color = .{ .index = 241 };
+/// Light or dark: which background the palette is for.
+pub const Theme = vaxis.Color.Scheme;
+
+/// Colors from the 256-color palette, which terminals without truecolor
+/// still have. Plain text is the terminal's own color (`.default`), so it
+/// follows the terminal's theme by itself; these are what goes with it.
+pub const Palette = struct {
+    accent: vaxis.Color,
+    accent_bg: vaxis.Color,
+    /// Text on `accent_bg`.
+    on_accent: vaxis.Color,
+    bar_bg: vaxis.Color,
+    panel_bg: vaxis.Color,
+    input_bg: vaxis.Color,
+    select_bg: vaxis.Color,
+    hover_bg: vaxis.Color,
+    button_bg: vaxis.Color,
+    /// Text on `button_bg`.
+    button_fg: vaxis.Color,
+    muted: vaxis.Color,
+    faint: vaxis.Color,
     /// Marked rows.
-    pub const mark_bg: vaxis.Color = .{ .index = 22 };
+    mark_bg: vaxis.Color,
     /// The empty part of a progress bar.
-    pub const faint_bg: vaxis.Color = .{ .index = 238 };
-    pub const open: vaxis.Color = .{ .index = 114 };
-    pub const done: vaxis.Color = .{ .index = 140 };
-    pub const err: vaxis.Color = .{ .index = 203 };
-    pub const ok: vaxis.Color = .{ .index = 114 };
-    pub const critical: vaxis.Color = .{ .index = 196 };
-    pub const high: vaxis.Color = .{ .index = 208 };
-    pub const medium: vaxis.Color = .{ .index = 220 };
-    pub const low: vaxis.Color = .{ .index = 110 };
-    pub const label: vaxis.Color = .{ .index = 180 };
-    pub const id: vaxis.Color = .{ .index = 109 };
+    faint_bg: vaxis.Color,
+    /// Text on a badge of `open`, `done`, `err`, `medium` or `label`.
+    on_color: vaxis.Color,
+    open: vaxis.Color,
+    done: vaxis.Color,
+    err: vaxis.Color,
+    ok: vaxis.Color,
+    critical: vaxis.Color,
+    high: vaxis.Color,
+    medium: vaxis.Color,
+    low: vaxis.Color,
+    label: vaxis.Color,
+    id: vaxis.Color,
+
+    pub const dark: Palette = .{
+        .accent = .{ .index = 75 },
+        .accent_bg = .{ .index = 24 },
+        .on_accent = .{ .index = 231 },
+        .bar_bg = .{ .index = 236 },
+        .panel_bg = .{ .index = 235 },
+        .input_bg = .{ .index = 238 },
+        .select_bg = .{ .index = 237 },
+        .hover_bg = .{ .index = 239 },
+        .button_bg = .{ .index = 240 },
+        .button_fg = .{ .index = 252 },
+        .muted = .{ .index = 245 },
+        .faint = .{ .index = 241 },
+        .mark_bg = .{ .index = 22 },
+        .faint_bg = .{ .index = 238 },
+        .on_color = .{ .index = 16 },
+        .open = .{ .index = 114 },
+        .done = .{ .index = 140 },
+        .err = .{ .index = 203 },
+        .ok = .{ .index = 114 },
+        .critical = .{ .index = 196 },
+        .high = .{ .index = 208 },
+        .medium = .{ .index = 220 },
+        .low = .{ .index = 110 },
+        .label = .{ .index = 180 },
+        .id = .{ .index = 109 },
+    };
+
+    /// Grays the other way round, and darker hues that read on white.
+    pub const light: Palette = .{
+        .accent = .{ .index = 25 },
+        .accent_bg = .{ .index = 153 },
+        .on_accent = .{ .index = 16 },
+        .bar_bg = .{ .index = 254 },
+        .panel_bg = .{ .index = 255 },
+        .input_bg = .{ .index = 252 },
+        .select_bg = .{ .index = 253 },
+        .hover_bg = .{ .index = 251 },
+        .button_bg = .{ .index = 250 },
+        .button_fg = .{ .index = 235 },
+        .muted = .{ .index = 242 },
+        .faint = .{ .index = 247 },
+        .mark_bg = .{ .index = 194 },
+        .faint_bg = .{ .index = 252 },
+        .on_color = .{ .index = 231 },
+        .open = .{ .index = 28 },
+        .done = .{ .index = 97 },
+        .err = .{ .index = 160 },
+        .ok = .{ .index = 28 },
+        .critical = .{ .index = 124 },
+        .high = .{ .index = 166 },
+        .medium = .{ .index = 136 },
+        .low = .{ .index = 31 },
+        .label = .{ .index = 137 },
+        .id = .{ .index = 30 },
+    };
+
+    pub fn of(t: Theme) Palette {
+        return switch (t) {
+            .dark => dark,
+            .light => light,
+        };
+    }
 };
+
+/// The colors every view draws with. One terminal, one UI thread: set by
+/// `useTheme` between frames.
+pub var palette: Palette = .dark;
+pub var theme: Theme = .dark;
+
+pub fn useTheme(t: Theme) void {
+    theme = t;
+    palette = .of(t);
+}
+
+/// The theme for a terminal background: light when its luminance is past
+/// the middle.
+pub fn themeOf(background: [3]u8) Theme {
+    // Rec. 709 luma weights, times 10000.
+    const y = 2126 * @as(u32, background[0]) + 7152 * @as(u32, background[1]) +
+        722 * @as(u32, background[2]);
+    return if (y > 10000 * 255 / 2) .light else .dark;
+}
+
+test themeOf {
+    try std.testing.expectEqual(Theme.dark, themeOf(.{ 0, 0, 0 }));
+    try std.testing.expectEqual(Theme.dark, themeOf(.{ 0x28, 0x2c, 0x34 }));
+    try std.testing.expectEqual(Theme.light, themeOf(.{ 0xff, 0xff, 0xff }));
+    try std.testing.expectEqual(Theme.light, themeOf(.{ 0xfd, 0xf6, 0xe3 }));
+    // Solarized dark: blue-ish, dark.
+    try std.testing.expectEqual(Theme.dark, themeOf(.{ 0x00, 0x2b, 0x36 }));
+}
+
+test "palettes: the light one differs where the background shows" {
+    const d = Palette.dark;
+    const l = Palette.light;
+    const fields = .{ "bar_bg", "panel_bg", "select_bg", "accent_bg", "on_accent", "on_color" };
+    inline for (fields) |name| {
+        try std.testing.expect(!@field(d, name).eql(@field(l, name)));
+    }
+}
 
 /// `── name ───`, faint: where a group starts, in the list and on the board.
 pub fn divider(line: Window, name: []const u8) void {
@@ -399,9 +510,9 @@ pub fn button(
 
 pub fn buttonStyle(active: bool) Style {
     return if (active)
-        .{ .fg = .{ .index = 231 }, .bg = palette.accent_bg, .bold = true }
+        .{ .fg = palette.on_accent, .bg = palette.accent_bg, .bold = true }
     else
-        .{ .fg = .{ .index = 252 }, .bg = palette.button_bg };
+        .{ .fg = palette.button_fg, .bg = palette.button_bg };
 }
 
 /// A box with a title in its top border; returns the inside.
