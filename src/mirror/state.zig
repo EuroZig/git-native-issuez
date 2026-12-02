@@ -124,9 +124,25 @@ pub const SeenReaction = struct { comment: u64, content: []const u8, login: []co
 /// A number there and an issue here.
 pub const Pair = struct { number: u64, uuid: []const u8 };
 
+/// State ref suffix for an export without a configured mirror.
+pub fn exportName(arena: Allocator, r: ic.Repository) Allocator.Error![]const u8 {
+    const name = try std.fmt.allocPrint(arena, "{s}-{s}-{s}-{s}", .{
+        r.forge.prefix(), r.host, r.owner, r.name,
+    });
+    for (name) |*c| switch (c.*) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
+        else => c.* = '_',
+    };
+    return name;
+}
+
 /// An issue being made on the forge: written before the create, gone with
 /// its record, so a run that stopped in between looks for it by marker.
-pub const Pending = struct { uuid: []const u8, since: i64 };
+pub const Pending = struct {
+    uuid: []const u8,
+    since: i64,
+    account: ?ic.User = null,
+};
 
 /// An issue's blockers and sub-issues there, last seen or written. On
 /// Forgejo `children` are the dependencies the mirror made for them.
@@ -241,6 +257,12 @@ pub const State = struct {
     images: std.ArrayList(Image) = .empty,
     refused_images: std.ArrayList([]const u8) = .empty,
 
+    pub fn matches(s: *const State, r: ic.Repository) bool {
+        var saved = ic.Repository.parseUrl(s.url) catch return false;
+        if (s.host.len > 0) saved.host = s.host;
+        return saved.eql(r);
+    }
+
     pub fn imageUrl(s: *const State, uuid: []const u8) ?[]const u8 {
         for (s.images.items) |m| if (std.mem.eql(u8, m.uuid, uuid)) return m.url;
         return null;
@@ -312,9 +334,14 @@ pub const State = struct {
         };
     }
 
-    pub fn addPending(s: *State, arena: Allocator, uuid: []const u8, since: i64) !void {
-        s.dropPending(uuid);
-        try s.pending.append(arena, .{ .uuid = uuid, .since = since });
+    pub fn pendingFor(s: *const State, uuid: []const u8) ?Pending {
+        for (s.pending.items) |p| if (std.mem.eql(u8, p.uuid, uuid)) return p;
+        return null;
+    }
+
+    pub fn addPending(s: *State, arena: Allocator, p: Pending) !void {
+        s.dropPending(p.uuid);
+        try s.pending.append(arena, p);
     }
 
     pub fn dropPending(s: *State, uuid: []const u8) void {
@@ -339,9 +366,9 @@ pub const State = struct {
     /// A copy whose lists are in `serialize`'s order.
     /// The account a run writes as: the one before it stays trusted.
     pub fn setAccount(s: *State, arena: Allocator, user: ic.User) Allocator.Error!void {
-        if (s.account) |old| if (!std.ascii.eqlIgnoreCase(old.login, user.login)) {
+        if (s.account) |old| if (!old.sameAccount(user)) {
             for (s.trusted.items) |t| {
-                if (std.ascii.eqlIgnoreCase(t.login, old.login)) break;
+                if (t.sameAccount(old)) break;
             } else try s.trusted.append(arena, old);
         };
         s.account = user;
@@ -351,10 +378,10 @@ pub const State = struct {
         return std.mem.findScalar(u64, s.hidden.items, id) != null;
     }
 
-    /// Whether text marked by `login` is a copy this mirror made.
-    pub fn trusts(s: *const State, login: []const u8) bool {
-        if (s.account) |a| if (std.ascii.eqlIgnoreCase(a.login, login)) return true;
-        for (s.trusted.items) |t| if (std.ascii.eqlIgnoreCase(t.login, login)) return true;
+    /// Whether text marked by this author is a copy this mirror made.
+    pub fn trusts(s: *const State, author: ic.User) bool {
+        if (s.account) |a| if (a.sameAccount(author)) return true;
+        for (s.trusted.items) |t| if (t.sameAccount(author)) return true;
         return false;
     }
 
@@ -410,7 +437,11 @@ pub const State = struct {
             for (s.hidden.items) |n| try w.print(" {d}", .{n});
             try w.writeAll("\n");
         }
-        for (s.pending.items) |p| try w.print("pending {s} {d}\n", .{ p.uuid, p.since });
+        for (s.pending.items) |p| {
+            try w.print("pending {s} {d}", .{ p.uuid, p.since });
+            if (p.account) |a| try w.print(" {f} {d}", .{ enc(a.login), a.id orelse 0 });
+            try w.writeByte('\n');
+        }
         for (s.proposals.items) |p| try w.print("propose {d} {s}\n", .{ p.number, p.uuid });
         for (s.apart.items) |p| try w.print("apart {d} {s}\n", .{ p.number, p.uuid });
         for (s.issues.items) |i| {
@@ -608,7 +639,12 @@ pub const State = struct {
                 const uuid = try arena.dupe(u8, words.next() orelse return error.InvalidState);
                 const since = std.fmt.parseInt(i64, words.next() orelse "", 10) catch
                     return error.InvalidState;
-                try s.pending.append(arena, .{ .uuid = uuid, .since = since });
+                const account: ?ic.User = if (words.next()) |token| blk: {
+                    const login = try dec(arena, token);
+                    const id = try num(words.next());
+                    break :blk .{ .login = login, .id = if (id == 0) null else id };
+                } else null;
+                try s.pending.append(arena, .{ .uuid = uuid, .since = since, .account = account });
             } else if (std.mem.eql(u8, key, "issue")) {
                 const uuid = try arena.dupe(u8, words.next() orelse return error.InvalidState);
                 const number = try num(words.next());
@@ -871,7 +907,10 @@ pub fn Store(comptime B: type) type {
 /// where they are ahead of ours (fast-forward only; diverged ones stay
 /// ours, and `pushStates` reports them rejected).
 pub fn fetchStates(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) !usize {
-    const aside = try std.fmt.allocPrint(arena, "refs/issuez-sync/{s}/mirror/", .{remote});
+    const sync = @import("../engine/sync.zig");
+    const named = contract_b.isValidRemoteName(remote);
+    const key = if (named) remote else try sync.remoteKey(arena, remote);
+    const aside = try std.fmt.allocPrint(arena, "refs/issuez-sync/{s}/mirror/", .{key});
     const spec = try std.fmt.allocPrint(arena, "+{s}*:{s}*", .{ ref_prefix, aside });
     try backend.fetch(arena, remote, &.{spec}, .{ .prune = true });
     var taken: usize = 0;
@@ -923,7 +962,11 @@ test "state: round trip" {
     s.full = 50;
     try s.gone.append(a, 7);
     s.account = .{ .login = "mirror-bot", .id = 900 };
-    try s.addPending(a, "8a1c0000-0000-4000-8000-000000000001", 7);
+    try s.addPending(a, .{
+        .uuid = "8a1c0000-0000-4000-8000-000000000001",
+        .since = 7,
+        .account = s.account,
+    });
     try s.put(a, .{
         .uuid = "8a1c0000-0000-4000-8000-000000000002",
         .number = 12,
@@ -1012,8 +1055,8 @@ test "state: built in any order, the same bytes" {
     try x.putRelations(a, .{ .number = 3 });
     try x.images.append(a, .{ .uuid = "b", .url = "https://x/b" });
     try x.images.append(a, .{ .uuid = "a", .url = "https://x/a" });
-    try x.addPending(a, "8a1c0000-0000-4000-8000-00000000000f", 1);
-    try x.addPending(a, "8a1c0000-0000-4000-8000-00000000000e", 2);
+    try x.addPending(a, .{ .uuid = "8a1c0000-0000-4000-8000-00000000000f", .since = 1 });
+    try x.addPending(a, .{ .uuid = "8a1c0000-0000-4000-8000-00000000000e", .since = 2 });
 
     var y: State = .{ .url = "github:acme/app", .host = "github.com" };
     var one_y = one;
@@ -1026,8 +1069,8 @@ test "state: built in any order, the same bytes" {
     try y.putRelations(a, .{ .number = 12, .blocked_by = &.{ 3, 9 } });
     try y.images.append(a, .{ .uuid = "a", .url = "https://x/a" });
     try y.images.append(a, .{ .uuid = "b", .url = "https://x/b" });
-    try y.addPending(a, "8a1c0000-0000-4000-8000-00000000000e", 2);
-    try y.addPending(a, "8a1c0000-0000-4000-8000-00000000000f", 1);
+    try y.addPending(a, .{ .uuid = "8a1c0000-0000-4000-8000-00000000000e", .since = 2 });
+    try y.addPending(a, .{ .uuid = "8a1c0000-0000-4000-8000-00000000000f", .since = 1 });
 
     try testing.expectEqualStrings(try x.serialize(a), try y.serialize(a));
     // The state itself is left as it was.

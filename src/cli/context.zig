@@ -31,6 +31,8 @@ pub fn Context(comptime B: type) type {
         /// What relative dates (`+3d`, `fri`) count from. Null: the local
         /// date now, read when first needed.
         today: ?@import("issuez").format.fields.Date = null,
+        sync_progress: ?@import("issuez").sync.Progress = null,
+        sync_offer: bool = false,
 
         const Self = @This();
 

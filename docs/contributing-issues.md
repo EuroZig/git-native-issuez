@@ -53,7 +53,9 @@ error: GitHub (acme/app) wouldn't take that from you: the forge takes
        only a title and a description from you (Labels)
 ```
 
-`--local` writes it anyway: it stays in your clone and isn't sent.
+`--local` writes it anyway and marks the issue as Git-only. Forge sync
+leaves the whole issue alone, because its current text and fields can
+combine local-only and other edits. Ordinary Git sync still carries it.
 
 **Waiting.** Until the mirror has run, what you sent is waiting: `ls`,
 `show` and the terminal UI say so ("waiting for acme/app: sent, not

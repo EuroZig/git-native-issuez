@@ -81,7 +81,8 @@ pub fn envVars(forge: contract.Forge, host: []const u8) []const []const u8 {
             &.{ "GH_TOKEN", "GITHUB_TOKEN" }
         else
             &.{ "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN" },
-        .gitea, .forgejo => &.{ "GITEA_TOKEN", "FORGEJO_TOKEN" },
+        .gitea => &.{"GITEA_TOKEN"},
+        .forgejo => &.{"FORGEJO_TOKEN"},
     };
 }
 
@@ -96,11 +97,9 @@ pub fn resolve(
     if (nonBlank(o.token)) |t| return .{ .token = t, .source = .flag, .from = "--token" };
     if (o.token_env) |name| if (nonBlank(environ.get(name))) |t|
         return .{ .token = t, .source = .env, .from = name };
-    if (forge == .github or giteaVarsFor(environ, host)) for (envVars(forge, host)) |name| {
+    if (forge == .github or giteaVarsFor(environ, forge, host)) for (envVars(forge, host)) |name| {
         if (nonBlank(environ.get(name))) |t| return .{ .token = t, .source = .env, .from = name };
     };
-    if (o.upstream_files and forge != .github) if (try upstreamFile(io, arena, environ, forge)) |c|
-        return c;
     if (o.store) |f| if (store_mod.find(f, host, o.login)) |e| if (nonBlank(e.token)) |t|
         return .{
             .token = t,
@@ -110,6 +109,9 @@ pub fn resolve(
             .scopes = e.scopes,
         };
     if (o.git_credential) if (try gitCredential(io, arena, environ, host, o)) |c| return c;
+    if (o.upstream_files and forge != .github and giteaVarsFor(environ, forge, host)) {
+        if (try upstreamFile(io, arena, environ, forge)) |c| return c;
+    }
     if (o.tools) {
         const out = switch (forge) {
             .github => try runTool(io, arena, environ, &.{
@@ -140,33 +142,34 @@ fn upstreamFile(
     forge: contract.Forge,
 ) Allocator.Error!?Credential {
     const home = environ.get("HOME") orelse return null;
-    for ([_][]const u8{ @tagName(forge), "gitea", "forgejo" }) |name| {
-        const path = try std.fmt.allocPrint(arena, "{s}/.config/git-native-issue/{s}-token", .{
-            home, name,
-        });
-        const data = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096)) catch |err|
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-        if (nonBlank(data)) |t| return .{ .token = t, .source = .upstream_file, .from = path };
-    }
-    return null;
+    const path = try std.fmt.allocPrint(arena, "{s}/.config/git-native-issue/{s}-token", .{
+        home, @tagName(forge),
+    });
+    const data = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    const t = nonBlank(data) orelse return null;
+    return .{ .token = t, .source = .upstream_file, .from = path };
 }
 
-/// Gitea's variables name no instance, so they go to the one
-/// `GITEA_INSTANCE_URL` or `GITEA_CLI_HOST` names, or to any when
-/// neither is set.
-fn giteaVarsFor(environ: *const Environ.Map, host: []const u8) bool {
-    for ([_][]const u8{ "GITEA_INSTANCE_URL", "GITEA_CLI_HOST" }) |name| {
+/// Unscoped credentials belong only to the configured instance or the
+/// forge's default host. Compare the instance path as well as the host.
+fn giteaVarsFor(environ: *const Environ.Map, forge: contract.Forge, host: []const u8) bool {
+    const vars: []const []const u8 = switch (forge) {
+        .gitea => &.{ "GITEA_INSTANCE_URL", "GITEA_CLI_HOST" },
+        .forgejo => &.{ "FORGEJO_INSTANCE_URL", "FORGEJO_CLI_HOST" },
+        .github => unreachable,
+    };
+    for (vars) |name| {
         const v = nonBlank(environ.get(name)) orelse continue;
         var h = v;
         if (std.mem.find(u8, h, "://")) |p| h = h[p + 3 ..];
         h = std.mem.trimEnd(u8, h, "/");
-        return std.ascii.eqlIgnoreCase(h, host) or
-            std.ascii.eqlIgnoreCase(hostOnly(h), hostOnly(host));
+        return std.ascii.eqlIgnoreCase(h, host);
     }
-    return true;
+    return std.ascii.eqlIgnoreCase(forge.defaultHost(), host);
 }
 
 fn gitCredential(
@@ -382,10 +385,14 @@ test "resolve: the order" {
     try testing.expectEqual(Source.flag, (try got(a, &env, .github, "github.com", o)).source);
 
     try env.put("GITEA_TOKEN", "g");
-    try testing.expectEqualStrings("g", (try got(a, &env, .forgejo, "codeberg.org", none)).token);
-    try env.put("GITEA_INSTANCE_URL", "https://git.example.com/");
     try testing.expect(try resolve(testing.io, a, &env, .forgejo, "codeberg.org", none) == null);
-    try testing.expectEqualStrings("g", (try got(a, &env, .gitea, "git.example.com", none)).token);
+    try testing.expect(try resolve(testing.io, a, &env, .gitea, "git.example.com", none) == null);
+    try env.put("GITEA_INSTANCE_URL", "https://git.example.com/gitea/");
+    try testing.expect(try resolve(testing.io, a, &env, .gitea, "git.example.com", none) == null);
+    const gitea = try got(a, &env, .gitea, "git.example.com/gitea", none);
+    try testing.expectEqualStrings("g", gitea.token);
+    try env.put("FORGEJO_TOKEN", "f");
+    try testing.expectEqualStrings("f", (try got(a, &env, .forgejo, "codeberg.org", none)).token);
 }
 
 test "resolve: git credential and the CLIs, faked" {

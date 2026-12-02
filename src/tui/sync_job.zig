@@ -265,9 +265,10 @@ pub fn run(
     const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
     const as_me = sender.asMe(B, backend, arena, remote, cfg_ptr, false) != null;
     checker.author = as_me;
+    checker.repository = sender.targetOf(B, backend, arena, remote, cfg_ptr);
     const merge_options: sync.MergeOptions = .{
         .progress = progress,
-        .delivery = checker.delivery(),
+        .delivery = if (checker.repository != null) checker.delivery() else null,
     };
     const err: anyerror = blk: {
         if (sending == true and kind != .merge) {

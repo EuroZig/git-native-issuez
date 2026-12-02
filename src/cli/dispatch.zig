@@ -98,9 +98,26 @@ fn bare(comptime B: type, ctx: *context.Context(B)) u8 {
             ctx.out,
             ctx.err,
             &.{},
+            tuiSync,
         );
     }
     return cmd_help.usage(B, ctx);
+}
+
+fn tuiSync(call: tui.SyncCall) u8 {
+    const B = @import("issuez").GitProcess;
+    var ctx: context.Context(B) = .{
+        .io = call.io,
+        .gpa = call.gpa,
+        .arena = call.arena,
+        .out = call.out,
+        .err = call.err,
+        .environ_map = call.env,
+        .backend = call.git,
+        .sync_progress = call.progress,
+        .sync_offer = true,
+    };
+    return cmd_merge.main(B, &ctx, &.{ "--json", call.remote orelse "--no-remote" }, .sync);
 }
 
 pub const Invocation = struct {
@@ -159,7 +176,7 @@ pub fn run(
         .version, .@"--version", .@"-v" => cmd_version.main(B, ctx, inv.args),
         .help, .@"--help", .@"-h" => cmd_help.usage(B, ctx),
         .tui => if (build_options.tui)
-            tui.main(ctx.io, ctx.gpa, ctx.environ_map, ctx.out, ctx.err, inv.args)
+            tui.main(ctx.io, ctx.gpa, ctx.environ_map, ctx.out, ctx.err, inv.args, tuiSync)
         else
             unavailable(B, ctx, sub, "-Dtui=true"),
         .mcp => if (build_options.mcp)

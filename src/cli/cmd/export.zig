@@ -93,6 +93,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .transport = transport,
     }) orelse return common.exit_error;
     defer conn.deinit();
+    const name = stateName(ctx.arena, r) catch return common.oom(ctx.err);
+    if (!dry_run and !@import("mirror.zig").canPublish(B, ctx, &conn.forge)) {
+        return common.exit_error;
+    }
     var cache: UserCache = .{};
     cache.load(B, ctx, repo, r.forge);
     const options: exporter.Options = .{
@@ -101,23 +105,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .max_writes = max_writes,
         .logins = .{ .context = &cache, .call = UserCache.loginOf },
     };
-    const name = stateName(ctx.arena, r) catch return common.oom(ctx.err);
     return runWith(B, ctx, repo, &conn.forge, name, options, as_json);
 }
 
-/// The state ref of an export without a configured mirror:
-/// `refs/issuez-mirror/<forge>-<host>-<owner>-<name>`.
-pub fn stateName(arena: std.mem.Allocator, r: contract.Repository) ![]const u8 {
-    const raw = try std.fmt.allocPrint(arena, "{s}-{s}-{s}-{s}", .{
-        r.forge.prefix(), r.host, r.owner, r.name,
-    });
-    const out = try arena.dupe(u8, raw);
-    for (out) |*c| switch (c.*) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
-        else => c.* = '_',
-    };
-    return out;
-}
+pub const stateName = issuez.mirror.state.exportName;
 
 fn runWith(
     comptime B: type,
@@ -343,70 +334,41 @@ pub const UserCache = struct {
     }
 };
 
-/// One export or mirror run at a time in a repository:
-/// `$GIT_DIR/issuez/mirror.lock`, with its start time. A lock
-/// older than six hours is taken over.
+/// One forge sync at a time across the repository's worktrees. The lock
+/// is released by the OS even when the process is killed. Never unlink the
+/// lock file: another process could already have opened its inode.
 pub const Lock = struct {
-    path: ?[]const u8 = null,
-
-    const stale_s = 6 * 3600;
+    file: ?std.Io.File = null,
 
     pub fn take(comptime B: type, ctx: *context.Context(B)) ?Lock {
         if (B != issuez.GitProcess) return .{};
-        const backend = ctx.backend catch return .{};
-        const dir = backend.common_dir orelse return .{};
-        const lock_dir = std.fs.path.join(ctx.arena, &.{ dir, "issuez" }) catch return .{};
+        return takeFile(B, ctx) catch |e| {
+            if (e == error.WouldBlock) {
+                ctx.err.writeAll("error: another forge sync runs in this repository\n") catch {};
+            } else {
+                ctx.err.print("error: couldn't lock forge sync: {t}\n", .{e}) catch {};
+            }
+            return null;
+        };
+    }
+
+    fn takeFile(comptime B: type, ctx: *context.Context(B)) !Lock {
+        const backend = try ctx.backend;
+        const dir = backend.common_dir orelse return error.NotARepository;
+        const lock_dir = try std.fs.path.join(ctx.arena, &.{ dir, "issuez" });
         const cwd = std.Io.Dir.cwd();
-        cwd.createDirPath(ctx.io, lock_dir) catch {};
-        const path = std.fs.path.join(ctx.arena, &.{ lock_dir, "mirror.lock" }) catch return .{};
-        const now = nowS(ctx.io);
-        var attempt: u2 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            const file = cwd.createFile(ctx.io, path, .{ .exclusive = true }) catch |e| switch (e) {
-                error.PathAlreadyExists => {
-                    const text = cwd.readFileAlloc(ctx.io, path, ctx.arena, .limited(256)) catch "";
-                    const since = parseSince(text);
-                    if (since != null and now - since.? < stale_s) {
-                        ctx.err.print(
-                            "error: another export or mirror runs in this repository " ++
-                                "(since {d}s; {s})\n",
-                            .{ now - since.?, path },
-                        ) catch {};
-                        return null;
-                    }
-                    ctx.err.print("warning: taking over a stale lock ({s})\n", .{path}) catch {};
-                    cwd.deleteFile(ctx.io, path) catch {};
-                    continue;
-                },
-                else => return .{},
-            };
-            defer file.close(ctx.io);
-            var buf: [128]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "since {d}\n", .{now}) catch "";
-            var wbuf: [128]u8 = undefined;
-            var w = file.writer(ctx.io, &wbuf);
-            w.interface.writeAll(line) catch {};
-            w.interface.flush() catch {};
-            return .{ .path = path };
-        }
-        return .{};
+        try cwd.createDirPath(ctx.io, lock_dir);
+        const path = try std.fs.path.join(ctx.arena, &.{ lock_dir, "forge-sync.lock" });
+        return .{ .file = try cwd.createFile(ctx.io, path, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) };
     }
 
     pub fn release(l: *Lock, ctx: anytype) void {
-        const path = l.path orelse return;
-        std.Io.Dir.cwd().deleteFile(ctx.io, path) catch {};
-    }
-
-    fn parseSince(text: []const u8) ?i64 {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "since ")) {
-            return std.fmt.parseInt(i64, line["since ".len..], 10) catch null;
-        };
-        return null;
-    }
-
-    fn nowS(io: std.Io) i64 {
-        return @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+        if (l.file) |f| f.close(ctx.io);
+        l.file = null;
     }
 };
 

@@ -765,6 +765,8 @@ pub fn Repo(comptime B: type) type {
             skipped: ?*bool = null,
             /// The host's UUID of the author, as `X-Author-Id`.
             author_id: ?[]const u8 = null,
+            /// Keep this mutation out of forge delivery.
+            local_only: bool = false,
             /// Every check, guards too, and no ref update.
             dry_run: bool = false,
         };
@@ -3511,7 +3513,11 @@ pub fn Repo(comptime B: type) type {
                 .parents = parents,
                 .author = who.author,
                 .committer = who.committer,
-                .message = message,
+                .message = if (self.call.local_only)
+                    (try trailers.append(arena, message, issue_model.local_only_key, "true")) orelse
+                        return error.InvalidValue
+                else
+                    message,
             };
             const data = try c.serializeAlloc(arena);
             if (self.call.dry_run) return object.hashObject(format, .commit, data);

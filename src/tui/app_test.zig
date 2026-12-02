@@ -4553,9 +4553,12 @@ test "import: without a runner, I says so" {
 const FakeMirror = struct {
     started: u32 = 0,
 
-    fn start(context: *anyopaque) anyerror!void {
+    remote: ?[]const u8 = null,
+
+    fn start(context: *anyopaque, remote: ?[]const u8) anyerror!void {
         const m: *FakeMirror = @ptrCast(@alignCast(context));
         m.started += 1;
+        m.remote = remote;
     }
 };
 
@@ -4589,12 +4592,14 @@ test "sync panel: the mirrors of .gitissuez, and m runs them" {
     try testing.expect(h.app.state.modal.? == .sync_panel);
 }
 
-test "sync: y runs the trusted mirrors after it, unless issue.mirrorOnSync is false" {
+test "sync: y invokes the full pipeline once with the selected remote" {
     const trusted = "forgejo:codeberg.org/acme/app";
     for ([_]bool{ true, false }) |on| {
         const h = try Harness.createWorld(.{ .seed = 6, .clones = &.{
             .{ .name = "local", .config = &.{
                 .{ .key = "remote.origin.url", .value = "sim:hub" },
+                .{ .key = "remote.backup.url", .value = "sim:backup" },
+                .{ .key = "issue.remote", .value = "backup" },
                 .{ .key = "issue.mirror.codeberg.trusted", .value = trusted },
                 .{ .key = "issue.mirroronsync", .value = if (on) "true" else "false" },
             } },
@@ -4607,7 +4612,9 @@ test "sync: y runs the trusted mirrors after it, unless issue.mirrorOnSync is fa
         var fake: FakeMirror = .{};
         h.app.mirror_runner = .{ .context = &fake, .start = FakeMirror.start };
         try h.press('y', .{});
-        try testing.expectEqual(@as(u32, if (on) 1 else 0), fake.started);
+        try h.press('y', .{});
+        try testing.expectEqual(@as(u32, 1), fake.started);
+        try testing.expectEqualStrings("backup", fake.remote.?);
     }
 }
 

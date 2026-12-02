@@ -49,6 +49,9 @@ pub const Reaction = struct {
 pub const Record = struct {
     /// Who sent it: the forge account's login.
     account: ?[]const u8 = null,
+    account_id: ?u64 = null,
+    /// Destination of a create whose response may not have reached us.
+    pending_repository: ?[]const u8 = null,
     /// The issue's number on the forge, once created there.
     number: ?u64 = null,
     /// Its `Provider-ID` there, once created there: the hub's import of it
@@ -89,7 +92,8 @@ pub const Record = struct {
     }
 
     pub fn isEmpty(r: *const Record) bool {
-        return r.number == null and r.provider == null and r.title == null and
+        return r.pending_repository == null and r.number == null and r.provider == null and
+            r.title == null and
             r.body == null and r.state == null and
             r.comments.items.len == 0 and r.reactions.items.len == 0;
     }
@@ -102,6 +106,8 @@ pub const Record = struct {
 
     fn write(r: *const Record, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (r.account) |a| try w.print("account {s}\n", .{a});
+        if (r.account_id) |id| try w.print("account-id {d}\n", .{id});
+        if (r.pending_repository) |p| try w.print("pending-repository {s}\n", .{p});
         if (r.number) |n| try w.print("number {d}\n", .{n});
         if (r.provider) |p| try w.print("provider {s}\n", .{p});
         if (r.title) |f| try w.print("title {s}\n", .{&f});
@@ -124,6 +130,10 @@ pub const Record = struct {
             const a = words.next() orelse continue;
             if (std.mem.eql(u8, key, "account")) {
                 r.account = try arena.dupe(u8, a);
+            } else if (std.mem.eql(u8, key, "account-id")) {
+                r.account_id = std.fmt.parseInt(u64, a, 10) catch null;
+            } else if (std.mem.eql(u8, key, "pending-repository")) {
+                r.pending_repository = try arena.dupe(u8, a);
             } else if (std.mem.eql(u8, key, "provider")) {
                 r.provider = try arena.dupe(u8, a);
             } else if (std.mem.eql(u8, key, "number")) {

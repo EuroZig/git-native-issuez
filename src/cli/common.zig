@@ -376,7 +376,10 @@ pub fn openRepo(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
 /// rules check, unless `--local`.
 pub fn openRepoForWrite(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
     var repo = openRepo(B, ctx) orelse return null;
-    if (ctx.local_only) return repo;
+    if (ctx.local_only) {
+        repo.call.local_only = true;
+        return repo;
+    }
     const sender = issuez.mirror.sender;
     const arena = ctx.arena;
     const remote = (issuez.sync.defaultRemote(B, arena, repo.backend) catch null) orelse

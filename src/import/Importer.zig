@@ -281,19 +281,11 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                     continue;
                 };
                 it.local = local;
-                // A forge that counts comments tells when there is none new.
-                const have: u32 = @intCast(local.comment_ids.len);
-                const new: u32 = if (remote.comments) |c| if (c <= have) 0 else blk: {
-                    if (canceled(options)) return error.Canceled;
-                    const cs = try self.source.comments(arena, remote.number);
-                    it.comments = cs;
-                    break :blk countNew(arena, r, cs, local.comment_ids) catch 0;
-                } else blk: {
-                    if (canceled(options)) return error.Canceled;
-                    const cs = try self.source.comments(arena, remote.number);
-                    it.comments = cs;
-                    break :blk countNew(arena, r, cs, local.comment_ids) catch 0;
-                };
+                // A deletion and a new comment can leave the count unchanged.
+                if (canceled(options)) return error.Canceled;
+                const cs = try self.source.comments(arena, remote.number);
+                it.comments = cs;
+                const new = try countNew(arena, r, cs, local.comment_ids);
                 checked += 1;
                 Progress.send(options.progress, .{ .checked = .{
                     .done = checked,
@@ -687,12 +679,15 @@ pub fn Importer(comptime B: type, comptime S: type) type {
             r: contract.Repository,
         ) Allocator.Error!Local {
             var ids: std.ArrayList([]const u8) = .empty;
-            var by_import = true;
+            var by_import = if (issue.origin_provider_id) |pid| r.numberOf(pid) != null else false;
             for (issue.comments) |c| {
-                if (c.provider_comment_id) |cid| if (std.mem.startsWith(u8, cid, r.forge.prefix()))
-                    try ids.append(arena, cid);
+                if (c.provider_comment_id) |cid| if (r.commentNumber(cid) != null) {
+                    if (!contains(ids.items, cid)) try ids.append(arena, cid);
+                };
                 // A merge restates the state; it doesn't set it.
-                if (c.state_change != null and !c.is_merge) by_import = c.provider_id != null;
+                if (c.state_change != null and !c.is_merge) {
+                    by_import = if (c.provider_id) |pid| r.numberOf(pid) != null else false;
+                }
             }
             return .{
                 .id = issue.id,

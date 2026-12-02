@@ -48,6 +48,7 @@ pub const Options = struct {
     dry_run: bool = false,
     /// Forge writes in one run; the next run goes on.
     max_writes: u32 = 500,
+    budget: ?*ic.WriteBudget = null,
     /// Issues deleted here are deleted (or closed) there.
     deletions: bool = true,
     /// `@login` from this repository's logins (the primary mirror's) to
@@ -67,6 +68,7 @@ pub const Options = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Only these issues, by ID (a mirror run's `only`); null: every one.
     only: ?*const std.StringHashMapUnmanaged(void) = null,
+    hold: ?*const std.StringHashMapUnmanaged(void) = null,
 };
 
 pub const Logins = struct {
@@ -106,6 +108,7 @@ pub const Done = struct {
 pub const Failure = struct { id: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
 
 pub const Result = struct {
+    target: []const u8,
     repository: ic.Repository,
     done: []const Done,
     failures: []const Failure,
@@ -150,12 +153,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             r: ic.Repository,
             state: state_mod.State,
             account: ic.User,
+            verified_account: bool,
             /// Every issue here, for `#n` references.
             issues: []const HubIssue = &.{},
             /// Catalog milestones' names by ID: an issue linked to one has
             /// its name now, renamed or not.
             milestone_names: std.StringHashMapUnmanaged([]const u8) = .empty,
-            writes: u32 = 0,
+            budget: *ic.WriteBudget,
+            store: *Store,
             /// The latest forge time a write reported: the next cursor.
             seen: i64 = 0,
 
@@ -165,8 +170,18 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             fn write(ctx: *Run) Error!void {
                 if (ctx.options.cancel) |c| if (c.load(.acquire)) return error.Canceled;
-                if (ctx.writes >= ctx.options.max_writes) return error.WriteBudget;
-                ctx.writes += 1;
+                try ic.WriteBudget.before(F, ctx.budget);
+            }
+
+            fn checkpoint(ctx: *Run, snap: state_mod.Issue) Error!void {
+                try ctx.state.put(ctx.arena, snap);
+                try ctx.save();
+            }
+
+            fn save(ctx: *Run) Error!void {
+                if (ctx.options.dry_run) return;
+                const who = try ctx.self.repo.identity(ctx.arena, null);
+                try ctx.store.save(ctx.arena, &ctx.state, who, "Checkpoint forge write\n");
             }
 
             fn milestoneOf(ctx: *const Run, issue: HubIssue) ?[]const u8 {
@@ -191,35 +206,55 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// token's, remembered (an earlier one stays trusted).
             fn learn(ctx: *Run, author: ?ic.User) Error!void {
                 const a = author orelse return;
-                if (a.login.len == 0 or std.ascii.eqlIgnoreCase(a.login, ctx.account.login)) return;
+                if (a.login.len == 0) return;
+                ctx.verified_account = true;
+                if (a.sameAccount(ctx.account) and a.id == ctx.account.id) return;
                 ctx.account = a;
                 try ctx.state.setAccount(ctx.arena, a);
             }
 
-            /// Issues a run made that stopped before recording them: by their
-            /// marker, among what this account made since the cursor (the
-            /// forge's time of the last saved run, with a margin). Unrecorded
-            /// hub issues only; uuid → the forge's issue.
-            fn madeBefore(
-                ctx: *Run,
-                issues: []const HubIssue,
-            ) Error!std.StringHashMapUnmanaged(ic.Issue) {
+            /// Recover marked issues after a lost response, including creates made
+            /// by an earlier account. Lookup once per account since the oldest intent.
+            fn madeBefore(ctx: *Run) Error!std.StringHashMapUnmanaged(ic.Issue) {
                 var found: std.StringHashMapUnmanaged(ic.Issue) = .empty;
-                // The account isn't known yet: it hasn't written there.
-                if (ctx.account.login.len == 0) return found;
-                const made = try ctx.self.forge.createdBy(ctx.arena, ctx.account.login, .{
-                    .seconds = ctx.state.cursor - 600,
+                var since = ctx.state.cursor;
+                for (ctx.state.pending.items) |p| since = @min(since, p.since);
+                var searched: std.StringHashMapUnmanaged(void) = .empty;
+                try ctx.findMarked(&found, &searched, ctx.account, since);
+                for (ctx.state.pending.items) |p| if (p.account) |author| {
+                    try ctx.findMarked(&found, &searched, author, since);
+                };
+                return found;
+            }
+
+            fn findMarked(
+                ctx: *Run,
+                found: *std.StringHashMapUnmanaged(ic.Issue),
+                searched: *std.StringHashMapUnmanaged(void),
+                author: ic.User,
+                since: i64,
+            ) Error!void {
+                if (author.login.len == 0) return;
+                const key = try std.ascii.allocLowerString(ctx.arena, author.login);
+                if ((try searched.getOrPut(ctx.arena, key)).found_existing) return;
+                const made = try ctx.self.forge.createdBy(ctx.arena, author.login, .{
+                    .seconds = since - 600,
                 });
                 for (made) |m| {
-                    const mk = text.strip(m.body).marker orelse continue;
-                    if (mk != .issue) continue;
-                    for (issues) |i| {
-                        const other = !std.mem.eql(u8, i.id, mk.issue);
-                        if (other or ctx.numberOf(i) != null) continue;
-                        if (!found.contains(i.id)) try found.put(ctx.arena, i.id, m);
-                    }
+                    if (m.pull_request or !ctx.state.trusts(m.author)) continue;
+                    try rememberMade(ctx, found, m);
                 }
-                return found;
+            }
+
+            fn rememberMade(
+                ctx: *Run,
+                found: *std.StringHashMapUnmanaged(ic.Issue),
+                m: ic.Issue,
+            ) !void {
+                const mk = text.strip(m.body).marker orelse return;
+                if (mk == .issue and !found.contains(mk.issue)) {
+                    try found.put(ctx.arena, mk.issue, m);
+                }
             }
 
             fn exportIssue(
@@ -227,9 +262,17 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 issue: HubIssue,
                 made_before: std.StringHashMapUnmanaged(ic.Issue),
             ) Error!?Done {
+                if (issue.has_local_only) return null;
                 const number = ctx.numberOf(issue) orelse {
                     if (issue.deleted) return null;
                     if (made_before.get(issue.id)) |m| return try ctx.adopt(issue, m);
+                    if (ctx.state.pendingFor(issue.id)) |p| {
+                        // No matching response and no way to prove whose create this was.
+                        const author = p.account orelse return error.Forbidden;
+                        if (!ctx.verified_account or !ctx.account.sameAccount(author)) {
+                            return error.Forbidden;
+                        }
+                    }
                     // Maybe already there: waits for `mirror link`.
                     if (ctx.state.proposed(issue.id)) return .{
                         .id = issue.id,
@@ -247,6 +290,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     };
                     return try ctx.create(issue);
                 };
+                ctx.state.dropPending(issue.id);
                 if (issue.deleted) return try ctx.remove(issue, number);
                 return try ctx.update(issue, number);
             }
@@ -320,6 +364,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             fn desiredState(ctx: *const Run, issue: HubIssue) struct { ic.State, ?ic.StateReason } {
                 if (!ctx.self.repo.isDone(issue)) return .{ .open, null };
+                if (ctx.r.forge != .github) return .{ .closed, null };
                 // The Reason field, else a done state's name (`duplicate`,
                 // `wontfix`).
                 const named = switch (issue.state) {
@@ -364,15 +409,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return c.kind == .comment and !c.is_merge;
             }
 
-            /// The comment's whole text: subject, blank line, body.
-            fn commentText(ctx: *Run, c: Comment) Allocator.Error![]const u8 {
-                if (c.history.len > 0) return c.history[c.history.len - 1].text;
-                if (c.body.len == 0) return c.subject;
-                return std.fmt.allocPrint(ctx.arena, "{s}\n\n{s}", .{
-                    c.subject, try std.mem.join(ctx.arena, "\n", c.body),
-                });
-            }
-
             /// The comment came from this forge: its text there is its author's.
             fn commentFromHere(ctx: *const Run, c: Comment) ?u64 {
                 const cid = c.provider_comment_id orelse return null;
@@ -381,7 +417,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             }
 
             fn desiredComment(ctx: *Run, c: Comment) Allocator.Error![]const u8 {
-                const t = try ctx.refsOut(try ctx.commentText(c));
+                const t = try ctx.refsOut(try c.currentText(ctx.arena));
                 if (ctx.commentFromHere(c) != null) return t;
                 const hex = c.oid.hex();
                 const origin: ?text.Origin = if (c.provider_comment_id) |cid| blk: {
@@ -437,6 +473,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     return d;
                 }
                 try ctx.write();
+                if (ctx.state.pendingFor(issue.id) == null) {
+                    const now = (try ctx.self.repo.identity(ctx.arena, null)).committer.time;
+                    try ctx.state.addPending(ctx.arena, .{
+                        .uuid = issue.id,
+                        .since = now,
+                        .account = if (ctx.verified_account) ctx.account else null,
+                    });
+                    try ctx.save();
+                }
                 const new: ic.NewIssue = .{
                     .title = issue.title,
                     .body = body,
@@ -450,6 +495,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         var again = new;
                         again.assignees = &.{};
                         d.unassigned = try both(ctx.arena, missing, assignees);
+                        try ctx.write();
                         break :blk try ctx.self.forge.createIssue(ctx.arena, again);
                     } else return err,
                     else => return err,
@@ -458,6 +504,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 ctx.saw(made.updated);
                 try ctx.learn(made.author);
                 try ctx.recordIssue(issue, made.number);
+                ctx.state.dropPending(issue.id);
                 var snap: state_mod.Issue = .{
                     .uuid = issue.id,
                     .number = made.number,
@@ -470,6 +517,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     .refused = if (d.unassigned.len > missing.len) assignees else &.{},
                     .milestone = ctx.milestoneOf(issue),
                 };
+                if (made.observed) |observed| {
+                    const refused = snap.refused;
+                    snap = try ctx.snapshotOf(issue.id, observed);
+                    snap.refused = refused;
+                }
+                try ctx.checkpoint(snap);
                 const st, const reason = ctx.desiredState(issue);
                 if (st == .closed) {
                     try ctx.write();
@@ -478,15 +531,16 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         .state_reason = reason,
                     });
                     ctx.saw(e.updated);
-                    snap.state = .closed;
-                    snap.reason = reason;
+                    snap.state = if (e.observed) |observed| observed.state else .closed;
+                    snap.reason = if (e.observed) |observed| observed.state_reason else reason;
+                    try ctx.checkpoint(snap);
                 }
                 if (issue.locked) {
                     try ctx.write();
                     try ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason);
                     snap.locked = true;
                 }
-                try ctx.state.put(ctx.arena, snap);
+                try ctx.checkpoint(snap);
                 try ctx.syncComments(issue, made.number, &d, false);
                 return d;
             }
@@ -494,8 +548,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// An issue a stopped run made: recorded now.
             fn adopt(ctx: *Run, issue: HubIssue, m: ic.Issue) Error!Done {
                 if (!ctx.options.dry_run) try ctx.recordIssue(issue, m.number);
+                ctx.state.dropPending(issue.id);
                 ctx.saw(m.updated);
-                try ctx.state.put(ctx.arena, try ctx.snapshotOf(issue.id, m));
                 var d = try ctx.update(issue, m.number);
                 d.repaired += 1;
                 d.action = .created;
@@ -521,6 +575,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{
                     .uuid = uuid,
                     .number = m.number,
+                    .id = m.id,
                     .title = fingerprint(m.title),
                     .body = content(m.body),
                     .footer = fingerprint(text.footerOf(m.body)),
@@ -611,11 +666,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (!patch.isEmpty() and !ctx.options.dry_run) {
                     try ctx.write();
                     const forge = ctx.self.forge;
-                    _ = forge.editIssue(ctx.arena, number, patch) catch |err| switch (err) {
+                    const answer = forge.editIssue(ctx.arena, number, patch);
+                    const edited = answer catch |err| switch (err) {
                         error.Rejected => if (patch.assignees != null) blk: {
                             var again = patch;
                             again.assignees = null;
                             d.unassigned = try both(ctx.arena, missing, assignees);
+                            try ctx.write();
                             break :blk try ctx.self.forge.editIssue(ctx.arena, number, again);
                         } else return err,
                         else => return err,
@@ -636,6 +693,23 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         snap.refused = if (refused) assignees else &.{};
                     }
                     if (patch.milestone != null) snap.milestone = ctx.milestoneOf(issue);
+                    if (edited.observed) |observed| {
+                        const actual = try ctx.snapshotOf(issue.id, observed);
+                        if (patch.title != null) snap.title = actual.title;
+                        if (patch.body != null) {
+                            snap.body = actual.body;
+                            snap.footer = actual.footer;
+                        }
+                        if (patch.state != null) {
+                            snap.state = actual.state;
+                            snap.reason = actual.reason;
+                        }
+                        if (patch.labels != null) snap.labels = actual.labels;
+                        if (patch.assignees != null) snap.assignees = actual.assignees;
+                        if (patch.milestone != null) snap.milestone = actual.milestone;
+                    }
+                    ctx.saw(edited.updated);
+                    try ctx.checkpoint(snap);
                 }
                 // Locked or unlocked here: there too, before the comments
                 // (a lock holds new ones back).
@@ -671,8 +745,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 var snap = snap_ptr.*;
                 var kept: std.ArrayList(state_mod.Comment) = .empty;
                 try kept.appendSlice(ctx.arena, snap.comments);
-                // What a stopped run posted: marker → forge id, read once.
-                var posted: ?std.StringHashMapUnmanaged(u64) = null;
+                // What a stopped run posted, including its observed body.
+                var posted: ?std.StringHashMapUnmanaged(ic.Comment) = null;
                 for (issue.comments) |c| {
                     if (!isText(c)) continue;
                     const hex = c.oid.hex();
@@ -693,6 +767,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             else => return err,
                         };
                         removeKept(&kept, oid);
+                        snap.comments = kept.items;
+                        try ctx.checkpoint(snap);
                         continue;
                     }
                     const want = try ctx.desiredComment(c);
@@ -707,15 +783,17 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         d.comments_edited += 1;
                         if (ctx.options.dry_run) continue;
                         try ctx.write();
-                        const edited = forge.editComment(ctx.arena, number, id, want);
-                        _ = edited catch |err| switch (err) {
-                            error.NotFound => {
-                                removeKept(&kept, oid);
-                                continue;
-                            },
-                            else => return err,
-                        };
-                        setKept(&kept, oid, id, content(want));
+                        const edited = forge.editComment(ctx.arena, number, id, want) catch |err|
+                            switch (err) {
+                                error.NotFound => {
+                                    removeKept(&kept, oid);
+                                    continue;
+                                },
+                                else => return err,
+                            };
+                        setKept(&kept, oid, id, content(edited.body orelse want));
+                        snap.comments = kept.items;
+                        try ctx.checkpoint(snap);
                         continue;
                     }
                     // Locked: held until it is unlocked.
@@ -726,12 +804,21 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     d.comments_posted += 1;
                     if (ctx.options.dry_run) continue;
                     if (posted == null) posted = try ctx.postedByMarker(number);
-                    if (posted.?.get(oid)) |id| {
+                    if (posted.?.get(oid)) |rc| {
                         // Posted by a run that stopped before recording it.
                         d.comments_posted -= 1;
                         d.repaired += 1;
-                        try ctx.recordComment(issue, number, c.oid, id);
-                        try kept.append(ctx.arena, kept1(oid, id, want));
+                        try ctx.recordComment(issue, number, c.oid, rc.id);
+                        try kept.append(ctx.arena, kept1(oid, rc.id, rc.body));
+                        snap.comments = kept.items;
+                        try ctx.checkpoint(snap);
+                        if (!std.mem.eql(u8, &content(rc.body), &content(want))) {
+                            try ctx.write();
+                            const edited = try forge.editComment(ctx.arena, number, rc.id, want);
+                            setKept(&kept, oid, rc.id, content(edited.body orelse want));
+                            try ctx.checkpoint(snap);
+                            d.comments_edited += 1;
+                        }
                         continue;
                     }
                     try ctx.write();
@@ -739,22 +826,24 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     ctx.saw(made.updated);
                     try ctx.learn(made.author);
                     try ctx.recordComment(issue, number, c.oid, made.id);
-                    try kept.append(ctx.arena, kept1(oid, made.id, want));
+                    try kept.append(ctx.arena, kept1(oid, made.id, made.body orelse want));
+                    snap.comments = kept.items;
+                    try ctx.checkpoint(snap);
                 }
                 snap.comments = kept.items;
                 try ctx.state.put(ctx.arena, snap);
             }
 
-            fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(u64) {
-                var out: std.StringHashMapUnmanaged(u64) = .empty;
+            fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(ic.Comment) {
+                var out: std.StringHashMapUnmanaged(ic.Comment) = .empty;
                 const remote = ctx.self.forge.comments(ctx.arena, number) catch |err| switch (err) {
                     error.NotFound => return out,
                     else => return err,
                 };
                 for (remote) |rc| {
-                    if (!ctx.state.trusts(rc.author.login)) continue;
+                    if (!ctx.state.trusts(rc.author)) continue;
                     const mk = text.strip(rc.body).marker orelse continue;
-                    if (mk == .comment) try out.put(ctx.arena, mk.comment, rc.id);
+                    if (mk == .comment) try out.put(ctx.arena, mk.comment, rc);
                 }
                 return out;
             }
@@ -809,6 +898,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     d.fields = &.{"deleted"};
                 }
                 ctx.state.remove(issue.id);
+                try ctx.save();
                 return d;
             }
         };
@@ -819,21 +909,26 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             var rebuilt = false;
             var state = (try store.load(arena, &rebuilt)) orelse state_mod.State{};
             const url = try std.fmt.allocPrint(arena, "{f}", .{r});
-            if (!std.mem.eql(u8, state.url, url) or !std.mem.eql(u8, state.host, r.host)) {
-                // Another repository under this name: what was seen there
-                // says nothing about this one.
-                if (state.url.len > 0) rebuilt = true;
+            if (state.url.len == 0) {
                 state = .{ .url = url, .host = r.host };
-            }
+            } else if (!state.matches(r)) return error.InvalidValue;
             try self.forge.check(arena);
             // A token that can't say which account it is (Forgejo's limited
             // to the repository): the one the state knows, until a write
             // says (`learn`).
-            const account: ic.User = self.forge.me(arena) catch |err| switch (err) {
-                error.Forbidden => state.account orelse .{ .login = "" },
+            const verified: ?ic.User = self.forge.me(arena) catch |err| switch (err) {
+                error.Forbidden => null,
                 else => return err,
             };
-            if (account.login.len > 0) try state.setAccount(arena, account);
+            const account = verified orelse state.account orelse ic.User{ .login = "" };
+            if (verified) |a| try state.setAccount(arena, a);
+            var local_budget: ic.WriteBudget = .{ .limit = options.max_writes };
+            const budget = options.budget orelse &local_budget;
+            const used_before = budget.used;
+            if (comptime ic.WriteBudget.countsRequests(F)) self.forge.setWriteBudget(budget);
+            defer if (comptime ic.WriteBudget.countsRequests(F)) {
+                if (options.budget == null) self.forge.setWriteBudget(null);
+            };
             var ctx: Run = .{
                 .self = self,
                 .arena = arena,
@@ -841,10 +936,19 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 .r = r,
                 .state = state,
                 .account = account,
+                .verified_account = verified != null,
+                .budget = budget,
+                .store = &store,
             };
             var done: std.ArrayList(Done) = .empty;
             var failures: std.ArrayList(Failure) = .empty;
-            var result: Result = .{ .repository = r, .done = &.{}, .failures = &.{}, .writes = 0 };
+            var result: Result = .{
+                .target = self.name,
+                .repository = r,
+                .done = &.{},
+                .failures = &.{},
+                .writes = 0,
+            };
             result.state_rebuilt = rebuilt;
 
             const issues = try self.repo.loadAll(arena);
@@ -853,10 +957,11 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 try ctx.milestone_names.put(arena, m.id, m.name);
             }
             std.mem.sort(HubIssue, issues, {}, byCreated);
-            const made_before = try ctx.madeBefore(issues);
+            const made_before = try ctx.madeBefore();
             for (issues, 0..) |issue, n| {
                 if (options.progress) |p| p.call(p.context, n, issues.len);
                 if (options.only) |only| if (!only.contains(issue.id)) continue;
+                if (options.hold) |hold| if (hold.contains(issue.id)) continue;
                 const d = ctx.exportIssue(issue, made_before) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     const problem = try arena.dupe(u8, self.forge.problem());
@@ -880,13 +985,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             if (!options.dry_run) {
                 const who = try self.repo.identity(arena, null);
                 const message = try std.fmt.allocPrint(arena, "Export to {f}: {d} writes\n", .{
-                    r, ctx.writes,
+                    r, budget.used - used_before,
                 });
                 try store.save(arena, &ctx.state, who, message);
             }
             result.done = done.items;
             result.failures = failures.items;
-            result.writes = ctx.writes;
+            result.writes = budget.used - used_before;
             return result;
         }
 
@@ -961,17 +1066,10 @@ fn sameSet(a: []const []const u8, b: []const []const u8) bool {
 
 /// `github:o/r#12` or `github:o/r#comment-3`: its repository.
 pub fn repositoryOf(provider_id: []const u8) ?ic.Repository {
-    const hash = std.mem.findScalarLast(u8, provider_id, '#') orelse return null;
-    return ic.Repository.parse(provider_id[0..hash]) catch null;
+    return ic.Repository.fromProviderId(provider_id);
 }
 
-/// `…#comment-123` of this repository: 123.
-pub fn commentNumber(r: ic.Repository, cid: []const u8) ?u64 {
-    var buf: [256]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&buf, "{f}#comment-", .{r}) catch return null;
-    if (!std.mem.startsWith(u8, cid, prefix)) return null;
-    return std.fmt.parseInt(u64, cid[prefix.len..], 10) catch null;
-}
+pub const commentNumber = ic.Repository.commentNumber;
 
 pub fn issueUrl(arena: Allocator, r: ic.Repository, number: u64) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "https://{s}/{s}/{s}/issues/{d}", .{
@@ -1079,7 +1177,7 @@ test "export: create, then nothing to do, then the hub's edits" {
     try testing.expectEqualStrings("Same here", sc.text);
     const rb = try t.remoteOf(b.id);
     try testing.expectEqual(ic.State.closed, rb.state);
-    try testing.expectEqual(ic.StateReason.not_planned, rb.state_reason.?);
+    try testing.expectEqual(@as(?ic.StateReason, null), rb.state_reason);
     // The records are upstream's.
     const ha = try t.hub(a.id);
     try testing.expectEqualStrings("forgejo:acme/app#2", ha.provider_ids[0]);
@@ -1134,6 +1232,8 @@ test "export: a crash after the forge made the issue, or a comment" {
     try testing.expectEqual(error.Network, r.stopped.?);
     try testing.expectEqual(@as(usize, 1), t.forge.count());
     t.forge.fail_at = null;
+    // The losing response predates a change of credentials.
+    t.forge.account = .{ .login = "ada", .id = 901 };
     const r2 = try t.run(.{});
     try testing.expectEqual(@as(usize, 0), r2.failures.len);
     try testing.expectEqual(@as(usize, 2), t.forge.count());
@@ -1158,6 +1258,7 @@ test "export: a done state without a Reason closes with what its name says" {
     var t: Fixture = .{};
     defer t.fx.deinit();
     try t.setUp(48);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
     const c = try t.repo.create(t.arena, .{ .title = "Same as another" }, .{});
     _ = try t.repo.setState(t.arena, c.id, .{ .state = .{ .other = "duplicate" } }, .{});
     const d = try t.repo.create(t.arena, .{ .title = "Not doing it" }, .{});
@@ -1258,7 +1359,11 @@ test "export: an assignee the forge refuses; the write budget" {
     }, .{});
     _ = try t.repo.create(t.arena, .{ .title = "Second" }, .{});
     _ = try t.repo.create(t.arena, .{ .title = "Third" }, .{});
-    const r = try t.run(.{ .max_writes = 1 });
+    const capped = try t.run(.{ .max_writes = 1 });
+    try testing.expectEqual(error.WriteBudget, capped.stopped.?);
+    try testing.expectEqual(@as(u32, 1), capped.writes);
+    try testing.expectEqual(@as(usize, 0), t.forge.count());
+    const r = try t.run(.{ .max_writes = 2 });
     try testing.expectEqual(error.WriteBudget, r.stopped.?);
     try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
     try testing.expectEqual(@as(usize, 1), t.forge.count());

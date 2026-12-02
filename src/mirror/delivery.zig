@@ -38,6 +38,7 @@ pub fn Checker(comptime B: type) type {
         const Self = @This();
 
         store: sent_mod.Store(B),
+        repository: ?ic.Repository = null,
         /// A clone that pushes (`Sender.Mode.author`): its records only
         /// say what the push hands the hub, so only an issue the hub's
         /// mirror took in from the forge first, under its UUID, is judged.
@@ -65,16 +66,22 @@ pub fn Checker(comptime B: type) type {
             const self: *Self = @ptrCast(@alignCast(context));
             const loaded = try self.store.load(arena, local.id);
             const rec = loaded.record;
-            if (loaded.blob == null) return .not_sent;
-            if (self.author) {
-                const sent_as = rec.provider orelse return .not_sent;
-                const came = remote.origin_provider_id orelse return .not_sent;
-                if (!std.mem.eql(u8, came, sent_as)) return .not_sent;
+            const sent_as = rec.provider orelse return .not_sent;
+            const r = exporter.repositoryOf(sent_as) orelse return .not_sent;
+            if (self.repository) |expected| if (!expected.eql(r)) return .not_sent;
+            const number = r.numberOf(sent_as) orelse return .not_sent;
+            if (rec.number != number) return .not_sent;
+            const came = remote.origin_provider_id;
+            if (came == null or r.numberOf(came.?) != number) {
+                if (self.author) return .not_sent;
+                for (remote.provider_ids) |provider| {
+                    if (r.numberOf(provider) == number) break;
+                } else return .not_sent;
             }
             const me: Me = .{
                 .emails = self.emails,
                 .login = rec.account,
-                .repository = if (rec.provider) |p| exporter.repositoryOf(p) else null,
+                .repository = r,
             };
             return judge(arena, me, rec, local, remote, local_only);
         }

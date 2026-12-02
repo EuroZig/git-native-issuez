@@ -76,16 +76,19 @@ fn repoName(arena: std.mem.Allocator, r: contract.Repository) []const u8 {
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ r.owner, r.name }) catch r.name;
 }
 
-/// After a push was refused: if the forge says you can't push there, ask
-/// once whether to send through it instead (remembered). True: send now.
-pub fn offer(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []const u8) bool {
-    if (setting(B, ctx, backend, remote) != .unset) return false;
-    const r = target(B, ctx, backend, remote) orelse return false;
-    var conn = forge_mod.open(B, ctx, r, .{}) orelse return false;
+pub const Offer = struct {
+    repository: contract.Repository,
+    login: []const u8,
+};
+
+/// Shared eligibility check. An anonymous or ambiguous response is not consent.
+pub fn probe(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []const u8) ?Offer {
+    if (setting(B, ctx, backend, remote) != .unset) return null;
+    const r = target(B, ctx, backend, remote) orelse return null;
+    var conn = forge_mod.open(B, ctx, r, .{}) orelse return null;
     defer conn.deinit();
     const forge = &conn.forge;
     const can = forge.canPush(ctx.arena) catch null;
-    const name = repoName(ctx.arena, r);
     const site = r.forge.displayName();
     if (can == null) {
         if (conn.credential == null and conn.kind == .http) ctx.err.print(
@@ -93,27 +96,36 @@ pub fn offer(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []
                 "      sign in with git issue auth login --host {s}, then sync again\n",
             .{ site, r.host },
         ) catch {};
-        return false;
+        return null;
     }
-    if (can.?) return false;
-    const me = forge.me(ctx.arena) catch return false;
+    if (can.?) return null;
+    const me = forge.me(ctx.arena) catch return null;
+    if (me.login.len == 0) return null;
+    return .{ .repository = r, .login = me.login };
+}
+
+/// Offer once after a refused push. True means send now.
+pub fn offer(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []const u8) bool {
+    const choice = probe(B, ctx, backend, remote) orelse return false;
+    const name = repoName(ctx.arena, choice.repository);
+    const site = choice.repository.forge.displayName();
     const stdin = std.Io.File.stdin();
     if (!(stdin.isTty(ctx.io) catch false)) {
         ctx.err.print(
             "hint: you can't push to {s}. To send your issues and comments to {s}\n" ++
                 "      as @{s} instead: git config issue.{s}.send true\n",
-            .{ name, site, me.login, remote },
+            .{ name, site, choice.login, remote },
         ) catch {};
         return false;
     }
     ctx.err.print("You can't push to {s}. Send your issues and comments to {s} as @{s}? [Y/n] ", .{
-        name, site, me.login,
+        name, site, choice.login,
     }) catch {};
     ctx.err.flush() catch {};
     var buf: [256]u8 = undefined;
     var rd = stdin.readerStreaming(ctx.io, &buf);
     const line = rd.interface.takeDelimiter('\n') catch null;
-    const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
+    const answer = std.mem.trim(u8, line orelse return false, " \t\r\n");
     const yes = answer.len == 0 or answer[0] == 'y' or answer[0] == 'Y';
     remember(B, ctx, backend, remote, yes);
     if (!yes) ctx.err.print(
@@ -137,7 +149,9 @@ pub fn checker(
         emails.append(arena, id.author.email) catch return null;
     } else |_| {}
     const c = arena.create(issuez.mirror.delivery.Checker(B)) catch return null;
+    const destination = target(B, ctx, backend, remote) orelse return null;
     c.* = .init(backend, remoteKey(arena, remote) catch return null, emails.items);
+    c.repository = destination;
     c.author = author;
     return c;
 }
@@ -148,7 +162,10 @@ pub fn run(
     ctx: *context.Context(B),
     repo: issuez.engine.Repo(B),
     remote: []const u8,
+    report: ?*?issuez.mirror.sender.Result,
 ) u8 {
+    var lock = @import("cmd/export.zig").Lock.take(B, ctx) orelse return common.exit_tempfail;
+    defer lock.release(ctx);
     const arena = ctx.arena;
     const r = target(B, ctx, repo.backend, remote) orelse return common.fail(
         ctx.err,
@@ -165,6 +182,7 @@ pub fn run(
         ) catch {};
         return common.exit_error;
     }
+    if (!@import("cmd/mirror.zig").canPublish(B, ctx, &conn.forge)) return common.exit_error;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{
         .remote = remoteKey(arena, remote) catch return common.oom(ctx.err),
@@ -175,6 +193,7 @@ pub fn run(
         ctx.err.writeAll("\n") catch {};
         return common.exit_error;
     };
+    if (report) |p| p.* = result;
     printResult(ctx, r, result, false);
     if (result.stopped != null) return common.exit_tempfail;
     return if (result.failures.len > 0) common.exit_error else common.exit_ok;
@@ -190,7 +209,10 @@ pub fn asAuthor(
     repo: issuez.engine.Repo(B),
     remote: []const u8,
     as_me: issuez.mirror.sender.AsMe,
+    report: ?*?issuez.mirror.sender.Result,
 ) void {
+    var lock = @import("cmd/export.zig").Lock.take(B, ctx) orelse return;
+    defer lock.release(ctx);
     const arena = ctx.arena;
     const r = as_me.repository;
     const site = r.forge.displayName();
@@ -209,6 +231,7 @@ pub fn asAuthor(
         ) catch {};
         return;
     }
+    if (!@import("cmd/mirror.zig").canPublish(B, ctx, &conn.forge)) return;
     const key = remoteKey(arena, remote) catch return;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{ .remote = key, .mode = .author }) catch |e| {
@@ -220,6 +243,7 @@ pub fn asAuthor(
         ctx.err.writeAll("; its mirror posts them\n") catch {};
         return;
     };
+    if (report) |p| p.* = result;
     printResult(ctx, r, result, true);
     _ = issuez.mirror.sender.link(B, repo, arena, key, r) catch |e| {
         ctx.err.print("warning: couldn't record what went to {s}: {s}\n", .{

@@ -111,6 +111,11 @@ const SyncWorker = struct {
         w.kind = kind;
         w.auto = auto;
         w.fetched = fetched;
+        w.readSshConfig();
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn readSshConfig(w: *SyncWorker) void {
         // Read each time: git config may have changed meanwhile.
         var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
         defer arena_state.deinit();
@@ -118,7 +123,6 @@ const SyncWorker = struct {
             "GIT_SSH_COMMAND",
         ) != null or w.environ_map.get("GIT_SSH") != null or
             (w.config.configGet(arena_state.allocator(), "core.sshCommand") catch null) != null;
-        w.task = try w.io.concurrent(work, .{w});
     }
 
     fn work(w: *SyncWorker) void {
@@ -128,28 +132,30 @@ const SyncWorker = struct {
         w.post(.sync_done);
     }
 
+    fn environment(w: *SyncWorker, a: std.mem.Allocator) !std.process.Environ.Map {
+        // Without a terminal, ssh can't ask there or open an askpass window.
+        var env = try w.environ_map.clone(a);
+        try env.put("SSH_ASKPASS_REQUIRE", "never");
+        if (!w.own_ssh) {
+            var ssh_buf: [512]u8 = undefined;
+            try env.put("GIT_SSH_COMMAND", sync_job.sshCommand(&ssh_buf, w.controlDir(a)));
+        }
+        return env;
+    }
+
+    fn openGit(w: *SyncWorker, env: *const std.process.Environ.Map) !GitProcess {
+        return GitProcess.open(w.io, w.gpa, .{
+            .path = ".",
+            .environ_map = env,
+            .no_terminal = true,
+        });
+    }
+
     fn job(w: *SyncWorker, a: std.mem.Allocator) sync_job.Summary {
         const remote = w.remote_buf[0..w.remote_len];
         var out: sync_job.Summary = .{ .kind = w.kind, .auto = w.auto };
         out.setRemote(remote);
-        const git_or_error = blk: {
-            // Without the terminal (`no_terminal`), ssh can't ask there,
-            // and no askpass window asks instead.
-            var env = w.environ_map.clone(a) catch |e| break :blk e;
-            env.put("SSH_ASKPASS_REQUIRE", "never") catch |e| break :blk e;
-            if (!w.own_ssh) {
-                var ssh_buf: [512]u8 = undefined;
-                env.put(
-                    "GIT_SSH_COMMAND",
-                    sync_job.sshCommand(&ssh_buf, w.controlDir(a)),
-                ) catch |e| break :blk e;
-            }
-            break :blk GitProcess.open(
-                w.io,
-                w.gpa,
-                .{ .path = ".", .environ_map = &env, .no_terminal = true },
-            );
-        };
+        const git_or_error = if (w.environment(a)) |env| w.openGit(&env) else |e| e;
         var git = git_or_error catch |e| {
             out.fail(
                 "{s} with {s} failed: {f}",
@@ -759,23 +765,40 @@ const ImportWorker = struct {
     }
 };
 
-/// Runs `git issue sync --json` as a process of its own: the same lock,
-/// trust and visibility checks, and git remote sync, as a cron run.
+/// The CLI's sync pipeline, with the TUI worker's Git process and progress.
+pub const SyncCall = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    git: *GitProcess,
+    env: *std.process.Environ.Map,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    remote: ?[]const u8,
+    progress: ?issuez.sync.Progress,
+};
+const SyncCommand = *const fn (SyncCall) u8;
+
 const MirrorWorker = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
-    environ_map: *const std.process.Environ.Map,
+    worker: *SyncWorker,
+    command: SyncCommand,
     loop: *vaxis.Loop(Event),
     task: ?std.Io.Future(void) = null,
     stopping: std.atomic.Value(bool) = .init(false),
     ok: bool = true,
     text_buf: [400]u8 = undefined,
     text_len: usize = 0,
+    offer: sync_job.Summary = .{ .kind = .sync, .auto = false },
 
-    fn start(context: *anyopaque) anyerror!void {
+    fn start(context: *anyopaque, remote: ?[]const u8) anyerror!void {
         const w: *MirrorWorker = @ptrCast(@alignCast(context));
         if (w.task != null) return error.MirrorRunning;
-        w.task = try w.io.concurrent(work, .{w});
+        w.worker.readSshConfig();
+        const name = if (remote) |n| try w.gpa.dupe(u8, n) else null;
+        errdefer if (name) |n| w.gpa.free(n);
+        w.task = try w.io.concurrent(work, .{ w, name });
     }
 
     fn text(w: *const MirrorWorker) []const u8 {
@@ -788,68 +811,118 @@ const MirrorWorker = struct {
         w.text_len = t.len;
     }
 
-    fn work(w: *MirrorWorker) void {
+    fn work(w: *MirrorWorker, remote: ?[]const u8) void {
+        defer if (remote) |n| w.gpa.free(n);
         var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        w.run(a) catch |e| w.say(false, "mirror failed: {t}", .{e});
+        w.run(a, remote) catch |e| w.say(false, "sync failed: {t}", .{e});
         if (w.stopping.load(.acquire)) return;
         w.loop.postEvent(.mirror_done) catch |err| if (err == error.Canceled) w.io.recancel();
     }
 
-    fn run(w: *MirrorWorker, a: std.mem.Allocator) !void {
-        const self_exe = try mainBinary(a, try std.process.executablePathAlloc(w.io, a));
-        const r = try std.process.run(a, w.io, .{
-            .argv = &.{ self_exe, "sync", "--json" },
-            .environ_map = w.environ_map,
+    fn run(w: *MirrorWorker, a: std.mem.Allocator, remote: ?[]const u8) !void {
+        w.offer.offer_len = 0;
+        var env = try w.worker.environment(a);
+        var git = try w.worker.openGit(&env);
+        defer git.close();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err: std.Io.Writer.Allocating = .init(a);
+        const code = w.command(.{
+            .io = w.io,
+            .gpa = w.gpa,
+            .arena = a,
+            .git = &git,
+            .env = &env,
+            .out = &out.writer,
+            .err = &err.writer,
+            .remote = remote,
+            .progress = if (remote != null) .{
+                .context = w.worker,
+                .phase = SyncWorker.onPhase,
+            } else null,
         });
-        const code: u8 = switch (r.term) {
-            .exited => |c| c,
-            else => 255,
-        };
-        if (code != 0 and code != 1) {
-            // Setup, held deletes, the lock or a rate limit: its own words.
-            var lines = std.mem.splitScalar(u8, std.mem.trim(u8, r.stderr, " \t\r\n"), '\n');
-            const first = lines.next() orelse "";
-            const why = if (first.len > 0) first else "exit code";
-            if (code == 75) return w.say(false, "mirror: try again later: {s}", .{why});
-            return w.say(false, "mirror: {s}", .{why});
-        }
-        w.summarize(a, r.stdout, code == 0) catch w.say(code == 0, "mirrored", .{});
+        const details = std.mem.trim(u8, err.written(), " \t\r\n");
+        var lines = std.mem.splitScalar(u8, details, '\n');
+        const first = lines.first();
+        if (out.written().len > 0) return w.summarize(a, out.written(), code == 0, first);
+        if (remote) |name| return w.say(false, "sync with {s} failed: {s}", .{ name, first });
+        w.say(false, "mirror: {s}", .{first});
     }
 
     /// "mirrored: github 2 in, 1 out · codeberg 0 in, 3 out".
-    fn summarize(w: *MirrorWorker, a: std.mem.Allocator, out: []const u8, ok: bool) !void {
+    fn summarize(
+        w: *MirrorWorker,
+        a: std.mem.Allocator,
+        out: []const u8,
+        ok: bool,
+        problem: []const u8,
+    ) !void {
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{});
         var b: std.Io.Writer.Allocating = .init(a);
         const bw = &b.writer;
-        try bw.writeAll(if (ok) "mirrored:" else "mirrored, with failures:");
+        const remote = v.object.get("remote") orelse .null;
+        if (remote == .object) {
+            const fields = remote.object;
+            const merged = fields.get("merged").?.object;
+            var incoming: i64 = 0;
+            for ([_][]const u8{ "created", "fast_forwarded", "merged", "replaced" }) |key| {
+                if (merged.get(key)) |n| incoming += n.integer;
+            }
+            const name = fields.get("name").?.string;
+            try bw.print("{s} with {s}: {d} in, {d} out", .{
+                if (ok) "synced" else "sync", name, incoming, fields.get("pushed").?.integer,
+            });
+            if (v.object.get("send_offer")) |offer| if (offer == .object) {
+                const repo = offer.object.get("repository").?.object;
+                w.offer.setRemote(name);
+                w.offer.setOffer("Send your issues and comments to {s}/{s} on {s} as @{s}?", .{
+                    repo.get("owner").?.string,
+                    repo.get("name").?.string,
+                    repo.get("host").?.string,
+                    offer.object.get("login").?.string,
+                });
+            };
+        }
+        if (v.object.get("delivery")) |delivery| if (delivery == .object) {
+            var sent: i64 = 0;
+            for (delivery.object.get("sent").?.object.values()) |n| sent += n.integer;
+            try bw.print(" · {d} sent as @{s}", .{ sent, delivery.object.get("login").?.string });
+        };
         const pulled = v.object.get("pulled").?.array.items;
+        if (pulled.len > 0 or remote == .null) {
+            if (remote != .null) try bw.writeAll(" · ");
+            try bw.writeAll(if (ok) "mirrored:" else "mirrored, with failures:");
+        }
         const pushed = v.object.get("pushed").?.array.items;
         for (pulled, 0..) |p, i| {
             const o = p.object;
             const in = o.get("imported").?.integer + o.get("applied").?.integer;
-            const writes = if (i < pushed.len) pushed[i].object.get("writes").?.integer else 0;
+            const name = o.get("target").?.string;
+            const report = for (pushed) |write| {
+                const target = write.object.get("target").?.string;
+                if (std.mem.eql(u8, target, name)) break write.object;
+            } else null;
+            const writes = if (report) |r| r.get("writes").?.integer else 0;
             try bw.print("{s} {s} {d} in, {d} out", .{
                 if (i == 0) "" else " ·",
-                o.get("target").?.string,
+                name,
                 in,
                 writes,
             });
+            if (report) |r| {
+                const failure = r.get("stopped").?;
+                if (failure == .string) try bw.print(" ({s})", .{failure.string});
+            }
         }
         if (v.object.get("problem")) |pr| if (pr == .string) try bw.print(": {s}", .{pr.string});
+        if (!ok) {
+            if (v.object.get("failed_phase")) |p| if (p == .string) {
+                try bw.print(" · {s} failed", .{p.string});
+            };
+            if (problem.len > 0) try bw.print(": {s}", .{problem});
+        }
         w.say(ok, "{s}", .{b.written()});
-    }
-
-    /// `git-issue`, also when this runs as an entry point's copy
-    /// (`git-issue-tui.exe`), which would take `mirror` as its argument.
-    fn mainBinary(a: std.mem.Allocator, path: []const u8) ![]const u8 {
-        const sep = std.mem.findLastAny(u8, path, "/\\");
-        const dir = if (sep) |i| path[0 .. i + 1] else "";
-        const base = path[dir.len..];
-        if (!std.mem.startsWith(u8, base, "git-issue-")) return path;
-        const exe = std.ascii.endsWithIgnoreCase(base, ".exe");
-        return std.fmt.allocPrint(a, "{s}git-issue{s}", .{ dir, if (exe) ".exe" else "" });
     }
 
     fn finish(w: *MirrorWorker) void {
@@ -1041,6 +1114,7 @@ pub fn main(
     out: *std.Io.Writer,
     err: *std.Io.Writer,
     args: []const []const u8,
+    sync_command: SyncCommand,
 ) u8 {
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
@@ -1080,7 +1154,7 @@ pub fn main(
         return 1;
     };
 
-    run(io, gpa, environ_map, app, git.common_dir.?) catch |e| {
+    run(io, gpa, environ_map, app, git.common_dir.?, sync_command) catch |e| {
         err.print("git-issue: tui failed: {t}\n", .{e}) catch {};
         return 1;
     };
@@ -1109,6 +1183,7 @@ fn run(
     environ_map: *std.process.Environ.Map,
     app: *App,
     git_dir: []const u8,
+    sync_command: SyncCommand,
 ) !void {
     var buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &buffer);
@@ -1230,7 +1305,8 @@ fn run(
     var mirror_worker: MirrorWorker = .{
         .io = io,
         .gpa = gpa,
-        .environ_map = environ_map,
+        .worker = &worker,
+        .command = sync_command,
         .loop = &loop,
     };
     app.mirror_runner = .{ .context = &mirror_worker, .start = MirrorWorker.start };
@@ -1324,6 +1400,7 @@ fn run(
             .mirror_done => blk: {
                 mirror_worker.finish();
                 app.mirrorDone(mirror_worker.ok, mirror_worker.text());
+                if (mirror_worker.offer.offer_len > 0) app.offerSend(&mirror_worker.offer);
                 break :blk null;
             },
             .editor_done => |edit| blk: {

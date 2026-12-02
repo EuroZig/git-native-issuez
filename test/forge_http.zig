@@ -263,6 +263,71 @@ test "sync without push access: told how, then sends to the forge as you" {
     try testing.expect(std.mem.find(u8, out.stderr, "--local") != null);
     out = try sb.run(&.{ exe, "edit", short, "--add-label", "bug", "--local" });
     try Sandbox.expectSuccess(out);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Not for the forge", "--local" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin" }));
+    posts = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST);
+    try testing.expectEqual(@as(usize, 2), posts);
+
+    out = try sb.run(&.{ exe, "sync", "--json", "--no-mirror", "origin" });
+    try testing.expect(out.code != 0); // Git push, not contributor delivery.
+    const partial = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("push", partial.object.get("failed_phase").?.string);
+    try testing.expectEqual(@as(i64, out.code), partial.object.get("exit_code").?.integer);
+}
+
+test "provider sync filters new imports, defaulting to open" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/octo/demo", .body = "{\"private\":false}" },
+        .{ .target = "/user", .body = "{\"login\":\"ada\",\"id\":7}" },
+        .{
+            .target = "/repos/octo/demo/issues/1",
+            .body =
+            \\{"number":1,"title":"Open one","state":"open","user":{"login":"ada"},
+            \\ "created_at":"2026-01-01T10:00:00Z"}
+            ,
+        },
+        .{
+            .target = "/repos/octo/demo/issues/2",
+            .body =
+            \\{"number":2,"title":"Closed two","state":"closed","user":{"login":"ada"},
+            \\ "created_at":"2026-01-01T10:00:00Z"}
+            ,
+        },
+        .{
+            .target = "/repos/octo/demo/issues?state=all&per_page=100",
+            .prefix = true,
+            .body =
+            \\[{"number":1,"title":"Open one","state":"open","user":{"login":"ada"},
+            \\  "created_at":"2026-01-01T10:00:00Z"},
+            \\ {"number":2,"title":"Closed two","state":"closed","user":{"login":"ada"},
+            \\  "created_at":"2026-01-01T10:00:00Z"}]
+            ,
+        },
+        .{ .target = "/repos/octo/demo/", .prefix = true, .body = "[]" },
+        .{
+            .method = .POST,
+            .target = "/graphql",
+            .body = "{\"data\":{\"repository\":{\"issues\":{\"nodes\":[]," ++
+                "\"pageInfo\":{\"hasNextPage\":false}}}}}",
+        },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    const exe = try sb.exe(paths.git_issue_exe);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "github:octo/demo" }));
+    const first = try sb.run(&.{ exe, "ls", "-a" });
+    try testing.expect(std.mem.find(u8, first.stdout, "Open one") != null);
+    try testing.expect(std.mem.find(u8, first.stdout, "Closed two") == null);
+    const closed = try sb.run(&.{ exe, "sync", "github:octo/demo", "--state", "closed" });
+    try Sandbox.expectSuccess(closed);
+    const second = try sb.run(&.{ exe, "ls", "-a" });
+    try testing.expect(std.mem.find(u8, second.stdout, "Closed two") != null);
 }
 
 test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, --json" {
@@ -307,7 +372,6 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     try sb.env.put("GH_TOKEN", "tok");
     const exe = try sb.exe(paths.git_issue_exe);
     const hub = try sb.originHub();
-    _ = hub;
     const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
     try std.Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = cfg,
@@ -342,18 +406,41 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     try testing.expectEqual(@as(u8, 2), out.code);
     try testing.expect(std.mem.find(u8, out.stderr, "git issue sync --mirror <name>") != null);
     try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "--help" }));
+    out = try sb.run(&.{ exe, "mirror", "trust", "github", "typo" });
+    try testing.expect(out.code != 0);
+    try testing.expect(std.mem.find(u8, out.stderr, "typo") != null);
+    out = try sb.run(&.{ "git", "config", "--get", "issue.mirror.github.trusted" });
+    try testing.expect(out.code != 0);
     try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust" }));
+
+    // A fresh clone sees the issue on the hub but does not cache it.
+    const fresh = try sb.clone("preview-clone", hub);
+    const fresh_refs = try sb.runIn(fresh, &.{ "git", "for-each-ref" });
+    out = try sb.runIn(fresh, &.{ exe, "sync", "--no-mirror", "--dry-run", "--json", "origin" });
+    try Sandbox.expectSuccess(out);
+    const preview = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    const merged = preview.object.get("remote").?.object.get("merged").?.object;
+    try testing.expectEqual(@as(i64, 1), merged.get("created").?.integer);
+    const fresh_after = try sb.runIn(fresh, &.{ "git", "for-each-ref" });
+    try testing.expectEqualStrings(fresh_refs.stdout, fresh_after.stdout);
 
     // Trusted: a dry run, then the forges only, as JSON; the mirror
     // posts the issue there.
     try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Second" }));
-    out = try sb.run(&.{ exe, "sync", "--dry-run", "--mirror", "github", "origin" });
-    if (out.code != 0) std.debug.print("{s}\n{s}\n", .{ out.stdout, out.stderr });
-    try testing.expectEqual(@as(u8, 0), out.code);
+    const before = try sb.run(&.{ "git", "for-each-ref" });
+    for ([_][]const u8{ "origin", hub }) |remote| {
+        out = try sb.run(&.{ exe, "sync", "--dry-run", "--mirror", "github", remote });
+        try Sandbox.expectSuccess(out);
+        const after = try sb.run(&.{ "git", "for-each-ref" });
+        try testing.expectEqualStrings(before.stdout, after.stdout);
+    }
     var posts: usize = 0;
     for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
         std.mem.endsWith(u8, s.target, "/issues"));
     try testing.expectEqual(@as(usize, 0), posts);
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "issue.mirrorOnSync", "false",
+    }));
     out = try sb.run(&.{ exe, "sync", "--no-remote", "--json" });
     if (out.code != 0) std.debug.print("{s}\n{s}\n", .{ out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 0), out.code);
@@ -368,4 +455,38 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     try testing.expect(std.mem.find(u8, out.stdout, "\"remote\":{\"name\":\"origin\"") != null or
         std.mem.find(u8, out.stdout, "\"name\": \"origin\"") != null);
     try testing.expect(std.mem.find(u8, out.stdout, "Pushed") == null);
+
+    // A mirror state present locally must not reach the hub on a rejected issue push.
+    const hook = try std.fmt.allocPrint(a, "{s}/hooks/pre-receive", .{hub});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = hook,
+        .data = "#!/bin/sh\nwhile read old new ref; do\n" ++
+            "  case \"$ref\" in refs/issues/*) exit 1 ;; esac\ndone\n",
+    });
+    try Sandbox.expectSuccess(try sb.run(&.{ "chmod", "+x", hook }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Git only", "--local" }));
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "--json", "origin" });
+    try testing.expect(out.code != 0);
+    const partial = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("push", partial.object.get("failed_phase").?.string);
+    const hub_refs = try sb.runIn(hub, &.{ "git", "for-each-ref", "refs/issuez-mirror" });
+    try Sandbox.expectSuccess(hub_refs);
+    try testing.expectEqualStrings("", hub_refs.stdout);
+
+    // Selecting only the public target must not bypass an uninspected private source.
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n" ++
+            "\turl = github:octo/demo\n[mirror \"private\"]\n\turl = github:octo/private\n",
+    });
+    out = try sb.run(&.{ exe, "sync", "--no-remote", "--mirror", "github" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
+    out = try sb.run(&.{ exe, "export", "github:octo/demo", "--cross-platform" });
+    try testing.expect(out.code != 0);
+    try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
+    posts = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
+        std.mem.endsWith(u8, s.target, "/issues"));
+    try testing.expectEqual(@as(usize, 2), posts);
 }

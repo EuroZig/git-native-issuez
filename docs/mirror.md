@@ -147,7 +147,10 @@ A mirror runs only once this clone trusted its URL (a pull request could
 otherwise point one at someone else's repository). If one forge is private
 and another public, the run refuses until
 `git config issue.mirror.<name>.allowPublic true` says the public one may
-show the private one's issues.
+show the private one's issues. Selecting only a public mirror does not
+bypass this check: a configured source whose visibility was not checked
+is treated as potentially private. Standalone export and contributor
+delivery use the same check.
 
 ### The hub
 

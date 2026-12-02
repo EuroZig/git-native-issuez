@@ -311,6 +311,51 @@ pub fn beginImport(gp: *GitProcess, arena: Allocator) Error!Import {
     return .{ .git = git, .path = path, .target_dir = try gp.gpa.dupe(u8, gp.common_dir.?) };
 }
 
+/// A private ref view for a sync preview. The merge can run normally without
+/// publishing refs or replacing the caller's FETCH_HEAD.
+pub fn beginSyncPreview(
+    gp: *GitProcess,
+    arena: Allocator,
+    remote: []const u8,
+) (Error || error{ FetchFailed, RefConflict })!Import {
+    var stage = try gp.beginImport(arena);
+    errdefer stage.deinit();
+    const cwd = try std.fs.path.resolve(arena, &.{
+        std.process.currentPathAlloc(gp.io, arena) catch return error.GitFailed,
+        gp.repo_path,
+    });
+    const named = contract.isValidRemoteName(remote);
+    const src = if (named) blk: {
+        const result = try gp.run(arena, &.{ "git", "remote", "get-url", remote }, null);
+        if (!result.ok()) return error.FetchFailed;
+        break :blk std.mem.trimEnd(u8, result.stdout, "\r\n");
+    } else remote;
+    const url = if (std.mem.findScalar(u8, src, ':') != null or std.fs.path.isAbsolute(src))
+        src
+    else
+        try std.fs.path.resolve(arena, &.{ cwd, src });
+    const name = if (named) remote else try @import("../engine/sync.zig").remoteKey(arena, remote);
+    const key = try std.fmt.allocPrint(arena, "remote.{s}.url", .{name});
+    try stage.git.configAdd(key, url);
+    for ([_][]const u8{
+        "refs/issues/",        "refs/milestones/",  "refs/attachments/",
+        "refs/issuez-mirror/", "refs/issuez-sync/", "refs/issuez-purged/",
+    }) |prefix| try copyPreviewRefs(gp, &stage.git, arena, prefix);
+    return stage;
+}
+
+fn copyPreviewRefs(
+    gp: *GitProcess,
+    stage: *GitProcess,
+    arena: Allocator,
+    prefix: []const u8,
+) (Error || error{RefConflict})!void {
+    const refs = try gp.listRefs(arena, prefix);
+    const updates = try arena.alloc(contract.RefUpdate, refs.len);
+    for (refs, updates) |ref, *op| op.* = .{ .name = ref.name, .op = .{ .create = ref.oid } };
+    if (updates.len > 0) try stage.updateRefs(updates);
+}
+
 pub fn close(gp: *GitProcess) void {
     if (gp.cat_file) |cf| cf.deinit(gp.io, gp.gpa);
     for (gp.hash_objects) |h| if (h) |ho| ho.deinit(gp.io, gp.gpa);
@@ -681,13 +726,11 @@ pub fn writeRepoFile(
     if (!top.ok()) return false;
     const dir = std.mem.trimEnd(u8, top.stdout, "\n");
     const full = try std.fs.path.join(arena, &.{ dir, path });
-    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp", .{full});
-    const cwd = Io.Dir.cwd();
-    cwd.writeFile(gp.io, .{ .sub_path = tmp, .data = data }) catch return error.StoreFailed;
-    cwd.rename(tmp, cwd, full, gp.io) catch {
-        cwd.deleteFile(gp.io, tmp) catch {};
+    var file = Io.Dir.cwd().createFileAtomic(gp.io, full, .{ .replace = true }) catch
         return error.StoreFailed;
-    };
+    defer file.deinit(gp.io);
+    file.file.writeStreamingAll(gp.io, data) catch return error.StoreFailed;
+    file.replace(gp.io) catch return error.StoreFailed;
     return true;
 }
 

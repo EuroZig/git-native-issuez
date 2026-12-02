@@ -132,6 +132,7 @@ pub const exit_setup: u8 = 2;
 
 pub const RunFlags = struct {
     dry_run: bool = false,
+    import_state: contract.StateFilter = .all,
     link: bool = false,
     reject: bool = false,
     confirm: bool = false,
@@ -251,7 +252,7 @@ fn repositoryOf(ctx: anytype, m: repo_config.Mirror) ?contract.Repository {
 pub fn run(
     comptime B: type,
     ctx: *context.Context(B),
-    repo: issuez.engine.Repo(B),
+    local_repo: issuez.engine.Repo(B),
     cfg: ?*const repo_config.RepoConfig,
     mirrors: []const repo_config.Mirror,
     flags: RunFlags,
@@ -270,9 +271,10 @@ pub fn run(
         targets.append(arena, .{ .name = m.name, .forge = &forges[i], .primary = m.primary }) catch
             return common.oom(ctx.err);
     }
-    if (!visibilityOk(B, ctx, mirrors, forges)) return exit_setup;
+    if (!flags.dry_run and !visibilityOk(B, ctx, cfg, mirrors, forges)) return exit_setup;
 
-    var lock = cmd_export.Lock.take(B, ctx) orelse return common.exit_tempfail;
+    var lock: cmd_export.Lock = .{};
+    if (!flags.dry_run) lock = cmd_export.Lock.take(B, ctx) orelse return common.exit_tempfail;
     defer lock.release(ctx);
 
     // The git remote first: other clones' issues, and other hosts' states.
@@ -281,7 +283,7 @@ pub fn run(
     else if (!flags.remote)
         null
     else
-        issuez.sync.defaultRemote(B, arena, repo.backend) catch |e| switch (e) {
+        issuez.sync.defaultRemote(B, arena, local_repo.backend) catch |e| switch (e) {
             error.UnknownIssueRemote => return common.fail(
                 ctx.err,
                 "error: git config issue.remote names no remote here\n",
@@ -291,15 +293,27 @@ pub fn run(
                 return common.exit_error;
             },
         };
-    // Also in a dry run: the forges are compared with what the remote has,
-    // and a fresh clone (CI) has nothing yet. Nothing goes back.
+    var repo = local_repo;
+    var preview: if (B == issuez.GitProcess) ?B.Import else ?void = null;
+    defer if (B == issuez.GitProcess) if (preview) |*p| {
+        p.deinit();
+    };
     if (remote) |name| {
         if (flags.caller_syncs == null) {
+            if (B == issuez.GitProcess and flags.dry_run) {
+                preview = repo.backend.beginSyncPreview(arena, name) catch |e|
+                    return failed(B, ctx, "opening a preview for", name, e);
+                repo.backend = &preview.?.git;
+            }
             const s = issuez.sync.Sync(B).fromRepo(repo);
-            _ = s.merge(arena, name, .{}) catch |e| return failed(B, ctx, "merging from", name, e);
+            const check = flags.dry_run and B != issuez.GitProcess;
+            _ = s.merge(arena, name, .{ .check = check }) catch |e|
+                return failed(B, ctx, "merging from", name, e);
         }
-        _ = issuez.mirror.state.fetchStates(B, arena, repo.backend, name) catch |e|
-            return failed(B, ctx, "fetching the mirror states from", name, e);
+        if (!flags.dry_run or B == issuez.GitProcess) {
+            _ = issuez.mirror.state.fetchStates(B, arena, repo.backend, name) catch |e|
+                return failed(B, ctx, "fetching the mirror states from", name, e);
+        }
     }
 
     var m = M.init(repo, targets.items);
@@ -307,6 +321,7 @@ pub fn run(
     m.remote = remote;
     const result = m.run(arena, .{
         .dry_run = flags.dry_run,
+        .import_state = flags.import_state,
         .max_writes = flags.max_writes,
         .max_deletes = if (cfg) |c| c.settings.max_deletes else 10,
         .confirm = flags.confirm,
@@ -321,23 +336,14 @@ pub fn run(
         return common.exit_error;
     };
 
-    if (remote) |name| if (!flags.dry_run) {
-        if (flags.caller_syncs == null) {
-            const s = issuez.sync.Sync(B).fromRepo(repo);
-            _ = s.sync(arena, name, .{}) catch |e| return failed(B, ctx, "pushing to", name, e);
-        }
-        var names: std.ArrayList([]const u8) = .empty;
-        for (mirrors) |mm| names.append(arena, mm.name) catch {};
-        const states = issuez.mirror.state;
-        const refused = states.pushStates(B, arena, repo.backend, name, names.items) catch |e|
-            return failed(B, ctx, "pushing the mirror states to", name, e);
-        for (refused) |r| ctx.err.print(
-            "warning: {s} on {s} moved meanwhile (another host mirrors too?); kept ours here\n",
-            .{ r, name },
-        ) catch {};
-    };
-
     if (flags.result) |p| p.* = result;
+    if (remote) |name| if (!flags.dry_run and flags.caller_syncs == null) {
+        const s = issuez.sync.Sync(B).fromRepo(repo);
+        _ = s.push(arena, name, .{ .fetch = false }) catch |e|
+            return failed(B, ctx, "pushing to", name, e);
+        const code = publishStates(B, ctx, repo, name, mirrors);
+        if (code != common.exit_ok) return code;
+    };
     if (!flags.print) return exitOf(result);
     if (flags.json) {
         var s = json.begin(ctx.out);
@@ -345,6 +351,25 @@ pub fn run(
         json.end(&s) catch |e| return json.failed(ctx.err, e);
     } else printResult(ctx, result, flags);
     return exitOf(result);
+}
+
+pub fn publishStates(
+    comptime B: type,
+    ctx: *context.Context(B),
+    repo: issuez.engine.Repo(B),
+    remote: []const u8,
+    mirrors: []const repo_config.Mirror,
+) u8 {
+    const names = ctx.arena.alloc([]const u8, mirrors.len) catch return common.oom(ctx.err);
+    for (names, mirrors) |*name, m| name.* = m.name;
+    const states = issuez.mirror.state;
+    const refused = states.pushStates(B, ctx.arena, repo.backend, remote, names) catch |e|
+        return failed(B, ctx, "pushing the mirror states to", remote, e);
+    for (refused) |r| ctx.err.print(
+        "warning: {s} on {s} moved meanwhile (another host mirrors too?); kept ours here\n",
+        .{ r, remote },
+    ) catch {};
+    return if (refused.len == 0) common.exit_ok else common.exit_tempfail;
 }
 
 fn failed(
@@ -359,17 +384,44 @@ fn failed(
     return common.exit_error;
 }
 
+/// The same visibility gate for a single-destination export or delivery.
+pub fn canPublish(comptime B: type, ctx: *context.Context(B), forge: *AnyForge) bool {
+    const cfg = if (ctx.repo_config) |*c| c else return true;
+    if (cfg.mirrors.len == 0) return true;
+    const r = forge.repository();
+    const mirror = for (cfg.mirrors) |m| {
+        const configured = m.repository() catch continue;
+        if (r.eql(configured)) break m;
+    } else repo_config.Mirror{
+        .name = issuez.mirror.state.exportName(ctx.arena, r) catch return false,
+        .url = r.canonical(ctx.arena) catch return false,
+    };
+    const one: *[1]AnyForge = @ptrCast(forge);
+    return visibilityOk(B, ctx, cfg, &.{mirror}, one);
+}
+
 /// Decision 10: no push to a forge more public than the most private
 /// one in the set, unless this clone allows it.
 fn visibilityOk(
     comptime B: type,
     ctx: *context.Context(B),
+    cfg: ?*const repo_config.RepoConfig,
     mirrors: []const repo_config.Mirror,
     forges: []AnyForge,
 ) bool {
-    if (mirrors.len < 2) return true;
+    const configured = if (cfg) |c| c.mirrors else &.{};
+    if (mirrors.len < 2 and configured.len == 0) return true;
     const private = ctx.arena.alloc(bool, mirrors.len) catch return false;
+    // Uninspected sources are not proof that the hub has only public data.
     var any_private = false;
+    for (configured) |source| {
+        for (mirrors) |m| {
+            const from = source.repository() catch continue;
+            const to = m.repository() catch continue;
+            if (from.eql(to)) break;
+        } else any_private = true;
+    }
+    if (mirrors.len == 1 and !any_private) return true;
     for (forges, private, mirrors) |*f, *p, m| {
         p.* = f.isPrivate(ctx.arena) catch |e| {
             ctx.err.print("error: mirror '{s}': {s}\n", .{
@@ -388,8 +440,9 @@ fn visibilityOk(
         const allowed = backend.configGet(ctx.arena, key) catch null;
         if (allowed) |v| if (std.ascii.eqlIgnoreCase(v, "true")) continue;
         ctx.err.print(
-            "error: mirror '{s}' ({s}) is public and another mirror is private: its issues " ++
-                "would be published there.\n       If that is what you want: " ++
+            "error: mirror '{s}' ({s}) is public and another mirror is private or was not " ++
+                "checked: its issues could be published there.\n" ++
+                "       If that is what you want: " ++
                 "git config issue.mirror.{s}.allowPublic true\n",
             .{ m.name, m.url, m.name },
         ) catch {};
@@ -506,6 +559,8 @@ pub fn resultFields(s: *json.Stringify, run_result: ?issuez.mirror.run.Result) j
     try s.beginArray();
     for (result.pushed) |p| {
         try s.beginObject();
+        try s.objectField("target");
+        try s.write(p.target);
         try s.objectField("repository");
         try s.print("\"{f}\"", .{p.repository});
         try s.objectField("writes");
@@ -541,7 +596,7 @@ pub fn resultFields(s: *json.Stringify, run_result: ?issuez.mirror.run.Result) j
 
 /// What failed: an issue (`id`) or a forge (`target`), with the forge's
 /// own words.
-fn failureJson(
+pub fn failureJson(
     s: *json.Stringify,
     key: []const u8,
     value: []const u8,
@@ -628,6 +683,14 @@ fn trust(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const cfg = configOrFail(B, ctx) orelse return exit_setup;
     const backend = repo.backend;
+    for (names.items) |name| {
+        for (cfg.mirrors) |m| {
+            if (std.mem.eql(u8, name, m.name)) break;
+        } else {
+            ctx.err.print("error: unknown mirror '{s}'\n", .{name}) catch {};
+            return exit_setup;
+        }
+    }
     for (cfg.mirrors) |m| {
         if (names.items.len > 0) {
             for (names.items) |n| {
@@ -726,6 +789,8 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
             .{ "--transport", .{ .text = &transport } },
         },
     })) |exit| return exit;
+    const state = contract.StateFilter.parse(state_text orelse "open") orelse
+        return common.fail(ctx.err, "error: --state must be open, closed, or all\n");
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const t = cmd_import.target(B, ctx, "sync", provider, null, null, null) orelse
         return common.exit_error;
@@ -739,6 +804,8 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
     // Upstream's provider sync: the forge only, no git remote.
     return run(B, ctx, repo, if (ctx.repo_config) |*c| c else null, &.{m}, .{
         .dry_run = dry_run,
+        .import_state = state,
+        .full = true,
         .transport = transport,
         .remote = false,
     });

@@ -34,6 +34,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             name: []const u8,
             forge: *F,
             state: *state_mod.State,
+            budget: ?*ic.WriteBudget = null,
         };
 
         pub const Failure = struct { target: usize, err: anyerror };
@@ -271,6 +272,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             const snap = st.milestoneOf(m.id) orelse {
                 // A retired one nobody there has seen stays here.
                 if (m.status == .retired) return;
+                if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
                 const made = try forge.createMilestone(arena, .{
                     .title = m.name,
                     .description = desc,
@@ -308,6 +310,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 any = true;
             }
             if (!any) return;
+            if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
             try forge.editMilestone(arena, snap.id, p);
             out.forge_writes += 1;
             const old_title = snap.title;

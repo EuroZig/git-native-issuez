@@ -63,8 +63,6 @@ pub const Http = struct {
     /// Where the token may go: the API's authority and the instance's.
     token_hosts: [2][]const u8,
     plain_http: bool,
-    /// The last failure was a connection closed before an answer.
-    stale: bool = false,
     timed_out: bool = false,
     problem_buf: [512]u8 = undefined,
     problem_len: usize = 0,
@@ -222,16 +220,16 @@ pub const Http = struct {
     const Raw = struct { status: u16, head: []const u8, body: []const u8 };
 
     fn exchangeRetrying(self: *Http, arena: Allocator, req: Req) Error!Raw {
-        const idempotent = req.method != .POST;
+        // A dropped response doesn't tell us whether a write landed.
+        if (req.method != .GET and req.method != .HEAD) return self.guarded(arena, req);
         var retried = false;
         while (true) {
             const raw = self.guarded(arena, req) catch |err| {
                 if (retried or err != error.Network or self.timed_out) return err;
-                if (!idempotent and !self.stale) return err;
                 retried = true;
                 continue;
             };
-            if (retried or !idempotent) return raw;
+            if (retried) return raw;
             const wait = retryWait(raw) orelse return raw;
             if (wait.nanoseconds > self.options.max_retry_wait.nanoseconds) return raw;
             try self.pause(wait);
@@ -278,7 +276,6 @@ pub const Http = struct {
     /// without either.
     fn guarded(self: *Http, arena: Allocator, req: Req) Error!Raw {
         const io = self.io;
-        self.stale = false;
         self.timed_out = false;
         if (self.canceled()) return error.Canceled;
         var done: Io.Event = .unset;
@@ -333,7 +330,7 @@ pub const Http = struct {
             if (!https and !(self.plain_http and std.ascii.eqlIgnoreCase(uri.scheme, "http")))
                 return self.fail(error.Rejected, "{s}: only https is used", .{url});
             const authorization: http.Client.Request.Headers.Value =
-                if (self.options.token) |t| if (self.mayAuth(url))
+                if (self.options.token) |t| if (req.api and self.mayAuth(url))
                     .{ .override = try std.fmt.allocPrint(arena, "{s} {s}", .{
                         switch (self.options.forge) {
                             .github => "Bearer",
@@ -427,9 +424,6 @@ pub const Http = struct {
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
-            // Nothing came back: a kept-alive connection the server had
-            // closed. The request wasn't taken.
-            error.HttpConnectionClosing => self.stale = true,
             else => {},
         }
         return switch (err) {
@@ -859,7 +853,7 @@ test "HTTP: retries, limits, timeouts, redirects, downloads, writes" {
     defer t.deinit();
 
     try testing.expectEqual(@as(u16, 200), (try t.get(arena, "flaky")).status);
-    try testing.expectEqual(@as(u16, 200), (try t.send(arena, .PATCH, "p", "{\"a\":1}")).status);
+    try testing.expectEqual(@as(u16, 502), (try t.send(arena, .PATCH, "p", "{\"a\":1}")).status);
     try testing.expectEqual(@as(u16, 503), (try t.send(arena, .POST, "c", null)).status);
     try testing.expectError(error.Network, t.get(arena, "slow"));
     try testing.expect(std.mem.find(u8, t.problem(), "took over") != null);
@@ -882,6 +876,11 @@ test "HTTP: retries, limits, timeouts, redirects, downloads, writes" {
 
     const S = TestServer.Seen;
     const seen = server.seen.items;
+    for (seen) |request| {
+        if (std.mem.eql(u8, request.target, "/img")) {
+            try testing.expect(request.authorization == null);
+        }
+    }
     const count = struct {
         fn of(all: []const S, method: http.Method, target: []const u8) usize {
             var n: usize = 0;
@@ -892,7 +891,7 @@ test "HTTP: retries, limits, timeouts, redirects, downloads, writes" {
         }
     }.of;
     try testing.expectEqual(@as(usize, 2), count(seen, .GET, "/flaky"));
-    try testing.expectEqual(@as(usize, 2), count(seen, .PATCH, "/p"));
+    try testing.expectEqual(@as(usize, 1), count(seen, .PATCH, "/p"));
     try testing.expectEqual(@as(usize, 1), count(seen, .POST, "/c"));
     try testing.expectEqual(@as(usize, 1), count(seen, .GET, "/repos/o/r/issues/1"));
     for (seen) |x| {

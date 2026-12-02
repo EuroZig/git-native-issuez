@@ -52,7 +52,30 @@ pub const SourceError = error{
     /// A write the forge refused as invalid (422): an unknown assignee, a
     /// label it won't take. `problem` has its words.
     Rejected,
+    WriteBudget,
     OutOfMemory,
+};
+
+/// Shared by the phases that write to one destination.
+pub const WriteBudget = struct {
+    limit: u32,
+    used: u32 = 0,
+
+    pub fn take(b: *WriteBudget) error{WriteBudget}!void {
+        if (b.used >= b.limit) return error.WriteBudget;
+        b.used += 1;
+    }
+
+    /// REST-backed forges count actual requests, including nested label writes.
+    /// A forge without that hook counts one per write operation instead.
+    pub fn before(comptime F: type, b: *WriteBudget) error{WriteBudget}!void {
+        if (!countsRequests(F)) try b.take();
+    }
+
+    pub fn countsRequests(comptime F: type) bool {
+        if (@hasDecl(F, "counts_requests")) return F.counts_requests;
+        return @hasDecl(F, "setWriteBudget");
+    }
 };
 
 pub const Forge = enum {
@@ -91,8 +114,8 @@ pub const Forge = enum {
 pub const Repository = struct {
     forge: Forge,
     /// `github.com`, `codeberg.org`, `git.example.com:3000/sub`: the
-    /// instance, without scheme. The `Provider-ID` doesn't carry it, as
-    /// upstream's doesn't.
+    /// instance, without scheme. Only default instances use upstream's
+    /// hostless `Provider-ID`.
     host: []const u8,
     owner: []const u8,
     name: []const u8,
@@ -176,23 +199,49 @@ pub const Repository = struct {
         try w.print("{s}:{s}/{s}", .{ r.forge.prefix(), r.owner, r.name });
     }
 
+    pub fn eql(a: Repository, b: Repository) bool {
+        return a.forge == b.forge and std.ascii.eqlIgnoreCase(a.host, b.host) and
+            std.ascii.eqlIgnoreCase(a.owner, b.owner) and std.ascii.eqlIgnoreCase(a.name, b.name);
+    }
+
+    fn providerPrefix(r: Repository, arena: Allocator) Allocator.Error![]const u8 {
+        return if (std.ascii.eqlIgnoreCase(r.host, r.forge.defaultHost()))
+            std.fmt.allocPrint(arena, "{f}", .{r})
+        else
+            r.canonical(arena);
+    }
+
     /// `Provider-ID` of issue `number`: `github:owner/repo#12`.
     pub fn providerId(r: Repository, arena: Allocator, number: u64) Allocator.Error![]const u8 {
-        return std.fmt.allocPrint(arena, "{f}#{d}", .{ r, number });
+        return std.fmt.allocPrint(arena, "{s}#{d}", .{ try r.providerPrefix(arena), number });
     }
 
     /// `Provider-Comment-ID` of a comment: `github:owner/repo#comment-123`.
     pub fn commentId(r: Repository, arena: Allocator, id: u64) Allocator.Error![]const u8 {
-        return std.fmt.allocPrint(arena, "{f}#comment-{d}", .{ r, id });
+        return std.fmt.allocPrint(arena, "{s}#comment-{d}", .{ try r.providerPrefix(arena), id });
     }
 
-    /// The issue number a `Provider-ID` of this repository names; null
-    /// for another repository's, or a comment's.
+    pub fn fromProviderId(id: []const u8) ?Repository {
+        const hash = std.mem.findScalar(u8, id, '#') orelse return null;
+        return parseUrl(id[0..hash]) catch null;
+    }
+
+    fn providerSuffix(r: Repository, id: []const u8) ?[]const u8 {
+        const source = fromProviderId(id) orelse return null;
+        if (!r.eql(source)) return null;
+        return id[(std.mem.findScalar(u8, id, '#') orelse unreachable) + 1 ..];
+    }
+
+    /// Null for another repository's number, or for a comment.
     pub fn numberOf(r: Repository, provider_id: []const u8) ?u64 {
-        var buf: [256]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&buf, "{f}#", .{r}) catch return null;
-        if (!std.mem.startsWith(u8, provider_id, prefix)) return null;
-        return std.fmt.parseInt(u64, provider_id[prefix.len..], 10) catch null;
+        const number = r.providerSuffix(provider_id) orelse return null;
+        return std.fmt.parseInt(u64, number, 10) catch null;
+    }
+
+    pub fn commentNumber(r: Repository, id: []const u8) ?u64 {
+        const suffix = r.providerSuffix(id) orelse return null;
+        if (!std.mem.startsWith(u8, suffix, "comment-")) return null;
+        return std.fmt.parseInt(u64, suffix["comment-".len..], 10) catch null;
     }
 };
 
@@ -385,6 +434,12 @@ pub const User = struct {
     /// Null when the profile has none or hides it.
     name: ?[]const u8 = null,
     email: ?[]const u8 = null,
+
+    /// Within one forge. Prefer stable account IDs to mutable login names.
+    pub fn sameAccount(a: User, b: User) bool {
+        if (a.id) |x| if (b.id) |y| return x == y;
+        return a.login.len != 0 and std.ascii.eqlIgnoreCase(a.login, b.login);
+    }
 };
 
 pub const Query = struct {
@@ -485,9 +540,16 @@ pub const Made = struct {
     /// Who wrote it, as the forge says: the token's account, also for a
     /// token that can't read it itself.
     author: ?User = null,
+    /// A complete issue representation, when included in the answer.
+    observed: ?Issue = null,
 };
 
-pub const MadeComment = struct { id: u64, updated: ?Time = null, author: ?User = null };
+pub const MadeComment = struct {
+    id: u64,
+    updated: ?Time = null,
+    author: ?User = null,
+    body: ?[]const u8 = null,
+};
 
 /// A milestone there: GitHub's number or Gitea's ID is `id`.
 pub const Milestone = struct {

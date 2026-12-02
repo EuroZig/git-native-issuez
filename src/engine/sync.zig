@@ -161,13 +161,13 @@ pub const PushOptions = struct {
 };
 
 /// Where a merge or push is, for a front end to show.
-pub const Phase = enum { fetching, merging, pushing };
+pub const Phase = enum { fetching, merging, sending, mirroring, pushing };
 
 pub const Progress = struct {
     context: *anyopaque,
     phase: *const fn (context: *anyopaque, phase: Phase) void,
 
-    fn report(p: ?Progress, phase: Phase) void {
+    pub fn report(p: ?Progress, phase: Phase) void {
         if (p) |x| x.phase(x.context, phase);
     }
 };

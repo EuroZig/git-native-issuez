@@ -57,7 +57,7 @@ pub fn App(comptime B: type) type {
         pub const MirrorRunner = struct {
             context: *anyopaque,
             /// error.MirrorRunning when one is running already.
-            start: *const fn (context: *anyopaque) anyerror!void,
+            start: *const fn (context: *anyopaque, remote: ?[]const u8) anyerror!void,
         };
 
         /// Each posts its result back: `plan` to `importPlanned`, `apply`
@@ -356,7 +356,11 @@ pub fn App(comptime B: type) type {
                     }
                 },
                 .sync => |kind| self.startSync(kind, false),
-                .send_through_forge => |yes| self.sendThroughForge(yes),
+                .send_through_forge => |choice| self.sendThroughForge(
+                    choice.remote,
+                    choice.kind,
+                    choice.yes,
+                ),
                 .open_sync_panel => {
                     // Looked at: the badge isn't red anymore.
                     s.sync.failed = false;
@@ -565,17 +569,29 @@ pub fn App(comptime B: type) type {
             const s = &self.state;
             const r = self.mirror_runner orelse
                 return s.fail("mirroring needs git issue sync (not in this build)", .{});
-            r.start(r.context) catch |e| {
+            self.startForgeSync(r, null);
+        }
+
+        fn startForgeSync(self: *Self, r: MirrorRunner, remote: ?[]const u8) void {
+            const s = &self.state;
+            if (self.refuseWhileSyncing()) return;
+            r.start(r.context, remote) catch |e| {
                 if (e == error.MirrorRunning) return s.info("a mirror run is going already", .{});
                 var buf: [400]u8 = undefined;
                 return s.fail("mirror couldn't start: {s}", .{self.store.describe(e, &buf)});
             };
-            s.info("mirroring…", .{});
+            s.sync.running = .sync;
+            s.sync.setRunningRemote(remote orelse "the forges");
+            if (remote) |name| s.info("sync with {s}…", .{name}) else s.info("mirroring…", .{});
         }
 
         /// A mirror run is over: what it did shows, and what it brought.
         pub fn mirrorDone(self: *Self, ok: bool, text: []const u8) void {
             const s = &self.state;
+            s.sync.running = null;
+            s.sync.phase = null;
+            s.sync.failed = !ok;
+            s.sync.last_at = s.now_s;
             if (ok) s.info("{s}", .{text}) else s.fail("{s}", .{text});
             self.store.reload() catch |e| return self.failWith(e);
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
@@ -759,11 +775,15 @@ pub fn App(comptime B: type) type {
 
         /// A sync with the remote, in the background with a runner.
         pub fn startSync(self: *Self, kind: sync_job.Kind, auto: bool) void {
-            const s = &self.state;
             const name = self.store.snap.remote.name orelse {
                 if (!auto) self.noRemote();
                 return;
             };
+            self.startSyncWith(name, kind, auto);
+        }
+
+        fn startSyncWith(self: *Self, name: []const u8, kind: sync_job.Kind, auto: bool) void {
+            const s = &self.state;
             if (s.sync.running) |r| {
                 if (!auto) s.info(
                     "a {s} with {s} is running already",
@@ -771,6 +791,9 @@ pub fn App(comptime B: type) type {
                 );
                 return;
             }
+            // A full sync uses the CLI pipeline once, with the selected remote.
+            if (kind == .sync and !auto) if (self.mirror_runner) |r|
+                return self.startForgeSync(r, name);
             // Fetched from it just now: a push needs one connection only.
             const fetched = kind == .push and s.sync.fetched_at > 0 and
                 std.mem.eql(
@@ -814,12 +837,17 @@ pub fn App(comptime B: type) type {
             self.syncDone(summary, s.now_s);
         }
 
-        fn sendThroughForge(self: *Self, yes: bool) void {
+        fn sendThroughForge(
+            self: *Self,
+            name: []const u8,
+            kind: sync_job.Kind,
+            yes: bool,
+        ) void {
             const s = &self.state;
-            s.closeModal();
-            const remote = self.store.snap.remote.name orelse return self.noRemote();
             var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
             defer arena_state.deinit();
+            const remote = arena_state.allocator().dupe(u8, name) catch return;
+            s.closeModal();
             issuez.mirror.sender.remember(
                 B,
                 self.store.backend,
@@ -833,7 +861,7 @@ pub fn App(comptime B: type) type {
                 "not sending; git config issue.{s}.send true changes your mind",
                 .{remote},
             );
-            self.startSync(.push, false);
+            self.startSyncWith(remote, if (self.mirror_runner == null) .push else kind, false);
         }
 
         /// Writes that would race the running sync's are refused.
@@ -893,23 +921,30 @@ pub fn App(comptime B: type) type {
             // An open panel shows the new state.
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
             // Refused, and the forge says you can't push there: ask.
-            if (summary.offer_len > 0 and !summary.auto) {
-                const offer = &s.sync.last.?;
-                return modal.openConfirm(s, "You can't push here", &.{
-                    s.fmtInput("{s} refused the push.", .{offer.remote()}),
-                    offer.offer(),
-                    s.fmtInput(
-                        "Your answer stays in git config issue.{s}.send.",
-                        .{offer.remote()},
-                    ),
-                }, &.{
-                    .{ .label = "Send", .action = .{ .send_through_forge = true } },
-                    .{ .label = "Don't send", .action = .{ .send_through_forge = false } },
-                });
-            }
-            // A sync of your own runs the mirrors too, like git issue sync.
-            if (summary.ok and !summary.auto and summary.kind == .sync and
-                self.mirror_runner != null and self.store.mirrorsOnSync()) self.startMirror();
+            if (summary.offer_len > 0 and !summary.auto) self.offerSend(&s.sync.last.?);
+        }
+
+        pub fn offerSend(self: *Self, offer: *const sync_job.Summary) void {
+            const s = &self.state;
+            const remote = offer.remote();
+            const question = s.fmtInput("{s}", .{offer.offer()});
+            const name = s.modalArena().dupe(u8, remote) catch return;
+            modal.openConfirm(s, "You can't push here", &.{
+                s.fmtInput("{s} refused the push.", .{remote}),
+                question,
+                s.fmtInput("Your answer stays in git config issue.{s}.send.", .{remote}),
+            }, &.{
+                .{ .label = "Send", .action = .{ .send_through_forge = .{
+                    .yes = true,
+                    .remote = name,
+                    .kind = offer.kind,
+                } } },
+                .{ .label = "Don't send", .action = .{ .send_through_forge = .{
+                    .yes = false,
+                    .remote = name,
+                    .kind = offer.kind,
+                } } },
+            });
         }
 
         /// Every few seconds: an automatic fetch and merge when

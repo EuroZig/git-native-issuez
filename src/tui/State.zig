@@ -86,7 +86,7 @@ pub const Action = union(enum) {
     sync: sync_job.Kind,
     /// The answer to "send through the forge?" after a refused push:
     /// remembered in `issue.<remote>.send`; yes sends now.
-    send_through_forge: bool,
+    send_through_forge: struct { yes: bool, remote: []const u8, kind: sync_job.Kind },
     /// Run the mirrors of `.gitissuez` (`git issue sync`).
     mirror_run,
     /// The forges' setup (F): open it, or change `.gitissuez`.
@@ -794,11 +794,7 @@ fn syncBadge(s: *State, f: ui.Frame) struct { text: []const u8, style: ui.Style 
     const r = &s.snap.remote;
     const trouble: ui.Style = .{ .fg = .{ .index = 231 }, .bg = ui.palette.err, .bold = true };
     if (s.sync.running) |_| {
-        const what = if (s.sync.phase) |p| switch (p) {
-            .fetching => "fetching",
-            .merging => "merging",
-            .pushing => "pushing",
-        } else "starting";
+        const what = if (s.sync.phase) |p| @tagName(p) else "starting";
         return .{
             .text = f.fmt("⇅ {s} {s}…", .{ s.sync.runningRemote(), what }),
             .style = .{ .fg = ui.palette.accent, .bg = ui.palette.bar_bg, .bold = true },

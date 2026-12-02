@@ -123,6 +123,11 @@ pub const Comment = struct {
     /// the merge itself resolved.
     changes: []const Change = &.{},
 
+    pub fn currentText(c: Comment, arena: Allocator) Allocator.Error![]const u8 {
+        if (c.history.len > 0) return c.history[c.history.len - 1].text;
+        return commentText(arena, c.subject, c.body);
+    }
+
     pub const Kind = enum {
         /// Text someone wrote, possibly with fields or attachments.
         comment,
@@ -267,6 +272,8 @@ pub const Extensions = struct {
 };
 
 pub const Issue = struct {
+    /// The history contains a write explicitly marked not for forge delivery.
+    has_local_only: bool = false,
     id: []const u8,
     tip: Oid,
     root: Oid,
@@ -790,6 +797,11 @@ pub fn materialize(
 
     const ext = try extensions(arena, final, blocked_by, assignee, assignees);
     var issue: Issue = .{
+        .has_local_only = for (nodes) |n| {
+            if (trailers.lastValue(n.block, local_only_key)) |v| {
+                if (fields_fmt.parseBool(v) == true) break true;
+            }
+        } else false,
         .id = id,
         .tip = tip,
         .root = root_node.input.oid,
@@ -1047,7 +1059,10 @@ const Ctx = struct {
 pub const per_commit_keys = [_][]const u8{
     "Provider-Comment-ID", "Exported-Commit",  "X-Message",  "X-Original-Author", "X-Original-Id",
     "X-Purged",            "X-Rewritten-From", "X-Reaction", author_id_key,       "X-Sent-Commit",
+    local_only_key,
 };
+
+pub const local_only_key = "X-Local-Only";
 
 /// The host's UUID of a commit's author (format.md §3): the identity
 /// behind the name and email, which may change.

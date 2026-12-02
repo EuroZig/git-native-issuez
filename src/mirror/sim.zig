@@ -383,7 +383,7 @@ const World = struct {
     fn checkComments(w: *World, f: *FakeForge, h: anytype, copy: *FakeForge.Issue) !void {
         var here: std.ArrayList([]const u8) = .empty;
         for (h.comments) |c| if (c.kind == .comment and !c.deleted) {
-            const t = try M.currentText(w.arena, c);
+            const t = try c.currentText(w.arena);
             try here.append(w.arena, std.mem.trim(u8, t, " \t\r\n"));
         };
         var there: std.ArrayList([]const u8) = .empty;

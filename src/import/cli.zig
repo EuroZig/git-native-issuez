@@ -113,6 +113,7 @@ pub const Cli = struct {
     ) Allocator.Error![]const []const u8 {
         const url = std.mem.startsWith(u8, target, "https://") or
             std.mem.startsWith(u8, target, "http://");
+        const gh_literal = url or std.mem.eql(u8, target, "graphql");
         return switch (self.options.tool) {
             .gh => try arena.dupe([]const u8, &.{
                 self.exe(),
@@ -122,7 +123,7 @@ pub const Cli = struct {
                 "--method",
                 "GET",
                 "--include",
-                if (url) target else try std.fmt.allocPrint(arena, "/{s}", .{target}),
+                if (gh_literal) target else try std.fmt.allocPrint(arena, "/{s}", .{target}),
             }),
             .gt => try arena.dupe([]const u8, &.{
                 self.exe(),
@@ -183,7 +184,8 @@ pub const Cli = struct {
     }
 
     /// The bytes at a URL, with curl (the CLIs only fetch API URLs): at
-    /// most `max` of them, else Rejected. A Gitea token goes on stdin.
+    /// most `max` of them, else Rejected. Asset URLs are untrusted; never
+    /// pass the API credential to curl. Use HTTP transport for private assets.
     pub fn download(self: *Cli, arena: Allocator, url: []const u8, max: u64) Error![]const u8 {
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(arena, &.{
@@ -191,14 +193,8 @@ pub const Cli = struct {
             "--show-error",                               "--location", "--max-filesize",
             try std.fmt.allocPrint(arena, "{d}", .{max}), "--proto",    "=https",
         });
-        const token = if (self.options.tool == .gt) self.options.token else null;
-        if (token != null) try args.appendSlice(arena, &.{ "--header", "@-" });
         try args.appendSlice(arena, &.{ "--", url });
-        const stdin = if (token) |t|
-            try std.fmt.allocPrint(arena, "Authorization: token {s}\n", .{t})
-        else
-            null;
-        const out = self.run(arena, args.items, stdin) catch |err| switch (err) {
+        const out = self.run(arena, args.items, null) catch |err| switch (err) {
             error.ToolMissing => return self.fail(error.ToolMissing, "curl not found", .{}),
             else => |e| return e,
         };

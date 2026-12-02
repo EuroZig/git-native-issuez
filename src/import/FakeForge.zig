@@ -599,7 +599,6 @@ pub fn me(self: *FakeForge, arena: Allocator) Error!contract.User {
 }
 
 pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Error!contract.Made {
-    _ = arena;
     const call = try self.before();
     try self.checkAssignees(n.assignees);
     const now = self.tick();
@@ -620,7 +619,13 @@ pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Err
     });
     self.writes += 1;
     try self.after(call);
-    return .{ .number = number, .id = self.next_id, .updated = time(now), .author = self.account };
+    return .{
+        .number = number,
+        .id = self.next_id,
+        .updated = time(now),
+        .author = self.account,
+        .observed = try self.toIssue(arena, self.list.getLast()),
+    };
 }
 
 pub fn editIssue(
@@ -629,7 +634,6 @@ pub fn editIssue(
     number: u64,
     p: contract.IssuePatch,
 ) Error!contract.Made {
-    _ = arena;
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
     if (p.assignees) |a| try self.checkAssignees(a);
@@ -655,7 +659,12 @@ pub fn editIssue(
     };
     self.writes += 1;
     try self.after(call);
-    return .{ .number = number, .id = i.id, .updated = time(now) };
+    return .{
+        .number = number,
+        .id = i.id,
+        .updated = time(now),
+        .observed = try self.toIssue(arena, i.*),
+    };
 }
 
 pub fn deleteIssue(self: *FakeForge, arena: Allocator, number: u64) Error!bool {

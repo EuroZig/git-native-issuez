@@ -16,6 +16,15 @@ pub fn Either(comptime A: type, comptime B: type) type {
         a: *A,
         b: *B,
 
+        pub const counts_requests = ic.WriteBudget.countsRequests(A) and
+            ic.WriteBudget.countsRequests(B);
+
+        pub fn setWriteBudget(self: *Self, budget: ?*ic.WriteBudget) void {
+            if (counts_requests) switch (self.*) {
+                inline else => |f| f.setWriteBudget(budget),
+            };
+        }
+
         pub fn repository(self: *const Self) ic.Repository {
             return switch (self.*) {
                 inline else => |f| f.repository(),

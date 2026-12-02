@@ -146,16 +146,16 @@ pub const Result = struct {
 pub fn configured(comptime B: type, backend: *B, arena: Allocator, remote: []const u8) ?bool {
     const key = std.fmt.allocPrint(arena, "issue.{s}.send", .{remote}) catch return null;
     const v = (backend.configGet(arena, key) catch null) orelse return null;
-    for ([_][]const u8{ "true", "yes", "on", "1" }) |t|
-        if (std.ascii.eqlIgnoreCase(v, t)) return true;
-    for ([_][]const u8{ "false", "no", "off", "0" }) |f|
-        if (std.ascii.eqlIgnoreCase(v, f)) return false;
-    return null;
+    return configBool(v);
 }
 
 /// git config `issue.sendAsMe`: true, false, or null when unset.
 pub fn sendAsMe(comptime B: type, backend: *B, arena: Allocator) ?bool {
     const v = (backend.configGet(arena, "issue.sendAsMe") catch null) orelse return null;
+    return configBool(v);
+}
+
+fn configBool(v: []const u8) ?bool {
     for ([_][]const u8{ "true", "yes", "on", "1" }) |t|
         if (std.ascii.eqlIgnoreCase(v, t)) return true;
     for ([_][]const u8{ "false", "no", "off", "0" }) |f|
@@ -176,8 +176,8 @@ pub const AsMe = struct {
     /// the environment's or `--token`, which in CI are a bot's.
     pub fn takes(source: token_mod.Source) bool {
         return switch (source) {
-            .env, .flag => false,
-            .store, .git_credential, .upstream_file, .gh, .gt => true,
+            .env, .flag, .gh, .gt => false,
+            .store, .git_credential, .upstream_file => true,
         };
     }
 };
@@ -244,10 +244,8 @@ pub fn link(
         const rec = loaded.record;
         const number = rec.number orelse continue;
         // Sent to another forge before: its links are its mirror's.
-        if (rec.provider) |p| {
-            const there = exporter.repositoryOf(p) orelse continue;
-            if (!sameRepository(there, r)) continue;
-        }
+        const provider = rec.provider orelse continue;
+        if (r.numberOf(provider) != number) continue;
         var issue = (try repo.find(arena, id)) orelse continue;
         var linked = false;
         for (issue.provider_ids) |pid| if (r.numberOf(pid) != null) {
@@ -312,11 +310,6 @@ pub fn forget(
             else => |x| return x,
         };
     }
-}
-
-fn sameRepository(a: ic.Repository, b: ic.Repository) bool {
-    return a.forge == b.forge and std.ascii.eqlIgnoreCase(a.host, b.host) and
-        std.ascii.eqlIgnoreCase(a.owner, b.owner) and std.ascii.eqlIgnoreCase(a.name, b.name);
 }
 
 /// Where sending goes: `.gitissuez`'s primary mirror (`config`), else
@@ -567,7 +560,7 @@ pub fn Sender(comptime B: type, comptime F: type) type {
             writes: u32 = 0,
             /// What the account made on the forge, by marker: read once,
             /// when an issue's create has no record.
-            made: ?IdMap = null,
+            made: ?std.StringHashMapUnmanaged(ic.Issue) = null,
 
             fn write(ctx: *Run) Error!void {
                 if (ctx.options.cancel) |c| if (c.load(.acquire)) return error.Canceled;
@@ -583,8 +576,7 @@ pub fn Sender(comptime B: type, comptime F: type) type {
             }
 
             fn byMe(ctx: *const Run, user: ic.User) bool {
-                if (ctx.account.id) |me| if (user.id) |id| return me == id;
-                return std.ascii.eqlIgnoreCase(user.login, ctx.account.login);
+                return ctx.account.sameAccount(user);
             }
 
             const Extra = struct {
@@ -618,34 +610,59 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                 return null;
             }
 
-            /// Issues the account opened with a marker: uuid → number.
-            fn madeByMarker(ctx: *Run, since: i64) Error!IdMap {
+            /// Issues the account opened with a marker, including their observed fields.
+            fn madeByMarker(ctx: *Run, since: i64) Error!std.StringHashMapUnmanaged(ic.Issue) {
                 if (ctx.made) |m| return m;
-                var found: IdMap = .empty;
+                var found: std.StringHashMapUnmanaged(ic.Issue) = .empty;
                 const list = try ctx.self.forge.createdBy(ctx.arena, ctx.account.login, .{
                     .seconds = since - 600,
                 });
                 for (list) |m| {
+                    if (!ctx.byMe(m.author)) continue;
                     const mk = text.strip(m.body).marker orelse continue;
-                    if (mk == .issue) try found.put(ctx.arena, mk.issue, m.number);
+                    if (mk == .issue) try found.put(ctx.arena, mk.issue, m);
                 }
                 ctx.made = found;
                 return found;
             }
 
             fn sendIssue(ctx: *Run, issue: Issue) Error!void {
+                // The materialized value can combine several commits. Until
+                // it can be projected safely, don't send any of this issue.
+                if (issue.has_local_only) return;
                 const arena = ctx.arena;
                 const hub = try ctx.hubOf(issue.id);
                 var loaded = try ctx.store.load(arena, issue.id);
                 const rec = &loaded.record;
+                // A waiting merge keeps the local ref intact. Its fetched hub
+                // copy can still tell us where to send the remaining work.
+                const here = ctx.numberOf(issue);
+                const there = if (hub) |h| ctx.numberOf(h) else null;
+                if (here != null and there != null and here.? != there.?) return error.InvalidValue;
+                const linked = here orelse there;
+                if (!rec.isEmpty()) {
+                    if (rec.pending_repository) |destination| {
+                        const pending = ic.Repository.parseUrl(destination) catch
+                            return error.InvalidValue;
+                        if (!ctx.r.eql(pending)) return error.InvalidValue;
+                    } else {
+                        const provider = rec.provider orelse return error.InvalidValue;
+                        const saved = ctx.r.numberOf(provider) orelse return error.InvalidValue;
+                        if (rec.number != saved or (linked != null and linked.? != saved))
+                            return error.InvalidValue;
+                    }
+                    const login = rec.account orelse return error.InvalidValue;
+                    if (!ctx.byMe(.{ .login = login, .id = rec.account_id }))
+                        return error.InvalidValue;
+                }
                 rec.account = ctx.account.login;
-                const before = ctx.sent.items.len;
+                rec.account_id = ctx.account.id;
                 const mine = ctx.isMe(issue.author.email);
-                var number = ctx.numberOf(issue) orelse rec.number;
+                var number = rec.number orelse linked;
                 // Made by this run: no comments there to look through.
                 var fresh = false;
                 if (number == null) {
-                    if (hub != null) {
+                    if (hub != null and rec.pending_repository == null) {
                         // Pushed already: the hub's mirror posts it.
                         if (ctx.options.mode == .author) return;
                         const pending = try ctx.myNewComments(issue, hub, rec);
@@ -658,57 +675,80 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                         return;
                     }
                     if (!mine) return;
-                    number = try ctx.create(issue, rec);
+                    number = try ctx.create(issue, &loaded, hub != null);
                     if (number == null) return; // a dry run
-                    fresh = true;
-                    if (!ctx.options.dry_run) try ctx.store.save(arena, issue.id, &loaded);
+                    fresh = !ctx.made.?.contains(issue.id);
+                    rec.pending_repository = null;
+                    try ctx.checkpoint(issue, &loaded);
                 }
                 const n = number.?;
                 rec.number = n;
                 rec.provider = try ctx.r.providerId(arena, n);
-                if (mine) try ctx.fields(issue, hub, rec, n, fresh);
-                try ctx.comments(issue, hub, rec, n, fresh);
+                if (rec.pending_repository != null) {
+                    rec.pending_repository = null;
+                    try ctx.checkpoint(issue, &loaded);
+                }
+                if (mine) try ctx.fields(issue, hub, &loaded, n, fresh);
+                try ctx.comments(issue, hub, &loaded, n, fresh);
                 // A pusher's reactions go with the mirror's.
-                if (ctx.options.mode == .outsider) try ctx.reactions(issue, hub, rec, n);
-                // A record only for what something was sent for: it's what
-                // sync takes the hub's copy by.
-                const sent_some = ctx.sent.items.len > before;
-                if (!ctx.options.dry_run and (sent_some or loaded.blob != null))
-                    try ctx.store.save(arena, issue.id, &loaded);
+                if (ctx.options.mode == .outsider) try ctx.reactions(issue, hub, &loaded, n);
             }
 
-            fn create(ctx: *Run, issue: Issue, rec: *Record) Error!?u64 {
+            fn checkpoint(ctx: *Run, issue: Issue, loaded: *Store.Loaded) Error!void {
+                if (!ctx.options.dry_run) try ctx.store.save(ctx.arena, issue.id, loaded);
+            }
+
+            fn create(ctx: *Run, issue: Issue, loaded: *Store.Loaded, on_hub: bool) Error!?u64 {
+                const rec = &loaded.record;
                 if (ctx.options.dry_run) {
                     try ctx.note(issue, 0, .issue, .{});
                     return null;
                 }
                 const made = try ctx.madeByMarker(issue.created);
-                if (made.get(issue.id)) |n| {
-                    rec.number = n;
-                    rec.provider = try ctx.r.providerId(ctx.arena, n);
-                    rec.title = fingerprint(issue.title);
-                    rec.body = fingerprint(issue.description);
-                    try ctx.note(issue, n, .issue, .{
-                        .repaired = true,
-                    });
-                    return n;
+                if (made.get(issue.id)) |observed| {
+                    rec.number = observed.number;
+                    rec.provider = try ctx.r.providerId(ctx.arena, observed.number);
+                    rec.title = fingerprint(observed.title);
+                    rec.body = fingerprint(text.strip(observed.body).text);
+                    rec.state = observedState(observed);
+                    try ctx.note(issue, observed.number, .issue, .{ .repaired = true });
+                    return observed.number;
                 }
+                if (on_hub) return null;
                 try ctx.write();
+                rec.pending_repository = try ctx.r.canonical(ctx.arena);
+                try ctx.checkpoint(issue, loaded);
                 const m = try ctx.self.forge.createIssue(ctx.arena, .{
                     .title = issue.title,
                     .body = try text.sentIssue(ctx.arena, issue.id, issue.description),
                 });
                 rec.number = m.number;
                 rec.provider = try ctx.r.providerId(ctx.arena, m.number);
-                rec.title = fingerprint(issue.title);
-                rec.body = fingerprint(issue.description);
-                rec.state = "open";
+                if (m.observed) |observed| {
+                    rec.title = fingerprint(observed.title);
+                    rec.body = fingerprint(text.strip(observed.body).text);
+                    rec.state = observedState(observed);
+                } else {
+                    rec.title = fingerprint(issue.title);
+                    rec.body = fingerprint(issue.description);
+                    rec.state = "open";
+                }
                 try ctx.note(issue, m.number, .issue, .{});
                 return m.number;
             }
 
+            fn observedState(issue: ic.Issue) []const u8 {
+                if (issue.state == .open) return "open";
+                return if (issue.state_reason) |reason| switch (reason) {
+                    .completed => "closed completed",
+                    .duplicate => "closed duplicate",
+                    .not_planned => "closed not_planned",
+                } else "closed";
+            }
+
             fn stateOf(ctx: *Run, issue: Issue) StateOf {
                 if (!ctx.self.repo.isDone(issue)) return .{ .open, null, "open" };
+                if (ctx.r.forge != .github) return .{ .closed, null, "closed" };
                 const named = switch (issue.state) {
                     .other => |o| o,
                     else => null,
@@ -729,18 +769,19 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                 ctx: *Run,
                 issue: Issue,
                 hub: ?Issue,
-                rec: *Record,
+                loaded: *Store.Loaded,
                 number: u64,
                 fresh: bool,
             ) Error!void {
+                const rec = &loaded.record;
                 var patch: ic.IssuePatch = .{};
                 const want_title = fingerprint(issue.title);
                 const hub_title = if (hub) |h| fingerprint(h.title) else null;
-                if (!same(want_title, rec.title) and !same(want_title, hub_title))
+                if (!same(want_title, rec.title orelse hub_title))
                     patch.title = issue.title;
                 const want_body = fingerprint(issue.description);
                 const hub_body = if (hub) |h| fingerprint(h.description) else null;
-                if (!same(want_body, rec.body) and !same(want_body, hub_body)) {
+                if (!same(want_body, rec.body orelse hub_body)) {
                     // The marker stays until the hub has the issue: it's
                     // what the hub takes it by.
                     patch.body = if (hub == null)
@@ -750,11 +791,11 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                 }
                 const st, const reason, const label = ctx.stateOf(issue);
                 const hub_state = if (hub) |h| ctx.stateOf(h)[2] else null;
-                const rec_same = if (rec.state) |s| std.mem.eql(u8, s, label) else false;
-                const hub_same = if (hub_state) |s| std.mem.eql(u8, s, label) else false;
+                const baseline = rec.state orelse hub_state;
+                const unchanged = if (baseline) |s| std.mem.eql(u8, s, label) else false;
                 // A new issue starts open there.
                 const as_made = rec.state == null and hub == null and st == .open;
-                if (!rec_same and !hub_same and !as_made) {
+                if (!unchanged and !as_made) {
                     patch.state = st;
                     patch.state_reason = reason;
                 }
@@ -764,22 +805,27 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                     const there = try ctx.self.forge.issue(ctx.arena, number);
                     if (!ctx.byMe(there.author)) return;
                 }
-                if (!ctx.options.dry_run) {
+                const observed = if (!ctx.options.dry_run) blk: {
                     try ctx.write();
-                    _ = try ctx.self.forge.editIssue(ctx.arena, number, patch);
-                }
+                    const edited = try ctx.self.forge.editIssue(ctx.arena, number, patch);
+                    break :blk edited.observed;
+                } else null;
                 if (patch.title != null) {
-                    rec.title = want_title;
-                    try ctx.note(issue, number, .title, .{});
+                    rec.title = if (observed) |o| fingerprint(o.title) else want_title;
                 }
                 if (patch.body != null) {
-                    rec.body = want_body;
-                    try ctx.note(issue, number, .description, .{});
+                    rec.body = if (observed) |o|
+                        fingerprint(text.strip(o.body).text)
+                    else
+                        want_body;
                 }
-                if (patch.state != null) {
-                    rec.state = label;
-                    try ctx.note(issue, number, .state, .{});
+                if (patch.state != null) rec.state = if (observed) |o| observedState(o) else label;
+                try ctx.checkpoint(issue, loaded);
+                if (patch.title != null) {
+                    try ctx.note(issue, number, .title, .{});
                 }
+                if (patch.body != null) try ctx.note(issue, number, .description, .{});
+                if (patch.state != null) try ctx.note(issue, number, .state, .{});
             }
 
             /// The forge's ID of each comment, by commit (hex), from the
@@ -832,14 +878,15 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                 ctx: *Run,
                 issue: Issue,
                 hub: ?Issue,
-                rec: *Record,
+                loaded: *Store.Loaded,
                 number: u64,
                 fresh: bool,
             ) Error!void {
+                const rec = &loaded.record;
                 const arena = ctx.arena;
                 const forge = ctx.self.forge;
                 const ids = try ctx.forgeIds(issue, rec);
-                var posted: ?IdMap = null;
+                var posted: ?std.StringHashMapUnmanaged(ic.Comment) = null;
                 // A pusher's comments there that are theirs, not the
                 // mirror's copies: read once, when one has an edit.
                 var own: ?std.AutoHashMapUnmanaged(u64, void) = null;
@@ -855,7 +902,7 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                     if (c.deleted or c.purged) {
                         const cid = id orelse continue;
                         if (sent) |s| if (s.body == null) continue;
-                        if (there) |t| if (t.deleted) continue;
+                        if (sent == null) if (there) |t| if (t.deleted) continue;
                         if (sent == null and there == null) continue;
                         if (author and sent == null and !(try ctx.ownThere(&own, number, cid)))
                             continue;
@@ -866,21 +913,22 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                                 else => return err,
                             };
                             try rec.setComment(arena, .{ .oid = oid, .id = cid, .body = null });
+                            try ctx.checkpoint(issue, loaded);
                         }
                         try ctx.note(issue, number, .comment_delete, .{
                             .comment = c.oid,
                         });
                         continue;
                     }
-                    const body = commentText(arena, c) catch return error.OutOfMemory;
+                    const body = try c.currentText(arena);
                     const want = fingerprint(body);
                     if (id) |cid| {
                         const sent_same = if (sent) |s| same(want, s.body) else false;
                         const hub_same = if (there) |t|
-                            same(want, fingerprint(try commentText(arena, t)))
+                            same(want, fingerprint(try t.currentText(arena)))
                         else
                             false;
-                        if (sent_same or hub_same) continue;
+                        if (if (sent != null) sent_same else hub_same) continue;
                         if (sent == null and there == null) continue;
                         if (author and sent == null and !(try ctx.ownThere(&own, number, cid)))
                             continue;
@@ -890,12 +938,17 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                             body;
                         if (!ctx.options.dry_run) {
                             try ctx.write();
-                            const edited = forge.editComment(arena, number, cid, out);
-                            _ = edited catch |err| switch (err) {
-                                error.NotFound => continue,
-                                else => return err,
-                            };
-                            try rec.setComment(arena, .{ .oid = oid, .id = cid, .body = want });
+                            const edited = forge.editComment(arena, number, cid, out) catch |err|
+                                switch (err) {
+                                    error.NotFound => continue,
+                                    else => return err,
+                                };
+                            try rec.setComment(arena, .{
+                                .oid = oid,
+                                .id = cid,
+                                .body = sentBody(edited, want),
+                            });
+                            try ctx.checkpoint(issue, loaded);
                         }
                         try ctx.note(issue, number, .comment_edit, .{
                             .comment = c.oid,
@@ -916,18 +969,37 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                     }
                     if (posted == null)
                         posted = if (fresh) .empty else try ctx.postedByMarker(number);
-                    if (posted.?.get(oid)) |cid| {
-                        try rec.setComment(arena, .{ .oid = oid, .id = cid, .body = want });
+                    if (posted.?.get(oid)) |observed| {
+                        const have = fingerprint(text.strip(observed.body).text);
+                        try rec.setComment(arena, .{ .oid = oid, .id = observed.id, .body = have });
+                        try ctx.checkpoint(issue, loaded);
                         try ctx.note(issue, number, .comment, .{
                             .comment = c.oid,
                             .repaired = true,
                         });
+                        if (!same(want, have)) {
+                            const out = try text.sentComment(arena, oid, body);
+                            try ctx.write();
+                            const edited = try forge.editComment(arena, number, observed.id, out);
+                            try rec.setComment(arena, .{
+                                .oid = oid,
+                                .id = observed.id,
+                                .body = sentBody(edited, want),
+                            });
+                            try ctx.checkpoint(issue, loaded);
+                            try ctx.note(issue, number, .comment_edit, .{ .comment = c.oid });
+                        }
                         continue;
                     }
                     try ctx.write();
                     const out = try text.sentComment(arena, oid, body);
                     const made = try forge.createComment(arena, number, out);
-                    try rec.setComment(arena, .{ .oid = oid, .id = made.id, .body = want });
+                    try rec.setComment(arena, .{
+                        .oid = oid,
+                        .id = made.id,
+                        .body = sentBody(made, want),
+                    });
+                    try ctx.checkpoint(issue, loaded);
                     try ctx.note(issue, number, .comment, .{
                         .comment = c.oid,
                     });
@@ -938,6 +1010,10 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                     .why = .locked,
                     .comments = held,
                 });
+            }
+
+            fn sentBody(made: ic.MadeComment, fallback: sent_mod.Fingerprint) sent_mod.Fingerprint {
+                return if (made.body) |b| fingerprint(text.strip(b).text) else fallback;
             }
 
             fn ownThere(
@@ -956,12 +1032,12 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                 return own.*.?.contains(id);
             }
 
-            fn postedByMarker(ctx: *Run, number: u64) Error!IdMap {
-                var found: IdMap = .empty;
+            fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(ic.Comment) {
+                var found: std.StringHashMapUnmanaged(ic.Comment) = .empty;
                 for (try ctx.self.forge.comments(ctx.arena, number)) |rc| {
                     if (!ctx.byMe(rc.author)) continue;
                     const mk = text.strip(rc.body).marker orelse continue;
-                    if (mk == .comment) try found.put(ctx.arena, mk.comment, rc.id);
+                    if (mk == .comment) try found.put(ctx.arena, mk.comment, rc);
                 }
                 return found;
             }
@@ -969,8 +1045,14 @@ pub fn Sender(comptime B: type, comptime F: type) type {
             /// Your reactions: those the local view has and neither the
             /// hub nor the record does go out; those the record or the
             /// hub has and the local view doesn't are taken back.
-            fn reactions(ctx: *Run, issue: Issue, hub: ?Issue, rec: *Record, n: u64) Error!void {
-                const number = n;
+            fn reactions(
+                ctx: *Run,
+                issue: Issue,
+                hub: ?Issue,
+                loaded: *Store.Loaded,
+                number: u64,
+            ) Error!void {
+                const rec = &loaded.record;
                 const arena = ctx.arena;
                 const ids = try ctx.forgeIds(issue, rec);
                 var want: std.ArrayList(sent_mod.Reaction) = .empty;
@@ -995,6 +1077,7 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                         try ctx.write();
                         try ctx.self.forge.react(arena, number, cid, x.emoji);
                         try rec.setReaction(arena, x, true);
+                        try ctx.checkpoint(issue, loaded);
                     }
                     try ctx.note(issue, number, .react, .{
                         .comment = try oidOf(x.target, issue),
@@ -1009,6 +1092,7 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                         try ctx.write();
                         try ctx.self.forge.unreact(arena, number, cid, x.emoji);
                         try rec.setReaction(arena, x, false);
+                        try ctx.checkpoint(issue, loaded);
                     }
                     try ctx.note(issue, number, .unreact, .{
                         .comment = try oidOf(x.target, issue),
@@ -1094,14 +1178,6 @@ fn same(a: sent_mod.Fingerprint, b: ?sent_mod.Fingerprint) bool {
 
 fn isText(c: Comment) bool {
     return c.kind == .comment and !c.is_merge;
-}
-
-/// The comment's whole text: subject, blank line, body.
-fn commentText(arena: Allocator, c: Comment) Allocator.Error![]const u8 {
-    if (c.history.len > 0) return c.history[c.history.len - 1].text;
-    if (c.body.len == 0) return c.subject;
-    const body = try std.mem.join(arena, "\n", c.body);
-    return std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ c.subject, body });
 }
 
 fn targetHex(arena: Allocator, target: ?Oid) Allocator.Error!?[]const u8 {
@@ -1240,7 +1316,7 @@ test "send: your new issue, comments and reactions go once, as you; others' stay
     try testing.expectEqualStrings(a.id, text.strip(ra.body).marker.?.issue);
     try testing.expectEqualStrings("Always.", text.withoutMarker(ra.body));
     try testing.expectEqual(ic.State.closed, ra.state);
-    try testing.expectEqual(ic.StateReason.completed, ra.state_reason.?);
+    try testing.expectEqual(@as(?ic.StateReason, null), ra.state_reason);
     try testing.expectEqualStrings("Same here, on 2.0", text.withoutMarker(c0.body));
     try testing.expect(text.strip(c0.body).marker != null);
     try testing.expectEqual(@as(usize, 0), ra.reactions.items.len);
@@ -1265,6 +1341,12 @@ test "send: a create whose record a stopped run didn't write is found by its mar
     try testing.expectEqual(error.Network, r.stopped.?);
     try testing.expectEqual(@as(usize, 1), t.forge.count());
     t.forge.fail_at = null;
+    const destination = t.forge.repo;
+    t.forge.repo.host = "another.example";
+    const redirected = try t.run(.{ .remote = "" });
+    try testing.expectEqual(error.InvalidValue, redirected.failures[0].err);
+    try testing.expectEqual(@as(u32, 0), redirected.writes);
+    t.forge.repo = destination;
     const again = try t.run(.{ .remote = "" });
     try testing.expectEqual(@as(usize, 0), again.failures.len);
     try testing.expectEqual(@as(usize, 1), t.forge.count());
@@ -1290,7 +1372,7 @@ test "send: what the hub has isn't sent; an issue on the hub but not on the forg
     // On the hub, not mirrored to the forge yet.
     const a = try t.repo.create(t.arena, .{ .title = "Pushed before" }, .{});
     try t.fetched(a.id);
-    _ = try t.repo.comment(t.arena, a.id, .{ .text = "New here" }, .{});
+    const local = try t.repo.comment(t.arena, a.id, .{ .text = "New here" }, .{});
     const r = try t.run(.{ .remote = "" });
     try testing.expectEqual(@as(usize, 0), r.sent.len);
     try testing.expectEqual(@as(usize, 1), r.held.len);
@@ -1300,11 +1382,20 @@ test "send: what the hub has isn't sent; an issue on the hub but not on the forg
     // Mirrored since: the hub records its number there. Only the new
     // comment goes; the title the hub has doesn't.
     const n = try t.forge.openBy("mirror-bot", "Pushed before", "");
-    _ = try t.repo.recordExport(t.arena, a.id, .{
+    const ref = try repo_mod.refFor(t.arena, repo_mod.issue_ref_prefix, a.id);
+    try t.repo.backend.updateRefs(&.{.{ .name = ref, .op = repo_mod.moveOp(local.tip, a.tip) }});
+    const linked = try t.repo.recordExport(t.arena, a.id, .{
         .forge = "Forgejo",
         .number = n,
         .what = .{ .issue = try t.forge.repo.providerId(t.arena, n) },
     }, .{});
+    try t.fetched(a.id);
+    // Simulate a waiting merge: the linked copy is fetched but the local tip
+    // is still the one with the unsent comment and no provider ID.
+    try t.repo.backend.updateRefs(&.{.{
+        .name = ref,
+        .op = repo_mod.moveOp(linked, local.tip),
+    }});
     const s = try t.run(.{ .remote = "" });
     try testing.expectEqual(@as(usize, 0), s.failures.len);
     try testing.expectEqual(@as(usize, 1), s.sent.len);
@@ -1316,6 +1407,31 @@ test "send: what the hub has isn't sent; an issue on the hub but not on the forg
     const l = try t.run(.{ .remote = "" });
     try testing.expectEqual(@as(usize, 0), l.sent.len);
     try testing.expectEqual(Held.Why.locked, l.held[0].why);
+}
+
+test "send: receipts do not authorize a different destination or account" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(76);
+    const a = try t.repo.create(t.arena, .{ .title = "Mine" }, .{});
+    _ = try t.run(.{ .remote = "" });
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Pending" }, .{});
+
+    const repo = t.forge.repo;
+    t.forge.repo.host = "another.example";
+    const moved = try t.run(.{ .remote = "" });
+    try testing.expectEqual(error.InvalidValue, moved.failures[0].err);
+    try testing.expectEqual(@as(u32, 0), moved.writes);
+    t.forge.repo = repo;
+
+    const account = t.forge.account;
+    t.forge.account.id = (account.id orelse 0) + 1;
+    const switched = try t.run(.{ .remote = "" });
+    try testing.expectEqual(error.InvalidValue, switched.failures[0].err);
+    try testing.expectEqual(@as(u32, 0), switched.writes);
+    t.forge.account = account;
+    const original = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 1), original.count(.comment));
 }
 
 test "policy: what the forge wouldn't take from you fails at once" {

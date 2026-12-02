@@ -49,6 +49,8 @@ const fingerprint = state_mod.fingerprint;
 
 pub const Options = struct {
     dry_run: bool = false,
+    /// Filter new imports, without hiding existing copies from reconciliation.
+    import_state: ic.StateFilter = .all,
     /// Forge writes per forge in one run.
     max_writes: u32 = 500,
     /// Deletes (issues, comments, a label off issues) held beyond this.
@@ -192,6 +194,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// A new comment its author sent from their clone: the commit
             /// it was there (`X-Sent-Commit`).
             sent: ?[]const u8 = null,
+            observed_body: ?state_mod.Fingerprint = null,
 
             const What = union(enum) {
                 title: []const u8,
@@ -443,12 +446,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             options: Options,
             states: []state_mod.State,
             stores: []Store,
+            budgets: []ic.WriteBudget,
             imports: []Import,
             pulled: []Pulled,
             hub: []HubIssue,
             changes: std.ArrayList(Change) = .empty,
-            /// Issues a pull changed, per target: their snapshot goes.
+            /// Issues a pull linked or changed, for scoped runs.
             touched: []std.StringHashMapUnmanaged(void),
+            /// What the forge actually showed, before applying hub changes.
+            observed: []std.StringHashMapUnmanaged(state_mod.Issue),
             /// Per target, numbers there this run imports: on the primary
             /// forge they keep their number here, so `#n` stays.
             incoming: []std.AutoHashMapUnmanaged(u64, void),
@@ -467,6 +473,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// here, so its listing time stays and the next run sees it
             /// again.
             unsettled: []bool = &.{},
+            /// While a pull is held or fails, do not overwrite it on that forge.
+            held_ids: []std.StringHashMapUnmanaged(void),
+            /// A stopped export must not mutate that forge in later phases.
+            export_stopped: []bool,
             /// Per target, where it was migrated from.
             original: []?[]const u8,
             /// Per target, comments whose reactions to read: issue uuid →
@@ -490,6 +500,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// With `Options.only`, per target: numbers there linked to no
             /// issue here, read too (opened there).
             unlinked: []std.ArrayList(u64) = &.{},
+
+            fn canWrite(ctx: *const Ctx, i: usize, h: HubIssue) bool {
+                return !ctx.export_stopped[i] and !h.deleted and !h.has_local_only and
+                    !ctx.held_ids[i].contains(h.id);
+            }
 
             fn inScope(ctx: *const Ctx, uuid: []const u8) bool {
                 const s = ctx.scope orelse return true;
@@ -533,10 +548,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 .options = options,
                 .states = try arena.alloc(state_mod.State, n),
                 .stores = try arena.alloc(Store, n),
+                .budgets = try arena.alloc(ic.WriteBudget, n),
                 .imports = try arena.alloc(Import, n),
                 .pulled = try arena.alloc(Pulled, n),
                 .hub = try self.repo.loadAll(arena),
                 .touched = try arena.alloc(std.StringHashMapUnmanaged(void), n),
+                .observed = try arena.alloc(std.StringHashMapUnmanaged(state_mod.Issue), n),
+                .held_ids = try arena.alloc(std.StringHashMapUnmanaged(void), n),
+                .export_stopped = try arena.alloc(bool, n),
                 .incoming = try arena.alloc(std.AutoHashMapUnmanaged(u64, void), n),
                 .remotes = try arena.alloc(std.AutoHashMapUnmanaged(u64, ic.Issue), n),
                 .imported = try arena.alloc(std.AutoHashMapUnmanaged(u64, []const u8), n),
@@ -554,8 +573,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var result: Result = .{ .pulled = ctx.pulled, .pushed = &.{} };
             for (self.targets, 0..) |t, i| {
                 ctx.stores[i] = try Store.init(self.repo.backend, t.name);
-                ctx.states[i] = (try ctx.stores[i].load(arena, null)) orelse
-                    try adoptExport(self, arena, t, &ctx.stores[i]);
+                if (try ctx.stores[i].load(arena, null)) |saved| {
+                    if (!saved.matches(t.forge.repository())) return error.InvalidValue;
+                    ctx.states[i] = saved;
+                } else ctx.states[i] = try adoptExport(self, arena, t);
                 ctx.imports[i] = .init(self.repo, t.forge);
                 ctx.imports[i].people = self.config;
                 ctx.imports[i].mirror_name = t.name;
@@ -565,6 +586,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 ctx.imports[i].label_map = ctx.label_map;
                 ctx.pulled[i] = .{ .target = t.name };
                 ctx.touched[i] = .empty;
+                ctx.observed[i] = .empty;
+                ctx.held_ids[i] = .empty;
+                ctx.export_stopped[i] = false;
                 ctx.incoming[i] = .empty;
                 ctx.remotes[i] = .empty;
                 ctx.imported[i] = .empty;
@@ -574,6 +598,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 ctx.examined[i] = .empty;
             }
 
+            for (self.targets, ctx.budgets) |t, *budget| {
+                budget.* = .{ .limit = options.max_writes };
+                if (comptime ic.WriteBudget.countsRequests(F)) t.forge.setWriteBudget(budget);
+            }
+            defer if (comptime ic.WriteBudget.countsRequests(F)) for (self.targets) |t| {
+                t.forge.setWriteBudget(null);
+            };
             if (!options.dry_run) try syncMilestones(&ctx);
             for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
                 try ctx.milestone_names.put(arena, m.id, m.name);
@@ -638,8 +669,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 result.held = try apply(&ctx);
                 if (!options.dry_run) for (self.targets, 0..) |t, i| {
                     const st = &ctx.states[i];
-                    var it = ctx.touched[i].keyIterator();
-                    while (it.next()) |uuid| st.remove(uuid.*);
+                    var it = ctx.observed[i].iterator();
+                    while (it.next()) |e| {
+                        if (ctx.held_ids[i].contains(e.key_ptr.*)) continue;
+                        try st.put(arena, e.value_ptr.*);
+                    }
                     st.last_run = ctx.now;
                     if (ctx.scope == null and !ctx.unsettled[i]) {
                         st.listed = ctx.now;
@@ -664,30 +698,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             // Push. Copies made on a later forge add links to the footers on
             // the earlier ones, and uploaded images are linked only once
             // they are there: another pass then, which writes only those.
-            var pushed: std.ArrayList(exporter.Result) = .empty;
+            const pushed = try arena.alloc(?exporter.Result, n);
+            @memset(pushed, null);
             var pass: u8 = 0;
             while (result.stopped == null) : (pass += 1) {
-                const first = pushed.items.len;
-                try self.push(arena, &ctx, options, &pushed);
+                const created = try self.push(arena, &ctx, options, pushed);
                 if (options.dry_run) break;
-                var created: usize = 0;
-                for (pushed.items[first..]) |p| created += p.count(.created);
                 const uploaded = try imagesOut(&ctx);
-                const again = (created > 0 and self.targets.len > 1) or uploaded > 0;
+                const again = (created > 0 and n > 1) or uploaded > 0;
                 if (!again or pass == 2) break;
-            }
-            if (pushed.items.len > self.targets.len) {
-                // Fold the later passes into the first's results.
-                const n_t = self.targets.len;
-                for (pushed.items[n_t..], n_t..) |p, k| {
-                    var a = &pushed.items[k % n_t];
-                    a.writes += p.writes;
-                    a.done = try std.mem.concat(arena, exporter.Done, &.{ a.done, p.done });
-                    const fs = &.{ a.failures, p.failures };
-                    a.failures = try std.mem.concat(arena, exporter.Failure, fs);
-                    if (p.stopped) |e| a.stopped = e;
-                }
-                pushed.shrinkRetainingCapacity(n_t);
             }
             if (result.stopped == null and !options.dry_run) for (self.targets, 0..) |t, i| {
                 syncReactions(&ctx, i) catch |err| {
@@ -701,7 +720,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 };
             };
             if (result.stopped == null and !options.dry_run) try syncRelations(&ctx);
-            result.pushed = pushed.items;
+            const reports = try arena.alloc(exporter.Result, n);
+            var len: usize = 0;
+            for (pushed, ctx.budgets) |report, budget| {
+                reports[len] = report orelse continue;
+                reports[len].writes = budget.used;
+                len += 1;
+            }
+            result.pushed = reports[0..len];
             result.failures = ctx.failures.items;
             return result;
         }
@@ -726,7 +752,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     var texts: std.ArrayList([]const u8) = .empty;
                     try texts.append(arena, h.description);
                     for (h.comments) |c| if (c.kind == .comment and !c.deleted and !c.purged) {
-                        try texts.append(arena, try currentText(arena, c));
+                        try texts.append(arena, try c.currentText(arena));
                     };
                     var stop = false;
                     for (texts.items) |x| for (try images.urls(arena, x)) |url| {
@@ -770,15 +796,6 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
         }
 
-        /// A comment's whole text now: its last edit, or subject and body.
-        pub fn currentText(arena: Allocator, c: anytype) Allocator.Error![]const u8 {
-            if (c.history.len > 0) return c.history[c.history.len - 1].text;
-            if (c.body.len == 0) return c.subject;
-            return std.fmt.allocPrint(arena, "{s}\n\n{s}", .{
-                c.subject, try std.mem.join(arena, "\n", c.body),
-            });
-        }
-
         /// The issue's text with URLs of images here as attachment links.
         fn relinkTexts(ctx: *Ctx, uuid: []const u8) Error!void {
             const arena = ctx.arena;
@@ -791,7 +808,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
             for (h.comments) |c| {
                 if (c.kind != .comment or c.deleted or c.purged) continue;
-                const now = try currentText(arena, c);
+                const now = try c.currentText(arena);
                 const new = try images.rewriteIn(arena, now, in);
                 if (new.ptr == now.ptr) continue;
                 _ = try repo.commentEvent(arena, uuid, .{
@@ -827,12 +844,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 const r = t.forge.repository();
                 var made: u32 = 0;
                 each: for (hub) |h| {
-                    if (h.deleted or !ctx.inScope(h.id)) continue;
+                    if (!ctx.canWrite(i, h) or !ctx.inScope(h.id)) continue;
                     const number = numberOnState(&st, r, h) orelse continue;
                     var wanted: std.ArrayList([]const u8) = .empty;
                     try wanted.appendSlice(arena, try images.attachments(arena, h.description));
                     for (h.comments) |c| if (c.kind == .comment and !c.deleted and !c.purged) {
-                        const ids = try images.attachments(arena, try currentText(arena, c));
+                        const ids = try images.attachments(arena, try c.currentText(arena));
                         try wanted.appendSlice(arena, ids);
                     };
                     for (wanted.items) |id| {
@@ -844,6 +861,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .bytes => |b| b,
                             else => continue,
                         };
+                        ic.WriteBudget.before(F, &ctx.budgets[i]) catch break :each;
                         const url = t.forge.uploadImage(arena, number, .{
                             .name = a.name,
                             .media_type = a.media.mediaType(),
@@ -881,7 +899,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const S = milestones_mod.Sync(B, F);
             const ts = try arena.alloc(S.Target, ctx.self.targets.len);
             for (ctx.self.targets, ts, 0..) |t, *x, i| {
-                x.* = .{ .name = t.name, .forge = t.forge, .state = &ctx.states[i] };
+                x.* = .{
+                    .name = t.name,
+                    .forge = t.forge,
+                    .state = &ctx.states[i],
+                    .budget = &ctx.budgets[i],
+                };
             }
             const out = try S.run(arena, ctx.self.repo, ts);
             for (out.failures) |f| {
@@ -978,14 +1001,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const number = e.key_ptr.*;
                     const snap = st.relationsOf(number);
                     const ri = ctx.remotes[i].get(number) orelse continue;
-                    if (snap) |x| {
+                    if (ctx.since[i] != null) if (snap) |x| {
                         const moved = if (ri.updated) |u| u.seconds != x.updated else true;
                         const counted = if (ri.relations) |c|
                             x.count == null or x.count.? != c
                         else
                             false;
                         if (!moved and !counted) continue;
-                    }
+                    };
                     const s = readRelations(ctx, i, number, snap) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         try relationFailure(ctx, i, number, err);
@@ -1114,8 +1137,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var it = map.by_number.iterator();
             while (it.next()) |e| {
                 const number = e.key_ptr.*;
-                if (!ctx.inScope(e.value_ptr.*.id)) continue;
-                const want = try map.want(arena, e.value_ptr.*);
+                const h = e.value_ptr.*;
+                if (!ctx.canWrite(i, h.*) or !ctx.inScope(h.id)) continue;
+                const want = try map.want(arena, h);
                 const have: Sets = if (seen.get(number)) |x| x else if (st.relationsOf(number)) |x|
                     .{ .blocked = x.blocked_by, .children = x.children }
                 else blk: {
@@ -1135,13 +1159,17 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const w = if (kind == .blocked_by) want.blocked else want.children;
                     const hv = if (kind == .blocked_by) have.blocked else have.children;
                     for (w) |o| if (!has(hv, o)) {
+                        const other = map.by_number.get(o) orelse continue;
+                        if (!ctx.canWrite(i, other.*)) continue;
                         // Forgejo: a parent's dependency on its child is
                         // the one dependency for both.
                         if (shared and kind == .blocked_by and has(want.children, o)) continue;
                         try adds.append(arena, .{ .kind = kind, .number = number, .other = o });
                     };
                     // Only what links issues here: the rest isn't ours.
-                    for (hv) |o| if (!has(w, o) and map.by_number.contains(o)) {
+                    for (hv) |o| if (!has(w, o)) {
+                        const other = map.by_number.get(o) orelse continue;
+                        if (!ctx.canWrite(i, other.*)) continue;
                         if (shared and kind == .blocked_by and has(want.children, o)) continue;
                         try removes.append(arena, .{ .kind = kind, .number = number, .other = o });
                     };
@@ -1150,6 +1178,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var wrote = false;
             for ([_][]const Write{ removes.items, adds.items }, 0..) |list, pass| for (list) |w| {
                 const add = pass == 1;
+                ic.WriteBudget.before(F, &ctx.budgets[i]) catch |err| {
+                    try relationFailure(ctx, i, w.number, err);
+                    break;
+                };
                 forge.link(arena, .{
                     .kind = w.kind,
                     .number = w.number,
@@ -1215,7 +1247,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const hub = try ctx.self.repo.loadAll(arena);
             var wrote = false;
             for (hub) |h| {
-                if (!ctx.inScope(h.id)) continue;
+                if (!ctx.canWrite(i, h) or !ctx.inScope(h.id)) continue;
                 const number = numberOnState(&st, t.forge.repository(), h) orelse continue;
                 const snap = st.findPtr(h.id) orelse continue;
                 const remote = ctx.remotes[i].get(number);
@@ -1390,8 +1422,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const have = for (mine.items) |m| {
                         if (std.mem.eql(u8, m, content)) break true;
                     } else false;
-                    if (elsewhere and !have) try forge.react(arena, number, comment, content);
-                    if (!elsewhere and have) try forge.unreact(arena, number, comment, content);
+                    if (elsewhere == have) continue;
+                    try ic.WriteBudget.before(F, &ctx.budgets[i]);
+                    if (elsewhere)
+                        try forge.react(arena, number, comment, content)
+                    else
+                        try forge.unreact(arena, number, comment, content);
                 }
             }
             snap.reactions = seen.items;
@@ -1402,9 +1438,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             arena: Allocator,
             ctx: *Ctx,
             options: Options,
-            pushed: *std.ArrayList(exporter.Result),
-        ) Error!void {
-            for (self.targets, 0..) |t, idx| {
+            pushed: []?exporter.Result,
+        ) Error!usize {
+            var created: usize = 0;
+            for (self.targets, pushed, 0..) |t, *report, idx| {
+                if (ctx.export_stopped[idx]) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
                 const primary: ?ic.Repository = for (self.targets) |x| {
                     if (x.primary) break x.forge.repository();
@@ -1419,27 +1457,44 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .labels = ctx.label_map,
                     .primary = primary,
                     .dry_run = options.dry_run,
-                    .max_writes = options.max_writes,
+                    .budget = &ctx.budgets[idx],
                     .deletions = options.deletions,
                     .cancel = options.cancel,
                     .only = if (ctx.scope) |*sc| sc else null,
+                    .hold = &ctx.held_ids[idx],
                     .logins = if (self.config) |c| blk: {
                         const l = try arena.create(LoginCtx);
                         l.* = .{ .config = c, .mirror = t.name };
                         break :blk .{ .context = l, .call = LoginCtx.loginOf };
                     } else null,
-                }) catch |err| {
+                }) catch |err| blk: {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try ctx.failures.append(arena, .{
+                    break :blk exporter.Result{
                         .target = t.name,
-                        .number = null,
-                        .err = err,
+                        .repository = t.forge.repository(),
+                        .done = &.{},
+                        .failures = &.{},
+                        .writes = 0,
+                        .stopped = err,
                         .problem = try arena.dupe(u8, t.forge.problem()),
-                    });
-                    continue;
+                    };
                 };
-                try pushed.append(arena, r);
+                ctx.export_stopped[idx] = r.stopped != null;
+                created += r.count(.created);
+                if (report.*) |*old| {
+                    old.done = try std.mem.concat(arena, exporter.Done, &.{ old.done, r.done });
+                    old.failures = try std.mem.concat(arena, exporter.Failure, &.{
+                        old.failures, r.failures,
+                    });
+                    old.stopped = r.stopped;
+                    old.problem = r.problem;
+                    old.not_reached = r.not_reached;
+                    old.state_rebuilt = old.state_rebuilt or r.state_rebuilt;
+                } else {
+                    report.* = r;
+                }
             }
+            return created;
         }
 
         const LoginCtx = struct {
@@ -1458,22 +1513,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             self: *Self,
             arena: Allocator,
             t: Target,
-            store: *Store,
         ) Error!state_mod.State {
             const r = t.forge.repository();
-            const raw = try std.fmt.allocPrint(arena, "{s}-{s}-{s}-{s}", .{
-                r.forge.prefix(), r.host, r.owner, r.name,
-            });
-            const name = try arena.dupe(u8, raw);
-            for (name) |*c| switch (c.*) {
-                'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
-                else => c.* = '_',
-            };
+            const name = try state_mod.exportName(arena, r);
             if (std.mem.eql(u8, name, t.name)) return .{};
             var old = try Store.init(self.repo.backend, name);
             const s = (try old.load(arena, null)) orelse return .{};
-            _ = store;
-            return s;
+            return if (s.matches(r)) s else .{};
         }
 
         // --- Pull.
@@ -1529,9 +1575,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// wrote as before (`State.trusted`). Only then does a marker say
         /// the text is a copy of ours.
         fn ours(ctx: *const Ctx, i: usize, author: ic.User) bool {
-            if (ctx.me[i].login.len > 0 and std.ascii.eqlIgnoreCase(author.login, ctx.me[i].login))
-                return true;
-            return ctx.states[i].trusts(author.login);
+            return ctx.me[i].sameAccount(author) or ctx.states[i].trusts(author);
         }
 
         /// Comments hidden there: deleted here (the push deletes them on
@@ -1601,7 +1645,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const st = &ctx.states[i];
             // `only` lists nothing; its issues are read one by one.
             if (ctx.scope != null) return null;
-            if (ctx.options.full or st.listed == 0 or st.full == 0) return null;
+            if (ctx.options.full or ctx.options.link or ctx.options.reject) return null;
+            if (st.listed == 0 or st.full == 0) return null;
             if (ctx.now - st.full >= ctx.options.full_every) return null;
             return st.listed - listing_overlap;
         }
@@ -1768,6 +1813,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     ctx.pulled[i].unknown_markers += 1;
                     continue;
                 }
+                switch (ctx.options.import_state) {
+                    .all => {},
+                    .open => if (ri.state != .open) continue,
+                    .closed => if (ri.state != .closed) continue,
+                }
                 // A migrated copy: the same number on its source.
                 const source = if (sent_uuid == null) migratedFromTarget(ctx, i) else null;
                 if (source) |j| if (uuidOn(ctx, j, ri.number)) |uuid| {
@@ -1781,8 +1831,17 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     }
                 };
                 // Looks like an issue here: proposed, or linked if confirmed.
-                if (if (sent_uuid == null) lookalike(ctx, i, ri) else null) |uuid| {
-                    const st = &ctx.states[i];
+                const st = &ctx.states[i];
+                const saved = for (st.proposals.items) |p| {
+                    if (p.number != ri.number) continue;
+                    if (hubByUuid(ctx, p.uuid) == null or linkedOn(ctx, i, p.uuid)) continue;
+                    break p.uuid;
+                } else null;
+                const proposal = if (sent_uuid == null)
+                    saved orelse lookalike(ctx, i, ri)
+                else
+                    null;
+                if (proposal) |uuid| {
                     for (st.proposals.items, 0..) |p, k| if (p.number == ri.number) {
                         _ = st.proposals.orderedRemove(k);
                         break;
@@ -1845,26 +1904,50 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         fn pullLinked(ctx: *Ctx, i: usize, h: *HubIssue, ri: ic.Issue) Error!void {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
-            const snap = ctx.states[i].find(h.id) orelse {
-                // No snapshot (a lost state): only what can't be lost, new
-                // comments; the push settles the fields.
-                try pullComments(ctx, i, h, ri, null);
-                return;
-            };
+            const snap = ctx.states[i].find(h.id);
             const seen_at = if (ri.updated) |u| u.seconds else 0;
             const count = ri.comments orelse 0;
-            if (snap.updated == seen_at and snap.remote_comments == count) return;
+            if (ctx.since[i] != null) if (snap) |s| {
+                if (s.updated == seen_at and s.remote_comments == count) return;
+            };
+            const logins = try arena.alloc([]const u8, ri.assignees.len);
+            for (ri.assignees, logins) |u, *l| l.* = u.login;
+            var seen: state_mod.Issue = if (snap) |s| s.* else .{
+                .uuid = h.id,
+                .number = ri.number,
+                .title = undefined,
+                .body = undefined,
+            };
+            seen.id = ri.id;
+            seen.title = fingerprint(ri.title);
+            seen.body = fingerprint(text.strip(ri.body).text);
+            seen.footer = fingerprint(text.footerOf(ri.body));
+            seen.state = ri.state;
+            seen.reason = ri.state_reason;
+            seen.labels = ri.labels;
+            seen.assignees = logins;
+            seen.milestone = ri.milestone;
+            seen.locked = ri.locked orelse seen.locked;
+            seen.updated = seen_at;
+            seen.remote_comments = count;
             const before = ctx.changes.items.len;
             try ctx.examined[i].put(arena, h.id, {});
+            try pullComments(ctx, i, h, ri, snap, &seen);
+            try ctx.observed[i].put(arena, h.id, seen);
+            if (snap == null) {
+                if (ctx.changes.items.len > before) try ctx.touched[i].put(arena, h.id, {});
+                return;
+            }
+            const base = snap.?;
             const events = forge.timeline(arena, ri.number) catch &.{};
-            const since = snap.updated;
+            const since = base.updated;
             const body = text.strip(ri.body).text;
             var add: Attribution = .{ .ctx = ctx, .target = i, .uuid = h.id, .events = events };
             add.since = since;
             const at = ri.updated;
-            if (!std.mem.eql(u8, &snap.title, &fingerprint(ri.title)))
+            if (!std.mem.eql(u8, &base.title, &seen.title))
                 try add.change(.title, ri.author, at, .{ .title = ri.title });
-            if (!std.mem.eql(u8, &snap.body, &fingerprint(body))) {
+            if (!std.mem.eql(u8, &base.body, &seen.body)) {
                 const hub_body = try refIn(ctx, i, body);
                 const editor = try editorOf(ctx, i, ri.number, null);
                 try add.change(.body, editor orelse ri.author, at, .{ .body = hub_body });
@@ -1873,14 +1956,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     std.mem.eql(u8, last.actor.login, ri.author.login);
             }
             const reason_moved = ri.state == .closed and ri.state_reason != null and
-                snap.reason != ri.state_reason;
-            const wrong_close = ri.state == .closed and snap.state == .open and
+                base.reason != ri.state_reason;
+            const wrong_close = ri.state == .closed and base.state == .open and
                 try closedByOthersCommit(ctx, i, h, events, since);
             if (wrong_close) {
                 // Not taken in: the push reopens it, as it is open here.
                 ctx.pulled[i].wrong_closes += 1;
                 try ctx.touched[i].put(arena, h.id, {});
-            } else if (snap.state != ri.state or reason_moved) {
+            } else if (base.state != ri.state or reason_moved) {
                 const closing = ri.state == .closed;
                 const who = if (closing) ri.closed_by orelse ri.author else ri.author;
                 const when = if (closing) ri.closed orelse at else at;
@@ -1890,17 +1973,17 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 } });
             }
             const ms = ri.milestone orelse "";
-            if (!std.mem.eql(u8, snap.milestone orelse "", ms))
+            if (!std.mem.eql(u8, base.milestone orelse "", ms))
                 try add.change(.milestone, ri.author, at, .{ .milestone = ms });
             // Locked or unlocked there; who did it the forge doesn't say.
-            if (ri.locked) |on| if (on != snap.locked) try ctx.changes.append(arena, .{
+            if (ri.locked) |on| if (on != base.locked) try ctx.changes.append(arena, .{
                 .uuid = h.id,
                 .target = i,
                 .time = if (at) |x| x.seconds else ctx.now,
                 .actor = .{ .login = "ghost" },
                 .what = .{ .lock = .{ .on = on, .reason = ri.lock_reason } },
             });
-            const was = try labels_mod.split(arena, snap.labels, ctx.label_map);
+            const was = try labels_mod.split(arena, base.labels, ctx.label_map);
             const now = try labels_mod.split(arena, ri.labels, ctx.label_map);
             if (was.priority != now.priority)
                 try add.change(.labels, ri.author, at, .{ .priority = now.priority });
@@ -1910,9 +1993,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (ladd.len > 0 or lremove.len > 0) try add.change(.labels, ri.author, at, .{
                 .labels = .{ .add = ladd, .remove = lremove },
             });
-            const logins = try arena.alloc([]const u8, ri.assignees.len);
-            for (ri.assignees, logins) |u, *l| l.* = u.login;
-            const aadd, const aremove = try delta(arena, snap.assignees, logins);
+            const aadd, const aremove = try delta(arena, base.assignees, logins);
             if (aadd.len > 0 or aremove.len > 0) {
                 var users: std.ArrayList(ic.User) = .empty;
                 for (ri.assignees) |u| for (aadd) |x| if (std.mem.eql(u8, u.login, x)) {
@@ -1922,14 +2003,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .assignees = .{ .add = users.items, .remove = aremove },
                 });
             }
-            try pullComments(ctx, i, h, ri, snap);
-            if (ctx.changes.items.len > before) {
-                try ctx.touched[i].put(arena, h.id, {});
-            } else if (ctx.states[i].findPtr(h.id)) |p| {
-                // Moved, nothing new (the last push's own writes).
-                p.updated = seen_at;
-                p.remote_comments = count;
-            }
+            if (ctx.changes.items.len > before) try ctx.touched[i].put(arena, h.id, {});
         }
 
         /// Decision 2 on 39debbe: a close by a commit whose "fixes #n"
@@ -1997,6 +2071,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             h: *HubIssue,
             ri: ic.Issue,
             snap: ?*const state_mod.Issue,
+            observed: *state_mod.Issue,
         ) Error!void {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
@@ -2022,6 +2097,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var bi = by_id.valueIterator();
             while (bi.next()) |o| try linked_oids.put(arena, o.bytes, {});
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            var comments: std.ArrayList(state_mod.Comment) = .empty;
             for (remote) |rc| {
                 try seen.put(arena, rc.id, {});
                 if (rc.reactions == null or rc.reactions.? > 0) {
@@ -2049,6 +2125,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     stripped = text.strip(body);
                 }
                 if (by_id.get(rc.id)) |oid| {
+                    try comments.append(arena, try observedComment(arena, oid, rc));
                     const s = snap orelse continue;
                     const hex = oid.hex();
                     const known = s.comment(hex.slice()) orelse continue;
@@ -2081,6 +2158,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                                 .provider_comment_id = try r.commentId(arena, rc.id),
                             } },
                         }, .{});
+                        try comments.append(arena, try observedComment(arena, c.oid, rc));
                         try ctx.touched[i].put(arena, h.id, {});
                     }
                     continue;
@@ -2088,14 +2166,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (std.mem.trim(u8, body, " \t\r\n").len == 0) continue;
                 // The same text as a comment here not on this forge yet (a
                 // migrated copy's): linked, not imported again.
+                const hub_text = try refIn(ctx, i, body);
                 const same = for (h.comments) |*hc| {
                     if (hc.kind != .comment or hc.deleted) continue;
                     if (linked_oids.contains(hc.oid.bytes)) continue;
-                    const ht = if (hc.history.len > 0)
-                        hc.history[hc.history.len - 1].text
-                    else
-                        hc.subject;
-                    if (sameText(ht, try refIn(ctx, i, body))) break hc;
+                    const ht = try hc.currentText(arena);
+                    if (sameText(ht, hub_text)) break hc;
                 } else null;
                 if (same) |hc| {
                     try linked_oids.put(arena, hc.oid.bytes, {});
@@ -2107,11 +2183,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .provider_comment_id = try r.commentId(arena, rc.id),
                         } },
                     }, .{});
+                    try comments.append(arena, try observedComment(arena, hc.oid, rc));
                     try ctx.touched[i].put(arena, h.id, {});
                     continue;
                 }
                 var copy = rc;
-                copy.body = try refIn(ctx, i, body);
+                copy.body = hub_text;
                 try ctx.changes.append(arena, .{
                     .uuid = h.id,
                     .target = i,
@@ -2119,8 +2196,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .actor = rc.author,
                     .what = .{ .comment_new = copy },
                     .sent = sent,
+                    .observed_body = fingerprint(stripped.text),
                 });
             }
+            observed.comments = comments.items;
             // Linked comments gone there: deleted.
             const s = snap orelse return;
             for (s.comments) |kc| {
@@ -2135,6 +2214,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .what = .{ .comment_delete = c.oid },
                 });
             }
+        }
+
+        fn observedComment(arena: Allocator, oid: Oid, rc: ic.Comment) !state_mod.Comment {
+            const hex = oid.hex();
+            return .{
+                .oid = try arena.dupe(u8, hex.slice()),
+                .id = rc.id,
+                .body = fingerprint(text.strip(rc.body).text),
+            };
         }
 
         // --- Apply.
@@ -2160,7 +2248,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         .number = numberOn(ctx, c.target, issue.*) orelse 0,
                         .what = @tagName(c.what),
                     });
-                    // Not dropped: the push mustn't take this as seen.
+                    // Not dropped: the push mustn't overwrite the held change.
+                    try ctx.held_ids[c.target].put(arena, c.uuid, {});
                     _ = ctx.touched[c.target].remove(c.uuid);
                     ctx.unsettled[c.target] = true;
                     if (c.what != .labels) continue;
@@ -2172,6 +2261,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 applyOne(ctx, c, hold) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     // Its snapshot stays: the next run sees the change again.
+                    try ctx.held_ids[c.target].put(arena, c.uuid, {});
                     _ = ctx.touched[c.target].remove(c.uuid);
                     ctx.unsettled[c.target] = true;
                     const t = ctx.self.targets[c.target];
@@ -2332,7 +2422,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 },
                 .comment_new => |rc| {
                     const r = ctx.self.targets[c.target].forge.repository();
-                    _ = repo.comment(arena, c.uuid, .{
+                    const receipt = repo.comment(arena, c.uuid, .{
                         .text = rc.body,
                         .original = .{
                             .provider_comment_id = try r.commentId(arena, rc.id),
@@ -2343,15 +2433,23 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         error.TooLong, error.InvalidText, error.EmptyText => return,
                         else => |x| return x,
                     };
+                    if (ctx.observed[c.target].getPtr(c.uuid)) |snap| {
+                        const hex = receipt.tip.hex();
+                        var comments: std.ArrayList(state_mod.Comment) =
+                            .fromOwnedSlice(@constCast(snap.comments));
+                        try comments.append(arena, .{
+                            .oid = try arena.dupe(u8, hex.slice()),
+                            .id = rc.id,
+                            .body = c.observed_body.?,
+                        });
+                        snap.comments = comments.items;
+                    }
                 },
                 .comment_edit => |e| {
                     const hc = for (issue.comments) |hc| {
                         if (hc.oid.eql(e.oid)) break hc;
                     } else return;
-                    const now_text = if (hc.history.len > 0)
-                        hc.history[hc.history.len - 1].text
-                    else
-                        hc.subject;
+                    const now_text = try hc.currentText(arena);
                     if (sameText(now_text, e.text)) return;
                     var last_edit = hc.author.time;
                     for (hc.history) |rev| last_edit = rev.author.time;
@@ -2743,6 +2841,26 @@ test "mirror: a listing of what changed; every issue once a day" {
     try testing.expect((try w.repo.find(w.arena, ids[2])).?.deleted);
 }
 
+test "mirror: full scans see comment edits without an issue timestamp change" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(66);
+    const n = try w.gh.openBy("ada", "From GitHub", "Details");
+    _ = try w.gh.commentBy(n, "bob", "Before");
+    _ = try w.run(.{});
+    const issue = w.gh.get(n).?;
+    // Some forges leave the parent issue and its comment count unchanged.
+    issue.comments.items[0].body = "After";
+    _ = try w.run(.{ .full = true });
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const comment = for (hub.comments) |c| {
+        if (c.kind == .comment) break c;
+    } else return error.Missing;
+    try testing.expectEqualStrings("After", try comment.currentText(w.arena));
+    const copy = try w.copy(&w.cb, hub.id);
+    try testing.expectEqualStrings("After", text.strip(copy.comments.items[0].body).text);
+}
+
 test "mirror: a marker counts only from the mirror's accounts, now or before" {
     var w: World = .{};
     defer w.fx.deinit();
@@ -2934,6 +3052,29 @@ test "mirror: hub edits go out; deletes there come in; the mass guard holds" {
     try testing.expect((try w.repo.find(w.arena, a.id)).?.deleted);
 }
 
+test "mirror: a stopped target does not absorb another target's results" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(58);
+    w.gh.me_refused = true;
+    const a = try w.repo.create(w.arena, .{ .title = "Local" }, .{});
+    // A previous create under a limited token left no known author.
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "github");
+    var state: state_mod.State = .{ .url = "github:acme/app", .host = "github.com" };
+    try state.addPending(w.arena, .{ .uuid = a.id, .since = 0 });
+    const who = try w.repo.identity(w.arena, null);
+    try store.save(w.arena, &state, who, "Interrupted create\n");
+
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), r.pushed.len);
+    try testing.expectEqual(.github, r.pushed[0].repository.forge);
+    try testing.expectEqual(error.Forbidden, r.pushed[0].stopped.?);
+    try testing.expectEqual(@as(u32, 0), r.pushed[0].writes);
+    try testing.expectEqual(.forgejo, r.pushed[1].repository.forge);
+    try testing.expectEqual(@as(usize, 1), r.pushed[1].count(.created));
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+}
+
 test "mirror: #n references point at the same issue on every forge" {
     var w: World = .{};
     defer w.fx.deinit();
@@ -3078,15 +3219,17 @@ test "mirror: issues already on both forges are paired, not doubled" {
     var texts: usize = 0;
     for (crash.comments) |c| texts += @intFromBool(c.kind == .comment);
     try testing.expectEqual(@as(usize, 1), texts);
-    // Confirmed: linked, nothing made twice.
+    // Confirm the saved proposal even after the forge's title changes.
+    const candidate = try w.cb.by(cb_b, "carol", .title);
+    candidate.title = "Night colours";
     _ = try w.run(.{ .link = true });
     try testing.expectEqual(@as(usize, 3), w.cb.count());
     try testing.expectEqual(@as(usize, 3), w.gh.count());
     const dark = for (try w.repo.loadAll(w.arena)) |h| {
-        if (std.mem.eql(u8, h.title, "Dark mode")) break h;
+        const source = h.origin_provider_id orelse continue;
+        if (w.gh.repo.numberOf(source) == b) break h;
     } else return error.Missing;
     try testing.expectEqual(cb_b, (try w.copy(&w.cb, dark.id)).number);
-    _ = b;
     try w.quiet();
 }
 
@@ -3294,11 +3437,10 @@ test "mirror: images uploaded to Forgejo, downloaded from forges, notes on GitHu
     _ = try w.run(.{});
     const hub = (try w.repo.find(w.arena, made.id)).?;
     try testing.expectEqual(@as(usize, 2), hub.attachments.len);
-    const M = Mirror(GitSim, FakeForge);
     var said_here: []const u8 = "";
     var big_here: []const u8 = "";
     for (hub.comments) |c| {
-        const x = try M.currentText(w.arena, c);
+        const x = try c.currentText(w.arena);
         if (std.mem.startsWith(u8, x, "Mine:")) said_here = x;
         if (std.mem.startsWith(u8, x, "Big:")) big_here = x;
     }

@@ -242,6 +242,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{
                         .{ .name = "paths", .module = opts.createModule() },
                         .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+                        .{ .name = "issuez", .module = issuez },
                     },
                 }),
             });

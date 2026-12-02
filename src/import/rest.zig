@@ -38,6 +38,17 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
         /// arena for a run.
         labels: ?std.StringHashMapUnmanaged(u64) = null,
         milestone_ids: ?std.StringHashMapUnmanaged(u64) = null,
+        budget: ?*contract.WriteBudget = null,
+
+        pub fn setWriteBudget(self: *Self, budget: ?*contract.WriteBudget) void {
+            self.budget = budget;
+        }
+
+        fn write(self: *Self) Error!void {
+            if (self.budget) |b| b.take() catch
+                return self.fail(error.WriteBudget, "write limit reached for {f}", .{self.repo});
+        }
+
         pub fn init(transport: *T, repo: contract.Repository) Self {
             switch (dialect) {
                 .github => std.debug.assert(repo.forge == .github),
@@ -87,6 +98,17 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 try std.json.Stringify.valueAlloc(arena, v, .{})
             else
                 null;
+            try self.write();
+            return self.sendRequest(arena, method, target, json);
+        }
+
+        fn sendRequest(
+            self: *Self,
+            arena: Allocator,
+            method: contract.Method,
+            target: []const u8,
+            json: ?[]const u8,
+        ) Error!contract.Response {
             const r = self.transport.send(arena, method, target, json) catch |err| {
                 self.problem_from_transport = true;
                 return err;
@@ -205,7 +227,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
             };
             const r = try self.get(arena, target);
             const v = try self.parse(arena, target, r.body);
-            if (v == .null) return .{ .issues = &.{}, .next = null };
+            if (dialect == .gitea and v == .null) return .{ .issues = &.{}, .next = null };
             if (v != .array) return self.fail(error.BadResponse, "{s}: not a list: {s}", .{
                 target, snippet(r.body),
             });
@@ -248,7 +270,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 );
                 const r = try self.get(arena, target);
                 const v = try self.parse(arena, target, r.body);
-                if (v == .null) break; // Forgejo's empty list
+                if (dialect == .gitea and v == .null) break; // Forgejo's empty list
                 if (v != .array) return self.fail(error.BadResponse, "{s}: not a list", .{target});
                 for (v.array.items) |item| {
                     const id = int(field(item, "id")) orelse
@@ -304,14 +326,9 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
         }
 
         pub fn me(self: *Self, arena: Allocator) Error!contract.User {
-            const r = self.get(arena, "user") catch |err| switch (err) {
-                // GitHub refuses `/user` to the token of a GitHub Actions
-                // run (an app installation's): what it writes shows as
-                // github-actions[bot]. Elsewhere it's a token limited to the
-                // repository: what it writes says (`Made.author`).
-                error.Forbidden => if (dialect == .github) return actions_bot else return err,
-                else => return err,
-            };
+            // A 403 does not identify the account. A repository-scoped
+            // token's author can be learned from the response to a write.
+            const r = try self.get(arena, "user");
             return self.decodeUser("user", try self.parse(arena, "user", r.body));
         }
 
@@ -325,10 +342,13 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 const v = try self.parse(arena, target, r.body);
                 // Forgejo answers `null` for an empty list (an issue's
                 // reactions, say).
-                if (v == .null) break;
+                if (dialect == .gitea and v == .null) break;
                 if (v != .array) return self.fail(error.BadResponse, "{s}: not a list", .{target});
                 try out.appendSlice(arena, v.array.items);
-                target = r.next orelse break;
+                target = r.next orelse return out.items;
+            }
+            if (pages == max_comment_pages) {
+                return self.fail(error.BadResponse, "{s}: too many pages", .{first});
             }
             return out.items;
         }
@@ -378,7 +398,8 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
             var obj: std.json.ObjectMap = .empty;
             try obj.put(arena, "query", .{ .string = editors_query });
             try obj.put(arena, "variables", .{ .object = vars });
-            const r = try self.send(arena, .POST, "graphql", .{ .object = obj });
+            const payload = try std.json.Stringify.valueAlloc(arena, Value{ .object = obj }, .{});
+            const r = try self.sendRequest(arena, .POST, "graphql", payload);
             const v = try self.parse(arena, "graphql", r.body);
             const node = field(field(field(v, "data"), "repository"), "issue") orelse
                 return self.fail(error.BadResponse, "graphql: no issue #{d}", .{number});
@@ -453,6 +474,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
             try body.appendSlice(arena, image.data);
             try body.appendSlice(arena, "\r\n--" ++ boundary ++ "--\r\n");
             const target = try self.path(arena, "/issues/{d}/assets", .{number});
+            try self.write();
             const r = self.transport.upload(
                 arena,
                 target,
@@ -595,6 +617,11 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 .id = int(field(v, "id")),
                 .updated = self.time(target, field(v, "updated_at")) catch null,
                 .author = self.authorOf(target, v),
+                .observed = if (field(v, "created_at") != null and field(v, "title") != null and
+                    field(v, "state") != null and field(v, "body") != null)
+                    try self.decodeIssue(arena, target, v)
+                else
+                    null,
             };
         }
 
@@ -647,9 +674,15 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                     try obj.put(arena, "state_reason", .{ .string = @tagName(sr) });
             }
             if (p.assignees) |a| try obj.put(arena, "assignees", try strings(arena, a));
-            if (p.milestone) |m| try obj.put(arena, "milestone", if (m.len == 0) .null else .{
-                .integer = @intCast(try self.milestoneId(arena, m)),
-            });
+            if (p.milestone) |m| {
+                const value: Value = if (m.len != 0)
+                    .{ .integer = @intCast(try self.milestoneId(arena, m)) }
+                else if (dialect == .gitea)
+                    .{ .integer = 0 }
+                else
+                    .null;
+                try obj.put(arena, "milestone", value);
+            }
             if (p.labels) |l| switch (dialect) {
                 .github => {
                     _ = try self.labelIds(arena, l);
@@ -692,6 +725,7 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                     return self.fail(error.BadResponse, "{s}: no id in the answer", .{target}),
                 .updated = self.time(target, field(v, "updated_at")) catch null,
                 .author = self.authorOf(target, v),
+                .body = str(field(v, "body")),
             };
         }
 
@@ -846,7 +880,10 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
                 error.NotFound => return out.items,
                 else => |e| return e,
             };
-            for (list) |v| if (int(field(v, "number"))) |n| try out.append(arena, n);
+            for (list) |v| {
+                if (!try self.sameRepository(arena, v)) continue;
+                if (int(field(v, "number"))) |n| try out.append(arena, n);
+            }
             return out.items;
         }
 
@@ -855,9 +892,18 @@ pub fn Rest(comptime T: type, comptime dialect: Dialect) type {
             const first = try self.path(arena, "/issues/{d}/sub_issues?per_page=100", .{number});
             var out: std.ArrayList(u64) = .empty;
             for (try self.all(arena, first)) |v| {
+                if (!try self.sameRepository(arena, v)) continue;
                 if (int(field(v, "number"))) |n| try out.append(arena, n);
             }
             return out.items;
+        }
+
+        fn sameRepository(self: *const Self, arena: Allocator, v: Value) Error!bool {
+            const full_name = try repoPathOf(arena, v) orelse return false;
+            const want = try std.fmt.allocPrint(arena, "{s}/{s}", .{
+                self.repo.owner, self.repo.name,
+            });
+            return std.ascii.eqlIgnoreCase(full_name, want);
         }
 
         pub fn link(self: *Self, arena: Allocator, l: contract.Link, add: bool) Error!void {
@@ -1121,8 +1167,6 @@ fn eventKind(name: []const u8) contract.Event.Kind {
 }
 
 /// Who a GitHub Actions run's own token (`GITHUB_TOKEN`) writes as.
-pub const actions_bot: contract.User = .{ .login = "github-actions[bot]", .id = 41898282 };
-
 /// `2024-05-01T12:30:00Z`, for `since=`.
 fn isoTime(arena: Allocator, seconds: i64) Allocator.Error![]const u8 {
     const t = IsoDate{ .time = seconds, .tz = 0, .rfc3339 = true };
@@ -1422,7 +1466,7 @@ test "GitHub: errors by status" {
     try testing.expectError(error.BadResponse, src.issue(arena, 4));
 }
 
-test "me: a GitHub Actions token, which /user refuses, is github-actions[bot]" {
+test "me: forbidden user lookup does not identify a bot" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1431,9 +1475,7 @@ test "me: a GitHub Actions token, which /user refuses, is github-actions[bot]" {
         .body = "{\"message\":\"Resource not accessible by integration\"}",
     } }} };
     var gh = GitHub(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
-    const me = try gh.me(arena);
-    try testing.expectEqualStrings("github-actions[bot]", me.login);
-    try testing.expectEqual(@as(?u64, 41898282), me.id);
+    try testing.expectError(error.Forbidden, gh.me(arena));
     var gt = Gitea(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
     try testing.expectError(error.Forbidden, gt.me(arena));
 }
@@ -1650,11 +1692,24 @@ test "relations: GitHub sub-issues and blockers by ID, Forgejo dependencies" {
     var t: FixtureTransport = .{ .answers = &.{
         .{ .target = "repos/o/r/issues/5/dependencies/blocked_by?per_page=100", .response = .{
             .status = 200,
-            .body = "[{\"number\": 3, \"id\": 30}]",
+            .body =
+            \\[{"number":3,"id":30,"repository_url":"https://api.github.com/repos/o/r"}]
+            ,
+            .next = "repos/o/r/issues/5/dependencies/blocked_by?page=2",
+        } },
+        .{ .target = "repos/o/r/issues/5/dependencies/blocked_by?page=2", .response = .{
+            .status = 200,
+            .body =
+            \\[{"number":4,"repository_url":"https://api.github.com/repos/o/r"},
+            \\ {"number":3,"repository_url":"https://api.github.com/repos/o/unrelated"}]
+            ,
         } },
         .{ .target = "repos/o/r/issues/5/sub_issues?per_page=100", .response = .{
             .status = 200,
-            .body = "[{\"number\": 8, \"id\": 80}, {\"number\": 9, \"id\": 90}]",
+            .body =
+            \\[{"number":8,"id":80,"repository_url":"https://api.github.com/repos/o/r"},
+            \\ {"number":9,"id":90,"repository_url":"https://api.github.com/repos/o/r"}]
+            ,
         } },
         .{
             .target = "POST repos/o/r/issues/5/sub_issues",
@@ -1666,7 +1721,7 @@ test "relations: GitHub sub-issues and blockers by ID, Forgejo dependencies" {
         },
     } };
     var gh = GitHub(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
-    try testing.expectEqualSlices(u64, &.{3}, try gh.blockedBy(arena, 5));
+    try testing.expectEqualSlices(u64, &.{ 3, 4 }, try gh.blockedBy(arena, 5));
     try testing.expectEqualSlices(u64, &.{ 8, 9 }, (try gh.children(arena, 5)).?);
     try gh.link(arena, .{ .kind = .child, .number = 5, .other = 8, .other_id = 80 }, true);
     try testing.expectEqualStrings(
@@ -1678,7 +1733,7 @@ test "relations: GitHub sub-issues and blockers by ID, Forgejo dependencies" {
     var u: FixtureTransport = .{ .answers = &.{
         .{ .target = "repos/o/r/issues/5/dependencies?limit=50", .response = .{
             .status = 200,
-            .body = "[{\"number\": 3, \"id\": 30}]",
+            .body = "[{\"number\":3,\"id\":30,\"repository\":{\"full_name\":\"o/r\"}}]",
         } },
         .{
             .target = "POST repos/o/r/issues/5/dependencies",
