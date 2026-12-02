@@ -416,10 +416,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 for (issue.assignees) |a| {
                     const given = if (ctx.options.logins) |l| l.call(l.context, a.email) else null;
                     const login = given orelse noreplyLogin(ctx.r, a.email);
-                    if (login) |x|
-                        try logins.append(ctx.arena, x)
-                    else
+                    const x = login orelse {
                         try missing.append(ctx.arena, a.email);
+                        continue;
+                    };
+                    // One person behind two addresses: one login.
+                    for (logins.items) |y| {
+                        if (std.ascii.eqlIgnoreCase(x, y)) break;
+                    } else try logins.append(ctx.arena, x);
                 }
                 return .{ logins.items, missing.items };
             }
@@ -437,14 +441,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return commentNumber(ctx.r, cid);
             }
 
-            fn desiredComment(ctx: *Run, c: Comment) Allocator.Error![]const u8 {
+            fn desiredComment(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
                 const t = try ctx.refsOut(try c.currentText(ctx.arena));
                 if (ctx.commentFromHere(c) != null) return t;
                 const hex = c.oid.hex();
                 const origin: ?text.Origin = if (c.provider_comment_id) |cid| blk: {
                     if (c.exported_commit != null) break :blk null;
                     const o = ctx.repositoryFor(cid) orelse break :blk null;
-                    const url = try commentUrl(ctx.arena, o, cid);
+                    const url = try commentUrl(ctx.arena, o, issue, cid);
                     break :blk .{ .forge = o.siteName(), .url = url };
                 } else null;
                 return text.commentBody(ctx.arena, .{
@@ -795,7 +799,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         try ctx.checkpoint(snap);
                         continue;
                     }
-                    const want = try ctx.desiredComment(c);
+                    const want = try ctx.desiredComment(issue, c);
                     if (linked) |id| {
                         const have = findKept(kept.items, oid);
                         if (have) |h| if (std.mem.eql(u8, &h.body, &content(want))) {
@@ -809,6 +813,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                                 continue;
                             };
                             if (std.mem.eql(u8, &hh, &hw)) continue;
+                            // Seen without one: its author's own post.
+                            if (std.mem.eql(u8, &hh, &fingerprint(""))) continue;
                         };
                         if (have == null) {
                             // Linked, never seen: what is there now is its text.
@@ -1121,12 +1127,22 @@ pub fn issueUrl(arena: Allocator, r: ic.Repository, number: u64) Allocator.Error
     });
 }
 
-fn commentUrl(arena: Allocator, r: ic.Repository, cid: []const u8) Allocator.Error![]const u8 {
+/// A comment's page on forge `r`: `…/issues/<n>#issuecomment-<id>`, the
+/// issue's number there from its records; without one, the repository.
+fn commentUrl(
+    arena: Allocator,
+    r: ic.Repository,
+    issue: HubIssue,
+    cid: []const u8,
+) Allocator.Error![]const u8 {
     const repo_url = try std.fmt.allocPrint(arena, "https://{s}/{s}/{s}", .{
         r.host, r.owner, r.name,
     });
     const id = commentNumber(r, cid) orelse return repo_url;
-    return std.fmt.allocPrint(arena, "{s}/issues#issuecomment-{d}", .{ repo_url, id });
+    const n = for (issue.provider_ids) |pid| {
+        if (r.numberOf(pid)) |x| break x;
+    } else return repo_url;
+    return std.fmt.allocPrint(arena, "{s}/issues/{d}#issuecomment-{d}", .{ repo_url, n, id });
 }
 
 /// The login a noreply address names on this forge:

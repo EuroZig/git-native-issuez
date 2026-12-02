@@ -2269,6 +2269,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 .oid = try arena.dupe(u8, hex.slice()),
                 .id = rc.id,
                 .body = fingerprint(text.strip(rc.body).text),
+                .header = fingerprint(text.headerOf(rc.body)),
             };
         }
 
@@ -3172,6 +3173,51 @@ test "mirror: a copy of an issue deleted here is left alone by full runs" {
     var texts: usize = 0;
     for ((try w.repo.find(w.arena, a.id)).?.comments) |c| texts += @intFromBool(c.kind == .comment);
     try testing.expectEqual(@as(usize, 0), texts);
+}
+
+test "mirror: a comment's link names its issue; a stale one is repaired by a full run" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(66);
+    const n = try w.gh.openBy("ada", "Crash", "");
+    const cid = try w.gh.commentBy(n, "bob", "Same here");
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const on_cb = try w.copy(&w.cb, hub.id);
+    const want = try std.fmt.allocPrint(
+        w.arena,
+        "(https://github.com/acme/app/issues/{d}#issuecomment-{d})",
+        .{ n, cid },
+    );
+    const body = on_cb.comments.items[0].body;
+    try testing.expect(std.mem.find(u8, body, want) != null);
+    try w.quiet();
+    // A copy whose header went stale (as links before the fix were): a full
+    // run sees it and writes it again.
+    const stale = try std.mem.replaceOwned(u8, w.arena, body, want, "(https://example.org)");
+    on_cb.comments.items[0].body = stale;
+    on_cb.updated += 5;
+    _ = try w.run(.{ .full = true });
+    try testing.expect(std.mem.find(u8, on_cb.comments.items[0].body, want) != null);
+    try w.quiet();
+}
+
+test "mirror: one person behind two addresses is one assignee" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(67);
+    const a = try w.repo.create(w.arena, .{
+        .title = "Shared",
+        .assignees = &.{
+            .byEmail("1+ada@users.noreply.github.com"),
+            .byEmail("ada@noreply.codeberg.org"),
+        },
+    }, .{});
+    _ = try w.run(.{});
+    const on_gh = try w.copy(&w.gh, a.id);
+    try testing.expectEqual(@as(usize, 1), on_gh.assignees.len);
+    try testing.expectEqualStrings("ada", on_gh.assignees[0]);
+    try w.quiet();
 }
 
 test "mirror: a stopped target does not absorb another target's results" {
