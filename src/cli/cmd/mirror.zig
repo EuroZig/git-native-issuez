@@ -271,8 +271,6 @@ pub fn run(
         targets.append(arena, .{ .name = m.name, .forge = &forges[i], .primary = m.primary }) catch
             return common.oom(ctx.err);
     }
-    if (!flags.dry_run and !visibilityOk(B, ctx, cfg, mirrors, forges)) return exit_setup;
-
     var lock: cmd_export.Lock = .{};
     if (!flags.dry_run) lock = cmd_export.Lock.take(B, ctx) orelse return common.exit_tempfail;
     defer lock.release(ctx);
@@ -293,6 +291,10 @@ pub fn run(
                 return common.exit_error;
             },
         };
+    if (!flags.dry_run) {
+        const hub = remoteUnchecked(B, ctx, local_repo.backend, remote, mirrors);
+        if (!visibilityOk(B, ctx, cfg, mirrors, forges, hub)) return exit_setup;
+    }
     var repo = local_repo;
     var preview: if (B == issuez.GitProcess) ?B.Import else ?void = null;
     defer if (B == issuez.GitProcess) if (preview) |*p| {
@@ -397,7 +399,31 @@ pub fn canPublish(comptime B: type, ctx: *context.Context(B), forge: *AnyForge) 
         .url = r.canonical(ctx.arena) catch return false,
     };
     const one: *[1]AnyForge = @ptrCast(forge);
-    return visibilityOk(B, ctx, cfg, &.{mirror}, one);
+    return visibilityOk(B, ctx, cfg, &.{mirror}, one, false);
+}
+
+/// The git remote holds this repository's issues too: one that isn't
+/// among the mirrors run (another server, a path, a repository the run
+/// doesn't check) may be private, and counts as unchecked.
+fn remoteUnchecked(
+    comptime B: type,
+    ctx: *context.Context(B),
+    backend: anytype,
+    remote: ?[]const u8,
+    mirrors: []const repo_config.Mirror,
+) bool {
+    const name = remote orelse return false;
+    const key = std.fmt.allocPrint(ctx.arena, "remote.{s}.url", .{name}) catch return true;
+    const url = (backend.configGet(ctx.arena, key) catch return true) orelse return true;
+    const parsed = (issuez.import.cli.parseRemoteUrl(ctx.arena, url) catch return true) orelse
+        return true;
+    for (mirrors) |m| {
+        const r = m.repository() catch continue;
+        if (std.ascii.eqlIgnoreCase(r.host, parsed.host) and
+            std.ascii.eqlIgnoreCase(r.owner, parsed.owner) and
+            std.ascii.eqlIgnoreCase(r.name, parsed.name)) return false;
+    }
+    return true;
 }
 
 /// Decision 10: no push to a forge more public than the most private
@@ -408,12 +434,14 @@ fn visibilityOk(
     cfg: ?*const repo_config.RepoConfig,
     mirrors: []const repo_config.Mirror,
     forges: []AnyForge,
+    /// The git remote isn't among `mirrors`: it may be private.
+    hub_unchecked: bool,
 ) bool {
     const configured = if (cfg) |c| c.mirrors else &.{};
-    if (mirrors.len < 2 and configured.len == 0) return true;
+    if (mirrors.len < 2 and configured.len == 0 and !hub_unchecked) return true;
     const private = ctx.arena.alloc(bool, mirrors.len) catch return false;
     // Uninspected sources are not proof that the hub has only public data.
-    var any_private = false;
+    var any_private = hub_unchecked;
     for (configured) |source| {
         for (mirrors) |m| {
             const from = source.repository() catch continue;
@@ -440,8 +468,8 @@ fn visibilityOk(
         const allowed = backend.configGet(ctx.arena, key) catch null;
         if (allowed) |v| if (std.ascii.eqlIgnoreCase(v, "true")) continue;
         ctx.err.print(
-            "error: mirror '{s}' ({s}) is public and another mirror is private or was not " ++
-                "checked: its issues could be published there.\n" ++
+            "error: mirror '{s}' ({s}) is public, and another mirror or the git remote is " ++
+                "private or was not checked: its issues could be published there.\n" ++
                 "       If that is what you want: " ++
                 "git config issue.mirror.{s}.allowPublic true\n",
             .{ m.name, m.url, m.name },

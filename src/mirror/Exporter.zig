@@ -228,9 +228,11 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 for (ctx.state.pending.items) |p| since = @min(since, p.since);
                 var searched: std.StringHashMapUnmanaged(void) = .empty;
                 try ctx.findMarked(&found, &searched, ctx.account, since);
-                for (ctx.state.pending.items) |p| if (p.account) |author| {
+                for (ctx.state.pending.items) |p| {
+                    // A token that couldn't say its account: the state's.
+                    const author = p.account orelse ctx.state.account orelse continue;
                     try ctx.findMarked(&found, &searched, author, since);
-                };
+                }
                 return found;
             }
 
@@ -274,11 +276,16 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (issue.deleted) return null;
                     if (made_before.get(issue.id)) |m| return try ctx.adopt(issue, m);
                     if (ctx.state.pendingFor(issue.id)) |p| {
-                        // No matching response and no way to prove whose create this was.
-                        const author = p.account orelse return error.Forbidden;
-                        if (!ctx.verified_account or !ctx.account.sameAccount(author)) {
+                        // A create whose response was lost. `madeBefore`
+                        // searched its account's issues for the marker: not
+                        // found there, it never got there, and it's made now.
+                        // With no account to search, or one the state doesn't
+                        // trust (whose marked issues the search skips), there's
+                        // no telling: held.
+                        const author = p.account orelse ctx.state.account orelse
                             return error.Forbidden;
-                        }
+                        const ours = ctx.verified_account and ctx.account.sameAccount(author);
+                        if (!ours and !ctx.state.trusts(author)) return error.Forbidden;
                     }
                     // Maybe already there: waits for `mirror link`.
                     if (ctx.state.proposed(issue.id)) return .{
@@ -503,7 +510,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try ctx.state.addPending(ctx.arena, .{
                         .uuid = issue.id,
                         .since = now,
-                        .account = if (ctx.verified_account) ctx.account else null,
+                        // Unverified (a token limited to the repository): the
+                        // account the state learned, whose issues the next
+                        // run searches for this one's marker.
+                        .account = if (ctx.verified_account) ctx.account else ctx.state.account,
                     });
                     try ctx.save();
                 }

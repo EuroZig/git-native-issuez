@@ -438,6 +438,15 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
         std.mem.endsWith(u8, s.target, "/issues"));
     try testing.expectEqual(@as(usize, 0), posts);
+    // The git remote (a path here) isn't the public mirror: it may be
+    // private, so its issues don't go to a public forge unasked.
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "origin" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "the git remote") != null);
+    try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "issue.mirror.github.allowPublic", "true",
+    }));
     try Sandbox.expectSuccess(try sb.run(&.{
         "git", "config", "issue.mirrorOnSync", "false",
     }));
@@ -473,6 +482,9 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     try Sandbox.expectSuccess(hub_refs);
     try testing.expectEqualStrings("", hub_refs.stdout);
 
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "--unset", "issue.mirror.github.allowPublic",
+    }));
     // Selecting only the public target must not bypass an uninspected private source.
     try std.Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = cfg,

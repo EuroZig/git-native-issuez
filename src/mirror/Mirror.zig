@@ -3285,6 +3285,29 @@ test "mirror: a stopped target does not absorb another target's results" {
     try testing.expectEqual(@as(usize, 1), w.cb.count());
 }
 
+test "mirror: a lost create under a token that can't say its account is made again" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(69);
+    w.cb.me_refused = true;
+    _ = try w.repo.create(w.arena, .{ .title = "First" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    // The state learned the account from that write. A create whose
+    // response was lost, before the forge made it.
+    const b = try w.repo.create(w.arena, .{ .title = "Second" }, .{});
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    var st = (try store.load(w.arena, null)).?;
+    try testing.expect(st.account != null);
+    try st.addPending(w.arena, .{ .uuid = b.id, .since = 0 });
+    try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "Lost create\n");
+    const r = try w.run(.{});
+    try testing.expect(r.pushed[1].stopped == null);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    _ = try w.copy(&w.cb, b.id);
+    try w.quiet();
+}
+
 test "mirror: #n references point at the same issue on every forge" {
     var w: World = .{};
     defer w.fx.deinit();
