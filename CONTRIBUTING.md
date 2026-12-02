@@ -120,6 +120,11 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    it tags the Go module as `bindings/go/vX.Y.Z`, and updates the Homebrew tap
    and `EuroZig/git-native-issuez-go`, the Go module with the archives
    (`tools/go-module.sh`, deploy key in the secret `GO_MODULE_DEPLOY_KEY`).
+   It also copies the minimal builds and `SHA256SUMS` to the releases of
+   codeberg.org/EuroZig/issuez-sync (`git-native-issuez-vX.Y.Z`, binaries
+   only), where issuez-sync installs from when GitHub is down
+   (`.github/codeberg-release.sh`, token in the secret `CODEBERG_TOKEN`); if
+   only `codeberg` fails, rerunning it uploads what is missing.
    Don't move the Go tags: Go's checksum database remembers a version for good.
    If a job fails after the gate, rerun the failed jobs: `release` takes
    up a release that is already there (it replaces the archives and
