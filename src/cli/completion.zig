@@ -11,6 +11,7 @@ const common = @import("common.zig");
 const entry_points = @import("entry_points.zig");
 const cmd_help = @import("cmd/help.zig");
 const cmd_version = @import("cmd/version.zig");
+const issuez = @import("issuez");
 
 pub const help =
     \\usage: git issue completion <shell>
@@ -26,7 +27,9 @@ pub const help =
     \\`zig build install` installs them under share/ of the prefix.
     \\
     \\Options:
-    \\   -h, --help    Show this help
+    \\   --workflow-states   Print the repository's workflow states, one per line
+    \\                       (git config issue.workflowStates), for the scripts
+    \\   -h, --help          Show this help
     \\
 ;
 
@@ -46,6 +49,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         } else if (common.isHelp(arg)) {
             ctx.out.writeAll(help) catch {};
             return common.exit_ok;
+        } else if (std.mem.eql(u8, arg, "--workflow-states")) {
+            return printWorkflowStates(B, ctx);
         } else {
             return common.unknownOption(ctx.err, "completion", arg);
         }
@@ -56,6 +61,14 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         error.OutOfMemory => return common.oom(ctx.err),
         error.WriteFailed => return common.exit_error,
     };
+    return common.exit_ok;
+}
+
+/// What `--workflow` takes here, the default when the setting is invalid.
+fn printWorkflowStates(comptime B: type, ctx: *context.Context(B)) u8 {
+    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const states = repo.workflowStates() orelse &issuez.format.fields.default_workflow;
+    for (states) |s| ctx.out.print("{s}\n", .{s}) catch return common.exit_error;
     return common.exit_ok;
 }
 
@@ -260,8 +273,19 @@ const Kind = union(enum) {
     issue,
     remote,
     file,
+    /// The repository's, from `git issue completion --workflow-states`.
+    workflow,
     words: []const u8,
 };
+
+fn optionKind(command: []const u8, o: Option) Kind {
+    const long = o.long orelse "";
+    if (std.mem.eql(u8, long, "--workflow")) return .workflow;
+    // What edit sets: `all` only lists.
+    if (std.mem.eql(u8, long, "--state") and std.mem.eql(u8, command, "edit"))
+        return .{ .words = "open closed" };
+    return kindOf(command, o.value);
+}
 
 fn kindOf(command: []const u8, placeholder: ?[]const u8) Kind {
     const p = placeholder orelse return .none;
@@ -355,7 +379,7 @@ fn writeBash(arena: Allocator, w: *Writer, spec: Spec) Error!void {
             try w.writeAll("            ");
             try writeJoined(w, o, "|");
             try w.writeAll(") ");
-            try bashKind(w, kindOf(c.name, o.value));
+            try bashKind(w, optionKind(c.name, o));
             try w.writeAll("; return ;;\n");
         }
         try w.writeAll("        esac\n        case \"$cur\" in\n");
@@ -463,6 +487,9 @@ fn bashKind(w: *Writer, kind: Kind) Writer.Error!void {
         .none => try w.writeAll("COMPREPLY=()"),
         .issue => try w.writeAll("__git_issue_reply \"$(__git_issue_ids)\""),
         .remote => try w.writeAll("__git_issue_reply \"$(git remote 2>/dev/null)\""),
+        .workflow => try w.writeAll(
+            "__git_issue_reply \"$(git issue completion --workflow-states 2>/dev/null)\"",
+        ),
         .file => try w.writeAll("COMPREPLY=($(compgen -f -- \"$cur\"))"),
         .words => |words| try w.print("__git_issue_reply \"{s}\"", .{words}),
     }
@@ -490,6 +517,12 @@ fn writeZsh(w: *Writer, spec: Spec) Writer.Error!void {
         \\    local -a remotes
         \\    remotes=(${(f)"$(git remote 2>/dev/null)"})
         \\    _describe -t remotes 'remote' remotes
+        \\}
+        \\
+        \\__git_issue_workflow_states() {
+        \\    local -a states
+        \\    states=(${(f)"$(git issue completion --workflow-states 2>/dev/null)"})
+        \\    _describe -t states 'workflow state' states
         \\}
         \\
         \\_git-issue() {
@@ -583,7 +616,7 @@ fn zshArguments(
         try w.writeAll("]");
         if (o.value) |v| {
             try w.print(":{s}:", .{v});
-            try zshAction(w, kindOf(c.name, o.value));
+            try zshAction(w, optionKind(c.name, o));
         }
         try w.writeAll("'");
     }
@@ -601,6 +634,7 @@ fn zshAction(w: *Writer, kind: Kind) Writer.Error!void {
         .none => try w.writeAll(" "),
         .issue => try w.writeAll("__git_issue_ids"),
         .remote => try w.writeAll("__git_issue_remotes"),
+        .workflow => try w.writeAll("__git_issue_workflow_states"),
         .file => try w.writeAll("_files"),
         .words => |words| try w.print("({s})", .{words}),
     }
@@ -688,7 +722,7 @@ fn writeFish(arena: Allocator, w: *Writer, spec: Spec) Error!void {
             if (o.short) |s| try w.print(" -s {s}", .{s[1..]});
             if (o.long) |l| try w.print(" -l {s}", .{l[2..]});
             if (o.value != null) {
-                const kind = kindOf(c.name, o.value);
+                const kind = optionKind(c.name, o);
                 // -x is -r and -f, and -f can't go with -F.
                 try w.writeAll(if (kind == .file) " -r" else " -x");
                 try fishArgs(w, kind);
@@ -752,6 +786,9 @@ fn fishArgs(w: *Writer, kind: Kind) Writer.Error!void {
         .file => try w.writeAll(" -F"),
         .issue => try w.writeAll(" -a '(__git_issue_ids)'"),
         .remote => try w.writeAll(" -a '(command git remote 2>/dev/null)'"),
+        .workflow => try w.writeAll(
+            " -a '(command git issue completion --workflow-states 2>/dev/null)'",
+        ),
         .words => |words| try w.print(" -a '{s}'", .{words}),
     }
 }
@@ -865,5 +902,24 @@ test "scripts generate for every shell" {
         try write(arena_state.allocator(), &out.writer, shell, spec);
         try testing.expect(std.mem.find(u8, out.written(), "create") != null);
         try testing.expect(std.mem.find(u8, out.written(), "add-label") != null);
+        // --workflow takes the repository's states, never the issue states.
+        try testing.expect(std.mem.find(u8, out.written(), "--workflow-states") != null);
     }
+    const find = struct {
+        fn opt(sp: Spec, command: []const u8, long: []const u8) Option {
+            for (sp.commands) |c| if (std.mem.eql(u8, c.name, command)) {
+                for (c.options) |o| if (o.long != null and std.mem.eql(u8, o.long.?, long))
+                    return o;
+            };
+            unreachable;
+        }
+    };
+    for ([_][]const u8{ "create", "edit", "ls" }) |command| {
+        const o = find.opt(spec, command, "--workflow");
+        try testing.expectEqual(Kind.workflow, optionKind(command, o));
+    }
+    const edit_state = optionKind("edit", find.opt(spec, "edit", "--state"));
+    try testing.expectEqualStrings("open closed", edit_state.words);
+    const ls_state = optionKind("ls", find.opt(spec, "ls", "--state"));
+    try testing.expectEqualStrings("open closed all", ls_state.words);
 }

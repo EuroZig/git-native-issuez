@@ -1913,7 +1913,9 @@ pub fn App(comptime B: type) type {
                 if (c.len > name_buf.len) return self.failWith(error.UnknownWorkflowState);
                 @memcpy(name_buf[0..c.len], c);
                 const workflow = if (std.mem.eql(u8, c, "(none)")) "" else name_buf[0..c.len];
-                const current = st.snap.proj.workflow(i) orelse "";
+                // A done issue's own, kept for when it is reopened.
+                const current = st.snap.proj.workflow(i) orelse
+                    st.snap.proj.issues[i].workflow orelse "";
                 if (!std.mem.eql(u8, current, workflow)) spec.workflow = .fromInput(workflow);
                 if (st.snap.isDone(i)) spec.state = .open;
                 name = name_buf[0..c.len];

@@ -65,7 +65,7 @@ To try it, run `npx @modelcontextprotocol/inspector git issue mcp`.
 
 | Tool | Does |
 | --- | --- |
-| `list_issues` | Issues that aren't done, newest first; filters for state, label, assignee, priority, problems, conflicts and deleted issues, a sort order (`rank`: your order, as on the board), a limit (default 100) and the total |
+| `list_issues` | Issues that aren't done, newest first; filters for state, label, assignee, priority, workflow state, problems, conflicts and deleted issues, a sort order (`rank`: your order, as on the board), a limit (default 100) and the total |
 | `show_issue` | One issue with its description and its updates, each a `comment` or an `update` (`kind`; deleted comments left out), with reactions, import provenance and purged comments marked |
 | `search_issues` | Issues whose title, fields, description or comments contain a text, with the matching lines; a limit (default 50) and the total |
 | `list_milestones` | The milestone catalog with each milestone's progress |

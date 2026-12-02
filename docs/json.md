@@ -77,8 +77,9 @@ Conventions:
   `X-Lock-Reason` and `X-Ref`.
 - `rank` is `X-Rank`, the issue's key in an order set by hand, as on the
   board: keys compare as bytes; null when it has none, and those come after.
-- `workflow` is as written. `effective_workflow` includes the default for
-  open issues without one.
+- `workflow` is as written, also on a done issue. `effective_workflow`
+  includes the default for open issues without one, and is null for a done
+  issue: it waits for nothing.
 - `fields` holds every other trailer field with a value, as written (for
   example `Fixed-By`, `Provider-ID` or other extensions).
 - `reactions` are grouped by target (`comment` is the comment's ID, `null`

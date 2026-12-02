@@ -36,6 +36,9 @@ version). Building the terminal UI no longer fetches known-folders.
   2031; otherwise the background color, asked again when the terminal
   gets the focus back). `git issue tui --dark` or `--light` picks one.
 
+- `git issue ls --workflow <state>` and `list_issues`' `workflow` list the
+  open issues in a workflow state ("what waits in review"); an issue
+  without one is in the first. Library: `query.Filter.workflow`.
 - Without push access, `git issue sync` sends your own issues, comments,
   edits and reactions to the forge as you (with your token), and the
   repository's mirror brings them in under the same IDs. A refused push
@@ -201,6 +204,11 @@ version). Building the terminal UI no longer fetches known-folders.
 
 ### Changed
 
+- A done issue is in no workflow state: `show` leaves out the one it was
+  closed in, `effective_workflow` (`--json`, MCP) is null for it, and the
+  terminal UI shows its state instead, as the C API already did. The
+  value stays as written (`workflow`) for when it is reopened. Library:
+  `Projection.workflow` is null for done issues.
 - The terminal UI's state file (`tui.zon`) and the tokens of `git issue
   auth login` (`credentials.zon`) find the configuration folder with one
   lookup, `issuez.userdir`, so they are always side by side. Building the
@@ -211,6 +219,10 @@ version). Building the terminal UI no longer fetches known-folders.
 
 ### Fixed
 
+- The shell completions offered `open closed all` for `--workflow` on
+  `create` and `edit`; they offer the repository's workflow states now
+  (`git issue completion --workflow-states`), and `edit --state` no longer
+  offers `all`.
 - A description edit dropped the lock, ref, host fields and provenance
   given with it.
 - `edit --help` printed `--after` and `--parent` on one line, and the shell

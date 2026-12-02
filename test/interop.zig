@@ -1075,9 +1075,13 @@ test "extension fields survive upstream" {
     // Our fields come through upstream's edits and merge.
     const shown = try a.read(.ours, "show {s}", .{id});
     for ([_][]const u8{
-        "[closed]",        "Priority: high", "Due:     2026-12-01", "Estimate: 120 min (2h)",
-        "Workflow: ready", "Parent:  ",      "Blocked by: ",        "Rank:    i",
+        "[closed]",  "Priority: high", "Due:     2026-12-01", "Estimate: 120 min (2h)",
+        "Parent:  ", "Blocked by: ",   "Rank:    i",
     }) |want| try expectContains(shown, want);
+    // Closed, it is in no workflow state, but keeps the one it had.
+    try expectLacks(shown, "Workflow:");
+    const json = try a.read(.ours, "show {s} --json", .{id});
+    try expectContains(json, "\"workflow\": \"ready\"");
     try a.upstream("fsck", .{});
 }
 

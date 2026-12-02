@@ -227,6 +227,7 @@ pub const ListArgs = struct {
     label: ?[]const u8 = null,
     assignee: ?[]const u8 = null,
     priority: ?core.Priority = null,
+    workflow: ?[]const u8 = null,
     sort: query.SortKey = .created,
     reverse: bool = false,
     problems: bool = false,
@@ -241,6 +242,8 @@ pub const ListArgs = struct {
         .label = "Only issues with this label.",
         .assignee = "Only issues assigned to this email. Empty: unassigned issues.",
         .priority = "Only issues with this priority.",
+        .workflow = "Only open issues in this workflow state (git config issue.workflowStates; " ++
+            "an issue without one is in the first).",
         .sort = "Newest, highest or not done first, or rank: your order, as on the board; " ++
             "reverse flips it.",
         .reverse = "Reverse the order.",
@@ -767,6 +770,8 @@ pub fn Handler(comptime Repos: type) type {
                 .label = args.label,
                 .assignee = args.assignee,
                 .priority = args.priority,
+                .workflow = args.workflow,
+                .workflow_states = s.settings.workflow_states,
                 .deleted = args.deleted,
             }, .{
                 .key = args.sort,

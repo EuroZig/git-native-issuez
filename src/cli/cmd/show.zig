@@ -345,7 +345,10 @@ fn printExtensions(
         }) catch {};
         w.writeAll("\n") catch {};
     }
-    if (x.workflow) |s| w.print("Workflow: {s}\n", .{s}) catch {};
+    // Done, it waits for nothing: the state it was closed in isn't shown.
+    if (!issue.state.isDone(repo.doneStates())) {
+        if (x.workflow) |s| w.print("Workflow: {s}\n", .{s}) catch {};
+    }
     if (x.rank) |r| w.print("Rank:    {s}\n", .{r}) catch {};
 }
 

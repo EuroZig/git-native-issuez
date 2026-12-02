@@ -195,11 +195,12 @@ pub const Projection = struct {
         return l;
     }
 
-    /// Its own, else the first state for open issues. Null when done.
+    /// Its own, else the first state. Null when done or deleted: the state
+    /// it was closed in waits for nothing (the issue keeps it as written).
     pub fn workflow(p: *const Projection, i: u32) ?[]const u8 {
-        if (p.issues[i].deleted) return null;
+        if (p.issues[i].deleted or p.isDone(i)) return null;
         if (p.issues[i].workflow) |w| return w;
-        if (p.isDone(i) or p.options.workflow.len == 0) return null;
+        if (p.options.workflow.len == 0) return null;
         return p.options.workflow[0];
     }
 
@@ -694,7 +695,9 @@ test "hierarchy, blocking, progress and workflow" {
     const q = try build(arena, &more, .{});
     try testing.expect(!q.activelyBlocked(q.find("c-task").?));
     try testing.expectEqual(Progress{ .closed = 2, .total = 2 }, q.progress(epic).?);
-    try testing.expect(q.workflow(q.find("d-blocker").?) != null); // as written
+    // Done: none, though it keeps the one it was closed in.
+    try testing.expect(q.workflow(q.find("d-blocker").?) == null);
+    try testing.expectEqualStrings("review", q.issues[q.find("d-blocker").?].workflow.?);
 
     // Other states are open work, and the done states are configurable.
     more[1].state = .{ .other = "in-review" };
