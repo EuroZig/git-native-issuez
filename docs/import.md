@@ -13,8 +13,8 @@ git issue import forgejo:owner/repo --url https://git.example.com
 git issue import gitea:owner/repo --dry-run
 ```
 
-Sign in first: `git issue auth login`, or a token in `GH_TOKEN` (GitHub)
-or `GITEA_TOKEN` (Gitea, Forgejo), or `--token`; upstream's
+Sign in first: `git issue auth login`, or a token in `GH_TOKEN` (GitHub),
+`FORGEJO_TOKEN` (Forgejo, Codeberg) or `GITEA_TOKEN` (Gitea), or `--token`; upstream's
 `~/.config/git-native-issue/<platform>-token` files work too. Without a
 token, `gh` or `gt` is used when installed, with its own login. See
 [auth.md](auth.md) for the order, the scopes and `issue.transport`.

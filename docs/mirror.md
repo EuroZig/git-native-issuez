@@ -14,8 +14,9 @@ git issue export forgejo:owner/repo --url https://git.example.com
 git issue export github:owner/repo --dry-run
 ```
 
-Sign in first: `git issue auth login`, or a token in `GH_TOKEN` or
-`GITEA_TOKEN` ([auth.md](auth.md)); without one, `gh` or `gt` signed in.
+Sign in first: `git issue auth login`, or a token in `GH_TOKEN` (GitHub),
+`FORGEJO_TOKEN` (Forgejo, Codeberg) or `GITEA_TOKEN` (Gitea)
+([auth.md](auth.md)); without one, `gh` or `gt` signed in.
 The forge shows everything as written by that account; use a dedicated
 one for a mirror.
 
@@ -79,7 +80,8 @@ on the forge; the next run finds it and records it instead of posting
 again. `--max-writes` (default 500) bounds one run; a rate limit stops it
 cleanly. Both exit with 75 (`EX_TEMPFAIL`): run it again later and it
 goes on. One run at a time: a second one finds the lock
-(`$GIT_DIR/issuez/mirror.lock`) and exits with 75 too.
+(`issuez/forge-sync.lock` in the repository's git directory) and exits
+with 75 too.
 
 ## Upstream
 
@@ -152,8 +154,9 @@ and another public, the run refuses until
 `git config issue.mirror.<name>.allowPublic true` says the public one may
 show the private one's issues. Selecting only a public mirror does not
 bypass this check: a configured source whose visibility was not checked
-is treated as potentially private. Standalone export and contributor
-delivery use the same check.
+is treated as potentially private, and so is a git remote that isn't one
+of the mirrors run (another server, a path): its issues may be private
+too. Standalone export and contributor delivery use the same check.
 
 ### The hub
 
@@ -287,12 +290,17 @@ neither imported nor sent: `git issue mirror link --list` shows them,
   deleted (with `mirrors.deletions = mirror`, the default, it is deleted
   here and on the other forges; `hub` deletes it here only). A redirect is
   a transfer: the issue stays here and the number is marked as gone.
-  More than `mirrors.maxDeletes` (10) in one run wait for `--confirm`;
-  `git issue sync` exits with 2 meanwhile.
+  More than `mirrors.maxDeletes` (10) in one run wait for `--confirm`,
+  counted per forge for deletes made here (issues, and comments a forge
+  still has); `git issue sync` exits with 2 meanwhile. Forgejo and Gitea
+  delete issues for repository admins only: with less, the copy is closed
+  with a note, as on GitHub.
 - **Budget**: at most `mirrors.maxWrites` (500) writes per forge and run.
   A big repository takes several runs.
 - **One run at a time**: a second one finds the lock
-  (`$GIT_DIR/issuez/mirror.lock`, stale after 6 hours) and exits with 75.
+  (`issuez/forge-sync.lock` in the repository's git directory, held by
+  the running process and released when it ends, also when it crashes)
+  and exits with 75.
 - **Lost state**: deleting `refs/issuez-mirror/*` pairs everything again
   from records and markers; nothing is doubled.
 
@@ -352,8 +360,9 @@ these hold:
 - `.gitissuez` names a primary mirror, and this clone trusts it
   (`git issue mirror trust`): the mirror posts everything there anyway,
   so only who posts it changes;
-- you saved a token for that forge (`git issue auth login`, git's
-  credentials, `gh` or `gt`), not one from the environment or `--token`;
+- you saved a token for that forge (`git issue auth login`, or git's
+  credential helper), not one from the environment or `--token`, nor
+  `gh`'s or `gt`'s login;
 - it isn't CI (`CI` unset).
 
 `git config issue.sendAsMe false` turns it off. `true` sends with any

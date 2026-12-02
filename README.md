@@ -267,7 +267,7 @@ git issue sync                      # the remote and every forge .gitissuez name
 ```
 
 They talk to the forges over HTTP with a token: the one `git issue auth
-login` saved, or `GH_TOKEN` / `GITEA_TOKEN` (cron), or git's credential
+login` saved, or `GH_TOKEN` / `FORGEJO_TOKEN` / `GITEA_TOKEN` (cron), or git's credential
 helper's. Without a token they use `gh` (GitHub's CLI) or `gt` (Gitea's,
 for Gitea and Forgejo) when installed and signed in
 ([docs/auth.md](docs/auth.md)). Running it again adds new comments and follows a remote close or reopen. In the

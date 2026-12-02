@@ -108,6 +108,4 @@ whose marked ID is new here keeps that ID, which is what lets a clone's
 issue keep its ID.
 
 On Forgejo (Codeberg or your own instance), the same works with stock
-Forgejo. An instance patched as in [forgejo.md](forgejo.md) keeps the
-issues in git itself and has its own rules for what a push without
-write access may do.
+Forgejo.

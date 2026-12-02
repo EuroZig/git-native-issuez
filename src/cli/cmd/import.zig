@@ -39,7 +39,7 @@ pub const help =
     \\   --json            The plan or the result as JSON (docs/json.md)
     \\   -h, --help        Show this help
     \\
-    \\Sign in with `git issue auth login`, or set GH_TOKEN or GITEA_TOKEN;
+    \\Sign in with `git issue auth login`, or set GH_TOKEN, FORGEJO_TOKEN or GITEA_TOKEN;
     \\without a token, gh or gt is used when installed (docs/auth.md).
     \\
 ;

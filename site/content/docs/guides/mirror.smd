@@ -201,8 +201,9 @@ before each push. The mirror links those posts instead of posting copies.
 | GitHub | Settings, Developer settings, tokens | classic: `repo` (`public_repo` for public repositories); fine-grained: Issues read and write, Metadata and Contents read |
 | Gitea, Forgejo | `https://<host>/user/settings/applications` | `write:issue`, `write:repository`, `read:user`; limited to the repository: `write:issue`, `write:repository` |
 
-A token comes from `git issue auth login`, from `GH_TOKEN` (GitHub) or
-`GITEA_TOKEN` (Gitea, Forgejo), from the variable a mirror names with
+A token comes from `git issue auth login`, from `GH_TOKEN` (GitHub),
+`FORGEJO_TOKEN` (Forgejo, Codeberg) or `GITEA_TOKEN` (Gitea), from the
+variable a mirror names with
 `git config issue.mirror.<name>.tokenEnv`, or from git's credential
 helper. Without one, `gh` or `gt` is used when installed and signed in.
 

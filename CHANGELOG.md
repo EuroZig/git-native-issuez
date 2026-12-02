@@ -39,7 +39,7 @@ versions may change the library API; the on-disk format only ever grows (see
 - Import, export, mirror and sync talk to GitHub, Gitea and Forgejo over
   HTTP themselves: `gh` and `gt` are no longer needed. A token comes from
   `--token`, a mirror's `tokenEnv`, `GH_TOKEN` / `GITHUB_TOKEN`,
-  `GH_ENTERPRISE_TOKEN`, `GITEA_TOKEN` / `FORGEJO_TOKEN`, the one
+  `GH_ENTERPRISE_TOKEN`, `GITEA_TOKEN` (Gitea), `FORGEJO_TOKEN` (Forgejo), the one
   `git issue auth login` saved, or git's credential helper; without one,
   `gh` or `gt` are used as before when installed. `issue.transport`
   (`auto`, `http`, `cli`) and `--transport` choose. `git issue auth`
@@ -49,16 +49,18 @@ versions may change the library API; the on-disk format only ever grows (see
 - Library: `issuez.import.Http` (the HTTP transport), `import.connect`
   (the transport and forge for a repository, `AnyForge`), and
   `issuez.auth` (`store`, `token.resolve`, `token.verify`).
-- `git issue import` from GitHub (with `gh`), Gitea and Forgejo (with
-  `gt`), with upstream's provider strings (`github:owner/repo`, ...),
-  `--state`, `--dry-run`, `--url` and `--token`, and its output. Without a
+- `git issue import` from GitHub, Gitea and Forgejo, over HTTP or with
+  `gh`/`gt`, with upstream's provider strings (`github:owner/repo`, ...),
+  `--state`, `--dry-run`, `--url` and `--token`, and its output, and
+  `--remote`, `--no-numbers` and `--json` of its own. Without a
   provider it takes the remote's. Re-running adds new comments and follows
   a remote close or reopen. It writes upstream's `Provider-ID` and
   `Provider-Comment-ID`, so either tool re-imports the other's imports
   without duplicates; imported issues keep their remote number (`#12`)
   when it is free here. See [docs/import.md](docs/import.md).
-- `git issue export` to GitHub (with `gh`), Gitea and Forgejo (with `gt`),
-  with upstream's provider strings, `--dry-run`, `--cross-platform` and
+- `git issue export` to GitHub, Gitea and Forgejo, over HTTP or with
+  `gh`/`gt`, with upstream's provider strings, `--remote`, `--dry-run`,
+  `--cross-platform` and
   record commits: neither tool's export duplicates the other's. A second
   run sends only what changed here, comment edits and deletes and deleted
   issues included; a run that stopped halfway is repaired by the next.
@@ -94,8 +96,8 @@ versions may change the library API; the on-disk format only ever grows (see
   ref gets one commit per run, none when nothing changed. `--issue` runs
   for one issue (its URL, `<mirror>#<n>` or its ID here), read by its
   number, for an event or webhook. A run lists only what changed on each
-  forge since the last one, every issue once a day or with `--full`.
-  `status`, `trust`, `people` and `link`. See [docs/mirror.md](docs/mirror.md).
+  forge since the last one, every issue once a day or with `--full`. See
+  [docs/mirror.md](docs/mirror.md).
 - A mirror trusts a copy's hidden marker only from its own accounts (now
   or before a token switch, kept in its state); anyone else's marked issue
   or comment is theirs, so nobody can claim one here by copying a marker.
@@ -117,8 +119,24 @@ versions may change the library API; the on-disk format only ever grows (see
   login on another forge when no `[person]` says otherwise, and a
   `[person]` with logins only (no email) maps them too. A link takes the
   instance from the mirror's `url`, and a comment's copy is rewritten when
-  its link changes. A `Provider-ID` without an instance (upstream's) is the
-  forge's default instance, owner and name exactly as written.
+  its link changes.
+- A mirror's `Provider-ID` names its instance off the default ones
+  (`forgejo:git.example.com/owner/repo#12`); one without an instance
+  (upstream's) is the forge's default instance, owner and name as written
+  (GitHub's ignoring case). `import`, `export` and provider `sync` name a
+  repository as upstream does, `--url` for an instance: they write and read
+  upstream's IDs without the instance, so neither tool duplicates the
+  other's issues, and read a mirror's too. A mirror url spelled otherwise
+  lists every issue once and links its copies again.
+- Safeguards: a private mirror's issues don't go to a public one unless
+  this clone says so (`git config issue.mirror.<name>.allowPublic true`),
+  and a git remote that isn't one of the mirrors counts as possibly
+  private. Deletes made here count against `mirrors.maxDeletes` like
+  those from forges. Forgejo and Gitea, which delete for admins only, get
+  the copy closed with a note instead. The mirror state skips keys a
+  newer version wrote instead of starting over.
+- `git config issue.gh` and `issue.gt` name other programs than the `gh`
+  and `gt` on `PATH`.
 - `git issue sync` is one command for all of it: merge from the remote
   (the one named, else `issue.remote`, else origin), the mirrors this clone
   trusts, push; `--mirror <name>` picks mirrors, `--no-remote` leaves the

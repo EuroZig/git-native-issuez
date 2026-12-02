@@ -25,7 +25,8 @@ pub const help =
     \\Tokens for GitHub, Gitea and Forgejo, for import, export, mirror and
     \\sync over HTTP. Which one a host gets, first found first: --token or a
     \\mirror's tokenEnv; GH_TOKEN or GITHUB_TOKEN (github.com),
-    \\GH_ENTERPRISE_TOKEN (other GitHub hosts), GITEA_TOKEN or FORGEJO_TOKEN;
+    \\GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN (other GitHub hosts),
+    \\GITEA_TOKEN (Gitea), FORGEJO_TOKEN (Forgejo);
     \\the one auth login saved; git's credential helper; gh's or gt's login.
     \\See docs/auth.md.
     \\

@@ -8,7 +8,8 @@ container or Windows: a token in the environment is enough.
 
 ```
 export GH_TOKEN=github_pat_...           # github.com
-export GITEA_TOKEN=...                   # Codeberg, or another Gitea/Forgejo
+export FORGEJO_TOKEN=...                 # Codeberg (Forgejo)
+export GITEA_TOKEN=...                   # gitea.com
 git issue sync
 ```
 
@@ -31,17 +32,20 @@ The first one found:
      run's own token: what it writes shows as github-actions[bot]);
    - other GitHub hosts (Enterprise): `GH_ENTERPRISE_TOKEN`, then
      `GITHUB_ENTERPRISE_TOKEN`;
-   - Gitea and Forgejo: `GITEA_TOKEN`, then `FORGEJO_TOKEN`. These name no
-     instance, so when `GITEA_INSTANCE_URL` or `GITEA_CLI_HOST` is set they
-     go to that instance only. With two such forges, give each mirror its
-     own variable with `tokenEnv`;
-   - Gitea and Forgejo also read git-native-issue's token files,
-     `~/.config/git-native-issue/<forge>-token`;
+   - Gitea: `GITEA_TOKEN`; Forgejo (Codeberg): `FORGEJO_TOKEN`. These name
+     no instance: they go to the forge's default one (gitea.com,
+     codeberg.org), or to the one `GITEA_INSTANCE_URL` or `GITEA_CLI_HOST`
+     (Gitea), `FORGEJO_INSTANCE_URL` or `FORGEJO_CLI_HOST` (Forgejo) names.
+     With two such forges, give each mirror its own variable with
+     `tokenEnv`;
 3. the token `git issue auth login` saved for the host;
 4. git's credential helper for the host (`git credential fill`), never
    prompting: a helper that holds a forge token, like Git Credential
    Manager's, works as it is;
-5. with `issue.transport = http` only: `gh auth token`, `gt auth token`.
+5. Gitea and Forgejo: git-native-issue's token files,
+   `~/.config/git-native-issue/<forge>-token`, for the same instance as
+   the variables;
+6. with `issue.transport = http` only: `gh auth token`, `gt auth token`.
 
 None: public repositories can still be read, anonymously; writes and
 private repositories fail with what to set.

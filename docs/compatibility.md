@@ -16,7 +16,10 @@ purpose, with the reason.
 token, or with `gh` and `gt` as upstream does; [auth.md](auth.md)), with
 upstream's provider strings and options, and writes the
 `Provider-ID` and `Provider-Comment-ID` trailers exactly as upstream's
-bridges do: each tool's re-import of the other's import adds nothing.
+bridges do: each tool's re-import of the other's import adds nothing, on
+the forges' own instances and, with `--url`, on another. A mirror on
+another instance writes that instance into its IDs, which upstream
+doesn't take as its own ([format.md](format.md)).
 What it does differently is in [import.md](import.md). Importing from
 GitLab or Azure DevOps stays upstream's: run its `git-issue-import`.
 

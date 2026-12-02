@@ -17,7 +17,8 @@ $ git issue auth login --host codeberg.org
 $ git issue auth status                      # who each token is, and its scopes
 ```
 
-A token in `GH_TOKEN` (GitHub) or `GITEA_TOKEN` (Gitea, Forgejo) works
+A token in `GH_TOKEN` (GitHub), `FORGEJO_TOKEN` (Forgejo, Codeberg) or
+`GITEA_TOKEN` (Gitea) works
 too, which is all a cron host or a container needs. Without a token,
 `gh` or `gt` is used when installed and signed in.
 
