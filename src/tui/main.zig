@@ -30,11 +30,12 @@ pub const help =
     \\Interactive terminal UI: a list, a kanban board, milestones, a timeline
     \\and a detail view.
     \\Press ? inside for the keys; the mouse works everywhere.
-    \\Colors follow the terminal's light or dark theme, and its changes.
+    \\Colors follow the terminal's light or dark theme, and its changes;
+    \\P inside picks dark or light instead, kept for the next session.
     \\
     \\Options:
-    \\   --dark        Colors for a dark background
-    \\   --light       Colors for a light background
+    \\   --dark        Colors for a dark background, this session
+    \\   --light       Colors for a light background, this session
     \\   -h, --help    Show this help
     \\
 ;
@@ -456,6 +457,47 @@ const ViewsFile = struct {
         }.set);
     }
 };
+
+/// The colors of `choice`: with `.system`, the terminal's, once known.
+fn applyTheme(choice: user_state.Theme, terminal: ?ui.Theme) void {
+    switch (choice) {
+        .dark => ui.useTheme(.dark),
+        .light => ui.useTheme(.light),
+        .system => if (terminal) |t| ui.useTheme(t),
+    }
+}
+
+/// The colors chosen last time; the terminal's without a readable file.
+fn savedTheme(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) user_state.Theme {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const file = user_state.path(a, environ_map) orelse return .system;
+    const state = user_state.load(io, a, file) orelse return .system;
+    return state.theme;
+}
+
+/// False when it couldn't be written.
+fn saveTheme(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    theme: user_state.Theme,
+) bool {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const file = user_state.path(a, environ_map) orelse return false;
+    return user_state.update(io, a, file, theme, struct {
+        fn set(t: user_state.Theme, _: std.mem.Allocator, st: *user_state.State) !void {
+            st.theme = t;
+        }
+    }.set);
+}
 
 /// The star notice's checks and clicks, as a task of their own: `gh`
 /// talks to GitHub meanwhile. Quitting cancels the task.
@@ -1205,8 +1247,8 @@ fn run(
     app: *App,
     git_dir: []const u8,
     sync_command: SyncCommand,
-    /// Null: the terminal's, followed as it changes.
-    forced_theme: ?ui.Theme,
+    /// --dark or --light, for this session; null: the saved choice.
+    theme_flag: ?ui.Theme,
 ) !void {
     var buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &buffer);
@@ -1233,9 +1275,17 @@ fn run(
     try vx.setMouseMode(writer, true);
     try vx.setBracketedPaste(writer, true);
     try vx.setTitle(writer, "git issue");
-    // The terminal's theme: told now and on every change where it can
-    // (mode 2031); otherwise its background, asked again with the focus.
-    if (forced_theme) |t| ui.useTheme(t) else if (vx.caps.color_scheme_updates) {
+    // The colors: the flag's for this session, else the saved choice.
+    app.state.theme = if (theme_flag) |t| switch (t) {
+        .dark => .dark,
+        .light => .light,
+    } else savedTheme(io, gpa, environ_map);
+    // The terminal's theme, followed even when not used, for P's System:
+    // told now and on every change where it can (mode 2031); otherwise
+    // its background, asked again with the focus.
+    var terminal_theme: ?ui.Theme = null;
+    applyTheme(app.state.theme, terminal_theme);
+    if (vx.caps.color_scheme_updates) {
         try vx.subscribeToColorSchemeUpdates(writer);
     } else try vx.queryColor(writer, .bg);
 
@@ -1390,18 +1440,18 @@ fn run(
                 // Others may have written meanwhile, git config too.
                 app.changedElsewhere(true);
                 // And the terminal's theme may have changed.
-                if (forced_theme == null and !vx.caps.color_scheme_updates) {
-                    try vx.queryColor(writer, .bg);
-                }
+                if (!vx.caps.color_scheme_updates) try vx.queryColor(writer, .bg);
                 break :blk null;
             },
             .color_scheme => |scheme| blk: {
-                if (forced_theme == null) ui.useTheme(scheme);
+                terminal_theme = scheme;
+                applyTheme(app.state.theme, terminal_theme);
                 break :blk null;
             },
             .color_report => |report| blk: {
-                if (forced_theme == null and report.kind == .bg) {
-                    ui.useTheme(ui.themeOf(report.value));
+                if (report.kind == .bg) {
+                    terminal_theme = ui.themeOf(report.value);
+                    applyTheme(app.state.theme, terminal_theme);
                 }
                 break :blk null;
             },
@@ -1456,6 +1506,13 @@ fn run(
             vx.copyToSystemClipboard(writer, text, gpa) catch |e| {
                 app.state.fail("couldn't copy: {t}", .{e});
             };
+        }
+        // P's choice: used, and saved for the next session.
+        if (app.state.takeTheme()) |t| {
+            applyTheme(t, terminal_theme);
+            if (!saveTheme(io, gpa, environ_map, t)) {
+                app.state.fail("the colors couldn't be saved for the next session", .{});
+            }
         }
         if (live.take()) |change| app.changedElsewhere(change.config);
         const now = nowS(io);

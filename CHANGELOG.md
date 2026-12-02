@@ -8,6 +8,12 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `P` in the terminal UI picks its colors: the terminal's (light or dark,
+  as it changes), dark or light. The choice is kept in `tui.zon` for the
+  next session; `--dark` and `--light` still pick for one session.
+
 ## [0.7.0] - 2026-12-02
 
 One `git issue sync` keeps this repository, its git remote and GitHub,

@@ -24,7 +24,11 @@ pub const State = struct {
     projects: []const Project = &.{},
     /// Sets of views by name, for any repository.
     templates: []const Template = &.{},
+    /// The colors: the terminal's light or dark, or one of them always.
+    theme: Theme = .system,
 };
+
+pub const Theme = enum { system, dark, light };
 
 pub const Project = struct {
     /// The repository's git common directory, absolute, symlinks resolved:
@@ -233,12 +237,13 @@ test "state: written and read back; missing fields default, unknown ones are ski
             .{ .name = "Due", .key = 0, .view = "milestones", .scope = "all", .reverse = true },
             .{ .name = "Soon", .key = 6, .sort = "due", .then = "priority", .then_reverse = true },
         } }},
+        .theme = .light,
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try write(s, &out.writer);
     try testing.expectEqualDeep(s, parse(a, out.written()).?);
     try testing.expectEqualDeep(State{}, parse(a, ".{}").?);
-    const newer = parse(a, ".{ .star = .{ .shown = 3, .later = 1 }, .theme = .dark }").?;
+    const newer = parse(a, ".{ .star = .{ .shown = 3, .later = 1 }, .font = .serif }").?;
     try testing.expectEqualDeep(State{ .star = .{ .shown = 3 } }, newer);
 }
 

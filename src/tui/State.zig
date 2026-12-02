@@ -24,6 +24,7 @@ const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const copy_mod = @import("copy.zig");
+const user_state = @import("user_state.zig");
 
 const State = @This();
 const Id = store.Id;
@@ -242,6 +243,10 @@ status_kind: enum { info, err } = .info,
 /// (`takeClipboard`).
 clipboard: std.ArrayList(u8) = .empty,
 clipboard_ready: bool = false,
+/// The colors chosen: the terminal's, dark or light. Set by the program
+/// at the start; a choice in P's menu waits for it in `theme_chosen`.
+theme: user_state.Theme = .system,
+theme_chosen: bool = false,
 last_click: ?Click = null,
 drag: ?Drag = null,
 pasting: bool = false,
@@ -391,6 +396,27 @@ pub fn copyText(s: *State, text: []const u8, what: []const u8) void {
         text.len,
         if (text.len == 1) "byte" else "bytes",
     });
+}
+
+// Theme.
+
+/// P's choice: the colors from the next frame on, and saved for the
+/// next session by the program (`takeTheme`).
+pub fn chooseTheme(s: *State, t: user_state.Theme) void {
+    s.theme = t;
+    s.theme_chosen = true;
+    s.info("colors: {s}", .{switch (t) {
+        .system => "the terminal's, light or dark",
+        .dark => "dark",
+        .light => "light",
+    }});
+}
+
+/// The theme chosen since the last call, once.
+pub fn takeTheme(s: *State) ?user_state.Theme {
+    if (!s.theme_chosen) return null;
+    s.theme_chosen = false;
+    return s.theme;
 }
 
 /// What `copyText` put there, once: for the terminal.
@@ -1090,6 +1116,10 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     if (k.matches('C', .{}) and !(s.view == .timeline and s.timeline.editing)) {
         const i = s.current() orelse return s.noted("no issue selected to copy from", .{});
         copy_mod.openMenu(s, i);
+        return .none;
+    }
+    if (k.matches('P', .{}) and !(s.view == .timeline and s.timeline.editing)) {
+        modal_mod.openTheme(s);
         return .none;
     }
     if (k.matches('?', .{}) or k.matches(K.f1, .{})) {

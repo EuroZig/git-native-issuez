@@ -525,6 +525,33 @@ test "copy: C's menu, from the list and in an issue" {
     try testing.expectEqual(null, st.takeClipboard());
 }
 
+test "theme: P's menu marks the choice and hands the new one over once" {
+    const h = try Harness.create();
+    defer h.destroy();
+    try h.draw();
+    const st = &h.app.state;
+    try testing.expectEqual(.system, st.theme);
+
+    try h.press('P', .{});
+    try testing.expect(st.modal.? == .menu);
+    try testing.expect(h.shows("Colors"));
+    try testing.expectEqual(0, st.modal.?.menu.selected);
+    // A letter jumps: Light.
+    try h.press('l', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(st.modal == null);
+    try testing.expectEqual(.light, st.takeTheme().?);
+    try testing.expectEqual(null, st.takeTheme());
+    try testing.expect(h.shows("colors: light"));
+
+    // Opened again, at the choice; Escape changes nothing.
+    try h.press('P', .{});
+    try testing.expectEqual(2, st.modal.?.menu.selected);
+    try h.press(K.escape, .{});
+    try testing.expectEqual(null, st.takeTheme());
+    try testing.expectEqual(.light, st.theme);
+}
+
 test "board: move cards with keys and by dragging" {
     const h = try Harness.create();
     defer h.destroy();

@@ -111,6 +111,8 @@ pub const Purpose = union(enum) {
     mirror: mirror_setup.Purpose,
     /// The chosen value to the clipboard (C).
     copy,
+    /// The colors (P).
+    theme,
 
     pub const MilestonePart = struct { id: Id, tip: issuez.engine.Oid, what: enum { name, due } };
 
@@ -124,7 +126,7 @@ pub const Purpose = union(enum) {
             .move, .pane_pick, .quick_add, .add_to, .adopt => null,
             .stage_date, .stage_estimate, .stage_ms_due, .stage_milestone, .stage_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
-            .import_source, .import, .import_token, .mirror, .copy => null,
+            .import_source, .import, .import_token, .mirror, .copy, .theme => null,
         };
     }
 };
@@ -829,6 +831,30 @@ fn openSortMenu(
     } });
 }
 
+/// P: the terminal's colors, or dark or light always; saved for the
+/// next session.
+pub fn openTheme(s: *AppState) void {
+    s.closeModal();
+    const choices = [_]struct { user_state.Theme, []const u8 }{
+        .{ .system, "system    the terminal's, light or dark, as it changes" },
+        .{ .dark, "dark" },
+        .{ .light, "light" },
+    };
+    const options = s.modalArena().alloc(Menu.Option, choices.len) catch
+        return s.fail("out of memory", .{});
+    var selected: u16 = 0;
+    for (choices, options, 0..) |c, *o, n| {
+        if (c[0] == s.theme) selected = @intCast(n);
+        o.* = .{ .label = c[1], .value = @tagName(c[0]), .current = c[0] == s.theme };
+    }
+    s.openModal(.{ .menu = .{
+        .title = "Colors",
+        .options = options,
+        .selected = selected,
+        .purpose = .theme,
+    } });
+}
+
 /// Choosing the key in use flips the order; another sorts by it.
 fn toggleSort(q: anytype, comptime Key: type, value: []const u8) void {
     const k = std.meta.stringToEnum(Key, value).?;
@@ -1273,6 +1299,7 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             return .none;
         },
         .copy => @import("copy.zig").chosen(s, o),
+        .theme => s.chooseTheme(std.meta.stringToEnum(user_state.Theme, o.value).?),
         .view_key => |name| return .{ .save_view = .{
             .slot = custom_view.slotOf(o.value[0]).?,
             .name = name,
@@ -2363,7 +2390,7 @@ const help_lines = [_][]const u8{
     "  /               filter                s / S    sort by… / reverse",
     "  b / B           then by…: order within the sort's groups / reverse it",
     "  f               open, done, all       ctrl+r   reload",
-    "  M               milestones            p        sync with the remote",
+    "  M               milestones            P        colors: system, dark, light",
     "  F               forges: where the issues are mirrored to (.gitissuez)",
     "  ?               this help             q        quit (back in an issue)",
     "  C               copy from the selected issue; a click on a message copies it",
