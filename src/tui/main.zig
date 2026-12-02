@@ -1293,12 +1293,19 @@ fn run(
     // told now and on every change where it can (mode 2031); otherwise
     // its background, asked again with the focus. Ghostty's answers
     // can't be trusted: there it is dark.
+    // Its background and text colors too, where it takes 24-bit colors:
+    // the grays are mixed from them.
     const ghostty = isGhostty(environ_map);
     var terminal_theme: ?ui.Theme = if (ghostty) .dark else null;
+    const colorterm = environ_map.get("COLORTERM") orelse "";
+    ui.truecolor = vx.caps.rgb or std.mem.eql(u8, colorterm, "truecolor") or
+        std.mem.eql(u8, colorterm, "24bit");
     applyTheme(app.state.theme, terminal_theme);
-    if (ghostty) {} else if (vx.caps.color_scheme_updates) {
-        try vx.subscribeToColorSchemeUpdates(writer);
-    } else try vx.queryColor(writer, .bg);
+    if (!ghostty) {
+        if (vx.caps.color_scheme_updates) try vx.subscribeToColorSchemeUpdates(writer);
+        try vx.queryColor(writer, .bg);
+        try vx.queryColor(writer, .fg);
+    }
 
     // Without it, what others write shows when the terminal gets the
     // focus back, or on `r`.
@@ -1451,20 +1458,35 @@ fn run(
                 // Others may have written meanwhile, git config too.
                 app.changedElsewhere(true);
                 // And the terminal's theme may have changed.
-                if (!ghostty and !vx.caps.color_scheme_updates) try vx.queryColor(writer, .bg);
+                if (!ghostty and !vx.caps.color_scheme_updates) {
+                    try vx.queryColor(writer, .bg);
+                    try vx.queryColor(writer, .fg);
+                }
                 break :blk null;
             },
             .color_scheme => |scheme| blk: {
                 if (ghostty) break :blk null;
                 terminal_theme = scheme;
                 applyTheme(app.state.theme, terminal_theme);
+                // Its new shades, for the grays.
+                try vx.queryColor(writer, .bg);
+                try vx.queryColor(writer, .fg);
                 break :blk null;
             },
             .color_report => |report| blk: {
-                if (!ghostty and report.kind == .bg) {
-                    terminal_theme = ui.themeOf(report.value);
-                    applyTheme(app.state.theme, terminal_theme);
+                if (ghostty) break :blk null;
+                switch (report.kind) {
+                    .bg => {
+                        // Mode 2031's word comes first, where it is told.
+                        if (!vx.caps.color_scheme_updates) {
+                            terminal_theme = ui.themeOf(report.value);
+                        }
+                        ui.terminalColors(.bg, report.value);
+                    },
+                    .fg => ui.terminalColors(.fg, report.value),
+                    else => {},
                 }
+                applyTheme(app.state.theme, terminal_theme);
                 break :blk null;
             },
             .repo_changed => null,

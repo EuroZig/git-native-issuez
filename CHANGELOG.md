@@ -14,9 +14,12 @@ versions may change the library API; the on-disk format only ever grows (see
   as it changes), dark or light. The choice is kept in `tui.zon` for the
   next session; `--dark` and `--light` still pick for one session.
   Colors of the other kind than the terminal's bring their own
-  background, so light colors in a dark terminal are readable. In Ghostty,
-  whose light or dark answer can't be trusted, the terminal's theme is
-  taken as dark.
+  background, so light colors in a dark terminal are readable. As in
+  lazygit, the grays (bars, panels, the selected row, buttons, muted
+  text) are mixed from the terminal's own background and text colors
+  where it tells them and takes 24-bit colors, so they sit on any theme.
+  In Ghostty, whose light or dark answer can't be trusted, the terminal's
+  theme is taken as dark.
 
 ## [0.7.0] - 2026-12-02
 

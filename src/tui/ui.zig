@@ -324,6 +324,23 @@ pub const Palette = struct {
         .id = .{ .index = 30 },
     };
 
+    /// The grays as steps from the background `bg` towards the text `fg`:
+    /// the steps the indexed palettes take on their own background.
+    pub fn mixGrays(p: *Palette, bg: [3]u8, fg: [3]u8) void {
+        p.base_bg = .{ .rgb = bg };
+        p.base_fg = .{ .rgb = fg };
+        p.panel_bg = mix(bg, fg, 60);
+        p.bar_bg = mix(bg, fg, 110);
+        p.select_bg = mix(bg, fg, 170);
+        p.input_bg = mix(bg, fg, 220);
+        p.faint_bg = mix(bg, fg, 220);
+        p.hover_bg = mix(bg, fg, 270);
+        p.button_bg = mix(bg, fg, 320);
+        p.button_fg = .{ .rgb = fg };
+        p.faint = mix(bg, fg, 420);
+        p.muted = mix(bg, fg, 640);
+    }
+
     pub fn of(t: Theme) Palette {
         return switch (t) {
             .dark => dark,
@@ -337,9 +354,39 @@ pub const Palette = struct {
 pub var palette: Palette = .dark;
 pub var theme: Theme = .dark;
 
+/// The terminal's own background and text, as it told them (OSC 11 and
+/// OSC 10), and whether it takes 24-bit colors.
+pub var terminal_bg: ?[3]u8 = null;
+pub var terminal_fg: ?[3]u8 = null;
+pub var truecolor = false;
+
 pub fn useTheme(t: Theme) void {
     theme = t;
     palette = .of(t);
+    // As lazygit does: grays mixed from the terminal's background and
+    // text, so they sit on its theme, whatever its shades.
+    const bg = terminal_bg orelse return;
+    const fg = terminal_fg orelse return;
+    if (truecolor and themeOf(bg) == t) palette.mixGrays(bg, fg);
+}
+
+/// `useTheme` again with what the terminal told meanwhile.
+pub fn terminalColors(kind: enum { bg, fg }, value: [3]u8) void {
+    switch (kind) {
+        .bg => terminal_bg = value,
+        .fg => terminal_fg = value,
+    }
+    useTheme(theme);
+}
+
+/// `permille` of the way from `from` to `to`.
+fn mix(from: [3]u8, to: [3]u8, permille: u16) vaxis.Color {
+    var out: [3]u8 = undefined;
+    for (&out, from, to) |*o, a, b| {
+        const x: i32 = a;
+        o.* = @intCast(x + @divTrunc((@as(i32, b) - x) * permille, 1000));
+    }
+    return .{ .rgb = out };
 }
 
 /// The palette's background and text in every cell that sets none, which
@@ -347,6 +394,9 @@ pub fn useTheme(t: Theme) void {
 /// a terminal of the other kind.
 pub fn paintDefaults(cells: []vaxis.Cell) void {
     for (cells) |*c| {
+        // A cleared cell is marked default, which vaxis's diff skips when
+        // the last frame's was too: not any more.
+        c.default = false;
         if (c.style.bg == .default) c.style.bg = palette.base_bg;
         if (c.style.fg == .default) c.style.fg = palette.base_fg;
     }
@@ -372,6 +422,26 @@ pub fn themeOf(background: [3]u8) Theme {
     const y = 2126 * @as(u32, background[0]) + 7152 * @as(u32, background[1]) +
         722 * @as(u32, background[2]);
     return if (y > 10000 * 255 / 2) .light else .dark;
+}
+
+test "mixed grays: steps from the terminal's background to its text" {
+    const saved = .{ palette, theme, terminal_bg, terminal_fg, truecolor };
+    defer palette, theme, terminal_bg, terminal_fg, truecolor = saved;
+    truecolor = true;
+    terminal_bg = .{ 0xfd, 0xf6, 0xe3 }; // Solarized light
+    terminal_fg = .{ 0x65, 0x7b, 0x83 };
+    useTheme(.light);
+    try std.testing.expect(palette.base_bg.eql(.{ .rgb = .{ 0xfd, 0xf6, 0xe3 } }));
+    try std.testing.expect(palette.bar_bg.eql(.{ .rgb = .{ 0xed, 0xe9, 0xd9 } }));
+    // Hues stay the palette's.
+    try std.testing.expect(palette.accent.eql(Palette.light.accent));
+    // Dark colors on that light terminal: the indexed grays.
+    useTheme(.dark);
+    try std.testing.expect(palette.bar_bg.eql(Palette.dark.bar_bg));
+    // Without 24-bit colors, too.
+    truecolor = false;
+    useTheme(.light);
+    try std.testing.expect(palette.bar_bg.eql(Palette.light.bar_bg));
 }
 
 test themeOf {
