@@ -228,7 +228,7 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
                 return common.exit_error;
             },
         }) orelse {
-        ctx.err.writeAll("error: no remote to sync with\n") catch {};
+        ctx.err.writeAll("error: no remote to sync with; a remote or provider is required\n") catch {};
         remoteHint(ctx.err);
         ctx.err.writeAll("       or sync the forges only: git issue sync --no-remote\n") catch {};
         return common.exit_error;
