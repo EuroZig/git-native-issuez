@@ -69,13 +69,15 @@ and comments hidden by a moderator. Priority and workflow state become
 labels (`priority:high`, `status:review`). A person is one identity
 across forges: `[person]` sections in `.gitissuez` map their logins, and
 `git issue mirror people` lists the logins seen that no section names.
+Assignees with the same login on both forges need no section.
 
 Changes on different forges are taken in time order: for a title or a
 state the latest wins, for labels and assignees each add and remove
-counts. On a forge, a copy says who wrote it and where:
+counts. On a forge, a copy says in one line who wrote it, where, and
+where else it is:
 
 ```
-_Opened by **Ada Lovelace** on GitHub: https://github.com/acme/app/issues/12_
+_Opened by **Ada Lovelace** on [GitHub #12](https://github.com/acme/app/issues/12) · also on [Gitea #7](https://gitea.com/acme/app/issues/7)_
 ```
 
 A hidden marker pairs each copy with its issue here. It counts only on

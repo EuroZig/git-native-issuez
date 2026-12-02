@@ -84,7 +84,8 @@ written as; every other key is a mirror's name, and its value the
 person's login there (several, for an old account too: the first is the
 one written to). Add one for someone on more than one forge, or whose
 changes should carry their real email; without one, a forge's changes
-are written as its noreply address. `git issue mirror people` prints the
+are written as its noreply address. Someone with the same login on two
+forges is assigned on each without one. `git issue mirror people` prints the
 sections for the logins seen so far, the same text each time. A login
 under two people is reported.
 

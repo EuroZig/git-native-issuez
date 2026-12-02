@@ -2,7 +2,7 @@
 //! forge differs from this repository, make it this repository's.
 //!
 //! - An issue that isn't there is created, with a marker, who opened it
-//!   and where, and a footer of its other forges; then upstream's record
+//!   and where, and links to its other copies; then upstream's record
 //!   (`Record export to <Forge> #n`, `Provider-ID`) is written here.
 //! - Fields that differ from the mirror's snapshot (or, without one, from
 //!   what the forge shows now) are patched in one call.
@@ -34,9 +34,9 @@ const Oid = object.Oid;
 const HubIssue = issue_model.Issue;
 const fingerprint = state_mod.fingerprint;
 
-/// A body's or a comment's fingerprint without the marker, header and
-/// footer a mirror puts around it: a copy upstream exported without them
-/// is the same text, and a new forge's link in the footer is no change.
+/// A body's or a comment's fingerprint without the marker and the
+/// header a mirror puts around it: a copy upstream exported without them
+/// is the same text, and a new forge's link in the header is no change to it.
 fn content(t: []const u8) state_mod.Fingerprint {
     return fingerprint(text.strip(t).text);
 }
@@ -61,6 +61,9 @@ pub const Options = struct {
     /// Where `#n` of an issue not on this forge points: the primary
     /// mirror's copy. Null leaves such references as they are.
     primary: ?ic.Repository = null,
+    /// The mirrors' repositories: a `Provider-ID` without an instance
+    /// (upstream's) links to the one whose IDs it matches.
+    repositories: []const ic.Repository = &.{},
     /// Assignee emails to logins on this forge; null leaves the ones it
     /// can't tell from a noreply address out.
     logins: ?Logins = null,
@@ -69,6 +72,9 @@ pub const Options = struct {
     /// Only these issues, by ID (a mirror run's `only`); null: every one.
     only: ?*const std.StringHashMapUnmanaged(void) = null,
     hold: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// A dry run's: copies its pull would link (issue UUID → number here),
+    /// so they show as updated, not created.
+    would_link: ?*const std.StringHashMapUnmanaged(u64) = null,
 };
 
 pub const Logins = struct {
@@ -199,6 +205,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // Transferred away: not this issue's any more.
                     if (!ctx.state.isGone(n)) return n;
                 };
+                if (ctx.options.would_link) |w| return w.get(issue.id);
                 return null;
             }
 
@@ -298,7 +305,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             // --- What the forge should show.
 
             /// The issue came from this forge: its text there is its author's,
-            /// left without marker, header or footer.
+            /// left without marker or header.
             fn isFromHere(ctx: *const Run, issue: HubIssue) bool {
                 const origin = issue.origin_provider_id orelse return false;
                 return ctx.r.numberOf(origin) != null;
@@ -335,31 +342,45 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return labels_mod.join(a, issue.labels, issue.priority, issue.workflow, map);
             }
 
-            fn desiredBody(ctx: *Run, issue: HubIssue) Allocator.Error![]const u8 {
+            /// `own`: the copy there is its author's post (sent as them),
+            /// which stays without a header.
+            fn desiredBody(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
                 if (ctx.isFromHere(issue)) return ctx.refsOut(issue.description);
+                const description = try ctx.refsOut(issue.description);
+                if (own) return text.sentIssue(ctx.arena, issue.id, description);
                 var links: std.ArrayList(text.Link) = .empty;
                 for (issue.provider_ids) |pid| {
                     if (ctx.r.numberOf(pid) != null) continue;
-                    const other = repositoryOf(pid) orelse continue;
-                    const n = other.numberOf(pid) orelse continue;
-                    try links.append(ctx.arena, .{
-                        .forge = other.forge.displayName(),
-                        .url = try issueUrl(ctx.arena, other, n),
-                    });
+                    if (try ctx.linkOf(pid)) |l| try links.append(ctx.arena, l);
                 }
-                const origin: ?text.Origin = if (issue.origin_provider_id) |pid| blk: {
-                    const o = repositoryOf(pid) orelse break :blk null;
-                    const n = o.numberOf(pid) orelse break :blk null;
-                    const url = try issueUrl(ctx.arena, o, n);
-                    break :blk .{ .forge = o.forge.displayName(), .url = url };
-                } else null;
+                const origin = if (issue.origin_provider_id) |pid| try ctx.linkOf(pid) else null;
                 return text.issueBody(ctx.arena, .{
                     .uuid = issue.id,
                     .author = issue.author.name,
                     .origin = origin,
-                    .body = try ctx.refsOut(issue.description),
+                    .body = description,
                     .links = links.items,
                 });
+            }
+
+            /// The repository a `Provider-ID` is of: in a mirror run, the
+            /// mirror whose IDs it matches, else none (an old record of a
+            /// copy since linked again gets no link); in an export, what it
+            /// says.
+            fn repositoryFor(ctx: *const Run, pid: []const u8) ?ic.Repository {
+                if (ctx.options.repositories.len == 0) return repositoryOf(pid);
+                for (ctx.options.repositories) |m| {
+                    if (m.numberOf(pid) != null or m.commentNumber(pid) != null) return m;
+                }
+                return null;
+            }
+
+            /// `[GitHub #12](…)` of an issue's `Provider-ID`.
+            fn linkOf(ctx: *Run, pid: []const u8) Allocator.Error!?text.Link {
+                const o = ctx.repositoryFor(pid) orelse return null;
+                const n = o.numberOf(pid) orelse return null;
+                const url = try issueUrl(ctx.arena, o, n);
+                return .{ .forge = o.siteName(), .number = n, .url = url };
             }
 
             fn desiredState(ctx: *const Run, issue: HubIssue) struct { ic.State, ?ic.StateReason } {
@@ -422,9 +443,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const hex = c.oid.hex();
                 const origin: ?text.Origin = if (c.provider_comment_id) |cid| blk: {
                     if (c.exported_commit != null) break :blk null;
-                    const o = repositoryOf(cid) orelse break :blk null;
+                    const o = ctx.repositoryFor(cid) orelse break :blk null;
                     const url = try commentUrl(ctx.arena, o, cid);
-                    break :blk .{ .forge = o.forge.displayName(), .url = url };
+                    break :blk .{ .forge = o.siteName(), .url = url };
                 } else null;
                 return text.commentBody(ctx.arena, .{
                     .oid = try ctx.arena.dupe(u8, hex.slice()),
@@ -458,7 +479,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             fn create(ctx: *Run, issue: HubIssue) Error!Done {
                 const assignees, const missing = try ctx.desiredAssignees(issue);
-                const body = try ctx.desiredBody(issue);
+                const body = try ctx.desiredBody(issue, false);
                 var d: Done = .{
                     .id = issue.id,
                     .title = issue.title,
@@ -511,7 +532,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     .id = made.id,
                     .title = fingerprint(issue.title),
                     .body = content(body),
-                    .footer = fingerprint(text.footerOf(body)),
+                    .header = fingerprint(text.headerOf(body)),
                     .labels = new.labels,
                     .assignees = if (d.unassigned.len > missing.len) &.{} else assignees,
                     .refused = if (d.unassigned.len > missing.len) assignees else &.{},
@@ -578,7 +599,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     .id = m.id,
                     .title = fingerprint(m.title),
                     .body = content(m.body),
-                    .footer = fingerprint(text.footerOf(m.body)),
+                    .header = fingerprint(text.headerOf(m.body)),
                     .state = m.state,
                     .reason = m.state_reason,
                     .labels = m.labels,
@@ -613,13 +634,16 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             .oid = e.key_ptr.*,
                             .id = rc.id,
                             .body = content(rc.body),
+                            .header = fingerprint(text.headerOf(rc.body)),
                         });
                     };
                     s.comments = cs.items;
                     break :blk s;
                 };
                 const assignees, const missing = try ctx.desiredAssignees(issue);
-                const body = try ctx.desiredBody(issue);
+                // Seen without a header: posted by its author, not copied.
+                const own = if (snap.header) |h| std.mem.eql(u8, &h, &fingerprint("")) else false;
+                const body = try ctx.desiredBody(issue, own);
                 const st, const reason = ctx.desiredState(issue);
                 var patch: ic.IssuePatch = .{};
                 var fields: std.ArrayList([]const u8) = .empty;
@@ -627,10 +651,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     patch.title = issue.title;
                     try fields.append(ctx.arena, "title");
                 }
-                const footer = fingerprint(text.footerOf(body));
-                const footer_moved = !ctx.isFromHere(issue) and
-                    !std.mem.eql(u8, &(snap.footer orelse fingerprint("")), &footer);
-                if (!std.mem.eql(u8, &snap.body, &content(body)) or footer_moved) {
+                const header = fingerprint(text.headerOf(body));
+                const header_moved = !ctx.isFromHere(issue) and
+                    !std.mem.eql(u8, &(snap.header orelse fingerprint("")), &header);
+                if (!std.mem.eql(u8, &snap.body, &content(body)) or header_moved) {
                     patch.body = body;
                     try fields.append(ctx.arena, "body");
                 }
@@ -680,7 +704,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (patch.title != null) snap.title = fingerprint(issue.title);
                     if (patch.body != null) {
                         snap.body = content(body);
-                        snap.footer = footer;
+                        snap.header = header;
                     }
                     if (patch.state != null) {
                         snap.state = st;
@@ -698,7 +722,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         if (patch.title != null) snap.title = actual.title;
                         if (patch.body != null) {
                             snap.body = actual.body;
-                            snap.footer = actual.footer;
+                            snap.header = actual.header;
                         }
                         if (patch.state != null) {
                             snap.state = actual.state;
@@ -774,7 +798,18 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     const want = try ctx.desiredComment(c);
                     if (linked) |id| {
                         const have = findKept(kept.items, oid);
-                        if (have) |h| if (std.mem.eql(u8, &h.body, &content(want))) continue;
+                        if (have) |h| if (std.mem.eql(u8, &h.body, &content(want))) {
+                            // Its header too: a link that moved (an instance
+                            // now known) is rewritten. Not kept yet (an older
+                            // state): taken as it is, nothing rewritten blindly.
+                            const hw = fingerprint(text.headerOf(want));
+                            const hh = h.header orelse {
+                                setKept(&kept, oid, id, want);
+                                snap.comments = kept.items;
+                                continue;
+                            };
+                            if (std.mem.eql(u8, &hh, &hw)) continue;
+                        };
                         if (have == null) {
                             // Linked, never seen: what is there now is its text.
                             try kept.append(ctx.arena, kept1(oid, id, want));
@@ -791,7 +826,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                                 },
                                 else => return err,
                             };
-                        setKept(&kept, oid, id, content(edited.body orelse want));
+                        setKept(&kept, oid, id, edited.body orelse want);
                         snap.comments = kept.items;
                         try ctx.checkpoint(snap);
                         continue;
@@ -815,7 +850,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         if (!std.mem.eql(u8, &content(rc.body), &content(want))) {
                             try ctx.write();
                             const edited = try forge.editComment(ctx.arena, number, rc.id, want);
-                            setKept(&kept, oid, rc.id, content(edited.body orelse want));
+                            setKept(&kept, oid, rc.id, edited.body orelse want);
                             try ctx.checkpoint(snap);
                             d.comments_edited += 1;
                         }
@@ -1030,7 +1065,12 @@ fn removeKept(list: *std.ArrayList(state_mod.Comment), oid: []const u8) void {
 }
 
 fn kept1(oid: []const u8, id: u64, body: []const u8) state_mod.Comment {
-    return .{ .oid = oid, .id = id, .body = content(body) };
+    return .{
+        .oid = oid,
+        .id = id,
+        .body = content(body),
+        .header = fingerprint(text.headerOf(body)),
+    };
 }
 
 fn both(
@@ -1041,15 +1081,17 @@ fn both(
     return std.mem.concat(arena, []const u8, &.{ a, b });
 }
 
+/// The kept comment `oid` as `body` shows it: its text and its header.
 fn setKept(
     list: *std.ArrayList(state_mod.Comment),
     oid: []const u8,
     id: u64,
-    body: state_mod.Fingerprint,
+    body: []const u8,
 ) void {
     for (list.items) |*c| if (std.mem.eql(u8, c.oid, oid)) {
         c.id = id;
-        c.body = body;
+        c.body = content(body);
+        c.header = fingerprint(text.headerOf(body));
         return;
     };
 }
@@ -1325,7 +1367,7 @@ test "export: upstream's --cross-platform; deletes; a lost state" {
     _ = try t.run(.{});
     try testing.expectEqual(@as(usize, 2), t.forge.count());
     const rf = try t.remoteOf(foreign.id);
-    const origin = "on GitHub: https://github.com/acme/app/issues/9";
+    const origin = "on [GitHub #9](https://github.com/acme/app/issues/9)";
     try testing.expect(std.mem.find(u8, rf.body, origin) != null);
 
     // Lost state: rebuilt from the history and the forge, nothing made twice.
@@ -1407,14 +1449,40 @@ test noreplyLogin {
     try testing.expect(noreplyLogin(fj, "ada@noreply.gitea.com") == null);
 }
 
-test "export: a new forge's link reaches the footers of copies made before" {
+test "export: links name each copy's instance" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(48);
+    const a = try t.repo.create(t.arena, .{ .title = "One" }, .{});
+    _ = try t.repo.recordExport(t.arena, a.id, .{
+        .forge = "GitHub",
+        .number = 5,
+        .what = .{ .issue = "github:acme/app#5" },
+    }, .{});
+    // A self-hosted Forgejo's copy: its ID names the instance.
+    _ = try t.repo.recordExport(t.arena, a.id, .{
+        .forge = "Forgejo",
+        .number = 7,
+        .what = .{ .issue = "forgejo:git.example.com/team/app#7" },
+    }, .{});
+    const own = try ic.Repository.parseUrl("forgejo:git.example.com/team/app");
+    const github = try ic.Repository.parse("github:acme/app");
+    _ = try t.run(.{ .repositories = &.{ t.forge.repo, github, own } });
+    try testing.expectEqualStrings(
+        "_Opened by **Sim User** · also on [GitHub #5](https://github.com/acme/app/issues/5)" ++
+            ", [Forgejo #7](https://git.example.com/team/app/issues/7)_",
+        text.headerOf((try t.remoteOf(a.id)).body),
+    );
+}
+
+test "export: a new forge's link reaches the headers of copies made before" {
     var t: Fixture = .{};
     defer t.fx.deinit();
     try t.setUp(47);
     const a = try t.repo.create(t.arena, .{ .title = "One" }, .{});
     _ = try t.run(.{});
     const copy = try t.remoteOf(a.id);
-    try testing.expectEqualStrings("", text.footerOf(copy.body));
+    try testing.expect(std.mem.find(u8, text.headerOf(copy.body), "also on") == null);
     // Then the issue goes to GitHub too (its record, as a mirror run writes it).
     _ = try t.repo.recordExport(t.arena, a.id, .{
         .forge = "GitHub",
@@ -1423,7 +1491,11 @@ test "export: a new forge's link reaches the footers of copies made before" {
     }, .{});
     const r = try t.run(.{});
     try testing.expectEqual(@as(usize, 1), r.count(.updated));
-    const f = text.footerOf(copy.body);
-    try testing.expect(std.mem.find(u8, f, "https://github.com/acme/app/issues/5") != null);
+    const f = text.headerOf(copy.body);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        f,
+        " · also on [GitHub #5](https://github.com/acme/app/issues/5)_",
+    ));
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }

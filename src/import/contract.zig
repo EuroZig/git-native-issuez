@@ -226,10 +226,36 @@ pub const Repository = struct {
         return parseUrl(id[0..hash]) catch null;
     }
 
+    /// What follows the `#` of a `Provider-ID` of this repository. One
+    /// with a host matches by host and path, as `eql`. One without
+    /// (upstream's) names the forge's default instance, and its owner and
+    /// name exactly as written, as upstream compares them: `forgejo:acme/app`
+    /// isn't Codeberg's `Acme/app`, nor `acme/app` on another instance (a
+    /// receipt for one destination never counts for another).
     fn providerSuffix(r: Repository, id: []const u8) ?[]const u8 {
-        const source = fromProviderId(id) orelse return null;
-        if (!r.eql(source)) return null;
-        return id[(std.mem.findScalar(u8, id, '#') orelse unreachable) + 1 ..];
+        const hash = std.mem.findScalar(u8, id, '#') orelse return null;
+        const source = parseUrl(id[0..hash]) catch return null;
+        const matches = if (hostless(id[0..hash]))
+            r.eql(source) and std.mem.eql(u8, source.owner, r.owner) and
+                std.mem.eql(u8, source.name, r.name)
+        else
+            r.eql(source);
+        if (!matches) return null;
+        return id[hash + 1 ..];
+    }
+
+    /// `forgejo:owner/repo`: no instance named.
+    fn hostless(prefix: []const u8) bool {
+        const colon = std.mem.findScalar(u8, prefix, ':') orelse return false;
+        return std.mem.count(u8, prefix[colon + 1 ..], "/") == 1;
+    }
+
+    /// What people call the site: "Codeberg" for codeberg.org, else the
+    /// forge's name ("GitHub", "Gitea", "Forgejo").
+    pub fn siteName(r: Repository) []const u8 {
+        const end = std.mem.findAny(u8, r.host, ":/") orelse r.host.len;
+        if (std.ascii.eqlIgnoreCase(r.host[0..end], "codeberg.org")) return "Codeberg";
+        return r.forge.displayName();
     }
 
     /// Null for another repository's number, or for a comment.
@@ -693,6 +719,28 @@ test "Repository: parse and IDs" {
         "github", "github:a", "gitlab:a/b", "github:a/b/c", "github:/b", "github:a/..",
     }) |bad|
         try testing.expectError(error.InvalidProvider, Repository.parse(bad));
+}
+
+test "Repository: IDs with and without an instance" {
+    var buf: [512]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    const a = fba.allocator();
+    const codeberg = try Repository.parseUrl("forgejo:Acme/app");
+    const own = try Repository.parseUrl("forgejo:git.example.com:3000/acme/app");
+    // Off the default instance, the ID names it, and only that one matches.
+    const id = try own.providerId(a, 7);
+    try testing.expectEqualStrings("forgejo:git.example.com:3000/acme/app#7", id);
+    try testing.expectEqual(@as(?u64, 7), own.numberOf(id));
+    try testing.expectEqual(@as(?u64, null), codeberg.numberOf(id));
+    try testing.expectEqual(@as(?u64, 7), own.numberOf("forgejo:GIT.example.com:3000/Acme/APP#7"));
+    // Without one (upstream's): the default instance, owner and name as
+    // written; not Codeberg's Acme/app, nor acme/app on another instance.
+    try testing.expectEqual(@as(?u64, null), own.numberOf("forgejo:acme/app#40"));
+    try testing.expectEqual(@as(?u64, null), codeberg.numberOf("forgejo:acme/app#40"));
+    try testing.expectEqual(@as(?u64, 41), codeberg.numberOf("forgejo:Acme/app#41"));
+    try testing.expectEqual(@as(?u64, 3), codeberg.commentNumber("forgejo:Acme/app#comment-3"));
+    try testing.expectEqualStrings("Codeberg", codeberg.siteName());
+    try testing.expectEqualStrings("Forgejo", own.siteName());
 }
 
 test "Time.parse" {

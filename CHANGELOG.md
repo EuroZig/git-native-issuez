@@ -111,6 +111,14 @@ versions may change the library API; the on-disk format only ever grows (see
   remembers and learns it from its first write, with nothing to set
   ([docs/auth.md](docs/auth.md#tokens-limited-to-one-repository)).
   Library: `Made.author`, `MadeComment.author`.
+- A mirror's copy says in one line who wrote it, where, and where else it
+  is, with links: `_Opened by **Ada** on [GitHub #12](…) · also on
+  [Codeberg #3](…)_`; Codeberg is named as such. Assignees go to the same
+  login on another forge when no `[person]` says otherwise, and a
+  `[person]` with logins only (no email) maps them too. A link takes the
+  instance from the mirror's `url`, and a comment's copy is rewritten when
+  its link changes. A `Provider-ID` without an instance (upstream's) is the
+  forge's default instance, owner and name exactly as written.
 - `git issue sync` is one command for all of it: merge from the remote
   (the one named, else `issue.remote`, else origin), the mirrors this clone
   trusts, push; `--mirror <name>` picks mirrors, `--no-remote` leaves the

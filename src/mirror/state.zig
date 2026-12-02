@@ -78,6 +78,9 @@ pub const Comment = struct {
     id: u64,
     /// Of its text as the forge has it.
     body: Fingerprint,
+    /// Of the line the copy says who wrote it on (`text.headerOf`); null
+    /// from before it was kept.
+    header: ?Fingerprint = null,
 };
 
 pub const Issue = struct {
@@ -99,8 +102,9 @@ pub const Issue = struct {
     /// the pull doesn't look closer.
     updated: i64 = 0,
     remote_comments: u32 = 0,
-    /// Of the links footer the copy shows (`text.footerOf`).
-    footer: ?Fingerprint = null,
+    /// Of the header line the copy shows (`text.headerOf`): who, where,
+    /// and its other copies.
+    header: ?Fingerprint = null,
     /// Its conversation locked there.
     locked: bool = false,
     /// Reactions of people (not the sync account) there, last seen.
@@ -454,7 +458,7 @@ pub const State = struct {
             for (i.assignees) |l| try w.print(" {f}", .{enc(l)});
             try w.writeAll("\n");
             if (i.milestone) |m| try w.print(" milestone {f}\n", .{enc(m)});
-            if (i.footer) |f| try w.print(" footer {s}\n", .{f});
+            if (i.header) |f| try w.print(" header {s}\n", .{f});
             if (i.locked) try w.writeAll(" locked\n");
             for (i.reactions) |r| try w.print(" react {d} {f} {f}\n", .{
                 r.comment, enc(r.content), enc(r.login),
@@ -468,7 +472,11 @@ pub const State = struct {
                 for (i.refused) |l| try w.print(" {f}", .{enc(l)});
                 try w.writeAll("\n");
             }
-            for (i.comments) |c| try w.print(" comment {s} {d} {s}\n", .{ c.oid, c.id, c.body });
+            for (i.comments) |c| {
+                try w.print(" comment {s} {d} {s}", .{ c.oid, c.id, c.body });
+                if (c.header) |h| try w.print(" {s}", .{h});
+                try w.writeAll("\n");
+            }
         }
         for (s.milestones.items) |m| {
             try w.print("ms {s} {d} {f} {s} {s} {t}\n", .{
@@ -538,8 +546,12 @@ pub const State = struct {
                 } else if (std.mem.eql(u8, key, "rtotal")) {
                     i.reaction_total = std.math.cast(u32, try num(words.next())) orelse
                         return error.InvalidState;
+                } else if (std.mem.eql(u8, key, "header")) {
+                    i.header = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "footer")) {
-                    i.footer = try fp(words.next());
+                    // Of the links footer copies had before the header line
+                    // took its links: unlike any header, so they're rewritten.
+                    _ = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "locked")) {
                     i.locked = true;
                 } else if (std.mem.eql(u8, key, "hubreact")) {
@@ -557,6 +569,7 @@ pub const State = struct {
                         .oid = try arena.dupe(u8, oid),
                         .id = try num(words.next()),
                         .body = try fp(words.next()),
+                        .header = if (words.next()) |h| try fp(h) else null,
                     });
                     i.comments = comments.items;
                 } else return error.InvalidState;

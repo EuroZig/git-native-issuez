@@ -26,16 +26,13 @@ For each issue here (oldest first):
 - **Not on the forge yet**: created with its title, labels (made there when
   missing), assignees, milestone (made when missing) and state. Its
   description goes below a hidden marker and a line saying who opened it,
-  and where if it came from another forge:
+  where if it came from another forge, and where else it is:
 
   ```
   <!-- git-issue:issue=8a1c…-uuid -->
-  _Opened by **Ada Lovelace** on GitHub: https://github.com/acme/app/issues/12_
+  _Opened by **Ada Lovelace** on [GitHub #12](https://github.com/acme/app/issues/12)_
 
   The description.
-
-  <!-- git-issue:links -->
-  _Also on GitHub: https://github.com/acme/app/issues/12_
   ```
 
   Then upstream's record is written here (`Record export to GitHub #12`,
@@ -55,9 +52,15 @@ For each issue here (oldest first):
 
 Assignees go over by login: from the noreply address a forge gave them
 (`ada@users.noreply.github.com`, `ada@noreply.codeberg.org`), or from the
-import's user cache (`.git/issue-user-cache.<platform>`). An assignee the
-forge won't take (not a collaborator) is left out and named in the output,
-and not tried again until the assignees change here.
+import's user cache (`.git/issue-user-cache.<platform>`). A mirror run
+looks in this order: the login their `[person]` has on that forge (found
+by email, or by the login another forge's noreply address names), the
+login that forge's noreply address names, else the same login as on the
+forge that gave them, since people mostly keep theirs and a forge assigns
+only people with access to the repository. A `[person]` without a login
+on that forge isn't guessed. An assignee the forge won't take (not a
+collaborator) is left out and named in the output, and not tried again
+until the assignees change here.
 
 Without `--cross-platform`, as upstream, issues imported from another
 provider are skipped.
@@ -167,8 +170,8 @@ another forge. A sync:
 4. applies what changed on all of them, in time order;
 5. downloads images the forges host into attachments;
 6. pushes the hub's state to every forge, a second time when copies were
-   made on a later forge (their links go into the footers on the earlier
-   ones) or images were uploaded;
+   made on a later forge (their links go into the header lines on the
+   earlier ones) or images were uploaded;
 7. mirrors reactions, sub-issues and blockers;
 8. pushes to the git remote.
 
@@ -213,23 +216,23 @@ names, ready to paste). Changes are written here as the person who made
 them, with their name and email from the section, else the forge's
 noreply address. On GitHub, body and comment edits are credited to the
 editor GraphQL names; where a forge doesn't say, the author is credited and
-the commit says "(edited on Forgejo)".
+the commit says "(edited on Codeberg)".
 
 On a forge everything is written by the mirror's account: a copy starts
-with a hidden marker and a line naming its author and where it was
-written, and the description ends with the links to the other forges:
+with a hidden marker and one line naming its author, where it was written
+and where else it is:
 
 ```
 <!-- git-issue:issue=8a1c…-uuid -->
-_Opened by **Ada Lovelace** on GitHub: https://github.com/acme/app/issues/12_
+_Opened by **Ada Lovelace** on [GitHub #12](https://github.com/acme/app/issues/12) · also on [Gitea #7](https://gitea.com/acme/app/issues/7)_
 
 The description.
-
-<!-- git-issue:links -->
-_Also on GitHub: https://github.com/acme/app/issues/12_
 ```
 
-Text read back from a forge loses marker, header and footer again.
+An issue opened here says `_Opened by **Ada Lovelace** · also on
+[Codeberg #12](…)_`, and a comment `_**Bob** wrote on [GitHub](…):_`.
+When the issue reaches another forge, the line on the earlier copies gets
+its link. Text read back from a forge loses marker and line again.
 `@login` mentions become the person's login on each forge (or their name,
 where they have none), and `#12` the issue's number there: numbers differ
 between forges, so a reference to an issue a forge doesn't have becomes a

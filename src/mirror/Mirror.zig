@@ -305,7 +305,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (p.loginOn(targets[dest].name)) |l|
                     return try std.fmt.allocPrint(arena, "@{s}", .{l});
             };
-            const forge = targets[from].forge.repository().forge.displayName();
+            const forge = targets[from].forge.repository().siteName();
             return try std.fmt.allocPrint(arena, "{s} ({s})", .{ login, forge });
         }
 
@@ -475,6 +475,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             unsettled: []bool = &.{},
             /// While a pull is held or fails, do not overwrite it on that forge.
             held_ids: []std.StringHashMapUnmanaged(void),
+            /// Per target, in a dry run: copies its pull would link.
+            would_link: []std.StringHashMapUnmanaged(u64),
             /// A stopped export must not mutate that forge in later phases.
             export_stopped: []bool,
             /// Per target, where it was migrated from.
@@ -555,6 +557,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 .touched = try arena.alloc(std.StringHashMapUnmanaged(void), n),
                 .observed = try arena.alloc(std.StringHashMapUnmanaged(state_mod.Issue), n),
                 .held_ids = try arena.alloc(std.StringHashMapUnmanaged(void), n),
+                .would_link = try arena.alloc(std.StringHashMapUnmanaged(u64), n),
                 .export_stopped = try arena.alloc(bool, n),
                 .incoming = try arena.alloc(std.AutoHashMapUnmanaged(u64, void), n),
                 .remotes = try arena.alloc(std.AutoHashMapUnmanaged(u64, ic.Issue), n),
@@ -588,6 +591,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 ctx.touched[i] = .empty;
                 ctx.observed[i] = .empty;
                 ctx.held_ids[i] = .empty;
+                ctx.would_link[i] = .empty;
                 ctx.export_stopped[i] = false;
                 ctx.incoming[i] = .empty;
                 ctx.remotes[i] = .empty;
@@ -695,7 +699,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ctx.hub = try self.repo.loadAll(arena);
             try indexAttachments(&ctx);
 
-            // Push. Copies made on a later forge add links to the footers on
+            // Push. Copies made on a later forge add links to the headers on
             // the earlier ones, and uploaded images are linked only once
             // they are there: another pass then, which writes only those.
             const pushed = try arena.alloc(?exporter.Result, n);
@@ -1441,6 +1445,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             pushed: []?exporter.Result,
         ) Error!usize {
             var created: usize = 0;
+            const repositories = try arena.alloc(ic.Repository, self.targets.len);
+            for (self.targets, repositories) |t, *r| r.* = t.forge.repository();
             for (self.targets, pushed, 0..) |t, *report, idx| {
                 if (ctx.export_stopped[idx]) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
@@ -1456,17 +1462,19 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .images = .{ .context = io, .call = ImageOut.call },
                     .labels = ctx.label_map,
                     .primary = primary,
+                    .repositories = repositories,
                     .dry_run = options.dry_run,
                     .budget = &ctx.budgets[idx],
                     .deletions = options.deletions,
                     .cancel = options.cancel,
                     .only = if (ctx.scope) |*sc| sc else null,
                     .hold = &ctx.held_ids[idx],
-                    .logins = if (self.config) |c| blk: {
+                    .would_link = if (options.dry_run) &ctx.would_link[idx] else null,
+                    .logins = blk: {
                         const l = try arena.create(LoginCtx);
-                        l.* = .{ .config = c, .mirror = t.name };
+                        l.* = .{ .self = self, .target = idx };
                         break :blk .{ .context = l, .call = LoginCtx.loginOf };
-                    } else null,
+                    },
                 }) catch |err| blk: {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     break :blk exporter.Result{
@@ -1498,15 +1506,40 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         }
 
         const LoginCtx = struct {
-            config: *const repo_config.RepoConfig,
-            mirror: []const u8,
+            self: *const Self,
+            target: usize,
 
             fn loginOf(context: ?*anyopaque, email: []const u8) ?[]const u8 {
                 const l: *const LoginCtx = @ptrCast(@alignCast(context.?));
-                const p = l.config.personByEmail(email) orelse return null;
-                return p.loginOn(l.mirror);
+                return l.self.loginOn(l.target, email);
             }
         };
+
+        /// Someone's login on target `t`, for assigning them there, from
+        /// the email the hub has:
+        ///
+        /// 1. Their `[person]`'s login there, by the email.
+        /// 2. The login a noreply address of that forge names.
+        /// 3. The login another forge's noreply address names, as
+        ///    `[person]` maps it (none there: none), else the same login:
+        ///    people mostly keep theirs, and forges assign only people with
+        ///    access to the repository (another one is refused, not retried).
+        ///
+        /// Pulls go the same way, so an assignee stays one person.
+        pub fn loginOn(self: *const Self, t: usize, email: []const u8) ?[]const u8 {
+            const name = self.targets[t].name;
+            if (self.config) |cfg| if (cfg.personByEmail(email)) |p| {
+                if (p.loginOn(name)) |l| return l;
+            };
+            if (exporter.noreplyLogin(self.targets[t].forge.repository(), email)) |l| return l;
+            for (self.targets, 0..) |o, n| {
+                if (n == t) continue;
+                const l = exporter.noreplyLogin(o.forge.repository(), email) orelse continue;
+                if (self.config) |cfg| if (cfg.personOn(o.name, l)) |p| return p.loginOn(name);
+                return l;
+            }
+            return null;
+        }
 
         /// No state under the mirror's name: an export's, if there was one.
         fn adoptExport(
@@ -1798,8 +1831,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 // A copy this repository made, its record lost: link it.
                 if (text.strip(ri.body).marker) |mk| {
                     if (mk == .issue) if (hubByUuid(ctx, mk.issue)) |h| {
-                        if (numberOn(ctx, i, h.*) == null and !ctx.options.dry_run) {
-                            _ = try ctx.self.repo.recordExport(arena, h.id, .{
+                        if (numberOn(ctx, i, h.*) == null) {
+                            // A dry run counts it, and its push sees it there.
+                            if (ctx.options.dry_run) {
+                                try ctx.would_link[i].put(arena, h.id, ri.number);
+                            } else _ = try ctx.self.repo.recordExport(arena, h.id, .{
                                 .forge = r.forge.displayName(),
                                 .number = ri.number,
                                 .what = .{ .issue = try r.providerId(arena, ri.number) },
@@ -1921,7 +1957,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             seen.id = ri.id;
             seen.title = fingerprint(ri.title);
             seen.body = fingerprint(text.strip(ri.body).text);
-            seen.footer = fingerprint(text.footerOf(ri.body));
+            seen.header = fingerprint(text.headerOf(ri.body));
             seen.state = ri.state;
             seen.reason = ri.state_reason;
             seen.labels = ri.labels;
@@ -2043,7 +2079,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// "Ada (edited on GitHub)": the author's name, for an edit whose
         /// editor isn't known.
         fn editedNote(ctx: *const Ctx, target: usize, name: []const u8) ![]const u8 {
-            const forge = ctx.self.targets[target].forge.repository().forge.displayName();
+            const forge = ctx.self.targets[target].forge.repository().siteName();
             return std.fmt.allocPrint(ctx.arena, "{s} (edited on {s})", .{ name, forge });
         }
 
@@ -2292,9 +2328,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         fn signature(ctx: *Ctx, target: usize, u: ic.User, t: i64) Error!Signature {
             const r = ctx.self.targets[target].forge.repository();
             if (std.mem.eql(u8, u.login, "ghost")) return .{
-                .name = try std.fmt.allocPrint(ctx.arena, "someone on {s}", .{
-                    r.forge.displayName(),
-                }),
+                .name = try std.fmt.allocPrint(ctx.arena, "someone on {s}", .{r.siteName()}),
                 .email = try importer.noreplyEmail(ctx.arena, r, "ghost"),
                 .time = t,
                 .tz_offset_minutes = 0,
@@ -2399,18 +2433,19 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 },
                 .assignees => |v| {
                     var add: std.ArrayList(fields_fmt.Assignee) = .empty;
-                    const r = ctx.self.targets[c.target].forge.repository();
                     for (v.add) |u| {
                         const sig = try signature(ctx, c.target, u, c.time);
                         var have = false;
                         for (issue.assignees) |a| {
                             have = have or std.ascii.eqlIgnoreCase(a.email, sig.email);
+                            const l = ctx.self.loginOn(c.target, a.email) orelse continue;
+                            have = have or std.ascii.eqlIgnoreCase(l, u.login);
                         }
                         if (!have) try add.append(arena, .byEmail(sig.email));
                     }
                     var remove: std.ArrayList([]const u8) = .empty;
                     for (v.remove) |login| for (issue.assignees) |a| {
-                        const l = loginOf(ctx, c.target, r, a.email) orelse continue;
+                        const l = ctx.self.loginOn(c.target, a.email) orelse continue;
                         if (std.ascii.eqlIgnoreCase(l, login)) try remove.append(arena, a.email);
                     };
                     if (add.items.len == 0 and remove.items.len == 0) return;
@@ -2464,7 +2499,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         .message = if (c.editor_unknown) try std.fmt.allocPrint(
                             arena,
                             "Edit comment on {s}, by its author or someone else",
-                            .{ctx.self.targets[c.target].forge.repository().forge.displayName()},
+                            .{ctx.self.targets[c.target].forge.repository().siteName()},
                         ) else null,
                     }, .{});
                 },
@@ -2495,20 +2530,6 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 },
             }
             pulled.applied += 1;
-        }
-
-        /// An assignee's login on a forge: the people map's, else the one
-        /// a noreply address names.
-        fn loginOf(
-            ctx: *const Ctx,
-            target: usize,
-            r: ic.Repository,
-            email: []const u8,
-        ) ?[]const u8 {
-            if (ctx.self.config) |cfg| if (cfg.personByEmail(email)) |p| {
-                if (p.loginOn(ctx.self.targets[target].name)) |l| return l;
-            };
-            return exporter.noreplyLogin(r, email);
         }
 
         fn keep(pulled: *Pulled) void {
@@ -3182,10 +3203,108 @@ test "mirror: people, and @mentions across forges" {
     const hub = (try w.repo.loadAll(w.arena))[0];
     // One identity: the person's, not Codeberg's noreply address.
     try testing.expectEqualStrings("ada@acme.org", hub.author.email);
-    try testing.expectEqualStrings("Hi @ada and zed (Forgejo)", hub.description);
+    try testing.expectEqualStrings("Hi @ada and zed (Codeberg)", hub.description);
     const on_gh = try w.copy(&w.gh, hub.id);
-    try testing.expectEqualStrings("Hi @ada and zed (Forgejo)", text.strip(on_gh.body).text);
+    try testing.expectEqualStrings("Hi @ada and zed (Codeberg)", text.strip(on_gh.body).text);
     _ = n;
+    try w.quiet();
+}
+
+test "mirror: an assignee goes by the same login on the other forge" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(61);
+    const n = try w.gh.openBy("ada", "Crash", "");
+    w.gh.get(n).?.assignees = &.{"ada"};
+    _ = try w.run(.{});
+    var hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 1), hub.assignees.len);
+    const on_cb = try w.copy(&w.cb, hub.id);
+    try testing.expectEqual(@as(usize, 1), on_cb.assignees.len);
+    try testing.expectEqualStrings("ada", on_cb.assignees[0]);
+    try w.quiet();
+    // Unassigned on Codeberg: gone here and on GitHub.
+    on_cb.assignees = &.{};
+    on_cb.updated += 5;
+    _ = try w.run(.{});
+    hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 0), hub.assignees.len);
+    try testing.expectEqual(@as(usize, 0), w.gh.get(n).?.assignees.len);
+    // Assigned there again: one assignee everywhere.
+    on_cb.assignees = &.{"ada"};
+    on_cb.updated += 5;
+    _ = try w.run(.{});
+    hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 1), hub.assignees.len);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
+    // And on GitHub too: still one.
+    w.gh.get(n).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), (try w.repo.loadAll(w.arena))[0].assignees.len);
+    try w.quiet();
+}
+
+test "mirror: an assignee goes by [person] logins, without an email" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(62);
+    w.cb.collaborators = &.{ "ada-l", "bob", "mirror-bot" };
+    w.config = try repo_config.parse(w.arena,
+        \\[person "ada"]
+        \\    github = ada
+        \\    codeberg = ada-l
+        \\[person "bob"]
+        \\    github = bob
+    );
+    const n = try w.gh.openBy("ada", "Crash", "");
+    w.gh.get(n).?.assignees = &.{ "ada", "bob" };
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 2), hub.assignees.len);
+    // Bob's [person] names no login on Codeberg: not guessed.
+    const on_cb = try w.copy(&w.cb, hub.id);
+    try testing.expectEqual(@as(usize, 1), on_cb.assignees.len);
+    try testing.expectEqualStrings("ada-l", on_cb.assignees[0]);
+    try w.quiet();
+}
+
+test "mirror: copies recorded without their instance are linked again, not made twice" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(63);
+    // Records written while IDs named no instance: as Codeberg's.
+    const n = try w.gh.openBy("ada", "Crash", "It crashes.");
+    _ = try w.gh.commentBy(n, "bob", "Same here");
+    const here = try w.repo.create(w.arena, .{ .title = "Here" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    // The same copies, on a self-hosted instance whose state names it (as
+    // states did): the old IDs aren't its.
+    w.cb.repo.host = "git.example.com";
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    var st = (try store.load(w.arena, null)).?;
+    st.host = "git.example.com";
+    try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "host\n");
+    // A dry run says so: linked, nothing to make.
+    const dry = try w.run(.{ .full = true, .dry_run = true });
+    try testing.expectEqual(@as(u32, 2), dry.pulled[1].linked);
+    try testing.expectEqual(@as(usize, 0), dry.pushed[1].count(.created));
+    const r = try w.run(.{ .full = true });
+    try testing.expectEqual(@as(u32, 2), r.pulled[1].linked);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    const hub = for (try w.repo.loadAll(w.arena)) |h| {
+        if (std.mem.eql(u8, h.title, "Crash")) break h;
+    } else return error.Missing;
+    try testing.expectEqual(@as(usize, 1), (try w.copy(&w.cb, hub.id)).comments.items.len);
+    var found = false;
+    for (hub.provider_ids) |pid| found = found or w.cb.repo.numberOf(pid) != null;
+    try testing.expect(found);
+    // A copy elsewhere links the instance, not the old record.
+    const here_gh = try w.copy(&w.gh, here.id);
+    const header = text.headerOf(here_gh.body);
+    const own = "https://git.example.com/acme/app/issues/";
+    try testing.expect(std.mem.find(u8, header, own) != null);
+    try testing.expect(std.mem.find(u8, header, "codeberg.org") == null);
     try w.quiet();
 }
 
@@ -3512,6 +3631,6 @@ test "mirror: edits credited to their editor where the forge says, else noted" {
     rev = h.description_history[h.description_history.len - 1];
     try testing.expectEqualStrings("It crashes on start. Only on Linux.", rev.text);
     const obj = (try w.repo.backend.readObject(w.arena, rev.oid)).?;
-    try testing.expect(std.mem.find(u8, obj.data, "(edited on Forgejo)") != null);
+    try testing.expect(std.mem.find(u8, obj.data, "(edited on Codeberg)") != null);
     try testing.expect(std.mem.find(u8, obj.data, "X-Original-Author: ") != null);
 }
