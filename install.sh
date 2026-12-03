@@ -23,7 +23,8 @@ opts='--version x.y.z, --flavor full|minimal, --prefix dir, --from dir, --no-ver
 
 # Only our git-issue has __manpages, which tells it from upstream's. Entry
 # points are the links to git-issue, and every git-issue man page is ours
-# (whichever flavor wrote it) but upstream's import and export ones.
+# (whichever flavor wrote it). import and export are upstream's names too:
+# their pages go only when they say they are git-native-issuez's.
 remove_all() {
     cd "$prefix" 2>/dev/null && [ -e bin/git-issue ] || die "nothing to uninstall: there is no $prefix/bin/git-issue"
     bin/git-issue __manpages "$tmp/man" >/dev/null 2>&1 ||
@@ -33,7 +34,11 @@ remove_all() {
         rm -f "$f" "share/bash-completion/completions/${f#bin/}" "share/fish/vendor_completions.d/${f#bin/}.fish"
     done
     for f in share/man/man1/git-issue.1 share/man/man1/git-issue-*.1; do
-        case "$f" in */git-issue-import* | */git-issue-export*) ;; *) rm -f "$f" ;; esac
+        case "$f" in
+        */git-issue-import* | */git-issue-export*)
+            grep -q 'git-native-issuez' "$f" 2>/dev/null && rm -f "$f" ;;
+        *) rm -f "$f" ;;
+        esac
     done
     rm -rf share/doc/git-native-issuez
     rm -f share/bash-completion/completions/git-issue share/fish/vendor_completions.d/git-issue.fish \
