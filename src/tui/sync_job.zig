@@ -395,9 +395,14 @@ fn describe(comptime B: type, backend: *B, out: *Summary, err: anyerror, remote:
             ""
     else
         "";
+    // A server's own reasons, from its hooks, before git's last line.
+    var reasons_buf: [400]u8 = undefined;
+    const reasons = if (detail) |d| remoteReasons(&reasons_buf, d) else null;
     switch (err) {
         error.UnknownRemote => out.fail("no remote '{s}'", .{remote}),
-        else => if (last) |l|
+        else => if (reasons) |r|
+            out.fail("{s} with {s} failed: {s}", .{ out.kind.label(), remote, r })
+        else if (last) |l|
             out.fail("{s} with {s} failed: {s}{s}", .{ out.kind.label(), remote, l, hint })
         else
             out.fail(
@@ -409,6 +414,111 @@ fn describe(comptime B: type, backend: *B, out: *Summary, err: anyerror, remote:
                 },
             ),
     }
+}
+
+/// The reasons a server's hooks gave, from git's stderr: its `remote:
+/// error:` and `remote: fatal:` lines, without their prefixes and padding,
+/// joined with `; ` into `buf` (cut with an ellipsis). Null when there are
+/// none. issuez-host ends its reasons with a bare "push refused", which
+/// says nothing more and is left out when there are others.
+fn remoteReasons(buf: []u8, detail: []const u8) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var count: usize = 0;
+    var bare_refusal = false;
+    var lines = std.mem.splitScalar(u8, detail, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "remote:")) continue;
+        const rest = std.mem.trimStart(u8, line["remote:".len..], " \t");
+        const text = for ([_][]const u8{ "error:", "fatal:" }) |prefix| {
+            if (std.mem.startsWith(u8, rest, prefix))
+                break std.mem.trim(u8, rest[prefix.len..], " \t");
+        } else continue;
+        if (text.len == 0) continue;
+        if (std.mem.eql(u8, text, "push refused")) {
+            bare_refusal = true;
+            continue;
+        }
+        w.print("{s}{s}", .{ if (count > 0) "; " else "", text }) catch return cut(buf);
+        count += 1;
+    }
+    if (count == 0 and bare_refusal) w.writeAll("push refused") catch return cut(buf);
+    if (count == 0 and !bare_refusal) return null;
+    return w.buffered();
+}
+
+/// `buf`, full, cut at a character with an ellipsis.
+fn cut(buf: []u8) []const u8 {
+    const ellipsis = "\u{2026}";
+    var end = buf.len - ellipsis.len;
+    while (end > 0 and buf[end] & 0xc0 == 0x80) end -= 1;
+    @memcpy(buf[end..][0..ellipsis.len], ellipsis);
+    return buf[0 .. end + ellipsis.len];
+}
+
+test remoteReasons {
+    var buf: [400]u8 = undefined;
+    // issuez-host's refusal, as git prints it: padded, after git's progress.
+    const refused =
+        \\Enumerating objects: 5, done.
+        \\remote: Resolving deltas: 100% (1/1), done.
+        \\remote: error: refs/issues/x: the policy doesn't let users do field:Labels in 3f9a        
+        \\remote: error: refs/issues/y: alice@x.org isn't one of your emails        
+        \\remote: error: push refused        
+        \\To host:p.git
+        \\ ! [remote rejected] HEAD -> refs/issues/x (pre-receive hook declined)
+        \\error: failed to push some refs to 'host:p.git'
+    ;
+    try std.testing.expectEqualStrings(
+        "refs/issues/x: the policy doesn't let users do field:Labels in 3f9a; " ++
+            "refs/issues/y: alice@x.org isn't one of your emails",
+        remoteReasons(&buf, refused).?,
+    );
+    // Only the summary: it stays.
+    try std.testing.expectEqualStrings(
+        "push refused",
+        remoteReasons(&buf, "remote: error: push refused\nerror: failed to push").?,
+    );
+    try std.testing.expectEqualStrings(
+        "repository is archived",
+        remoteReasons(&buf, "remote: fatal: repository is archived\n").?,
+    );
+    // Nothing from the server: git's own last line does.
+    try std.testing.expectEqual(null, remoteReasons(&buf, "remote: Counting objects\nfatal: x"));
+    try std.testing.expectEqual(null, remoteReasons(&buf, "error: failed to push some refs"));
+    // Too many reasons: cut, at a character.
+    var long: [1024]u8 = undefined;
+    var lw: std.Io.Writer = .fixed(&long);
+    for (0..20) |_| try lw.writeAll("remote: error: é the policy says no\n");
+    const r = remoteReasons(&buf, lw.buffered()).?;
+    try std.testing.expect(std.mem.endsWith(u8, r, "\u{2026}"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r));
+}
+
+test "a refused push shows the hook's reasons" {
+    // A backend whose last git command printed a hook's refusal.
+    const Refused = struct {
+        stderr: []const u8,
+        pub fn lastStderr(b: *const @This()) []const u8 {
+            return b.stderr;
+        }
+    };
+    var backend: Refused = .{ .stderr = "remote: error: refs/issues/x: no\n" ++
+        "remote: error: push refused\n" ++
+        " ! [remote rejected] HEAD -> refs/issues/x (pre-receive hook declined)\n" ++
+        "error: failed to push some refs to 'host:p.git'\n" };
+    var out: Summary = .{ .kind = .push };
+    describe(Refused, &backend, &out, error.PushFailed, "origin");
+    try std.testing.expectEqualStrings("push with origin failed: refs/issues/x: no", out.message());
+
+    // Without reasons from the server, git's last line, as before.
+    backend.stderr = "fatal: Could not read from remote repository.\n";
+    out = .{ .kind = .push };
+    describe(Refused, &backend, &out, error.PushFailed, "origin");
+    try std.testing.expectEqualStrings(
+        "push with origin failed: fatal: Could not read from remote repository.",
+        out.message(),
+    );
 }
 
 test sshCommand {
