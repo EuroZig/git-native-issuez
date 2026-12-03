@@ -485,7 +485,7 @@ fn savedTheme(
     const a = arena_state.allocator();
     const file = user_state.path(a, environ_map) orelse return .system;
     const state = user_state.load(io, a, file) orelse return .system;
-    return state.theme;
+    return user_state.themeOf(state);
 }
 
 /// False when it couldn't be written.
@@ -501,7 +501,7 @@ fn saveTheme(
     const file = user_state.path(a, environ_map) orelse return false;
     return user_state.update(io, a, file, theme, struct {
         fn set(t: user_state.Theme, _: std.mem.Allocator, st: *user_state.State) !void {
-            st.theme = t;
+            st.theme = @tagName(t);
         }
     }.set);
 }

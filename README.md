@@ -211,12 +211,13 @@ link or the status bar's message. The copy goes through the terminal
 (OSC 52), so it works over ssh where the terminal allows it.
 
 The colors follow the terminal's light or dark theme, also when it
-changes while the UI runs. `P` picks the terminal's, dark or light; dark
-and light bring their own background, and the choice is kept in
-`tui.zon` (`--dark` or `--light` pick for one session). Where the terminal
-tells its colors and takes 24-bit ones, the grays are mixed from its
-background and text, as lazygit does. In Ghostty, whose light or dark
-answer can't be trusted, the terminal is taken as dark.
+changes while the UI runs. `P` picks the terminal's, dark or light; in a
+terminal of the other kind they bring their own background. The choice
+is kept in `tui.zon` (`--dark` or `--light` pick for one session).
+Where the terminal tells its colors and takes 24-bit ones, the grays
+are mixed from its background and text, as lazygit does. In Ghostty,
+whose light or dark answer can't be trusted, the terminal is taken as
+dark.
 
 Views of your own sit next to the four on `1` to `4`: `V`, or the
 `+ View` button after the tabs, saves the filter and sort shown (of the

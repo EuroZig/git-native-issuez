@@ -376,7 +376,7 @@ hold identical refs: the fuzzer checks exactly that.
 - `src/tui/user_state.zig`: what the TUI keeps for the user between
   sessions (when the star notice asked; the user's views per repository,
   keyed by git's common directory with symlinks resolved, so worktrees
-  share them), as ZON in
+  share them; P's colors, by name), as ZON in
   `git-issue/tui.zon` in the local configuration folder that
   `src/userdir.zig` finds, beside the auth store's `credentials.zon`. Fields are only added, each
   with a default; unknown ones are skipped on reading, so any version

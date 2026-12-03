@@ -25,10 +25,16 @@ pub const State = struct {
     /// Sets of views by name, for any repository.
     templates: []const Template = &.{},
     /// The colors: the terminal's light or dark, or one of them always.
-    theme: Theme = .system,
+    /// A `Theme` by name, so a choice a newer version adds is `.system`
+    /// here (`themeOf`), not a file this version can't read.
+    theme: []const u8 = "system",
 };
 
 pub const Theme = enum { system, dark, light };
+
+pub fn themeOf(state: State) Theme {
+    return std.meta.stringToEnum(Theme, state.theme) orelse .system;
+}
 
 pub const Project = struct {
     /// The repository's git common directory, absolute, symlinks resolved:
@@ -237,7 +243,7 @@ test "state: written and read back; missing fields default, unknown ones are ski
             .{ .name = "Due", .key = 0, .view = "milestones", .scope = "all", .reverse = true },
             .{ .name = "Soon", .key = 6, .sort = "due", .then = "priority", .then_reverse = true },
         } }},
-        .theme = .light,
+        .theme = "light",
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try write(s, &out.writer);
@@ -245,6 +251,8 @@ test "state: written and read back; missing fields default, unknown ones are ski
     try testing.expectEqualDeep(State{}, parse(a, ".{}").?);
     const newer = parse(a, ".{ .star = .{ .shown = 3, .later = 1 }, .font = .serif }").?;
     try testing.expectEqualDeep(State{ .star = .{ .shown = 3 } }, newer);
+    try testing.expectEqual(.light, themeOf(parse(a, ".{ .theme = \"light\" }").?));
+    try testing.expectEqual(.system, themeOf(parse(a, ".{ .theme = \"solarized\" }").?));
 }
 
 test "state: damage is refused, not read as defaults" {

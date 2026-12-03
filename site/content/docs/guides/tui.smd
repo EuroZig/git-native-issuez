@@ -112,8 +112,8 @@ kept in `git-issue/tui.zon` in your configuration folder (`~/.config`,
 
 The colors follow the terminal's light or dark theme, also when it changes
 while the UI runs. `P` picks the colors: the terminal's, dark or light.
-Dark and light bring their own background, so light colors in a dark
-terminal are readable too, and the choice is kept in `tui.zon` for the
+In a terminal of the other kind, dark and light bring their own
+background, so light colors in a dark terminal are readable too, and the choice is kept in `tui.zon` for the
 next session. `git issue tui --dark` or `--light` picks for one
 session. In an issue, `P` is its parent.
 
