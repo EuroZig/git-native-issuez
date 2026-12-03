@@ -40,25 +40,32 @@ doesn't need that line. After that, `brew upgrade` keeps it up to date.
 
 # [mise]($heading.id('mise'))
 
-[mise](https://mise.jdx.dev) installs the release archives with its
-`github` backend. Name the archive in `mise.toml`: a release also has
-`libissuez` archives, which mise would otherwise pick.
-
-```toml
-[tools."github:EuroZig/git-native-issuez"]
-version = "latest"
-asset_pattern = "git-native-issuez-*-full-{{ arch(x64='x86_64', arm64='aarch64') }}-{{ os() }}.tar.gz"
-```
+[mise](https://mise.jdx.dev) installs and verifies releases with its
+`packslip` backend: each release from 0.7.0 on carries a bundle that the
+release workflow signs, `packslip.sigstore.json`. mise checks that this
+repository's release workflow signed it and that the archive matches, then
+puts `git-issue` on `PATH` with the bash, zsh and fish completions. From
+0.7.1, also the `git-issue-<command>` entry points and the man pages on
+Linux and macOS (the Windows archive has neither).
 
 ```console
-$ mise install
+$ mise use packslip:EuroZig/git-native-issuez
 $ mise exec -- git issue version
 ```
 
-Write `minimal` for `full` for the CLI only. mise puts the archive's
-`bin/` on `PATH`, `git-issue-<command>` entry points included, and
-`mise upgrade` keeps it up to date. This works on Linux and macOS; for
-Windows, take the `.zip` archive.
+Or in `mise.toml`:
+
+```toml
+[tools]
+"packslip:EuroZig/git-native-issuez" = "latest"
+# The CLI only:
+# "packslip:EuroZig/git-native-issuez" = { version = "latest", variant = "minimal" }
+```
+
+mise offers a new release as `latest` a day after it is out (its
+`minimum_release_age`); name the version to take it sooner. mise keeps one
+install per version, so to change the variant of an installed version, run
+`mise install --force`. `mise upgrade` keeps it up to date.
 
 # [Flavors and archives]($heading.id('flavors-and-archives'))
 
