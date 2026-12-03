@@ -387,6 +387,9 @@ jobs:
         run: |
           for variant in full minimal; do
             mkdir "$variant" && cd "$variant"
+            # mise keeps one install per version, whatever the variant:
+            # each variant gets its own, or minimal finds full's.
+            export MISE_DATA_DIR="$PWD/.mise"
             option='' && [ "$variant" = minimal ] && option=', variant = "minimal"'
             printf '[tools]\n"packslip:github.com/EuroZig/git-native-issuez" = { version = "%s", prerelease = true%s }\n' \
               "$VERSION" "$option" > mise.toml
