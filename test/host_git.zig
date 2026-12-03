@@ -607,11 +607,21 @@ test "attachments: upload with an ID, download for anyone, pushes need the bytes
     const image = "not really a png, and nobody checks";
     const oid = sha256Hex(image);
 
-    // A key without an ID can't upload.
+    // By default a key without an ID may upload: a first git issue sync
+    // uploads before its push registers the key.
     var eve = try s.user("eve", "eve@example.org", "SHA256:eve");
+    const before = try lfsTransfer(&eve, "p.git", "upload", try uploadRequests(a, "eve's"));
+    try expectSuccess(before);
+    try expectContains(before.stdout, "upload\n");
+
+    // A policy without `anonymous allow attachments` refuses it, inside the
+    // protocol, so git-lfs shows why.
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try setPolicy(&carol, "admin mail:" ++ carol_email ++ "\nanonymous allow register\n");
     const refused = try lfsTransfer(&eve, "p.git", "upload", try uploadRequests(a, image));
-    try expectRefused(refused, "a key without an ID can't upload");
-    try expectContains(refused.stderr, "hint: this key has no ID");
+    try expectSuccess(refused);
+    try expectContains(refused.stdout, "status 403");
+    try expectContains(refused.stdout, "a key without an ID can't upload attachments here");
 
     // A push whose attachment has no bytes on the server is refused.
     const tip = std.mem.trimEnd(u8, (try alice.run(&.{
@@ -667,4 +677,62 @@ fn fullId(u: *User, short: []const u8) ![]const u8 {
     var it = std.mem.tokenizeScalar(u8, out.stdout, '\n');
     while (it.next()) |name| if (std.mem.startsWith(u8, name, short)) return name;
     return error.TestUnexpectedResult;
+}
+
+test "attachments with git-lfs: git issue sync uploads, another clone downloads" {
+    var s = try Server.init();
+    defer s.deinit();
+    const a = s.sb.arena();
+    const lfs = try s.sb.run(&.{ "git", "lfs", "version" });
+    if (lfs.code != 0) return error.SkipZigTest;
+
+    // A 1x1 PNG.
+    const png = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47,
+        0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    const shot = try std.fmt.allocPrint(a, "{s}-shot.png", .{s.sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = shot, .data = &png });
+
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    const id = try alice.create("With a screenshot");
+    try expectSuccess(try alice.issue(&.{ "attach", "add", id, shot }));
+    try expectSuccess(try alice.issue(&.{ "sync", "origin" }));
+
+    var bob = try s.user("bob", "bob@example.org", "SHA256:bob");
+    try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
+    const listed = try bob.issue(&.{ "attach", "ls", id });
+    try expectSuccess(listed);
+    var words = std.mem.tokenizeAny(u8, listed.stdout, " \t\n");
+    const att = words.next() orelse return error.TestUnexpectedResult;
+    const got = try bob.issue(&.{ "attach", "cat", id, att });
+    try expectSuccess(got);
+    try testing.expectEqualSlices(u8, &png, got.stdout);
+
+    // A policy that wants an ID first: git-lfs shows the server's reason,
+    // rather than falling back to HTTP and losing it.
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try setPolicy(&carol, "admin mail:" ++ carol_email ++ "\nanonymous allow register\n");
+    var dave = try s.user("dave", "dave@example.org", "SHA256:dave");
+    const dave_id = try dave.create("Mine, with a picture");
+    try expectSuccess(try dave.issue(&.{ "attach", "add", dave_id, shot }));
+    const refused = try dave.issue(&.{ "sync", "origin" });
+    try expectRefused(refused, "a key without an ID can't upload attachments here");
+    // Not the hint for a server without LFS: this one answered.
+    try expectContains(refused.stderr, "nothing was pushed: the server refused them");
+}
+
+/// `u`, an admin, pushes `text` as the repository's policy.
+fn setPolicy(u: *User, text: []const u8) !void {
+    const fetch = [_][]const u8{ "git", "fetch", "-q", "origin", "refs/meta/public-policy" };
+    try expectSuccess(try u.run(&fetch));
+    try expectSuccess(try u.run(&.{ "git", "checkout", "-q", "FETCH_HEAD" }));
+    const path = try std.fmt.allocPrint(u.server.sb.arena(), "{s}/policy", .{u.dir});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = text });
+    try expectSuccess(try u.run(&.{ "git", "commit", "-q", "-am", "Policy" }));
+    const push = [_][]const u8{ "git", "push", "-q", "origin", "HEAD:refs/meta/public-policy" };
+    try expectSuccess(try u.run(&push));
 }

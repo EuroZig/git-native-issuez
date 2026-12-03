@@ -103,4 +103,42 @@ echo "ok: the policy refuses a code push"
 
 ssh_as alice 'sh -c id' >/dev/null 2>&1 && fail "a shell command ran"
 echo "ok: no shell"
+
+# Attachments: git-lfs over the same ssh. git-lfs runs in a client
+# container, with this git-issue (static), on the host's network.
+cat >"$work/attachments.sh" <<'CLIENT'
+set -eu
+apk add -q git git-lfs openssh-client >/dev/null
+export HOME=/tmp/home GIT_CONFIG_NOSYSTEM=1
+mkdir -p "$HOME"
+git lfs install --skip-repo >/dev/null
+as() {
+    export GIT_SSH_COMMAND="ssh -q -i /w/$1 -o IdentitiesOnly=yes -o BatchMode=yes \
+-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+    export GIT_AUTHOR_NAME=$1 GIT_AUTHOR_EMAIL=$2 GIT_COMMITTER_NAME=$1 GIT_COMMITTER_EMAIL=$2
+}
+# A 1x1 PNG.
+echo iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg== |
+    base64 -d >/tmp/shot.png
+
+as alice alice@example.org
+git clone -q "$URL/p.git" /tmp/a
+cd /tmp/a
+git issue sync origin >/dev/null
+id=$(git issue create "With a screenshot" | sed 's/^Created issue //')
+git issue attach add "$id" /tmp/shot.png >/dev/null
+git issue sync origin >/dev/null
+
+as admin admin@example.org
+git clone -q "$URL/p.git" /tmp/b
+cd /tmp/b
+git issue sync origin >/dev/null
+att=$(git issue attach ls "$id" | awk 'NR==1 {print $1}')
+git issue attach cat "$id" "$att" >/tmp/got.png
+cmp /tmp/shot.png /tmp/got.png
+CLIENT
+out=$(docker run --rm --network host -e URL="$url" \
+    -v "$work:/w" -v "$git_issue:/usr/local/bin/git-issue:ro" \
+    alpine:3.22 sh /w/attachments.sh 2>&1) || fail "attachments: $out"
+echo "ok: an image goes up with git issue sync and comes down in another clone"
 echo "PASS"

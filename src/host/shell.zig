@@ -298,35 +298,33 @@ fn lfs(
         .{max_bytes_env},
     );
     var path = (ctx.layout.repo(arena, l.name) catch return ctx.oom()).?;
+    // A refusal goes inside the protocol: git-lfs shows it then.
+    var refusal: ?[]const u8 = null;
     if (l.op == .upload) {
-        if (key_id == .anonymous) {
-            const code = ctx.fail(
-                "a key without an ID can't upload: push your commits first, " ++
-                    "or sign up with 'ssh git@<host> emails add <email>'",
-                .{},
-            );
-            ctx.noIdHint();
-            return code;
-        }
         if (!l.exists) path = repos.create(ctx, l.name, fingerprint, registry.?) catch |e|
             return switch (e) {
                 error.OutOfMemory => ctx.oom(),
                 error.Reported => context.exit_fatal,
             };
-        const allowed = uploadAllowed(ctx, path, fingerprint, key_id, registry.?) catch |e|
+        const allowed = uploadAllowed(ctx, path, fingerprint, key_id, registry) catch |e|
             return switch (e) {
                 error.OutOfMemory => ctx.oom(),
                 error.Reported => context.exit_fatal,
             };
-        if (!allowed) return ctx.fail(
-            "the policy of {s} doesn't let you upload attachments",
-            .{l.name},
-        );
+        if (!allowed) refusal = if (key_id == .anonymous)
+            "a key without an ID can't upload attachments here: push commits without " ++
+                "attachments first, or sign up with 'ssh git@<host> emails add <email>'. " ++
+                "Run 'ssh git@<host> whoami' to see which key ssh uses."
+        else
+            std.fmt.allocPrint(arena, "the policy of {s} doesn't let you upload attachments", .{
+                l.name,
+            }) catch return ctx.oom();
     }
     var in_buf: [64 * 1024]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(ctx.io, &in_buf);
     const store: lfs_transfer.Store = .{ .io = ctx.io, .repo = path, .max_bytes = max_bytes };
-    lfs_transfer.serve(ctx.gpa, &stdin.interface, ctx.out, store, l.op) catch |e| switch (e) {
+    const in = &stdin.interface;
+    lfs_transfer.serve(ctx.gpa, in, ctx.out, store, l.op, refusal) catch |e| switch (e) {
         error.BadPacket => return ctx.fatal("the client sent a broken pkt-line", .{}),
         error.OutOfMemory => return ctx.oom(),
         else => return ctx.fatal("the transfer failed: {t}", .{e}),
@@ -346,13 +344,15 @@ fn maxObjectBytes(environ_map: *const std.process.Environ.Map) ?u64 {
 
 /// Does the repository's policy give the key's role `attachments`? Which
 /// issue an object is for isn't known yet: `own:` counts, and the hook
-/// checks it per issue.
+/// checks it per issue. A key without an ID asks as `anonymous`: by
+/// default it may, since git issue sync uploads before the first push
+/// registers it.
 fn uploadAllowed(
     ctx: *Context,
     path: []const u8,
     fingerprint: []const u8,
     key_id: registry_mod.Id,
-    registry: *const registry_mod.Registry,
+    registry: ?*const registry_mod.Registry,
 ) error{ OutOfMemory, Reported }!bool {
     const arena = ctx.arena;
     const env = try registry_store.serverEnviron(arena, ctx.environ_map);
@@ -369,8 +369,10 @@ fn uploadAllowed(
         });
         return error.Reported;
     };
+    const reg = registry orelse return policy.allows(.anonymous, .attachments, true);
+    if (key_id == .anonymous) return policy.allows(.anonymous, .attachments, true);
     var emails: std.ArrayList([]const u8) = .empty;
-    for (try registry.emailsOf(arena, key_id)) |e| if (e.isExactMail() and !registry.isDormant(e))
+    for (try reg.emailsOf(arena, key_id)) |e| if (e.isExactMail() and !reg.isDormant(e))
         try emails.append(arena, e.value);
     const role: policy_mod.Role = if (policy.isAdmin(fingerprint, emails.items)) .admin else .user;
     return policy.allows(role, .attachments, true);

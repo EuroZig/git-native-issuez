@@ -66,20 +66,24 @@ pub fn validOid(oid: []const u8) bool {
 
 pub const Error = pktline.ReadError || std.Io.Writer.Error || Allocator.Error;
 
-/// Serves one connection until `quit` or the end of `r`.
+/// Serves one connection until `quit` or the end of `r`. With `refusal`,
+/// uploads are refused: batch and put-object answer 403 with it. Refused
+/// inside the protocol, the client shows it; a session refused before the
+/// handshake makes git-lfs fall back to HTTP, and the reason is lost.
 pub fn serve(
     gpa: Allocator,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
     store: Store,
     op: Operation,
+    refusal: ?[]const u8,
 ) Error!void {
     try pktline.writeText(w, "version=1", .{});
     try pktline.writeFlush(w);
     try w.flush();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var c: Conn = .{ .r = r, .w = w, .store = store, .op = op };
+    var c: Conn = .{ .r = r, .w = w, .store = store, .op = op, .refusal = refusal };
     while (true) {
         _ = arena_state.reset(.retain_capacity);
         const done = c.command(arena_state.allocator()) catch |e| switch (e) {
@@ -97,6 +101,7 @@ const Conn = struct {
     w: *std.Io.Writer,
     store: Store,
     op: Operation,
+    refusal: ?[]const u8,
     buf: [pktline.max_payload]u8 = undefined,
 
     /// A command's first line and arguments, up to its delimiter or flush.
@@ -230,6 +235,7 @@ const Conn = struct {
         if (head.arg("hash-algo")) |algo| if (!std.mem.eql(u8, algo, "sha256"))
             return c.fail(400, "unsupported hash algorithm '{s}'", .{algo});
         if (bad) |b| return c.fail(400, "not an object: '{s}'", .{b});
+        if (c.op == .upload) if (c.refusal) |why| return c.fail(403, "{s}", .{why});
         if (c.op == .upload) for (lines.items) |l| if (l.size > c.store.max_bytes) {
             return c.fail(413, "{s} has {d} bytes: this server takes at most {d}", .{
                 l.oid, l.size, c.store.max_bytes,
@@ -258,6 +264,8 @@ const Conn = struct {
         defer sink.close(c.store);
         const refuse: ?Refusal = if (c.op != .upload)
             .{ .code = 403, .msg = "this connection is for downloads" }
+        else if (c.refusal) |why|
+            .{ .code = 403, .msg = why }
         else if (!validOid(oid))
             .{ .code = 400, .msg = "not an object id" }
         else if (want == null)
@@ -437,9 +445,20 @@ fn transcript(
     requests: []const u8,
     data_out: ?*std.ArrayList(u8),
 ) ![]const u8 {
+    return transcriptRefusing(arena, store, op, requests, data_out, null);
+}
+
+fn transcriptRefusing(
+    arena: Allocator,
+    store: Store,
+    op: Operation,
+    requests: []const u8,
+    data_out: ?*std.ArrayList(u8),
+    refusal: ?[]const u8,
+) ![]const u8 {
     var r: std.Io.Reader = .fixed(requests);
     var out: std.Io.Writer.Allocating = .init(arena);
-    try serve(arena, &r, &out.writer, store, op);
+    try serve(arena, &r, &out.writer, store, op, refusal);
     var replies: std.Io.Reader = .fixed(out.written());
     var buf: [pktline.max_payload]u8 = undefined;
     var t: std.Io.Writer.Allocating = .init(arena);
@@ -719,6 +738,42 @@ test "the wrong direction, locks, unknown commands, bad batches" {
         \\0000
         \\
     , try transcript(fx.arena(), fx.store, .download, q.out.written(), null));
+    try testing.expectEqual(null, fx.store.size(&oid));
+}
+
+test "uploads refused inside the protocol, so the client shows why" {
+    var fx: Fx = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const oid = oidOf("x");
+    var q: Requests = .init(fx.arena());
+    try q.text("version 1");
+    try q.flush();
+    try q.text("batch");
+    try q.delim();
+    try q.text(try std.fmt.allocPrint(fx.arena(), "{s} 1", .{&oid}));
+    try q.flush();
+    try q.text(try std.fmt.allocPrint(fx.arena(), "put-object {s}", .{&oid}));
+    try q.text("size=1");
+    try q.delim();
+    try q.data("x");
+    try q.flush();
+    const why = "a key without an ID can't upload attachments here";
+    try testing.expectEqualStrings(
+        \\version=1
+        \\0000
+        \\status 200
+        \\0000
+        \\status 403
+        \\0001
+        \\a key without an ID can't upload attachments here
+        \\0000
+        \\status 403
+        \\0001
+        \\a key without an ID can't upload attachments here
+        \\0000
+        \\
+    , try transcriptRefusing(fx.arena(), fx.store, .upload, q.out.written(), null, why));
     try testing.expectEqual(null, fx.store.size(&oid));
 }
 

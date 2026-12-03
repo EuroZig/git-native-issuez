@@ -22,7 +22,8 @@
 //!     description     edit an issue's description
 //!     field:<Key>     change a field, `field:*` for every field
 //!     locked          write to a locked issue
-//!     attachments     add, rename or remove attachments
+//!     attachments     add, rename or remove attachments; for anonymous,
+//!                     upload their bytes before the first push registers
 //!     milestones      push milestones
 //!     numbers         give issue numbers (X-Number)
 //!     purge           push tombstones
@@ -31,7 +32,10 @@
 //!
 //! `own:` limits an action to the issues whose root the pusher's ID
 //! authored (comment, react, moderate, description, field, locked,
-//! attachments). Editing one's own comment is `comment`.
+//! attachments). Editing one's own comment is `comment`. The anonymous
+//! role has two actions only: `register`, and `attachments`, which lets a
+//! key upload an attachment's bytes before its first push gives it an ID
+//! (git issue sync uploads before it pushes).
 //! An action is allowed when an `allow` rule of the role matches and no
 //! `deny` rule does. A role with no rules in the file keeps its defaults
 //! (`defaults` below); the first rule for a role replaces them all.
@@ -124,7 +128,7 @@ pub const Admin = struct {
 
 /// What the file doesn't say.
 pub const defaults =
-    \\anonymous allow register
+    \\anonymous allow register attachments
     \\user allow create comment react attachments
     \\user allow own:description own:field:Title own:field:State
     \\admin allow all
@@ -132,6 +136,9 @@ pub const defaults =
 ;
 
 pub const Diagnostic = registry.Diagnostic;
+
+const only_anonymous =
+    "register is anonymous's alone, and anonymous has only register and attachments";
 pub const ParseError = error{InvalidPolicy} || Allocator.Error;
 
 pub const Policy = struct {
@@ -247,11 +254,10 @@ fn parseInto(
                 return fail(diag, line_no, msg);
             }
             const misplaced = if (role == .anonymous)
-                action != .register
+                action != .register and action != .attachments
             else
                 action == .register;
-            if (misplaced)
-                return fail(diag, line_no, "register is the anonymous role's only action");
+            if (misplaced) return fail(diag, line_no, only_anonymous);
             try rules.append(arena, .{
                 .role = role,
                 .allow = allow,
@@ -355,6 +361,7 @@ test "the defaults" {
     try testing.expectEqual(0, p.admins.len);
 
     try testing.expect(p.allows(.anonymous, .register, false));
+    try testing.expect(p.allows(.anonymous, .attachments, true));
     try testing.expect(!p.allows(.anonymous, .comment, false));
 
     try testing.expect(p.allows(.user, .create, false));
@@ -418,10 +425,9 @@ test "invalid policies say which line and why" {
     try expectInvalid("user allow field:\n", 1, "not an action: field:");
     try expectInvalid("user allow field:A_B\n", 1, "not an action: field:A_B");
     try expectInvalid("user allow own:create\n", 1, "create has no own: form");
-    try expectInvalid("user allow register\n", 1, "register is the anonymous role's only action");
-    const only = "register is the anonymous role's only action";
-    try expectInvalid("anonymous allow create\n", 1, only);
-    try expectInvalid("anonymous allow all\n", 1, only);
+    try expectInvalid("user allow register\n", 1, only_anonymous);
+    try expectInvalid("anonymous allow create\n", 1, only_anonymous);
+    try expectInvalid("anonymous allow all\n", 1, only_anonymous);
     try expectInvalid("admin carol\n", 1, "an admin is ssh:<fingerprint> or mail:<email>");
     try expectInvalid("admin github:carol\n", 1, "an admin is ssh:<fingerprint> or mail:<email>");
     try expectInvalid("admin mail:*@x.org\n", 1, "not an email");
@@ -439,7 +445,7 @@ test "the initial policy parses to its admins and the defaults" {
         \\# issuez-host policy. A role's first rule replaces its defaults.
         \\admin mail:carol@example.org
         \\
-        \\anonymous allow register
+        \\anonymous allow register attachments
         \\user allow create comment react attachments
         \\user allow own:description own:field:Title own:field:State
         \\admin allow all
