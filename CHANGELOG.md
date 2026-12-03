@@ -8,38 +8,7 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
-### Added
-
-- `P` in the terminal UI picks its colors: the terminal's (light or dark,
-  as it changes), dark or light; in an issue `P` is still its parent. The choice is kept in `tui.zon` for the
-  next session; `--dark` and `--light` still pick for one session.
-  Colors of the other kind than the terminal's bring their own
-  background, so light colors in a dark terminal are readable. As in
-  lazygit, the grays (bars, panels, the selected row, buttons, muted
-  text) are mixed from the terminal's own background and text colors
-  where it tells them and takes 24-bit colors, so they sit on any theme. In Ghostty,
-  whose light or dark answer can't be trusted, the terminal's theme is
-  taken as dark.
-- `git issue sync --no-send` and `git issue push --no-send` send nothing
-  to the forge as you that time; a clone with `issue.<remote>.send` true
-  pushes instead. `git issue sync --dry-run` says what would go ("Would
-  send 1 issue, 2 comments to acme/app as you"). Library:
-  `mirror.sender.outgoing` counts it without asking the forge.
-
-### Changed
-
-- Trusting a mirror only allows its URL. A plain `git issue sync` (and
-  `y` in the terminal UI) runs the trusted mirrors by default only in CI
-  (`CI` set), so a person's token never runs one by accident; elsewhere
-  `--mirror <name>`, `--no-remote` (`m` in the terminal UI) or
-  `git config issue.mirrorOnSync true` run them. Library:
-  `repo_config.mirrorOnSync` takes whether it is CI.
-- `git config issue.<remote>.send false` sends nothing to the forge as
-  you, ever, and asks nothing; with push access, posting as you before
-  the push happens only with it unset. `--no-mirror` no longer stops
-  sending; `--no-send` does.
-
-## [0.7.0] - 2026-12-02
+## [0.7.0] - 2026-12-03
 
 One `git issue sync` keeps this repository, its git remote and GitHub,
 Gitea and Forgejo mirrors the same, both ways, from a clone, cron or CI;
@@ -65,7 +34,16 @@ version). Building the terminal UI no longer fetches known-folders.
 - The terminal UI has a light palette next to the dark one and follows
   the terminal's theme, also when it changes while the UI runs (mode
   2031; otherwise the background color, asked again when the terminal
-  gets the focus back). `git issue tui --dark` or `--light` picks one.
+  gets the focus back). In Ghostty, whose light or dark answer can't be
+  trusted, the terminal is taken as dark. `P` picks the colors: the
+  terminal's, dark or light, kept in `tui.zon` for the next session (in
+  an issue `P` is still its parent); `git issue tui --dark` or `--light`
+  picks for one session. Colors of the other kind than the terminal's
+  bring their own background, so light colors in a dark terminal are
+  readable. As in lazygit, the grays (bars, panels, the selected row,
+  buttons, muted text) are mixed from the terminal's own background and
+  text colors where it tells them and takes 24-bit colors, so they sit on
+  any theme.
 
 - `git issue ls --workflow <state>` and `list_issues`' `workflow` list the
   open issues in a workflow state ("what waits in review"); an issue
@@ -93,6 +71,13 @@ version). Building the terminal UI no longer fetches known-folders.
   false turns it off. Library: `mirror.sender.asMe`,
   `link`, `Mode.author`, `PushOptions.delivery`. See
   [docs/mirror.md](docs/mirror.md#as-yourself-with-push-access).
+- `git config issue.<remote>.send false` sends nothing to the forge as
+  you, ever, and asks nothing; `true` sends in place of a refused push
+  only. `git issue sync --no-send` and `git issue push --no-send` send
+  nothing as you that time (`--no-mirror` leaves sending alone), and
+  `git issue sync --dry-run` says what would go ("Would send 1 issue, 2
+  comments to acme/app as you"). Library: `mirror.sender.outgoing`
+  counts it without asking the forge.
 
 - Import, export, mirror and sync talk to GitHub, Gitea and Forgejo over
   HTTP themselves: `gh` and `gt` are no longer needed. A token comes from
@@ -210,7 +195,12 @@ version). Building the terminal UI no longer fetches known-folders.
   git remote out, `--no-mirror` the forges (`issue.mirrorOnSync`), with
   `--issue`, `--full`, `--dry-run`, `--confirm`, `--max-writes` and
   `--json`. A sync that runs the mirrors names those not trusted here in
-  one note. `y` in the TUI syncs the same way.
+  one note. `y` in the TUI syncs the same way. A plain sync runs the
+  trusted mirrors by default only in CI (`CI` set), so a person's token
+  never runs one by accident; elsewhere `--mirror <name>`, `--no-remote`
+  (`m` in the TUI) or `git config issue.mirrorOnSync true` run them.
+  Trusting a mirror only allows its URL. Library:
+  `repo_config.mirrorOnSync` takes whether it is CI.
 - `git issue mirror` sets the forges up: `add <address>` writes one into
   `.gitissuez` from its web or git URL, `forge:owner/repo` or
   `forge:host/owner/repo` (`--name`, `--primary`, `--forge` for a host it

@@ -46,6 +46,15 @@ as written.
 
 [An issue with its description rendered as Markdown](<$image.siteAsset('screens/markdown.png').size(1600, 965).alt('An issue with its description rendered as Markdown')>)
 
+# [Copying]($heading.id('copying'))
+
+`C` offers the selected issue's ID, title, `#id title`, a branch name, its
+description, its links and its `git issue show` command, and copies the
+one you pick. In an issue, ⧉ on the description or a comment copies it as
+written, and a click on the `#ID` or a forge link copies that; a click on
+the status bar's message copies the message. The copy goes through the
+terminal (OSC 52), so it works over ssh too, where the terminal allows it.
+
 # [Milestones and the timeline]($heading.id('milestones-and-the-timeline'))
 
 Milestones (`3`) shows every milestone with its progress, due date and
@@ -98,6 +107,21 @@ kept in `git-issue/tui.zon` in your configuration folder (`~/.config`,
 >[]($block.attrs('note'))
 >Two TUIs on one repository, its worktrees included, each write the views
 >they have: views saved in one are lost when the other saves its own.
+
+# [Colors]($heading.id('colors'))
+
+The colors follow the terminal's light or dark theme, also when it changes
+while the UI runs. `P` picks the colors: the terminal's, dark or light.
+Dark and light bring their own background, so light colors in a dark
+terminal are readable too, and the choice is kept in `tui.zon` for the
+next session. `git issue tui --dark` or `--light` picks for one
+session. In an issue, `P` is its parent.
+
+Where the terminal tells its background and text colors and takes 24-bit
+colors, the grays of the bars, panels, the selected row and muted text are
+mixed from them, as lazygit does, so they sit on any theme. Ghostty's
+light or dark answer can't be trusted, so there the terminal is taken as
+dark: pick light with `P`.
 
 # [A star on GitHub]($heading.id('a-star-on-github'))
 

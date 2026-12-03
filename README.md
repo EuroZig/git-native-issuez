@@ -13,6 +13,9 @@ It reads and writes the format of
 - **More than format 1:** parent issues, blockers, dates, estimates,
   workflow states, milestones and image attachments, as extra trailers that
   upstream keeps and shows.
+- **GitHub, Gitea and Forgejo:** one `git issue sync` keeps mirrors on the
+  forges the same, both ways, from a clone, cron or CI; import and export
+  over HTTP, without `gh` or `gt`.
 - **A terminal UI:** a list, a kanban board, milestones and an editable
   timeline, usable with the mouse, updating live when anyone else writes.
 - **For coding agents:** `git issue mcp`, a Model Context Protocol server.
@@ -120,6 +123,10 @@ git issue milestone show v1.0          # its issues and progress
   was rewritten is quarantined until you decide (`git issue status`,
   `git issue quarantine`).
 - Clones can also sync with upstream's `git issue merge` and `git push`.
+- With mirrors set up (`git issue mirror add`), the same sync keeps the
+  issues on GitHub, Gitea and Forgejo the same too, and without push
+  access it sends your issues and comments through the forge as you: see
+  [GitHub, Gitea and Forgejo](#github-gitea-and-forgejo).
 
 ### Attachments
 
@@ -187,11 +194,29 @@ are, and an estimate's day is `git config issue.hoursPerDay` hours
 The `⇅` badge in the top bar says what isn't pushed (`↑`), what the
 remote's history was refused for (`!`) and what is left in conflict
 (`✕`). `y` syncs (fetch, merge, push, as `git issue sync`) in the
-background; `Y` opens the sync panel, where quarantines are resolved and
-conflicts opened. `git config issue.remote` picks the remote, and `git
+background, and sends your issues to the forge as you or runs the
+mirrors where that's on; `Y` opens the sync panel, where quarantines are
+resolved, conflicts opened and `m` runs the mirrors. `F` sets up the
+forges the issues are mirrored to (see [docs/mirror.md](docs/mirror.md))
+and this clone's Send as you; `I` imports issues from GitHub, Gitea or
+Forgejo, and whatever wants a token asks for one. `git config issue.remote` picks the remote, and `git
 config issue.autoSync 10` fetches and merges every 10 minutes (it never
 pushes on its own). git never prompts: it runs without a terminal, ssh in
 batch mode unless you set your own ssh command, so a key needs an agent.
+
+`C` copies the selected issue's ID, title, `#id title`, a branch name,
+description, links or `git issue show` command; in an issue, ⧉ copies the
+description or a comment as written, and a click copies an `#ID`, a forge
+link or the status bar's message. The copy goes through the terminal
+(OSC 52), so it works over ssh where the terminal allows it.
+
+The colors follow the terminal's light or dark theme, also when it
+changes while the UI runs. `P` picks the terminal's, dark or light; dark
+and light bring their own background, and the choice is kept in
+`tui.zon` (`--dark` or `--light` pick for one session). Where the terminal
+tells its colors and takes 24-bit ones, the grays are mixed from its
+background and text, as lazygit does. In Ghostty, whose light or dark
+answer can't be trusted, the terminal is taken as dark.
 
 Views of your own sit next to the four on `1` to `4`: `V`, or the
 `+ View` button after the tabs, saves the filter and sort shown (of the
@@ -346,6 +371,12 @@ own, with `go get github.com/EuroZig/git-native-issuez-go/issuez`:
 - [docs/attachments.md](docs/attachments.md): attachments in the CLI and the
   library.
 - [docs/json.md](docs/json.md): the `--json` output.
+- [docs/mirror.md](docs/mirror.md): mirrors on GitHub, Gitea and Forgejo,
+  export, and sending as yourself.
+- [docs/import.md](docs/import.md): importing from the forges.
+- [docs/auth.md](docs/auth.md): tokens for the forges.
+- [docs/config.md](docs/config.md): `.gitissuez`, the repository's own
+  settings.
 - [docs/contributing-issues.md](docs/contributing-issues.md): issues from
   people without push access, through the forge.
 - [docs/lazygit.md](docs/lazygit.md): an issues menu for lazygit.

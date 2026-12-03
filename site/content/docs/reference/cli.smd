@@ -13,7 +13,7 @@ command and its options. Issue IDs can be shortened to any unique prefix.
 | Command | Does |
 | --- | --- |
 | `create` | Create a new issue |
-| `ls` | List issues |
+| `ls` | List issues (`--workflow <state>`: the open ones in a workflow state) |
 | `show` | Show an issue with its comments |
 | `comment` | Add a comment, or edit, delete or restore one |
 | `edit` | Change issue metadata |
@@ -33,7 +33,7 @@ scripts calling them keep working.
 | --- | --- |
 | `push` | Push issues to a remote |
 | `sync` | Merge from and push to a remote, and run the mirrors ([mirroring]($link.page('docs/guides/mirror'))) |
-| `mirror` | Set up the mirrors: `status`, `trust`, `people`, `link` |
+| `mirror` | Set up the mirrors: `add`, `remove`, `status`, `trust`, `people`, `link` |
 | `import` | Import issues from GitHub, Gitea or Forgejo |
 | `export` | Export issues to GitHub, Gitea or Forgejo |
 | `auth` | Sign in to the forges: `login`, `status`, `logout`, `token` |
