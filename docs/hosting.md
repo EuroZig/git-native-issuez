@@ -95,7 +95,9 @@ your keys one at a time, and the server accepts the first one. Thus ssh logs
 you in with whatever key it offers first. If that key is not in your ID, the
 server does not know that it is you. It refuses your pushes, because your
 email belongs to your ID and not to that key. Admin commands and
-push-to-create fail too.
+push-to-create fail too. In these cases the server adds a hint:
+`hint: this key has no ID. Run 'ssh git@<host> whoami' to see which key ssh
+uses.`
 
 To see which key ssh uses, run `whoami`. It shows the key's fingerprint, and
 marks it `(this key)` when it is in your ID:

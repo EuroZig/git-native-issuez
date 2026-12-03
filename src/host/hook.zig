@@ -135,8 +135,11 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
 
     var created = false;
     if (id == .anonymous) {
-        if (!policy.allows(.anonymous, .register, false))
-            return ctx.fail("this server doesn't take new users", .{});
+        if (!policy.allows(.anonymous, .register, false)) {
+            const code = ctx.fail("this server doesn't take new users", .{});
+            ctx.noIdHint();
+            return code;
+        }
         if (emails.len == 0) return ctx.fail(
             "a first push registers your key with the email of your commits, " ++
                 "and this push has no issue commits",
@@ -151,7 +154,12 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
             );
         }
         id = snap.registry.createId(fingerprint, emails[0]) catch |e| return switch (e) {
-            error.EmailTaken => ctx.fail("{s} belongs to another user", .{emails[0]}),
+            // Likely the user's own, under another of their keys.
+            error.EmailTaken => blk: {
+                const code = ctx.fail("{s} belongs to another user", .{emails[0]});
+                ctx.noIdHint();
+                break :blk code;
+            },
             error.EmailBanned => ctx.fail("{s} is banned", .{emails[0]}),
             error.InvalidEmail => ctx.fail("'{s}' is not an email this server takes", .{emails[0]}),
             error.OutOfMemory => ctx.oom(),

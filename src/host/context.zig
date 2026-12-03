@@ -9,6 +9,9 @@ pub const exit_error: u8 = 1;
 /// The server is broken (a missing volume, git failing): not the user's fault.
 pub const exit_fatal: u8 = 128;
 
+pub const no_id_hint =
+    "hint: this key has no ID. Run 'ssh git@<host> whoami' to see which key ssh uses.\n";
+
 pub const Context = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -29,6 +32,12 @@ pub const Context = struct {
     pub fn fatal(ctx: *Context, comptime fmt: []const u8, args: anytype) u8 {
         ctx.err.print("fatal: " ++ fmt ++ "\n", args) catch {};
         return exit_fatal;
+    }
+
+    /// For a key without an ID that was refused where the wrong key is a
+    /// likely reason: ssh logs in with the first key it offers.
+    pub fn noIdHint(ctx: *Context) void {
+        ctx.err.writeAll(no_id_hint) catch {};
     }
 
     pub fn oom(ctx: *Context) u8 {

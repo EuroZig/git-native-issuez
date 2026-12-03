@@ -194,7 +194,10 @@ test "first pushes that can't register" {
     // Someone else's email.
     var mallory = try s.user("mallory", "alice@example.org", "SHA256:mallory");
     _ = try mallory.create("Spam");
-    try expectRefused(try mallory.push(), "alice@example.org belongs to another user");
+    const taken = try mallory.push();
+    try expectRefused(taken, "alice@example.org belongs to another user");
+    // As often as not, it's the user's own email under another key.
+    try expectContains(taken.stderr, "hint: this key has no ID. Run 'ssh git@<host> whoami'");
 
     // Two emails at once.
     var dave = try s.user("dave", "dave@example.org", "SHA256:dave");
@@ -220,11 +223,14 @@ test "a registered key may only author with its own emails" {
     try expectSuccess(try alice.push());
     alice.as("alice@home.example");
     _ = try alice.create("From home");
+    const refused = try alice.push();
     try expectRefused(
-        try alice.push(),
+        refused,
         "alice@home.example isn't one of your emails. " ++
             "Add it with: ssh git@<host> emails add alice@home.example",
     );
+    // The key has an ID: no hint about keys.
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, "hint:") == null);
 }
 
 test "the policy: comments for all, closing for owners and admins" {
@@ -387,6 +393,7 @@ test "push-to-create: an admin's push makes the repository and imports its histo
     var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
     const by_alice = try Sandbox.exec(a, s.sb.repo, &push_all, alice.env);
     try expectRefused(by_alice, "repository 'new.git' not found");
+    try expectContains(by_alice.stderr, "hint: this key has no ID");
 
     var carol = try s.user("carol", carol_email, carol_fp);
     const imported = try Sandbox.exec(a, s.sb.repo, &push_all, carol.env);
@@ -399,7 +406,9 @@ test "push-to-create: an admin's push makes the repository and imports its histo
     const listed = try carol.ssh("repo list");
     try expectSuccess(listed);
     try testing.expectEqualStrings("new.git\np.git\n", listed.stdout);
-    try expectRefused(try alice.ssh("repo list"), "only registry admins");
+    const listed_by_alice = try alice.ssh("repo list");
+    try expectRefused(listed_by_alice, "only registry admins");
+    try expectContains(listed_by_alice.stderr, "hint: this key has no ID");
 
     // After the import, pushes are checked as usual.
     const new_clone = try std.fmt.allocPrint(a, "{s}-alice-new", .{s.sb.repo});

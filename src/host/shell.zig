@@ -224,9 +224,24 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
             ctx.out.writeAll(text) catch return context.exit_error;
             return context.exit_ok;
         },
-        .refuse => |why| return ctx.fail("{s}", .{why}),
-        .manage => |words| return manage.main(ctx, fingerprint, words),
-        .repo => |words| return repos.main(ctx, is_admin, words),
+        .refuse => |why| {
+            const code = ctx.fail("{s}", .{why});
+            // A refused push: for an admin with the wrong key, push-to-create.
+            if (key_id == .anonymous and request == .receive_pack) ctx.noIdHint();
+            return code;
+        },
+        .manage => |words| {
+            const code = manage.main(ctx, fingerprint, words);
+            const admin_command = std.mem.eql(u8, words[0], "admin");
+            if (code != context.exit_ok and admin_command and key_id == .anonymous)
+                ctx.noIdHint();
+            return code;
+        },
+        .repo => |words| {
+            const code = repos.main(ctx, is_admin, words);
+            if (code != context.exit_ok and key_id == .anonymous) ctx.noIdHint();
+            return code;
+        },
         .create => |name| {
             const path = repos.create(ctx, name, fingerprint, &registry.?.registry) catch |e|
                 switch (e) {
