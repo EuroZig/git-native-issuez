@@ -8,6 +8,17 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-03
+
+### Fixed
+
+- A comment whose first paragraph spans several lines (a Markdown list,
+  say) keeps its line breaks. Its text was rebuilt from git's one-line
+  subject, so a rewrite joined them: when a mirror downloaded a comment's
+  image and relinked it, sync wrote the joined text back to the forge.
+  `show`, the TUI's comments and copy, the C API and the MCP server's
+  comment `subject` give the text as written, too.
+
 ## [0.7.0] - 2026-12-03
 
 One `git issue sync` keeps this repository, its git remote and GitHub,

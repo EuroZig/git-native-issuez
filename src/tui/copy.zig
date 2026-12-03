@@ -15,11 +15,12 @@ const AppState = @import("State.zig");
 const shortId = issuez.format.uuid.shortId;
 const Comment = issuez.model.issue.Comment;
 
-/// A comment as written: its subject, then its text without trailers.
+/// A comment as written: its first paragraph, then its text without
+/// trailers.
 pub fn commentText(a: Allocator, cm: Comment) Allocator.Error![]const u8 {
     const body = try std.mem.join(a, "\n", cm.body);
-    if (std.mem.trim(u8, body, " \n").len == 0) return cm.subject;
-    return std.mem.trimEnd(u8, try std.mem.concat(a, u8, &.{ cm.subject, "\n\n", body }), "\n");
+    if (std.mem.trim(u8, body, " \n").len == 0) return cm.head;
+    return std.mem.trimEnd(u8, try std.mem.concat(a, u8, &.{ cm.head, "\n\n", body }), "\n");
 }
 
 /// `7cc2ad7-tui-light-and-dark-palettes`: a branch for the issue, its

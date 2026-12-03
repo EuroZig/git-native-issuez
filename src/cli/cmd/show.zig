@@ -197,8 +197,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             // as written.
             const rest = if (style) |st| blk: {
                 var text: std.ArrayList(u8) = .empty;
-                // The subject is the text's first paragraph.
-                text.appendSlice(arena, c.subject) catch {};
+                // The text's first paragraph, line breaks kept.
+                text.appendSlice(arena, c.head) catch {};
                 if (c.body.len > 0) text.append(arena, '\n') catch {};
                 for (c.body) |line| {
                     if (isPurgeLine(line)) continue;

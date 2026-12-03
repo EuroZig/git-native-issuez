@@ -133,6 +133,8 @@ pub const Comment = struct {
     kind: issuez.model.issue.Comment.Kind,
     author: Person,
     date: []const u8,
+    /// The first paragraph as written, line breaks kept; `text` follows it
+    /// after a blank line.
     subject: []const u8,
     text: []const u8,
     state_change: ?[]const u8 = null,
@@ -817,7 +819,7 @@ pub fn Handler(comptime Repos: type) type {
                     .kind = c.kind,
                     .author = try person(arena, c.author),
                     .date = try time(arena, c.author.time, c.author.tz_offset_minutes),
-                    .subject = try text(arena, c.subject),
+                    .subject = try text(arena, c.head),
                     .text = try text(arena, try std.mem.join(arena, "\n", c.body)),
                     .state_change = if (c.state_change) |st| try text(arena, st.text()) else null,
                     .merge = c.is_merge,

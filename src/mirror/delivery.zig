@@ -238,9 +238,9 @@ fn commentBack(arena: Allocator, mine: Comment, theirs: Comment) bool {
 
 fn textOf(arena: Allocator, c: Comment) Allocator.Error![]const u8 {
     if (c.history.len > 0) return c.history[c.history.len - 1].text;
-    if (c.body.len == 0) return c.subject;
+    if (c.body.len == 0) return c.head;
     const body = try std.mem.join(arena, "\n", c.body);
-    return std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ c.subject, body });
+    return std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ c.head, body });
 }
 
 /// A commit of yours in the hub's copy set this title (or opened it so).

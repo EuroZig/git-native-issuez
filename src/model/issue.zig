@@ -79,7 +79,12 @@ pub fn authorIdAt(author_ids: []const AuthorId, oid: Oid) ?[]const u8 {
 pub const Comment = struct {
     oid: Oid,
     author: Signature,
+    /// `%s`: the first paragraph on one line, for one-line displays.
     subject: []const u8,
+    /// The first paragraph as written, line breaks kept: the text is
+    /// `head`, a blank line, then `body`. Never `subject` with `body`,
+    /// which joins a Markdown list's lines into one.
+    head: []const u8 = "",
     /// Like upstream's `show`, which keeps a lone trailer paragraph such as
     /// `State: closed`.
     text: []const []const u8,
@@ -125,7 +130,7 @@ pub const Comment = struct {
 
     pub fn currentText(c: Comment, arena: Allocator) Allocator.Error![]const u8 {
         if (c.history.len > 0) return c.history[c.history.len - 1].text;
-        return commentText(arena, c.subject, c.body);
+        return commentText(arena, c.head, c.body);
     }
 
     pub const Kind = enum {
@@ -1704,18 +1709,18 @@ fn oldestFirst(
     return walk.items;
 }
 
-/// The text a comment commit wrote: its subject, then its body without
-/// the trailer block.
+/// The text a comment commit wrote: its first paragraph as written, then
+/// its body without the trailer block.
 fn commentText(
     arena: Allocator,
-    subject_line: []const u8,
+    head: []const u8,
     body: []const []const u8,
 ) Allocator.Error![]const u8 {
-    if (body.len == 0) return subject_line;
+    if (body.len == 0) return head;
     return std.fmt.allocPrint(
         arena,
         "{s}\n\n{s}",
-        .{ subject_line, try std.mem.join(arena, "\n", body) },
+        .{ head, try std.mem.join(arena, "\n", body) },
     );
 }
 
@@ -1859,6 +1864,7 @@ fn comments(
             .oid = node.input.oid,
             .author = node.input.author,
             .subject = try trailers.subject(arena, node.input.message),
+            .head = try trailers.firstParagraph(arena, node.input.message),
             .text = try trailers.textLines(arena, body, .{ .has_title = true }),
             .body = try trailers.textLines(arena, body, .{}),
             .state_change = if (trailers.lastValue(node.block, "State")) |v|
@@ -1900,9 +1906,17 @@ fn comments(
             false;
         if (c.body.len == 0 and (tool_trailer or c.is_merge) and !marked) c.kind = .update;
         if (edited) |e| {
-            // The edit replaces the whole comment.
+            // The edit replaces the whole comment: its first paragraph is
+            // the head, the rest the body.
             var lines = std.mem.splitScalar(u8, e.value, '\n');
-            c.subject = lines.first();
+            var head: std.ArrayList([]const u8) = .empty;
+            while (lines.peek()) |l| {
+                if (std.mem.trim(u8, l, " \t\r").len == 0) break;
+                try head.append(arena, l);
+                _ = lines.next();
+            }
+            c.head = try std.mem.join(arena, "\n", head.items);
+            c.subject = try std.mem.join(arena, " ", head.items);
             var rest: std.ArrayList([]const u8) = .empty;
             while (lines.next()) |l| try rest.append(arena, l);
             while (rest.items.len > 0 and rest.items[0].len == 0) _ = rest.orderedRemove(0);
@@ -1921,7 +1935,7 @@ fn comments(
             .kind = .original,
             .text = try commentText(
                 arena,
-                try trailers.subject(arena, node.input.message),
+                try trailers.firstParagraph(arena, node.input.message),
                 original_body,
             ),
         });
@@ -2447,6 +2461,30 @@ fn eventMsg(d: *TestDag, head: []const u8, kind: []const u8, target: ?usize) ![]
     else
         "";
     return std.fmt.allocPrint(d.arena(), "{s}\n\nX-Event: {s}\n{s}", .{ head, kind, comment_line });
+}
+
+test "a comment's first paragraph keeps its line breaks" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const root = try d.add(&.{}, 100, "Title\n\nText.\n\nState: open\nFormat-Version: 1\n");
+    const list = "1. One\n2. Two \n\n> quote\n";
+    const c1 = try d.add(&.{root}, 200, list);
+    const c2 = try d.add(&.{c1}, 300, "Second\n");
+    const edit = try d.add(&.{c2}, 400, try eventMsg(
+        &d,
+        "Edit comment x\n\n- a\n- b\n\nmore",
+        "comment-edit",
+        c2,
+    ));
+    const i = try d.issue(edit);
+    const first = i.comments[0];
+    try testing.expectEqualStrings("1. One 2. Two", first.subject);
+    try testing.expectEqualStrings("1. One\n2. Two \n\n> quote", try first.currentText(d.arena()));
+    // An edit is rewritten from currentText: the list stays a list.
+    const second = i.comments[1];
+    try testing.expectEqualStrings("- a - b", second.subject);
+    try testing.expectEqualStrings("- a\n- b", second.head);
+    try testing.expectEqualStrings("- a\n- b\n\nmore", try second.currentText(d.arena()));
 }
 
 test "events" {

@@ -16,6 +16,12 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.7.1]($section.id('v0.7.1').data('date','2026-12-03'))
+
+- **Comments keep their Markdown:** a first paragraph over several lines,
+  such as a list, stays as written. Sync joined its lines when it relinked
+  a comment's image and wrote that back to the forge.
+
 # [v0.7.0]($section.id('v0.7.0').data('date','2026-12-03'))
 
 - **Forge sync:** one `git issue sync` keeps the repository, its git remote

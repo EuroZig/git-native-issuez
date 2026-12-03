@@ -188,6 +188,29 @@ pub fn subject(arena: Allocator, message: []const u8) Allocator.Error![]const u8
     return std.mem.join(arena, " ", parts.items);
 }
 
+/// The first paragraph as written: `subject` with its line breaks and
+/// trailing spaces, which a comment's Markdown needs (a list, a hard break).
+pub fn firstParagraph(arena: Allocator, message: []const u8) Allocator.Error![]const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    try splitLines(arena, message, &lines);
+    var i: usize = 0;
+    while (i < lines.items.len and isBlank(lines.items[i])) i += 1;
+    const start = i;
+    while (i < lines.items.len and !isBlank(lines.items[i])) i += 1;
+    return std.mem.join(arena, "\n", lines.items[start..i]);
+}
+
+test firstParagraph {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const m = "\n1. One\n2. Two \r\n\nBody\n";
+    try std.testing.expectEqualStrings("1. One\n2. Two ", try firstParagraph(arena, m));
+    try std.testing.expectEqualStrings("1. One 2. Two", try subject(arena, m));
+    try std.testing.expectEqualStrings("", try firstParagraph(arena, ""));
+}
+
 /// `%b` as lines. git keeps trailing whitespace-only lines, so only empty
 /// ones are dropped.
 pub fn bodyLines(arena: Allocator, message: []const u8) Allocator.Error![]const []const u8 {
