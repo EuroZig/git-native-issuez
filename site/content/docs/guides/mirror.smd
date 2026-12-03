@@ -187,6 +187,13 @@ shows as written by the token's account.
   repository write). Such a token can't say which account it is; the
   mirror learns it from its first write.
 
+This project mirrors its own issues that way: its
+[`.github/workflows/issuez.yml`](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml)
+sets every input of the action and reads every output, pinned to the
+latest releases of the action and of git-native-issuez, with
+[`.gitissuez`](https://github.com/EuroZig/git-native-issuez/blob/main/.gitissuez)
+naming the forge.
+
 One change on GitHub can be several events (an issue opened with labels
 sends `opened` and a `labeled` per label): the `concurrency` group runs
 the first and the last of them, and the ones in between show as

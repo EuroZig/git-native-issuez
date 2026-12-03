@@ -1,0 +1,7 @@
+# The forges this repository's issues are mirrored to (docs/config.md).
+# .github/workflows/issuez.yml keeps them the same with issuez-sync.
+[mirrors]
+	primary = github
+
+[mirror "github"]
+	url = github:EuroZig/git-native-issuez

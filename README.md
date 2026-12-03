@@ -308,6 +308,13 @@ several forges the same, both ways: the forges go into a committed
 runs it; in the terminal UI, `Y` then `m`. Details: [docs/import.md](docs/import.md),
 [docs/mirror.md](docs/mirror.md).
 
+In GitHub Actions or Forgejo Actions, the
+[issuez-sync](https://github.com/marketplace/actions/issuez-sync) action
+runs it. This repository mirrors its own issues to GitHub that way:
+[.github/workflows/issuez.yml](.github/workflows/issuez.yml), with every
+input of the action set and every output read, and
+[.gitissuez](.gitissuez), which names the forge.
+
 GitLab and Azure DevOps come from upstream: install
 [git-native-issue](https://github.com/remenoscodes/git-native-issue) next to
 this one and run its `git-issue-sync`, `git-issue-import` and

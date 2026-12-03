@@ -463,7 +463,10 @@ and fetches the mirror states first, also in a dry run, so it compares
 the forges with the hub. The mirror writes as a bot there: GitHub's run
 token, and on other forges a dedicated account with a token limited to
 the repository ([auth.md](auth.md#the-tokens-to-make)). `CI` being set,
-nothing is posted as a person.
+nothing is posted as a person. This repository's own
+[.github/workflows/issuez.yml](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml) is the
+reference: every input set, every output read, the action and
+git-native-issuez pinned to their latest releases.
 
 ### One issue, from an event
 
