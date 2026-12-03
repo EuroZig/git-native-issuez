@@ -508,17 +508,25 @@ test "locked: comments on a locked issue need locked" {
     try fx.expectDenied("", try fx.push(carol, issue_ref, by_carol));
 }
 
-test "attachments: nobody but admins by default" {
-    var fx: Fx = undefined;
-    try fx.init("");
-    defer fx.deinit();
-    const root = try fx.aliceIssue();
+test "attachments: users by default, as the policy says" {
     const sha = "4f" ++ ("0123456789abcdef" ++ "0123456789abcdef") ++
         ("0123456789abcdef" ++ "0123456789abcd");
     const msg = "Screenshot\n\nX-Attachment: 5b0c4e0e-2b8a-4f5e-9d39-6c1c1f0f2a77 " ++
         "image/png 45 sha256:" ++ sha ++ " shot.png\n";
-    const c = try fx.commit(root, alice, msg);
-    try fx.expectDenied("attachments", try fx.push(alice, issue_ref, c));
+
+    var fx: Fx = undefined;
+    try fx.init("");
+    defer fx.deinit();
+    const root = try fx.aliceIssue();
+    // On someone else's issue too.
+    try fx.expectDenied("", try fx.push(bob, issue_ref, try fx.commit(root, bob, msg)));
+
+    var closed: Fx = undefined;
+    try closed.init("user allow create comment\n");
+    defer closed.deinit();
+    const root2 = try closed.aliceIssue();
+    const c = try closed.commit(root2, alice, msg);
+    try closed.expectDenied("attachments", try closed.push(alice, issue_ref, c));
 }
 
 test "refs outside the issues, and the policy ref" {

@@ -122,10 +122,10 @@ pub const Admin = struct {
     value: []const u8,
 };
 
-/// What the file doesn't say. Attachments wait for LFS.
+/// What the file doesn't say.
 pub const defaults =
     \\anonymous allow register
-    \\user allow create comment react
+    \\user allow create comment react attachments
     \\user allow own:description own:field:Title own:field:State
     \\admin allow all
     \\
@@ -365,7 +365,7 @@ test "the defaults" {
     try testing.expect(p.allows(.user, field("state"), true));
     try testing.expect(!p.allows(.user, field("State"), false));
     try testing.expect(!p.allows(.user, field("Labels"), true));
-    try testing.expect(!p.allows(.user, .attachments, true));
+    try testing.expect(p.allows(.user, .attachments, false));
     try testing.expect(!p.allows(.user, .locked, true));
     try testing.expect(!p.allows(.user, .moderate, true));
     try testing.expect(!p.allows(.user, .register, false));
@@ -440,7 +440,7 @@ test "the initial policy parses to its admins and the defaults" {
         \\admin mail:carol@example.org
         \\
         \\anonymous allow register
-        \\user allow create comment react
+        \\user allow create comment react attachments
         \\user allow own:description own:field:Title own:field:State
         \\admin allow all
         \\

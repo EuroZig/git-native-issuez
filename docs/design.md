@@ -439,6 +439,10 @@ describes what it does. Its parts:
   push's quarantine never reaches `registry.git`.
 - `setup.zig` and `repos.zig` prepare the data directory and create
   repositories.
+- `lfs_transfer.zig` serves git-lfs's SSH transfer (`pktline.zig` reads and
+  writes git's pkt-lines). An upload goes to a temporary file, hashed and
+  counted on the way, and a rename puts it in place whole. Several of the
+  client's workers can upload the same object at once.
 
 `test/host_git.zig` runs a server in a temporary directory, with a fake ssh
 that runs the real forced command, hook and `git-issue`. `zig build
