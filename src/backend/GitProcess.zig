@@ -884,7 +884,38 @@ fn pushResult(
         gp.keepStderr(result.stderr);
         return error.PushFailed;
     }
-    return .{ .refs = refs.items };
+    return .{ .refs = refs.items, .messages = try remoteMessages(arena, result.stderr) };
+}
+
+/// The `remote:` lines of git's stderr, without the prefix and the padding
+/// git adds; blank ones left out.
+fn remoteMessages(arena: Allocator, stderr: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |raw| {
+        // Progress overwrites itself with \r: the last part is the line.
+        var parts = std.mem.splitBackwardsScalar(u8, raw, '\r');
+        const line = std.mem.trim(u8, parts.first(), " \t");
+        if (!std.mem.startsWith(u8, line, "remote:")) continue;
+        const text = std.mem.trim(u8, line["remote:".len..], " \t");
+        if (text.len > 0) try out.append(arena, text);
+    }
+    return out.items;
+}
+
+test remoteMessages {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const got = try remoteMessages(
+        arena_state.allocator(),
+        "remote: Registered your key as ID 2, with a@x.org.        \n" ++
+            "remote: \n" ++
+            "To host:p.git\n" ++
+            "remote: Resolving deltas:  50% (1/2)\rremote: Resolving deltas: 100% (2/2), done.\n",
+    );
+    try std.testing.expectEqual(2, got.len);
+    try std.testing.expectEqualStrings("Registered your key as ID 2, with a@x.org.", got[0]);
+    try std.testing.expectEqualStrings("Resolving deltas: 100% (2/2), done.", got[1]);
 }
 
 /// Whether a ref's push summary is the server refusing it for good.

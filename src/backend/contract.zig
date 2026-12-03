@@ -161,6 +161,9 @@ pub const PushOptions = struct {
 /// With `atomic`, either every ref was updated or none.
 pub const PushResult = struct {
     refs: []const PushedRef,
+    /// What the remote said: its `remote:` lines, without the prefix, as a
+    /// server's hooks print them ("Registered your key ...").
+    messages: []const []const u8 = &.{},
 
     pub fn rejected(r: PushResult) bool {
         for (r.refs) |p| if (p.status == .rejected) return true;
