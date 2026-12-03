@@ -1,0 +1,56 @@
+issuez-mirror 1
+url github:EuroZig/git-native-issuez
+host github.com
+account JanBeelte 114063253
+cursor 1796320872
+lastrun 1796320858
+listed 1796320858
+full 1796320858
+issue 187dbaa9-37bf-440e-8011-022434405f46 16 6692049432
+ title 724c86d1b1b966131ba6ff0e097ed615
+ body fe69eb5f6a2bcf4495c1eeb809e7292c
+ state open
+ labels
+ assignees
+ header e3b0c44298fc1c149afbf4c8996fb924
+ rtotal 0
+ hubreact e3b0c44298fc1c149afbf4c8996fb924
+ seen 1796027278 0
+issue 638cd90a-bb96-4802-9201-99f5ac24a73a 17 6695307716
+ title 501d0e752f4268c4690d046d1ba2e400
+ body 84aa5a68ef1558378cf36e949e4441e8
+ state closed completed
+ labels
+ assignees
+ header e3b0c44298fc1c149afbf4c8996fb924
+ rtotal 0
+ hubreact e3b0c44298fc1c149afbf4c8996fb924
+ seen 1796315074 2
+ comment ba7c3c6cebda2996e9c4a7115b61e63f86eabd23 7287199664 e960aea498c58d9e52bb7b34ee23783c e3b0c44298fc1c149afbf4c8996fb924
+ comment 9a731503f1ba692561cbdede88089fef61b17b0e 7384791226 9a07e02f95c53ec2600c2abe37e10ca1 e3b0c44298fc1c149afbf4c8996fb924
+ comment d911914dc41afa60b47681e3647617598991748a 7387462742 ebda695e767a518ecf7fdbbe5ffcb55d 867d10b67247286759daf1e4be504fb1
+issue 7c72cda7-42f9-4070-9e2a-28a4d156937d 19 6704641229
+ title 42c6a9cfaa8fcb4482570d76ad1d8b6e
+ body 26282c1e8804f8937aa652965d16aee1
+ state open
+ labels
+ assignees
+ header e3b0c44298fc1c149afbf4c8996fb924
+ rtotal 0
+ hubreact e3b0c44298fc1c149afbf4c8996fb924
+ seen 1796067383 0
+issue b78781d1-4961-4dfd-9f81-75b06bf07751 20 6724849793
+ title 228a21388cf8499471417179ec436c5e
+ body 49b5e63f367b15f92e3d9659bc2a656f
+ state open
+ labels
+ assignees
+ header e3b0c44298fc1c149afbf4c8996fb924
+ rtotal 0
+ hubreact e3b0c44298fc1c149afbf4c8996fb924
+ seen 1796141288 0
+img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
+rel 16 1796027278 0 - -
+rel 17 1796315074 0 - -
+rel 19 1796067383 0 - -
+rel 20 1796141288 0 - -
