@@ -220,7 +220,8 @@ A rule line is `<role> allow <actions>` or `<role> deny <actions>`. These are
 the actions:
 
 - `register`: a first push, or `emails add`, creates an ID. Only `anonymous`
-  has this action.
+  has this action. `anonymous` has no actions other than `register` and
+  `attachments`.
 - `create`: create an issue.
 - `comment`: comment, or edit, delete and restore one's own comment.
 - `react`: react to an issue or a comment.
@@ -229,7 +230,10 @@ the actions:
 - `field:<Key>`: change a field, for example `field:Labels`. `field:*` is
   every field.
 - `locked`: write to a locked issue.
-- `attachments`: add, rename or remove attachments.
+- `attachments`: add, rename or remove attachments. For `anonymous`, it
+  lets a key without an ID upload an attachment's bytes. `git issue sync`
+  uploads the bytes before it pushes, and that push is what registers a new
+  key.
 - `milestones`: push milestones.
 - `numbers`: give issue numbers (`X-Number`).
 - `purge`: push tombstones (format.md §10).
@@ -245,7 +249,7 @@ it, the action is allowed. A role that the file does not mention keeps its
 defaults:
 
 ```
-anonymous allow register
+anonymous allow register attachments
 user allow create comment react attachments
 user allow own:description own:field:Title own:field:State
 admin allow all
@@ -374,9 +378,15 @@ git-lfs and no HTTP. `git issue sync` uploads the bytes before it pushes
 the refs, and `git issue attach cat` downloads them when it needs them.
 
 - Anyone can download bytes, as anyone can read.
-- An upload needs a key with an ID. The repository's policy must also give
-  the key's role the `attachments` action. The default policy gives it to
-  users, on any issue.
+- An upload needs the `attachments` action for the key's role in the
+  repository's policy. The default policy gives it to users, on any issue.
+- By default, a key without an ID can upload too (`anonymous allow
+  attachments`). Thus a new user's first `git issue sync` works even if it
+  carries images: the bytes go up first, and the push that follows registers
+  the key. A repository that writes only `anonymous allow register` makes new
+  users register first, with a push without attachments or with
+  `emails add`. The server then refuses their uploads, and git-lfs shows the
+  reason.
 - One object can have at most 15 MiB. To change the limit, start the
   container with `-e ISSUEZ_HOST_MAX_OBJECT_BYTES=<bytes>`. The format allows
   at most 64 MiB. `git issue` itself refuses more than 5 MiB, until a user
@@ -447,7 +457,9 @@ These risks remain:
   more. Until it does, a purge does not remove the bytes of a purged
   comment's attachments from the server.
 - The size limit of one object and the upload rule are the only limits on
-  disk use. There is no quota per repository or per user.
+  disk use. There is no quota per repository or per user. By default, a key
+  without an ID can upload too. To stop that, write `anonymous allow
+  register` in the policy.
 
 ## Not built yet
 

@@ -604,11 +604,27 @@ fn syncError(comptime B: type, ctx: *context.Context(B), e: anyerror, remote: []
             ) catch {};
             return common.exit_error;
         },
-        error.LfsUploadFailed => ctx.err.print(
-            "error: git-lfs couldn't upload the attachment objects to '{s}', so\n" ++
-                "       nothing was pushed (does it have an LFS server? see 'git lfs env')\n",
-            .{remote},
-        ) catch {},
+        error.LfsUploadFailed => {
+            // A server that answered and refused says why below; the hint
+            // about LFS servers is for one that didn't answer.
+            const backend = ctx.backend catch null;
+            const detail = if (backend) |b| issuez.errors.gitDetail(b, e) else null;
+            const refused = if (detail) |d|
+                std.mem.indexOf(u8, d, " from server (") != null
+            else
+                false;
+            ctx.err.print(
+                "error: git-lfs couldn't upload the attachment objects to '{s}', so\n" ++
+                    "       nothing was pushed{s}\n",
+                .{
+                    remote,
+                    if (refused)
+                        ": the server refused them"
+                    else
+                        " (does it have an LFS server? see 'git lfs env')",
+                },
+            ) catch {};
+        },
         else => return common.repoFailed(B, ctx, e),
     }
     common.printGitDetail(B, ctx, e);
