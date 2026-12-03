@@ -21,6 +21,8 @@ only ever grows.
 - **Comments keep their Markdown:** a first paragraph over several lines,
   such as a list, stays as written. Sync joined its lines when it relinked
   a comment's image and wrote that back to the forge.
+- **mise:** the `git-issue-<command>` entry points and the man pages come
+  with it too, on Linux and macOS.
 
 # [v0.7.0]($section.id('v0.7.0').data('date','2026-12-03'))
 

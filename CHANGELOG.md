@@ -18,6 +18,11 @@ versions may change the library API; the on-disk format only ever grows (see
   image and relinked it, sync wrote the joined text back to the forge.
   `show`, the TUI's comments and copy, the C API and the MCP server's
   comment `subject` give the text as written, too.
+- mise (`packslip:EuroZig/git-native-issuez`) puts the
+  `git-issue-<command>` entry points on `PATH` and the man pages on
+  `MANPATH` too, on Linux and macOS: the release's packslip bundle lists
+  them. Installed with 0.7.0, mise found `git-issue` and its completions
+  only.
 
 ## [0.7.0] - 2026-12-03
 
