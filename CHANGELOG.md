@@ -38,6 +38,9 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Fixed
 
+- When a server's hook refused a push, the TUI's status line showed git's
+  "failed to push some refs" and hid the hook's reasons. It shows the
+  server's `remote: error:` lines now.
 - After a transfer or re-export, an issue's newest Provider-ID on a forge
   is its forge ID there; the old number no longer shows or names it.
 - A forge ID two issues carry (`gh#40`) is refused as ambiguous with both
@@ -59,6 +62,7 @@ versions may change the library API; the on-disk format only ever grows (see
   URL, the sync panel's help has its keys, a single mirror isn't offered
   "Make it the default", and hidden Forge columns of removed mirrors are
   dropped from `tui.zon`.
+
 
 ## [0.8.0] - 2026-12-06
 
