@@ -54,6 +54,17 @@ const Sandbox = struct {
 
         try sb.env.put("GIT_CONFIG_NOSYSTEM", "1");
         try sb.env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        // Ours reaches the stub gh as upstream does: no token of the
+        // machine's takes it over HTTP, no saved one either.
+        for ([_][]const u8{
+            "GH_TOKEN",    "GITHUB_TOKEN",  "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+            "GITEA_TOKEN", "FORGEJO_TOKEN",
+        }) |name| _ = sb.env.swapRemove(name);
+        try sb.env.put("GIT_ISSUE_CREDENTIALS", try std.fmt.allocPrint(
+            arena,
+            "{s}/no-credentials.zon",
+            .{sb.root},
+        ));
         try sb.env.put("GIT_AUTHOR_NAME", "Interop Tester");
         try sb.env.put("GIT_AUTHOR_EMAIL", "interop@example.invalid");
         try sb.env.put("GIT_COMMITTER_NAME", "Interop Tester");
@@ -1064,9 +1075,13 @@ test "extension fields survive upstream" {
     // Our fields come through upstream's edits and merge.
     const shown = try a.read(.ours, "show {s}", .{id});
     for ([_][]const u8{
-        "[closed]",        "Priority: high", "Due:     2026-12-01", "Estimate: 120 min (2h)",
-        "Workflow: ready", "Parent:  ",      "Blocked by: ",        "Rank:    i",
+        "[closed]",  "Priority: high", "Due:     2026-12-01", "Estimate: 120 min (2h)",
+        "Parent:  ", "Blocked by: ",   "Rank:    i",
     }) |want| try expectContains(shown, want);
+    // Closed, it is in no workflow state, but keeps the one it had.
+    try expectLacks(shown, "Workflow:");
+    const json = try a.read(.ours, "show {s} --json", .{id});
+    try expectContains(json, "\"workflow\": \"ready\"");
     try a.upstream("fsck", .{});
 }
 
@@ -1142,4 +1157,368 @@ test "attachments" {
     try expectContains(fsck.stderr, "is missing (run 'git issue fsck --repair')");
     try expectContains(try b.read(.ours, "fsck --repair -q", .{}), "repaired refs/attachments/");
     try expectLacks((try b.run(.ours, "fsck -q", .{})).stderr, "--repair");
+}
+
+/// A `gh` that answers from files: what upstream's GitHub import and ours
+/// ask for (`gh auth status`, `gh api [--paginate] [--include] <endpoint>`).
+const gh_stub =
+    \\#!/bin/sh
+    \\d="$(dirname "$0")/fixtures"
+    \\[ "$1" = auth ] && exit 0
+    \\shift
+    \\inc=0; ep=""
+    \\while [ $# -gt 0 ]; do
+    \\  case "$1" in
+    \\    --include|-i) inc=1 ;;
+    \\    --hostname|--method) shift ;;
+    \\    -*) ;;
+    \\    *) ep="$1" ;;
+    \\  esac
+    \\  shift
+    \\done
+    \\ep="${ep#/}"
+    \\case "$ep" in
+    \\  repos/octo/demo) f=repo ;;
+    \\  repos/octo/demo/issues\?*) f=issues ;;
+    \\  repos/octo/demo/issues/*/comments*) f="comments-$(echo "$ep" | cut -d/ -f5)" ;;
+    \\  repos/octo/demo/issues/*) f="issue-${ep##*/}" ;;
+    \\  users/*) f="user-${ep#users/}" ;;
+    \\  *) f=none ;;
+    \\esac
+    \\if [ ! -f "$d/$f.json" ]; then
+    \\  [ $inc = 1 ] && printf 'HTTP/2.0 404 Not Found\r\n\r\n'
+    \\  echo '{"message":"Not Found"}'
+    \\  exit 1
+    \\fi
+    \\[ $inc = 1 ] && printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+    \\cat "$d/$f.json"
+    \\
+;
+
+const gh_issue_1 =
+    \\{"number": 1, "title": "Crash on start", "body": "It crashes.\n\nEvery time.",
+    \\ "user": {"login": "octocat", "id": 1}, "state": "open",
+    \\ "labels": [{"name": "bug"}, {"name": "help wanted"}],
+    \\ "assignee": {"login": "hubot", "id": 2}, "assignees": [{"login": "hubot", "id": 2}],
+    \\ "milestone": {"title": "v1.0"}, "comments": 2,
+    \\ "created_at": "2024-01-01T10:00:00Z", "updated_at": "2024-01-02T10:00:00Z",
+    \\ "closed_at": null, "closed_by": null, "state_reason": null}
+;
+const gh_issue_2 =
+    \\{"number": 2, "title": "Use tabs", "body": null,
+    \\ "user": {"login": "hubot", "id": 2}, "state": "closed",
+    \\ "labels": [], "assignee": null, "assignees": [], "milestone": null, "comments": 0,
+    \\ "created_at": "2024-01-03T10:00:00Z", "updated_at": "2024-01-05T10:00:00Z",
+    \\ "closed_at": "2024-01-05T10:00:00Z", "closed_by": null, "state_reason": "completed"}
+;
+const gh_pull_3 =
+    \\{"number": 3, "title": "Fix the crash", "body": "Fixes #1.",
+    \\ "user": {"login": "octocat", "id": 1}, "state": "open", "labels": [], "assignees": [],
+    \\ "created_at": "2024-01-04T10:00:00Z", "updated_at": "2024-01-04T10:00:00Z",
+    \\ "pull_request": {"url": "https://api.github.com/repos/octo/demo/pulls/3"}}
+;
+const gh_comments_1 =
+    \\[{"id": 1001, "user": {"login": "hubot", "id": 2}, "body": "Same here",
+    \\  "created_at": "2024-01-01T11:00:00Z"},
+    \\ {"id": 1002, "user": {"login": "octocat", "id": 1},
+    \\  "body": "Found it.\n\nThe config was missing.", "created_at": "2024-01-01T12:00:00Z"}]
+;
+
+fn writeGhFixtures(sb: *Sandbox) ![]const u8 {
+    const arena = sb.allocator();
+    const bin = try std.fmt.allocPrint(arena, "{s}/gh-bin", .{sb.root});
+    const dir = try std.fmt.allocPrint(arena, "{s}/fixtures", .{bin});
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const files = [_]struct { []const u8, []const u8 }{
+        .{ "repo", "{\"full_name\": \"octo/demo\", \"has_issues\": true}" },
+        .{ "issues", "[" ++ gh_issue_1 ++ "," ++ gh_issue_2 ++ "," ++ gh_pull_3 ++ "]" },
+        .{ "issue-1", gh_issue_1 },
+        .{ "issue-2", gh_issue_2 },
+        .{ "comments-1", gh_comments_1 },
+        .{ "comments-2", "[]" },
+        .{ "user-octocat", "{\"login\": \"octocat\", \"id\": 1, \"name\": \"The Octocat\"}" },
+        .{
+            "user-hubot",
+            "{\"login\": \"hubot\", \"id\": 2, \"name\": \"Hubot\", " ++
+                "\"email\": \"hubot@example.com\"}",
+        },
+    };
+    for (files) |f| try cwd.writeFile(io, .{
+        .sub_path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, f[0] }),
+        .data = f[1],
+    });
+    const gh = try std.fmt.allocPrint(arena, "{s}/gh", .{bin});
+    try cwd.writeFile(io, .{ .sub_path = gh, .data = gh_stub });
+    const chmod = try shared.exec(arena, sb.root, &.{ "chmod", "+x", gh }, &sb.env);
+    try testing.expectEqual(@as(u8, 0), chmod.code);
+    return bin;
+}
+
+/// An imported issue as both tools should have it.
+const Imported = struct {
+    title: []const u8,
+    description: []const u8,
+    state: []const u8,
+    labels: []const u8,
+    assignee: []const u8,
+    milestone: []const u8,
+    author: []const u8,
+    created: i64,
+    /// `<Provider-Comment-ID> <author email> <time> <text>`, one per line;
+    /// then the close, if any, as `close <time>`.
+    timeline: []const u8,
+};
+
+fn importedIssues(arena: Allocator, c: Clone) !std.StringArrayHashMapUnmanaged(Imported) {
+    var git = try c.open();
+    defer git.close();
+    const repo = Repo.init(&git);
+    var out: std.StringArrayHashMapUnmanaged(Imported) = .empty;
+    for (try repo.loadAll(arena)) |issue| {
+        const pid = issue.field("Provider-ID") orelse continue;
+        var timeline: std.Io.Writer.Allocating = .init(arena);
+        for (issue.comments) |cm| {
+            if (cm.provider_comment_id) |cid| {
+                try timeline.writer.print("{s} {s} {d} {s}\n", .{
+                    cid, cm.author.email, cm.author.time, try std.mem.join(arena, "|", cm.text),
+                });
+            } else if (cm.state_change) |s| {
+                try timeline.writer.print("{s} {s} {d}\n", .{
+                    s.text(), cm.author.email, cm.author.time,
+                });
+            }
+        }
+        var emails: std.ArrayList([]const u8) = .empty;
+        for (issue.assignees) |a| try emails.append(arena, a.email);
+        try out.put(arena, try arena.dupe(u8, pid), .{
+            .title = issue.title,
+            .description = issue.description,
+            .state = issue.state.text(),
+            .labels = try std.mem.join(arena, ",", issue.labels),
+            .assignee = try std.mem.join(arena, ",", emails.items),
+            .milestone = issue.milestone orelse "",
+            .author = try std.fmt.allocPrint(arena, "{s} <{s}>", .{
+                issue.author.name, issue.author.email,
+            }),
+            .created = issue.created,
+            .timeline = timeline.written(),
+        });
+    }
+    return out;
+}
+
+test "import from GitHub: the same issues as upstream's import" {
+    var sb = try Sandbox.init();
+    defer sb.deinit();
+    const arena = sb.allocator();
+    const gh_bin = try writeGhFixtures(&sb);
+    const path = sb.env.get("PATH") orelse "/usr/bin:/bin";
+    try sb.env.put("PATH", try std.fmt.allocPrint(arena, "{s}:{s}", .{ gh_bin, path }));
+
+    const theirs = try sb.repo("theirs", .{});
+    const ours = try sb.repo("ours", .{});
+    try theirs.upstream("import github:octo/demo --state all", .{});
+    const out = try ours.read(.ours, "import github:octo/demo --state all", .{});
+    try expectContains(out, "Imported 2 issues (0 skipped)");
+    try expectContains(out, "Pull requests skipped: 1");
+
+    const a = try importedIssues(arena, theirs);
+    const b = try importedIssues(arena, ours);
+    try testing.expectEqual(@as(usize, 2), a.count());
+    try testing.expectEqual(@as(usize, 2), b.count());
+    for (a.keys(), a.values()) |pid, want| {
+        const got = b.get(pid) orelse return error.TestMissingIssue;
+        const info = @typeInfo(Imported).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            if (T == i64)
+                try testing.expectEqual(@field(want, name), @field(got, name))
+            else
+                testing.expectEqualStrings(@field(want, name), @field(got, name)) catch |e| {
+                    std.debug.print("{s}: {s} differs\n", .{ pid, name });
+                    return e;
+                };
+        }
+    }
+
+    // Each tool's re-run over the other's import adds no issue and no comment.
+    const before = try ours.git("for-each-ref refs/issues/", .{});
+    const again = try ours.read(.ours, "import github:octo/demo --state all", .{});
+    try expectContains(again, "Imported 0 issues (2 skipped)");
+    try ours.upstream("import github:octo/demo --state all", .{});
+    try testing.expectEqualStrings(before, try ours.git("for-each-ref refs/issues/", .{}));
+
+    // Ours over upstream's: only the numbers upstream doesn't write.
+    const over = try theirs.read(.ours, "import github:octo/demo --state all", .{});
+    try expectContains(over, "Imported 0 issues, updated 2 issues (0 skipped)");
+    const c = try importedIssues(arena, theirs);
+    for (a.keys(), a.values()) |pid, want|
+        try testing.expectEqualStrings(want.timeline, c.get(pid).?.timeline);
+    try theirs.upstream("fsck", .{});
+    try ours.upstream("fsck", .{});
+}
+
+/// A `gh` that keeps a GitHub repository in files (needs jq, as
+/// upstream's bridges do): enough of the API for upstream's export and
+/// ours to create, patch and comment.
+const gh_forge_stub =
+    \\#!/bin/sh
+    \\db="$(dirname "$0")/db"
+    \\mkdir -p "$db/issues" "$db/comments"
+    \\[ "$1" = auth ] && exit 0
+    \\shift
+    \\inc=0; method=GET; ep=""; input=0; fields=""
+    \\while [ $# -gt 0 ]; do
+    \\  case "$1" in
+    \\    --include|-i) inc=1 ;;
+    \\    --hostname) shift ;;
+    \\    --method|-X) shift; method="$1" ;;
+    \\    --input) shift; input=1 ;;
+    \\    --paginate) ;;
+    \\    -f|-F) shift; fields="$fields$(printf '%s' "$1" | jq -Rs 'split("=") as $p |
+    \\      {($p[0]): ($p[1:] | join("="))}'),";;
+    \\    -*) ;;
+    \\    *) ep="$1" ;;
+    \\  esac
+    \\  shift
+    \\done
+    \\ep="${ep#/}"; path="${ep%%\?*}"
+    \\if [ $input = 1 ]; then body="$(cat)"; else body="$(printf '[%s{}]' "$fields" | jq 'add')"; fi
+    \\now="2024-01-01T00:00:00Z"
+    \\ok() {
+    \\  [ $inc = 1 ] && printf 'HTTP/2.0 %s OK\r\n\r\n' "${2:-200}"
+    \\  printf '%s\n' "$1"; exit 0
+    \\}
+    \\next() { n=$(cat "$db/$1" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$db/$1"; echo $n; }
+    \\case "$method $path" in
+    \\  "GET user") ok '{"login": "mirror-bot", "id": 900}' ;;
+    \\  "GET users/"*) ok "{\"login\": \"${path#users/}\", \"id\": 1}" ;;
+    \\  "GET repos/octo/demo") ok '{"full_name": "octo/demo", "has_issues": true}' ;;
+    \\  "GET repos/octo/demo/labels"|"GET repos/octo/demo/milestones") ok '[]' ;;
+    \\  "POST repos/octo/demo/labels") ok "$(printf '%s' "$body" | jq '. + {id: 1}')" 201 ;;
+    \\  "GET repos/octo/demo/issues")
+    \\    ok "$(cat "$db"/issues/*.json 2>/dev/null | jq -s '.')" ;;
+    \\  "POST repos/octo/demo/issues")
+    \\    n=$(next issue)
+    \\    printf '%s' "$body" | jq --argjson n $n --arg now $now '{number: $n, id: ($n + 5000),
+    \\      title, body: (.body // ""), state: "open", state_reason: null,
+    \\      labels: [(.labels // [])[] | {name: .}], assignees: [], milestone: null,
+    \\      user: {login: "mirror-bot", id: 900}, comments: 0, created_at: $now,
+    \\      updated_at: $now, closed_at: null}' > "$db/issues/$n.json"
+    \\    echo '[]' > "$db/comments/$n.json"
+    \\    ok "$(cat "$db/issues/$n.json")" 201 ;;
+    \\  "GET repos/octo/demo/issues/"*/comments)
+    \\    ok "$(cat "$db/comments/$(echo "$path" | cut -d/ -f5).json")" ;;
+    \\  "POST repos/octo/demo/issues/"*/comments)
+    \\    n=$(echo "$path" | cut -d/ -f5); c=$(next comment)
+    \\    new="$(printf '%s' "$body" | jq --argjson c $((c + 9000)) --arg now $now \
+    \\      '{id: $c, body, user: {login: "mirror-bot", id: 900},
+    \\        created_at: $now, updated_at: $now}')"
+    \\    f="$db/comments/$n.json"
+    \\    jq --argjson new "$new" '. + [$new]' "$f" > "$db/t" && mv "$db/t" "$f"
+    \\    ok "$new" 201 ;;
+    \\  "PATCH repos/octo/demo/issues/comments/"*|"DELETE repos/octo/demo/issues/comments/"*)
+    \\    id=${path##*/}
+    \\    for f in "$db"/comments/*.json; do
+    \\      if [ "$method" = DELETE ]; then
+    \\        jq --argjson id $id 'map(select(.id != $id))' "$f" > "$db/t"
+    \\      else
+    \\        jq --argjson id $id --argjson b "$body" \
+    \\          'map(if .id == $id then .body = $b.body else . end)' "$f" > "$db/t"
+    \\      fi
+    \\      mv "$db/t" "$f"
+    \\    done
+    \\    ok '{"id": '$id'}' ;;
+    \\  "GET repos/octo/demo/issues/"*)
+    \\    n=${path##*/}
+    \\    ok "$(jq --slurpfile c "$db/comments/$n.json" '.comments = ($c[0] | length)' \
+    \\      "$db/issues/$n.json")" ;;
+    \\  "PATCH repos/octo/demo/issues/"*)
+    \\    n=${path##*/}
+    \\    jq --argjson b "$body" \
+    \\      '. + ($b | if .labels then .labels = [.labels[] | {name: .}] else . end)' \
+    \\      "$db/issues/$n.json" > "$db/t" && mv "$db/t" "$db/issues/$n.json"
+    \\    ok "$(cat "$db/issues/$n.json")" ;;
+    \\esac
+    \\[ $inc = 1 ] && printf 'HTTP/2.0 404 Not Found\r\n\r\n'
+    \\echo '{"message": "Not Found"}'
+    \\exit 1
+    \\
+;
+
+fn installGhForge(sb: *Sandbox) ![]const u8 {
+    const arena = sb.allocator();
+    const bin = try std.fmt.allocPrint(arena, "{s}/gh-forge", .{sb.root});
+    try std.Io.Dir.cwd().createDirPath(io, bin);
+    const gh = try std.fmt.allocPrint(arena, "{s}/gh", .{bin});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gh, .data = gh_forge_stub });
+    const chmod = try shared.exec(arena, sb.root, &.{ "chmod", "+x", gh }, &sb.env);
+    try testing.expectEqual(@as(u8, 0), chmod.code);
+    return bin;
+}
+
+/// The issues on the stub forge, by number: their JSON.
+fn forgeIssueCount(sb: *Sandbox, bin: []const u8) !usize {
+    const arena = sb.allocator();
+    const dir = try std.fmt.allocPrint(arena, "{s}/db/issues", .{bin});
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var it = d.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+fn forgeCommentCount(sb: *Sandbox, bin: []const u8) !usize {
+    const arena = sb.allocator();
+    const out = try shared.exec(arena, sb.root, &.{
+        "sh",
+        "-c",
+        try std.fmt.allocPrint(arena, "cat {s}/db/comments/*.json | jq -s 'add | length'", .{bin}),
+    }, &sb.env);
+    return std.fmt.parseInt(usize, std.mem.trim(u8, out.stdout, " \n"), 10);
+}
+
+test "export to GitHub: ours and upstream's don't duplicate each other's" {
+    var sb = try Sandbox.init();
+    defer sb.deinit();
+    const arena = sb.allocator();
+    const bin = try installGhForge(&sb);
+    const path = sb.env.get("PATH") orelse "/usr/bin:/bin";
+    try sb.env.put("PATH", try std.fmt.allocPrint(arena, "{s}:{s}", .{ bin, path }));
+
+    const repo = try sb.repo("repo", .{});
+    const a = try repo.create(.ours, "'Crash on start' -m 'It crashes.' -l bug", .{});
+    try repo.ours("comment {s} -m 'Same here'", .{a});
+    const b = try repo.create(.ours, "'Old idea'", .{});
+    try repo.ours("close {s}", .{b});
+
+    const out = try repo.read(.ours, "export github:octo/demo", .{});
+    try expectContains(out, "Exported 2 issues");
+    try testing.expectEqual(@as(usize, 2), try forgeIssueCount(&sb, bin));
+    try testing.expectEqual(@as(usize, 1), try forgeCommentCount(&sb, bin));
+
+    // Upstream's export over ours: no new issue, no new comment.
+    try repo.upstream("export github:octo/demo", .{});
+    try testing.expectEqual(@as(usize, 2), try forgeIssueCount(&sb, bin));
+    try testing.expectEqual(@as(usize, 1), try forgeCommentCount(&sb, bin));
+
+    // Upstream exports a new issue with a comment; ours links it.
+    const c = try repo.create(.upstream, "'From upstream' -m 'Plain.'", .{});
+    try repo.upstream("comment {s} -m 'Upstream comment'", .{c});
+    try repo.upstream("export github:octo/demo", .{});
+    try testing.expectEqual(@as(usize, 3), try forgeIssueCount(&sb, bin));
+    try testing.expectEqual(@as(usize, 2), try forgeCommentCount(&sb, bin));
+    const again = try repo.read(.ours, "export github:octo/demo", .{});
+    try expectContains(again, "Exported 0 issues");
+    try testing.expectEqual(@as(usize, 3), try forgeIssueCount(&sb, bin));
+    try testing.expectEqual(@as(usize, 2), try forgeCommentCount(&sb, bin));
+
+    // Edited here: sent; the next run sends nothing.
+    try repo.ours("edit {s} -t 'Crash at start'", .{a});
+    const edited = try repo.read(.ours, "export github:octo/demo", .{});
+    try expectContains(edited, "(title)");
+    const quiet = try repo.read(.ours, "export github:octo/demo", .{});
+    try expectContains(quiet, "0 synced, 3 unchanged");
+    try repo.upstream("fsck", .{});
 }

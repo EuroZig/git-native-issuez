@@ -137,6 +137,10 @@ pub const IssueOptions = struct {
     /// What counts as done, for `closed`: the repository's
     /// (`Repo.doneStates()`). Null: the projection's, else the defaults.
     done_states: ?[]const []const u8 = null,
+    /// In a clone that sends through a forge: `"waiting"`, the forge's
+    /// repository when what was sent isn't back yet, else null. Left out
+    /// (no key) elsewhere.
+    waiting: ?struct { site: ?[]const u8 } = null,
 };
 
 /// `"closed"`: who closed a done issue and when (`view.closure`), null
@@ -215,6 +219,7 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     }
     try s.endArray();
     try closed(s, i, options);
+    if (options.waiting) |w| try optional(s, "waiting", w.site);
     if (options.projection) |p| if (p.find(i.id)) |idx| {
         try optional(s, "effective_milestone_id", p.milestone[idx]);
         try optional(s, "effective_workflow", p.workflow(idx));

@@ -32,6 +32,7 @@ pub const help =
     \\   --name <name>         Display name instead of the file name (add, one file)
     \\   --remote <remote>     Fetch from this remote (default: every remote)
     \\   --json                JSON array of attachments (ls; docs/json.md)
+    \\   --local               Here only, though this clone sends through a forge
     \\   -h, --help            Show this help
     \\
 ;
@@ -56,6 +57,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var as_json = false;
     if (common.parseArgs(ctx, argv[1..], .{
         .command = "attach",
+        .writes = true,
         .help = help,
         .positionals = .{ .words = &words },
         .flags = &.{
@@ -99,7 +101,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     if (text) |t| if (std.mem.trim(u8, t, " \t\r\n").len == 0)
         return common.missing(ctx.err, "attach", "message is empty");
 
-    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const att = issuez.Attachments(B).fromRepo(repo);
     att.ready(arena) catch |e| return common.repoFailed(B, ctx, e);
     const ref = common.resolveOne(B, repo, arena, ctx.err, w[0]) orelse
@@ -205,7 +207,7 @@ fn fetchCmd(
     remote: ?[]const u8,
 ) u8 {
     const arena = ctx.arena;
-    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const att = issuez.Attachments(B).fromRepo(repo);
     att.ready(arena) catch |e| return common.repoFailed(B, ctx, e);
     var issues: std.ArrayList(issuez.engine.Issue) = .empty;

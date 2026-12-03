@@ -99,6 +99,7 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.BlockerCycle => "that issue is (transitively) blocked by this one; " ++
             "blocking it back would be a cycle",
         error.OpenDescendants => "the issue has open sub-issues; close them first",
+        error.NotAllowedHere => "the forge this clone sends through wouldn't take that from you",
         error.ClosedAncestor => "a parent (or one above it) is closed; reopen it first",
         error.GuardScanTooLarge => "checking the hierarchy would read more issues than allowed",
         error.ActiveChildren => "the issue has sub-issues that aren't deleted; delete or move " ++

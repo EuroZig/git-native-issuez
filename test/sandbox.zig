@@ -54,6 +54,8 @@ pub fn init(options: Options) !Sandbox {
     for ([_][]const u8{
         "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
     }) |name| _ = sb.env.swapRemove(name);
+    // Not in CI, wherever the tests run: what CI changes, a test sets.
+    _ = sb.env.swapRemove("CI");
     // Run from a git hook (pre-commit), git says where its own repository
     // is: the sandbox's git would write that index, those objects.
     for ([_][]const u8{

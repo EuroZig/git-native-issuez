@@ -108,6 +108,8 @@ pub fn Store(comptime B: type) type {
         generation: u32 = 0,
         /// Issue loads the last refresh did, for tests and logs.
         last_loads: usize = 0,
+        /// Given to every repo `repo` makes (`Repo.policy`).
+        policy: ?Repo.Policy = null,
 
         pub fn init(gpa: Allocator, backend: *B) Self {
             return .{
@@ -135,6 +137,7 @@ pub fn Store(comptime B: type) type {
         pub fn repo(self: *const Self) Repo {
             var r = Repo.init(self.backend);
             r.settings = self.snap.settings;
+            r.policy = self.policy;
             return r;
         }
 

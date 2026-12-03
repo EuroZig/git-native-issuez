@@ -8,8 +8,235 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
+One `git issue sync` keeps this repository, its git remote and GitHub,
+Gitea and Forgejo mirrors the same, both ways, from a clone, cron or CI;
+import and export talk to the forges over HTTP themselves, without `gh` or
+`gt`; without push access, sync sends your issues and comments through the
+forge as you. The on-disk format gains refs and trailers only:
+`refs/issuez-mirror/<name>` (a mirror's state, pushed with the issues),
+`X-Sent-Commit` and `X-Local-Only` (format.md §2; `Format-Version` stays 1),
+which upstream ignores. A repository's own settings can live in a committed
+`.gitissuez`. The C API is unchanged, but a C host needs the 0.7.0
+`issuez.h` (before 1.0, the header and the library must have the same minor
+version). Building the terminal UI no longer fetches known-folders.
+
 ### Added
 
+- The terminal UI copies to the clipboard (through the terminal, OSC 52):
+  ⧉ on an issue's description and comments copies them as written, a
+  click on its `#ID` or a forge link copies that, a click on the status
+  bar's message copies the message, and `C` offers the selected issue's
+  ID, title, `#id title`, a branch name, description, links and
+  `git issue show` command.
+
+- The terminal UI has a light palette next to the dark one and follows
+  the terminal's theme, also when it changes while the UI runs (mode
+  2031; otherwise the background color, asked again when the terminal
+  gets the focus back). In Ghostty, whose light or dark answer can't be
+  trusted, the terminal is taken as dark. `P` picks the colors: the
+  terminal's, dark or light, kept in `tui.zon` for the next session (in
+  an issue `P` is still its parent); `git issue tui --dark` or `--light`
+  picks for one session. Colors of the other kind than the terminal's
+  bring their own background, so light colors in a dark terminal are
+  readable. As in lazygit, the grays (bars, panels, the selected row,
+  buttons, muted text) are mixed from the terminal's own background and
+  text colors where it tells them and takes 24-bit colors, so they sit on
+  any theme.
+
+- `git issue ls --workflow <state>` and `list_issues`' `workflow` list the
+  open issues in a workflow state ("what waits in review"); an issue
+  without one is in the first. Library: `query.Filter.workflow`.
+- Without push access, `git issue sync` sends your own issues, comments,
+  edits and reactions to the forge as you (with your token), and the
+  repository's mirror brings them in under the same IDs. A refused push
+  asks once (`issue.<remote>.send`), in the terminal UI in a dialog
+  (`F` shows the answer, Send as you, and changes it);
+  what the forge wouldn't take from
+  you fails at once, `--local` writes it anyway and forge sync leaves
+  that issue alone (`X-Local-Only`, Git sync still carries it); `ls`, `show`, `--json`
+  and the terminal UI mark what is waiting; once the remote has the
+  mirror's copy, sync takes it in place of the local one. Library:
+  `mirror.Sender`, `mirror.delivery`, `MergeOptions.delivery` with the
+  `replaced` and `waiting` outcomes, and `Repo.policy`. See
+  [docs/mirror.md](docs/mirror.md#without-push-access).
+
+- With push access, sync posts your own new issues and comments, and
+  edits of them, to the primary mirror's forge as you before each push,
+  so they don't show as the mirror's account there; the push hands the
+  mirror the links. On when this clone trusts the primary mirror and you
+  saved a token for its forge, outside CI (without one, sync says so, and
+  the terminal UI asks for it once a session); `issue.<remote>.send`
+  false turns it off. Library: `mirror.sender.asMe`,
+  `link`, `Mode.author`, `PushOptions.delivery`. See
+  [docs/mirror.md](docs/mirror.md#as-yourself-with-push-access).
+- `git config issue.<remote>.send false` sends nothing to the forge as
+  you, ever, and asks nothing; `true` sends in place of a refused push
+  only. `git issue sync --no-send` and `git issue push --no-send` send
+  nothing as you that time (`--no-mirror` leaves sending alone), and
+  `git issue sync --dry-run` says what would go ("Would send 1 issue, 2
+  comments to acme/app as you"). Library: `mirror.sender.outgoing`
+  counts it without asking the forge.
+
+- Import, export, mirror and sync talk to GitHub, Gitea and Forgejo over
+  HTTP themselves: `gh` and `gt` are no longer needed. A token comes from
+  `--token`, a mirror's `tokenEnv`, `GH_TOKEN` / `GITHUB_TOKEN`,
+  `GH_ENTERPRISE_TOKEN`, `GITEA_TOKEN` (Gitea), `FORGEJO_TOKEN` (Forgejo), the one
+  `git issue auth login` saved, or git's credential helper; without one,
+  `gh` or `gt` are used as before when installed. `issue.transport`
+  (`auto`, `http`, `cli`) and `--transport` choose. `git issue auth`
+  `login`, `status`, `logout` and `token` manage the saved tokens, kept
+  readable by the user only; without `--host` they take the primary
+  mirror's host when this clone trusts it, else the remote's. In the TUI,
+  whatever wants a token asks for one (an import, sending, a refused
+  push, a mirror, posting as you), saves it and runs again; `git issue
+  sync --json` says which forge and what for (`sign_in`). See
+  [docs/auth.md](docs/auth.md).
+- Library: `issuez.import.Http` (the HTTP transport), `import.connect`
+  (the transport and forge for a repository, `AnyForge`), and
+  `issuez.auth` (`store`, `token.resolve`, `token.verify`, and `login`,
+  which checks a token and saves it, for the CLI and the terminal UI).
+- `git issue import` from GitHub, Gitea and Forgejo, over HTTP or with
+  `gh`/`gt`, with upstream's provider strings (`github:owner/repo`, ...),
+  `--state`, `--dry-run`, `--url` and `--token`, and its output, and
+  `--remote`, `--no-numbers` and `--json` of its own. It also takes the
+  forms `.gitissuez` does, as export, provider sync and the TUI's `I` do:
+  another instance before the owner (`forgejo:git.example.com/owner/repo`)
+  and the repository's web or git URL (`https://codeberg.org/owner/repo`;
+  library: `repo_config.parseAddress`). Without a
+  provider it takes the remote's. Re-running adds new comments and follows
+  a remote close or reopen. It writes upstream's `Provider-ID` and
+  `Provider-Comment-ID`, so either tool re-imports the other's imports
+  without duplicates; imported issues keep their remote number (`#12`)
+  when it is free here. See [docs/import.md](docs/import.md).
+- `git issue export` to GitHub, Gitea and Forgejo, over HTTP or with
+  `gh`/`gt`, with upstream's provider strings, `--remote`, `--dry-run`,
+  `--cross-platform` and
+  record commits: neither tool's export duplicates the other's. A second
+  run sends only what changed here, comment edits and deletes and deleted
+  issues included; a run that stopped halfway is repaired by the next.
+  `--max-writes`, `--json`, a lock, and exit status 75 for cron. See
+  [docs/mirror.md](docs/mirror.md).
+- In the TUI, `I` imports: the issues of the remote's forge in a picker,
+  open ones marked, Enter imports the marked ones in the background.
+- Library: `issuez.import`, the source contract (comptime, like the
+  backends), GitHub and Gitea REST sources over a transport, the `gh` and
+  `gt` transports, and `Importer` with `plan` and `apply`.
+  `Original.provider_id` and `provider_comment_id` write the bridge
+  trailers; `StateSpec` takes an `Original`; comments report
+  `provider_id`, `provider_comment_id` and `exported_commit`.
+- Library: `issuez.mirror` with `Exporter` (the push half of a mirror),
+  the mirror state in `refs/issuez-mirror/<name>`, and the marker text;
+  `import.assertForge` and `FakeForge`; the GitHub and Gitea sources write
+  too. `Repo.recordExport` writes upstream's records; `Issue.provider_ids`
+  has every Provider-ID, which no longer conflict.
+
+- `git issue sync` keeps this repository, its git remote and several
+  forges (GitHub, Gitea, Forgejo) the same, both ways, from a clone, cron
+  or CI. The forges, the
+  people behind their logins and a few settings go into a committed
+  `.gitissuez` ([docs/config.md](docs/config.md)); a mirror runs only once
+  this clone trusted its URL. Changes on every forge come in in time order
+  (scalars latest-wins, labels and assignees as adds and removes), then
+  every forge gets the hub's: comments, priority and workflow state as
+  labels, milestones as objects, reactions, sub-issues and blockers
+  (Forgejo dependencies), images, `#n` and `@login` rewritten per forge.
+  Careful deletes with a mass guard (`--confirm`), a write budget, a lock,
+  and exit 75 to try again later. A run syncs the git remote `git issue
+  sync` uses before and after (`--no-remote`: none). Each mirror's state
+  ref gets one commit per run, none when nothing changed. `--issue` runs
+  for one issue (its URL, `<mirror>#<n>` or its ID here), read by its
+  number, for an event or webhook. A run lists only what changed on each
+  forge since the last one, every issue once a day or with `--full`. See
+  [docs/mirror.md](docs/mirror.md).
+- A mirror trusts a copy's hidden marker only from its own accounts (now
+  or before a token switch, kept in its state); anyone else's marked issue
+  or comment is theirs, so nobody can claim one here by copying a marker.
+  With a GitHub Actions run's own token (which `/user` refuses) the mirror
+  writes as github-actions[bot]. An issue someone sent through a forge from
+  their clone (a marker naming a UUID new here) keeps its UUID; a sent
+  comment carries `X-Sent-Commit`. Locked conversations are mirrored both
+  ways, and new comments on a locked issue wait for the unlock; a comment
+  hidden on GitHub is deleted here and on the other forges, and restored
+  here when unhidden.
+- A mirror runs with a token limited to the repository (for CI). Forgejo's
+  can't say which account it is: the mirror takes the one its state
+  remembers and learns it from its first write, with nothing to set
+  ([docs/auth.md](docs/auth.md#tokens-limited-to-one-repository)).
+  Library: `Made.author`, `MadeComment.author`.
+- A mirror's copy says in one line who wrote it, where, and where else it
+  is, with links: `_Opened by **Ada** on [GitHub #12](…) · also on
+  [Codeberg #3](…)_`; Codeberg is named as such. Assignees go to the same
+  login on another forge when no `[person]` says otherwise, and a
+  `[person]` with logins only (no email) maps them too. A link takes the
+  instance from the mirror's `url`, and a comment's copy is rewritten when
+  its link changes.
+- A mirror's `Provider-ID` names its instance off the default ones
+  (`forgejo:git.example.com/owner/repo#12`); one without an instance
+  (upstream's) is the forge's default instance, owner and name as written
+  (GitHub's ignoring case). `import`, `export` and provider `sync` name a
+  repository as upstream does, `--url` for an instance: they write and read
+  upstream's IDs without the instance, so neither tool duplicates the
+  other's issues, and read a mirror's too. A mirror url spelled otherwise
+  lists every issue once and links its copies again.
+- Safeguards: a private mirror's issues don't go to a public one unless
+  this clone says so (`git config issue.mirror.<name>.allowPublic true`),
+  and a git remote that isn't one of the mirrors counts as possibly
+  private. Deletes made here count against `mirrors.maxDeletes` like
+  those from forges. Forgejo and Gitea, which delete for admins only, get
+  the copy closed with a note instead. The mirror state skips keys a
+  newer version wrote instead of starting over.
+- `git config issue.gh` and `issue.gt` name other programs than the `gh`
+  and `gt` on `PATH`.
+- `git issue sync` is one command for all of it: merge from the remote
+  (the one named, else `issue.remote`, else origin), the mirrors this clone
+  trusts, push; `--mirror <name>` picks mirrors, `--no-remote` leaves the
+  git remote out, `--no-mirror` the forges (`issue.mirrorOnSync`), with
+  `--issue`, `--full`, `--dry-run`, `--confirm`, `--max-writes` and
+  `--json`. A sync that runs the mirrors names those not trusted here in
+  one note. `y` in the TUI syncs the same way. A plain sync runs the
+  trusted mirrors by default only in CI (`CI` set), so a person's token
+  never runs one by accident; elsewhere `--mirror <name>`, `--no-remote`
+  (`m` in the TUI) or `git config issue.mirrorOnSync true` run them.
+  Trusting a mirror only allows its URL. Library:
+  `repo_config.mirrorOnSync` takes whether it is CI.
+- `git issue mirror` sets the forges up: `add <address>` writes one into
+  `.gitissuez` from its web or git URL, `forge:owner/repo` or
+  `forge:host/owner/repo` (`--name`, `--primary`, `--forge` for a host it
+  doesn't know), trusts it here and says what's next (`auth login` when no
+  token is at hand, a dry run, the commit); `remove`; `status`; `trust`,
+  which without names lists the URLs and asks on a terminal and takes
+  `--all` elsewhere, and `--off` takes trust back; `people`; `link`. An
+  unknown mirror's name gets the names there are.
+- `--json` prints one JSON object also when a command fails: `sync` its
+  own, with `exit_code`, `failed_phase` (`setup` before anything ran),
+  `problem`, and in `failures` each mirror that couldn't run (`NotTrusted`,
+  a forge's error) or stopped the run; any other command
+  `{"exit_code", "problem"}` (docs/json.md).
+- `git issue sync github:owner/repo` (and `gitea:`, `forgejo:`, with
+  another instance before the owner), upstream's provider sync: a mirror
+  with that one forge.
+- `.gitissuez`, the repository's own config in git's config syntax: mirrors,
+  people, views, and `workflowStates`, `doneStates`, `workDays`,
+  `hoursPerDay`, which git config overrides.
+- In the TUI, `F` sets up the forges: add one from a git remote or a URL
+  (named and trusted here), the primary, trust, removal and the
+  `[mirrors]` settings; the people (from the logins the forges saw, or by
+  hand) and the `[issue]` settings. Written into `.gitissuez` with its
+  comments and order kept (`repo_config.editFile`, `proposeMirror`,
+  `settingEdit`, `issueSettingEdit`, `mirror.people.edits`).
+- `settings.read` (the TUI, the MCP server, the C library) takes
+  `.gitissuez`'s `[issue]` settings under git config's, as the CLI did.
+- In the TUI, the sync panel lists the mirrors and `m` runs them; an
+  issue's detail lists its URLs on the forges; the repository's views from
+  `.gitissuez` show beside your own (⌂), and a view of yours can be shared
+  into it (only what differs from the view's defaults, without its tab).
+- Library: `issuez.mirror.Mirror` (the hub and its forges), `milestones`,
+  `images`, `refs` and `labels`; the forge contract has timelines,
+  reactions, relations, milestones, image uploads and downloads and
+  editors; `issuez.mirror.sim` is the mirror's property test (`zig build
+  mirror-sim`).
 - Releases carry a signed [packslip](https://packslip.dev) bundle,
   `packslip.sigstore.json`, and GitHub attestations of the archives:
   `mise use packslip:EuroZig/git-native-issuez` installs and verifies
@@ -20,9 +247,34 @@ versions may change the library API; the on-disk format only ever grows (see
   directory there, and the dialog waits. Saved and closed, the text is
   written. Closed without saving, or `esc` in the dialog, cancels. When flow
   cannot open it, the text is edited in the dialog as before.
+- The shell completions complete `mirror`'s and `auth`'s subcommands, the
+  mirrors `.gitissuez` names (`git issue completion --mirrors`) for
+  `--mirror` and `mirror`'s arguments, and the values of `--transport` and
+  `--forge`.
+
+### Changed
+
+- A done issue is in no workflow state: `show` leaves out the one it was
+  closed in, `effective_workflow` (`--json`, MCP) is null for it, and the
+  terminal UI shows its state instead, as the C API already did. The
+  value stays as written (`workflow`) for when it is reopened. Library:
+  `Projection.workflow` is null for done issues.
+- The terminal UI's state file (`tui.zon`) and the tokens of `git issue
+  auth login` (`credentials.zon`) find the configuration folder with one
+  lookup, `issuez.userdir`, so they are always side by side. Building the
+  terminal UI no longer fetches known-folders. A relative
+  `XDG_CONFIG_HOME`, `HOME` or `LOCALAPPDATA` counts as unset, as the XDG
+  spec has it, so neither file is written under the folder a command runs
+  in; on Windows without `LOCALAPPDATA`, `%USERPROFILE%\AppData\Local`.
 
 ### Fixed
 
+- The shell completions offered `open closed all` for `--workflow` on
+  `create` and `edit`; they offer the repository's workflow states now
+  (`git issue completion --workflow-states`), and `edit --state` no longer
+  offers `all`.
+- A description edit dropped the lock, ref, host fields and provenance
+  given with it.
 - `edit --help` printed `--after` and `--parent` on one line, and the shell
   completions, made from the help, offered no `--parent` for `edit`.
 

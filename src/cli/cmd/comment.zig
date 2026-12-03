@@ -25,6 +25,7 @@ pub const help =
     \\   --attach <file>            Attach an image with the comment (repeatable)
     \\   --original-author <name>   Imported: its author in the other tracker
     \\   --original-id <id>         Imported: its ID in the other tracker
+    \\   --local                    Here only, though this clone sends through a forge
     \\   -h, --help                 Show this help
     \\
 ;
@@ -46,6 +47,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     };
     var parser = common.argParser(ctx, argv, .{
         .command = "comment",
+        .writes = true,
         .help = help,
         .positionals = .{ .first = &issue_prefix },
         .flags = &flags,
@@ -92,7 +94,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         "comment message is empty",
     );
 
-    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const ref = common.resolveOne(B, repo, arena, ctx.err, prefix) orelse return common.exit_error;
     const short = uuid.shortId(ref.id());
     if (action == .add and files.items.len > 0) {

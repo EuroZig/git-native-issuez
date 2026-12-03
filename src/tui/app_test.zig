@@ -15,6 +15,7 @@ const timeline_view = @import("timeline_view.zig");
 const timeline_edit = @import("timeline_edit.zig");
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
+const mirror_setup = @import("mirror_setup.zig");
 const user_state = @import("user_state.zig");
 const milestone_filter = @import("milestone_filter.zig");
 const App = @import("app.zig").App;
@@ -445,6 +446,117 @@ test "detail: descriptions and comments as Markdown, r as written" {
     try testing.expect(h.shows("A *note*"));
     try h.press('r', .{});
     try testing.expect(!h.shows("**"));
+}
+
+test "copy: the detail view's buttons, the ID and the status message" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{ .title = "Doc", .body = "# Plan\n\n**as written**" });
+    try h.app.store.comment(id.slice(), "A *note*\n\nmore text");
+    h.app.state.openIssue(id.slice());
+    try h.draw();
+    const st = &h.app.state;
+    try testing.expectEqual(null, st.takeClipboard());
+    try testing.expect(h.shows("─ ⧉ copy  ✎ edit  e"));
+
+    try h.click(.{ .copy = .description });
+    try testing.expectEqualStrings("# Plan\n\n**as written**", st.takeClipboard().?);
+    try testing.expect(h.shows("copied description"));
+    // Once: the terminal has it.
+    try testing.expectEqual(null, st.takeClipboard());
+
+    const i = h.byTitle("Doc").?;
+    const at = for (h.snap().issues[i].comments, 0..) |cm, n| {
+        if (std.mem.eql(u8, cm.subject, "A *note*")) break n;
+    } else unreachable;
+    try h.click(.{ .copy = .{ .comment = @intCast(at) } });
+    try testing.expectEqualStrings("A *note*\n\nmore text", st.takeClipboard().?);
+
+    try h.click(.{ .copy = .id });
+    try testing.expectEqualStrings(issuez.format.uuid.shortId(id.slice()), st.takeClipboard().?);
+
+    // The message, as it was: not "copied the message".
+    st.fail("run: git issue auth login --host example.com", .{});
+    try h.draw();
+    try h.click(.{ .copy = .status });
+    try testing.expectEqualStrings(
+        "run: git issue auth login --host example.com",
+        st.takeClipboard().?,
+    );
+}
+
+test "copy: C's menu, from the list and in an issue" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{ .title = "Light and dark: palettes", .body = "Body" });
+    const short = issuez.format.uuid.shortId(id.slice());
+    try h.draw();
+    const st = &h.app.state;
+
+    try h.press('C', .{});
+    try testing.expect(st.modal.? == .menu);
+    try testing.expect(h.shows("Copy from #"));
+    // A letter jumps: Branch.
+    try h.press('b', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(st.modal == null);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&buf, "{s}-light-and-dark-palettes", .{short}),
+        st.takeClipboard().?,
+    );
+    try testing.expect(h.shows("copied Branch"));
+
+    try h.press(K.enter, .{});
+    try testing.expect(st.view == .detail);
+    try h.press('C', .{});
+    try h.press('r', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&buf, "#{s} Light and dark: palettes", .{short}),
+        st.takeClipboard().?,
+    );
+
+    // Nothing to copy from on the milestones view.
+    try h.press(K.escape, .{});
+    try h.press('3', .{});
+    try h.press('C', .{});
+    try testing.expect(st.modal == null);
+    try testing.expectEqual(null, st.takeClipboard());
+}
+
+test "theme: P's menu marks the choice and hands the new one over once" {
+    const h = try Harness.create();
+    defer h.destroy();
+    try h.draw();
+    const st = &h.app.state;
+    try testing.expectEqual(.system, st.theme);
+
+    try h.press('P', .{});
+    try testing.expect(st.modal.? == .menu);
+    try testing.expect(h.shows("Colors"));
+    try testing.expectEqual(0, st.modal.?.menu.selected);
+    // A letter jumps: Light.
+    try h.press('l', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(st.modal == null);
+    try testing.expectEqual(.light, st.takeTheme().?);
+    try testing.expectEqual(null, st.takeTheme());
+    try testing.expect(h.shows("colors: light"));
+
+    // Opened again, at the choice; Escape changes nothing.
+    try h.press('P', .{});
+    try testing.expectEqual(2, st.modal.?.menu.selected);
+    try h.press(K.escape, .{});
+    try testing.expectEqual(null, st.takeTheme());
+    try testing.expectEqual(.light, st.theme);
+    // In an issue, P is its parent.
+    _ = try h.app.store.create(.{ .title = "Child" });
+    try h.press('1', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.detail, st.view);
+    try h.press('P', .{});
+    try testing.expect(st.modal != null and !h.shows("Colors"));
 }
 
 test "board: move cards with keys and by dragging" {
@@ -3736,6 +3848,144 @@ test "sync: a sync that can't start says why; an automatic one only in the badge
     try testing.expect(h.shows("⇅ origin ⚠"));
 }
 
+test "sync: a push the forge says you can't make asks whether to send through it" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const Fake = struct {
+        var kinds: [4]sync_job.Kind = undefined;
+        var calls: u32 = 0;
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            kind: sync_job.Kind,
+            _: bool,
+            _: bool,
+        ) anyerror!void {
+            kinds[calls] = kind;
+            calls += 1;
+        }
+    };
+    var context: u8 = 0;
+    h.app.runner = .{ .context = &context, .start = Fake.start };
+    try h.press('y', .{});
+    var refused: sync_job.Summary = .{ .kind = .sync };
+    refused.setRemote("origin");
+    refused.fail("push to origin failed: permission denied", .{});
+    refused.setOffer("Send your issues and comments to GitHub (acme/app) as @ada?", .{});
+    h.app.syncDone(refused, 1_700_000_000);
+    try h.draw();
+    try testing.expect(h.app.state.modal.? == .confirm);
+    try testing.expect(h.shows("as @ada?"));
+    try testing.expect(h.shows("issue.origin.send"));
+
+    // Don't send: remembered, nothing runs.
+    h.app.state.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    const no = try h.sim.configGet(h.arena_state.allocator(), "issue.origin.send");
+    try testing.expectEqualStrings("false", no.?);
+    try testing.expectEqual(@as(u32, 1), Fake.calls);
+
+    // Asked again (here by hand), Send: remembered, and it sends now.
+    h.app.syncDone(refused, 1_700_000_010);
+    try h.press(K.enter, .{});
+    const yes = try h.sim.configGet(h.arena_state.allocator(), "issue.origin.send");
+    try testing.expectEqualStrings("true", yes.?);
+    try testing.expectEqual(@as(u32, 2), Fake.calls);
+    try testing.expectEqual(sync_job.Kind.push, Fake.kinds[1]);
+    // The local rules check is on.
+    try testing.expect(h.app.store.live.policy != null);
+}
+
+test "sync: what wants a token asks for it, then runs again; as you, once a session" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const Fake = struct {
+        var kinds: [4]sync_job.Kind = undefined;
+        var calls: u32 = 0;
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            kind: sync_job.Kind,
+            _: bool,
+            _: bool,
+        ) anyerror!void {
+            kinds[calls] = kind;
+            calls += 1;
+        }
+    };
+    Fake.calls = 0;
+    var context: u8 = 0;
+    h.app.runner = .{ .context = &context, .start = Fake.start };
+    var sign_in: FakeSignIn = .{ .h = h };
+    sign_in.install();
+
+    // Sending takes a token: the prompt, then the push again.
+    try h.press('Y', .{});
+    try h.press('p', .{});
+    var refused: sync_job.Summary = .{ .kind = .push };
+    refused.setRemote("origin");
+    refused.fail("sending to GitHub takes your token", .{});
+    refused.setSignIn(.github, "github.com", .send);
+    h.app.syncDone(refused, 1_700_000_000);
+    try h.draw();
+    try testing.expect(h.app.state.modal.?.prompt.secret);
+    try testing.expect(h.shows("Sign in to github.com"));
+    try testing.expect(h.shows("sending to GitHub takes your token: paste a token"));
+    const before = Fake.calls;
+    try h.typeText("ghp_secret");
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("github.com", sign_in.host);
+    try testing.expectEqual(before + 1, Fake.calls);
+    try testing.expectEqual(sync_job.Kind.push, Fake.kinds[Fake.calls - 1]);
+
+    // Not over a dialog with what the user typed: the message only.
+    h.app.state.sync.running = null;
+    try h.press('n', .{});
+    h.app.syncDone(refused, 1_700_000_010);
+    try testing.expect(h.app.state.modal.? != .prompt or !h.app.state.modal.?.prompt.secret);
+    try h.press(K.escape, .{});
+
+    // Not posted as you: said, and asked once a session.
+    var as_you: sync_job.Summary = .{ .kind = .sync };
+    as_you.setRemote("origin");
+    as_you.setSignIn(.github, "github.com", .as_you);
+    h.app.syncDone(as_you, 1_700_000_020);
+    try h.draw();
+    try testing.expect(h.app.state.modal.?.prompt.secret);
+    try h.press(K.escape, .{});
+    h.app.syncDone(as_you, 1_700_000_030);
+    try h.draw();
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(h.shows("not posted as you: no token for github.com"));
+}
+
+test "mirror: a forge that refuses the login asks for a token, then mirrors again" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    var fake: FakeMirror = .{};
+    h.app.mirror_runner = .{ .context = &fake, .start = FakeMirror.start };
+    var sign_in: FakeSignIn = .{ .h = h };
+    sign_in.install();
+    try h.press('Y', .{});
+    h.app.state.modal.?.sync_panel.mirrors = true;
+    try h.press('m', .{});
+    try testing.expectEqual(@as(u32, 1), fake.started);
+    var done: sync_job.Summary = .{};
+    done.setSignIn(.forgejo, "codeberg.org", .mirror);
+    h.app.mirrorDone(false, "mirrored, with failures: codeberg 0 in, 0 out", &done);
+    try h.draw();
+    try testing.expect(h.shows("Sign in to codeberg.org"));
+    try testing.expect(h.shows("codeberg.org refused the mirror's login"));
+    try h.typeText("tok");
+    try h.press(K.enter, .{});
+    // Refused: asked again; then taken, and the mirrors run again.
+    try testing.expect(h.shows("codeberg.org refused the token"));
+    try h.typeText("ghp_secret");
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(u32, 2), fake.started);
+    try testing.expect(fake.remote == null);
+}
+
 test "sync: an automatic one that fails turns the badge red, and the panel says why" {
     const h = try Harness.createWorld(.{ .clones = &.{
         .{ .name = "local", .config = &.{.{ .key = "remote.origin.url", .value = "sim:nowhere" }} },
@@ -4333,4 +4583,464 @@ test "custom views: a name is checked; a timeline draft holds the key back" {
     try h.press('4', .{});
     try testing.expectEqual(filter.Scope.open, s.tl_query.scope);
     try testing.expectEqual(filter.SortKey.start, s.tl_query.key);
+}
+
+/// Imports on the simulator, from a fake source, posting back at once as
+/// the TUI's worker does when its task ends.
+const InlineImport = struct {
+    const import_job = @import("import_job.zig");
+    const FakeSource = issuez.import.FakeSource;
+    const Job = import_job.Job(GitSim, FakeSource);
+
+    h: *Harness,
+    source: FakeSource,
+    job: ?Job = null,
+    plans: u32 = 0,
+    last_source: []const u8 = "",
+
+    fn install(self: *InlineImport) void {
+        self.h.app.import_runner = .{ .context = self, .plan = plan, .apply = apply };
+    }
+
+    fn plan(context: *anyopaque, text: []const u8) anyerror!void {
+        const self: *InlineImport = @ptrCast(@alignCast(context));
+        _ = try import_job.parseSource(self.h.arena_state.allocator(), text);
+        self.last_source = try self.h.arena_state.allocator().dupe(u8, text);
+        self.plans += 1;
+        const a = self.h.arena_state.allocator();
+        self.job = .init(self.h.app.store.repo(), &self.source);
+        var summary: import_job.Summary = .{};
+        const rows = self.job.?.planRows(a, &summary) orelse return self.h.app.importDone(summary);
+        const items: u32 = @intCast(self.job.?.plan.?.items.len);
+        self.h.app.importPlanned(summary.source(), rows, items);
+    }
+
+    fn apply(context: *anyopaque, selected: []const bool) anyerror!void {
+        const self: *InlineImport = @ptrCast(@alignCast(context));
+        const summary = self.job.?.apply(self.h.arena_state.allocator(), selected);
+        self.h.app.importDone(summary);
+    }
+};
+
+const import_t0: issuez.import.contract.Time = .{ .seconds = 1_600_000_000 };
+const import_octocat: issuez.import.contract.User = .{
+    .login = "octocat",
+    .id = 1,
+    .name = "Octo",
+};
+const import_issues = [_]issuez.import.contract.Issue{
+    .{ .number = 1, .title = "Crash on start", .author = import_octocat, .created = import_t0 },
+    .{
+        .number = 2,
+        .title = "Old idea",
+        .author = import_octocat,
+        .created = import_t0,
+        .state = .closed,
+        .closed = import_t0,
+    },
+    .{ .number = 3, .title = "Dark mode", .author = import_octocat, .created = import_t0 },
+};
+
+test "import: pick from the plan, then again adds nothing" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{
+        .name = "local",
+        .config = &.{.{ .key = "remote.origin.url", .value = "git@github.com:octo/demo.git" }},
+    }} });
+    defer h.destroy();
+    var runner: InlineImport = .{ .h = h, .source = .{ .issue_list = &import_issues } };
+    runner.install();
+
+    try h.press('I', .{});
+    const m = &h.app.state.modal.?;
+    try testing.expectEqualStrings("github:octo/demo", m.prompt.input.text());
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(u32, 1), runner.plans);
+    // Open ones are marked, the closed one isn't.
+    try testing.expect(h.shows("Import from github:octo/demo"));
+    try testing.expect(h.shows("#1 Crash on start"));
+    try testing.expect(h.shows("2 marked"));
+    const p = &h.app.state.modal.?.picker;
+    try testing.expectEqual(@as(usize, 3), p.items.len);
+    try testing.expect(p.items[0].marked and !p.items[1].marked and p.items[2].marked);
+    // Not #3 either.
+    try h.press(K.down, .{});
+    try h.press(K.down, .{});
+    try h.press(K.tab, .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(h.shows("imported 1, updated 0 from github:octo/demo"));
+    try testing.expect(h.byTitle("Crash on start") != null);
+    try testing.expect(h.byTitle("Dark mode") == null);
+    try testing.expect(h.shows("Crash on start"));
+
+    // The rest, later; what is there already isn't offered.
+    try h.press('I', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("1 up to date"));
+    try testing.expectEqual(@as(usize, 2), h.app.state.modal.?.picker.items.len);
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    try testing.expect(h.app.state.modal == null);
+}
+
+test "import: a source that fails says why" {
+    const h = try Harness.create();
+    defer h.destroy();
+    var runner: InlineImport = .{ .h = h, .source = .{ .check_error = error.NotSignedIn } };
+    runner.install();
+    try h.press('I', .{});
+    try testing.expectEqualStrings("", h.app.state.modal.?.prompt.input.text());
+    try h.typeText("gitlab:a/b");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("the repository's URL, or github:owner/repo"));
+    try testing.expect(h.app.state.modal != null);
+    for (0..10) |_| try h.press(K.backspace, .{});
+    try h.typeText("github:a/b");
+    try h.press(K.enter, .{});
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(h.shows("import from github:octo/demo failed: fake: sign in"));
+}
+
+/// Signs in inline: takes the token if it is `good`, else the forge
+/// refuses it; and stops `clears`'s error, as a saved token would.
+const FakeSignIn = struct {
+    h: *Harness,
+    good: []const u8 = "ghp_secret",
+    clears: ?*@FieldType(issuez.import.FakeSource, "check_error") = null,
+    tokens: u32 = 0,
+    host: []const u8 = "",
+
+    fn install(self: *FakeSignIn) void {
+        self.h.app.sign_in_runner = .{ .context = self, .start = start };
+    }
+
+    fn start(
+        context: *anyopaque,
+        forge: issuez.import.contract.Forge,
+        host: []const u8,
+        token: []const u8,
+    ) anyerror!void {
+        const self: *FakeSignIn = @ptrCast(@alignCast(context));
+        self.tokens += 1;
+        self.host = try self.h.arena_state.allocator().dupe(u8, host);
+        const good = std.mem.eql(u8, token, self.good);
+        if (good) if (self.clears) |c| {
+            c.* = null;
+        };
+        self.h.app.signedIn(.{
+            .forge = forge,
+            .host = self.host,
+            .outcome = if (good) .{ .saved = "ada" } else .refused,
+        });
+    }
+};
+
+test "import: refused, a token prompt signs in and reads again" {
+    const h = try Harness.create();
+    defer h.destroy();
+    var runner: InlineImport = .{
+        .h = h,
+        .source = .{ .check_error = error.NotSignedIn, .issue_list = &import_issues },
+    };
+    runner.install();
+    var sign_in: FakeSignIn = .{ .h = h, .clears = &runner.source.check_error };
+    sign_in.install();
+    try h.press('I', .{});
+    try h.typeText("github:a/b");
+    try h.press(K.enter, .{});
+    const m = &h.app.state.modal.?;
+    try testing.expect(m.* == .prompt and m.prompt.secret);
+    try testing.expect(h.shows("Sign in to github.com"));
+    try testing.expect(h.shows("settings/tokens/new"));
+    // Refused: asked again.
+    try h.typeText("wrong");
+    try h.press(K.enter, .{});
+    try testing.expect(h.app.state.modal.?.prompt.secret);
+    try testing.expect(h.shows("github.com refused the token"));
+    try h.typeText("ghp_secret");
+    try testing.expect(!h.shows("ghp_secret"));
+    try testing.expect(h.shows("••••"));
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(u32, 2), sign_in.tokens);
+    try testing.expectEqualStrings("github.com", sign_in.host);
+    try testing.expectEqual(@as(u32, 2), runner.plans);
+    try testing.expect(h.shows("#1 Crash on start"));
+}
+
+test "import: without a runner, I says so" {
+    const h = try Harness.create();
+    defer h.destroy();
+    try h.press('I', .{});
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(h.shows("importing isn't available here"));
+}
+
+const FakeMirror = struct {
+    started: u32 = 0,
+
+    remote: ?[]const u8 = null,
+
+    fn start(context: *anyopaque, remote: ?[]const u8) anyerror!void {
+        const m: *FakeMirror = @ptrCast(@alignCast(context));
+        m.started += 1;
+        m.remote = remote;
+    }
+};
+
+test "sync panel: the mirrors of .gitissuez, and m runs them" {
+    const h = try Harness.createWorld(.{ .seed = 5, .clones = &.{
+        .{ .name = "local", .config = &.{
+            .{ .key = "remote.origin.url", .value = "sim:hub" },
+            .{ .key = "issue.mirror.codeberg.trusted", .value = "forgejo:codeberg.org/acme/app" },
+        } },
+        .{ .name = "hub" },
+    }, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:acme/app\n" ++
+            "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+    }} });
+    defer h.destroy();
+    var fake: FakeMirror = .{};
+    h.app.mirror_runner = .{ .context = &fake, .start = FakeMirror.start };
+    try h.press('Y', .{});
+    try testing.expect(h.app.state.modal.?.sync_panel.mirrors);
+    try testing.expect(h.shows("Mirrors (2)"));
+    try testing.expect(h.shows("github:acme/app · never run · 0 of 0 issues there"));
+    try testing.expect(h.shows("not trusted here"));
+    try testing.expect(h.shows("Mirror  m"));
+    try h.press('m', .{});
+    try testing.expectEqual(@as(u32, 1), fake.started);
+    try testing.expect(h.shows("mirroring…"));
+    h.app.mirrorDone(true, "mirrored: github 1 in, 0 out · codeberg 0 in, 1 out", &.{});
+    try h.draw();
+    try testing.expect(h.shows("mirrored: github 1 in"));
+    try testing.expect(h.app.state.modal.? == .sync_panel);
+}
+
+test "sync: y invokes the full pipeline once with the selected remote" {
+    const trusted = "forgejo:codeberg.org/acme/app";
+    for ([_]bool{ true, false }) |on| {
+        const h = try Harness.createWorld(.{ .seed = 6, .clones = &.{
+            .{ .name = "local", .config = &.{
+                .{ .key = "remote.origin.url", .value = "sim:hub" },
+                .{ .key = "remote.backup.url", .value = "sim:backup" },
+                .{ .key = "issue.remote", .value = "backup" },
+                .{ .key = "issue.mirror.codeberg.trusted", .value = trusted },
+                .{ .key = "issue.mirroronsync", .value = if (on) "true" else "false" },
+            } },
+            .{ .name = "hub" },
+        }, .files = &.{.{
+            .path = ".gitissuez",
+            .data = "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+        }} });
+        defer h.destroy();
+        var fake: FakeMirror = .{};
+        h.app.mirror_runner = .{ .context = &fake, .start = FakeMirror.start };
+        try h.press('y', .{});
+        try h.press('y', .{});
+        try testing.expectEqual(@as(u32, 1), fake.started);
+        try testing.expectEqualStrings("backup", fake.remote.?);
+    }
+}
+
+test "forges: F sets up the mirrors; added from a git remote, trusted, primary, settings" {
+    const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{.{ .name = "local", .config = &.{
+        .{ .key = "remote.origin.url", .value = "sim:hub" },
+        .{ .key = "remote.codeberg.url", .value = "git@codeberg.org:acme/app.git" },
+    } }} });
+    defer h.destroy();
+    try h.press('F', .{});
+    try testing.expect(h.app.state.modal.? == .mirror_setup);
+    try testing.expect(h.shows("Forges (0)"));
+    try testing.expect(h.shows("+ Add a forge"));
+    try testing.expect(h.shows("Max writes"));
+    // a: the git remotes that are a repository's, then another URL.
+    try h.press('a', .{});
+    try testing.expect(h.shows("codeberg  git@codeberg.org:acme/app.git"));
+    try testing.expect(h.shows("Another URL"));
+    try h.press(K.enter, .{});
+    // The name proposed: kept.
+    try testing.expect(h.app.state.modal.?.prompt.input.text().len > 0);
+    try testing.expectEqualStrings("codeberg", h.app.state.modal.?.prompt.input.text());
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("added codeberg"));
+    try testing.expectEqualStrings(
+        "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+        h.sim.readFile(".gitissuez").?,
+    );
+    try testing.expect(h.shows("trusted here"));
+    try testing.expect(h.shows("Forges (1)"));
+    // p: the primary; ★ shows it.
+    try h.press('p', .{});
+    try testing.expect(h.shows("★ codeberg"));
+    const after_p = h.app.state.modal.?.mirror_setup;
+    try testing.expect(after_p.rows[after_p.selected] == .mirror);
+    try testing.expectEqualStrings("[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n\n" ++
+        "[mirrors]\n\tprimary = codeberg\n", h.sim.readFile(".gitissuez").?);
+    // A setting: max writes 100, then empty, the default again.
+    const setup = &h.app.state.modal.?.mirror_setup;
+    setup.select(.{ .setting = .max_writes });
+    try h.press(K.enter, .{});
+    // It opens with the value it has.
+    try testing.expectEqualStrings("500", h.app.state.modal.?.prompt.input.text());
+    h.app.state.modal.?.prompt.input.clear();
+    try h.typeText("100");
+    try h.press(K.enter, .{});
+    const file = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.indexOf(u8, file, "maxWrites = 100") != null);
+    h.app.state.modal.?.mirror_setup.select(.{ .setting = .max_writes });
+    try h.press(K.enter, .{});
+    const field = &h.app.state.modal.?.prompt.input;
+    field.clear();
+    try h.press(K.enter, .{});
+    try testing.expect(std.mem.indexOf(u8, h.sim.readFile(".gitissuez").?, "maxWrites") == null);
+    try testing.expect(h.shows("(default)"));
+    // Another URL, on an instance not known: which forge, then the name.
+    try h.press('a', .{});
+    h.app.state.modal.?.menu.selected = @intCast(h.app.state.modal.?.menu.options.len - 1);
+    try h.press(K.enter, .{});
+    try h.typeText("https://git.example.com/acme/app");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Which forge is git.example.com?"));
+    h.app.state.modal.?.menu.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("example", h.app.state.modal.?.prompt.input.text());
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("gitea:git.example.com/acme/app"));
+    // t: not trusted here; d: removed, after asking.
+    h.app.state.modal.?.mirror_setup.select(.{ .mirror = "example" });
+    try h.press('t', .{});
+    try testing.expect(h.shows("not trusted here (t)"));
+    try h.press('d', .{});
+    try testing.expect(h.shows("Remove the forge example?"));
+    h.app.state.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("removed example"));
+    try testing.expect(std.mem.indexOf(u8, h.sim.readFile(".gitissuez").?, "example") == null);
+}
+
+test "forges: this clone's sending as you, auto, on or off" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const a = h.arena_state.allocator();
+    try h.press('F', .{});
+    try testing.expect(h.shows("This clone  git config issue.origin.send"));
+    h.app.state.modal.?.mirror_setup.select(.send);
+    try h.draw();
+    try testing.expect(h.shows("Send as you"));
+    try testing.expect(h.shows("auto  (default)"));
+    // Off: never, and nothing asked.
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Send to the forge as you (origin)"));
+    h.app.state.modal.?.menu.selected = 2;
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("false", (try h.sim.configGet(a, "issue.origin.send")).?);
+    try testing.expect(h.app.state.modal.? == .mirror_setup);
+    try testing.expect(h.shows("for origin: off"));
+    // Auto again: unset.
+    try h.press(K.enter, .{});
+    try testing.expectEqual(2, h.app.state.modal.?.menu.selected);
+    h.app.state.modal.?.menu.selected = 0;
+    try h.press(K.enter, .{});
+    try testing.expect(try h.sim.configGet(a, "issue.origin.send") == null);
+    try testing.expect(h.shows("auto  (default)"));
+}
+
+test "forges: people from the logins the forges saw, a person by hand, [issue] settings" {
+    const local: []const GitSim.World.Clone = &.{.{ .name = "local" }};
+    const h = try Harness.createWorld(.{ .seed = 8, .clones = local, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[mirror \"github\"]\n\turl = github:acme/app\n",
+    }} });
+    defer h.destroy();
+    const ada: issuez.engine.Signature = .{
+        .name = "Ada",
+        .email = "1+ada@users.noreply.github.com",
+        .time = 1_700_000_000,
+        .tz_offset_minutes = 0,
+    };
+    _ = try h.app.store.repo().create(h.arena_state.allocator(), .{
+        .title = "From GitHub",
+        .author = ada,
+    }, .{});
+    try h.app.store.reload();
+    try h.press('F', .{});
+    const pick = struct {
+        fn row(hh: *Harness, tag: std.meta.Tag(mirror_setup.MirrorSetup.Row)) void {
+            const p = &hh.app.state.modal.?.mirror_setup;
+            for (p.rows, 0..) |r, n| if (r == tag) {
+                p.selected = @intCast(n);
+                return;
+            };
+        }
+    }.row;
+    // The logins seen: asked, then added.
+    pick(h, .add_people);
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Add 1 people to .gitissuez?"));
+    try testing.expect(h.shows("Ada:  github ada"));
+    h.app.state.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("added 1 people"));
+    try testing.expect(h.shows("github ada"));
+    // Their email.
+    h.app.state.modal.?.mirror_setup.select(.{ .person = "ada" });
+    try h.press(K.enter, .{});
+    h.app.state.modal.?.menu.selected = 1;
+    try h.press(K.enter, .{});
+    try h.typeText("ada@acme.org");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Ada <ada@acme.org>"));
+    // One by hand, then removed.
+    pick(h, .add_person);
+    try h.press(K.enter, .{});
+    try h.typeText("Grace Hopper");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("added Grace Hopper as grace"));
+    try h.press('d', .{});
+    try testing.expect(h.shows("Remove the person grace?"));
+    h.app.state.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("removed grace"));
+    // [issue]: hours per day 6, then one it doesn't take.
+    h.app.state.modal.?.mirror_setup.select(.{ .issue_setting = .hours_per_day });
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("8", h.app.state.modal.?.prompt.input.text());
+    h.app.state.modal.?.prompt.input.clear();
+    try h.typeText("6");
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(u8, 6), h.app.store.snap.settings.hours_per_day);
+    h.app.state.modal.?.mirror_setup.select(.{ .issue_setting = .hours_per_day });
+    try h.press(K.enter, .{});
+    h.app.state.modal.?.prompt.input.clear();
+    try h.typeText("30");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Hours per day: not one it takes"));
+    try testing.expectEqualStrings("[mirror \"github\"]\n\turl = github:acme/app\n\n" ++
+        "[person \"ada\"]\n\tname = Ada\n\tgithub = ada\n\temail = ada@acme.org\n\n" ++
+        "[issue]\n\thoursPerDay = 6\n", h.sim.readFile(".gitissuez").?);
+}
+
+test "views: the repository's from .gitissuez, beside your own, read-only" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"bugs\"]\n\tkey = 7\n\tfilter = label:bug\n" ++
+            "[view \"mine\"]\n\tkey = 8\n",
+    }} });
+    defer h.destroy();
+    // One of your own on 8, named otherwise: the repository's 8 waits.
+    _ = try custom_view.load(&h.app.state, &.{.{ .name = "own", .key = 8 }});
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(h.shows("7 ⌂ bugs"));
+    try testing.expect(h.shows("8 own"));
+    try testing.expect(!h.shows("mine"));
+    // Not written to the state file.
+    const saved = try custom_view.toSaved(&h.app.state, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try h.press('7', .{});
+    try testing.expect(h.app.state.custom.? == custom_view.slotOf('7').?);
+    try h.click(.{ .command = .delete_view });
+    try testing.expect(h.shows("bugs is the repository's view: change it in .gitissuez"));
+    try testing.expect(h.app.state.views[custom_view.slotOf('7').?] != null);
 }

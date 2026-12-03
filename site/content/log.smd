@@ -16,6 +16,32 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.7.0]($section.id('v0.7.0').data('date','2026-12-03'))
+
+- **Forge sync:** one `git issue sync` keeps the repository, its git remote
+  and mirrors on GitHub, Gitea and Forgejo the same, both ways: issues,
+  comments, labels, milestones, reactions, sub-issues and blockers, images.
+  It runs from a clone, cron or CI. `git issue mirror add <url>` and `F` in
+  the TUI set the forges up in a committed `.gitissuez`. A plain sync runs
+  the mirrors only in CI, unless you ask for them.
+- **No `gh` or `gt` needed:** import, export and sync talk to the forges
+  over HTTP. `git issue auth login` saves a token.
+- **Without push access:** sync sends your issues and comments through the
+  forge as you, and the mirror brings them in under the same IDs.
+- **Light and dark:** the terminal UI follows the terminal's light or dark
+  theme, also when it changes. `P` picks dark or light instead, with their
+  own background, and keeps the choice; `--light` and `--dark` pick for
+  one session.
+- **Copy:** `C` in the terminal UI copies an issue's ID, title, a branch
+  name, its description or links; ⧉ copies a description or a comment, and
+  a click copies an `#ID`, a forge link or the status message.
+- **What waits where:** `git issue ls --workflow review` lists the open
+  issues in a workflow state.
+
+>[]($block.attrs('note'))
+>A C host needs the 0.7.0 `issuez.h`; the C API is unchanged. The format
+>stays at `Format-Version: 1`.
+
 # [v0.6.0]($section.id('v0.6.0').data('date','2026-11-18'))
 
 - **Your own order:** the board is in an order you set by hand. Drag a card

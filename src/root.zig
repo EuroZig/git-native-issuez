@@ -35,6 +35,7 @@ pub const format = struct {
     pub const attachment = @import("format/attachment.zig");
     pub const time = @import("format/time.zig");
     pub const rank = @import("format/rank.zig");
+    pub const gitconfig = @import("format/gitconfig.zig");
 };
 
 pub const model = struct {
@@ -52,6 +53,8 @@ pub const Catalog = milestone.Catalog;
 pub const attachments = @import("engine/attachments.zig");
 pub const Attachments = attachments.Attachments;
 pub const settings = @import("engine/settings.zig");
+/// `.gitissuez`, the repository's own config.
+pub const repo_config = @import("engine/repo_config.zig");
 pub const errors = @import("engine/errors.zig");
 pub const changes = @import("engine/changes.zig");
 pub const purge = @import("engine/purge.zig");
@@ -73,6 +76,62 @@ pub const schedule = @import("engine/schedule.zig");
 /// Placing an issue in an order set by hand (`X-Rank`).
 pub const order = @import("engine/order.zig");
 pub const Settings = settings.Settings;
+/// Exporting to and mirroring between forges (docs/mirror.md).
+pub const mirror = struct {
+    pub const state = @import("mirror/state.zig");
+    pub const text = @import("mirror/text.zig");
+    pub const refs = @import("mirror/refs.zig");
+    pub const labels = @import("mirror/labels.zig");
+    pub const images = @import("mirror/images.zig");
+    pub const milestones = @import("mirror/milestones.zig");
+    pub const people = @import("mirror/people.zig");
+    /// The property test, for test/mirror_sim.zig.
+    pub const sim = @import("mirror/sim.zig");
+    pub const exporter = @import("mirror/Exporter.zig");
+    pub const Exporter = exporter.Exporter;
+    pub const run = @import("mirror/Mirror.zig");
+    pub const Mirror = run.Mirror;
+    /// Sending your own writes through a forge, for a clone that can't
+    /// push (`sent` records what went).
+    pub const sent = @import("mirror/sent.zig");
+    pub const sender = @import("mirror/Sender.zig");
+    pub const Sender = sender.Sender;
+    /// Sync's `DeliveryCheck` for a clone that sends through a forge.
+    pub const delivery = @import("mirror/delivery.zig");
+};
+/// Importing issues from GitHub, Gitea and Forgejo (docs/import.md).
+pub const import = struct {
+    pub const contract = @import("import/contract.zig");
+    pub const FakeSource = @import("import/FakeSource.zig");
+    pub const FakeForge = @import("import/FakeForge.zig");
+    pub const assertForge = contract.assertForge;
+    pub const rest = @import("import/rest.zig");
+    pub const Rest = rest.Rest;
+    pub const cli = @import("import/cli.zig");
+    pub const http = @import("import/http.zig");
+    pub const Http = http.Http;
+    /// The transport and forge for a repository: HTTP or the CLIs.
+    pub const connect = @import("import/connect.zig");
+    pub const Importer = @import("import/Importer.zig").Importer;
+    pub const importer = @import("import/Importer.zig");
+
+    pub const assertSource = contract.assertSource;
+    pub const assertTransport = contract.assertTransport;
+    pub const Repository = contract.Repository;
+    pub const Forge = contract.Forge;
+};
+/// Tokens for the forges: which one a host gets, and the store `git issue
+/// auth login` saves them in (docs/auth.md).
+pub const auth = struct {
+    pub const store = @import("auth/store.zig");
+    pub const token = @import("auth/token.zig");
+    /// `git issue auth login`'s check and save.
+    pub const login = @import("auth/login.zig");
+    pub const resolve = token.resolve;
+    pub const Credential = token.Credential;
+};
+/// The user's own folders: where the TUI's state and the auth store live.
+pub const userdir = @import("userdir.zig");
 /// The 7-character ID upstream prints, of an issue or milestone ID.
 pub const shortId = format.uuid.shortId;
 
@@ -93,6 +152,7 @@ pub const Edit = engine.Edit;
 pub const MilestoneEdit = engine.MilestoneEdit;
 pub const CommentSpec = engine.CommentSpec;
 pub const StateSpec = engine.StateSpec;
+pub const ExportRecord = engine.ExportRecord;
 pub const ReactSpec = engine.ReactSpec;
 pub const DeleteSpec = engine.DeleteSpec;
 pub const CommentEventSpec = engine.CommentEventSpec;
@@ -116,7 +176,34 @@ test {
     _ = format.attachment;
     _ = format.time;
     _ = format.rank;
+    _ = format.gitconfig;
+    _ = repo_config;
     _ = model.issue;
+    _ = import.contract;
+    _ = import.FakeSource;
+    _ = import.rest;
+    _ = import.cli;
+    _ = import.http;
+    _ = import.connect;
+    _ = auth.store;
+    _ = auth.token;
+    _ = userdir;
+    _ = @import("import/head.zig");
+    _ = import.importer;
+    _ = import.FakeForge;
+    _ = mirror.state;
+    _ = mirror.text;
+    _ = mirror.refs;
+    _ = mirror.labels;
+    _ = mirror.images;
+    _ = mirror.milestones;
+    _ = mirror.people;
+    _ = mirror.sim;
+    _ = mirror.exporter;
+    _ = mirror.run;
+    _ = mirror.sent;
+    _ = mirror.sender;
+    _ = mirror.delivery;
     _ = engine;
     _ = sync;
     _ = purge;

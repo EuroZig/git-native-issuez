@@ -1,0 +1,343 @@
+//! Milestones as objects (decision 8 on 39debbe): the catalog's
+//! (`refs/milestones/*`) and each forge's, paired in the mirror state
+//! (`state.Milestone`; by name the first time). A run takes what changed
+//! on every forge into the catalog first (field by field: the forge's
+//! change wins unless the catalog changed it later), then gives every
+//! forge the catalog's: name, description, due date, and state (open, or
+//! closed for completed and retired).
+//!
+//! Nothing is deleted. A milestone the forge no longer has is retired
+//! here; a retired one is closed on the forges. A milestone only a forge
+//! has comes into the catalog.
+//!
+//! Issues name their milestone by its name on forges: a rename here or
+//! there renames it in each forge's issue snapshots too (`renamed`), so
+//! the issues don't count as changed.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ic = @import("../import/contract.zig");
+const repo_mod = @import("../engine/repo.zig");
+const milestone_mod = @import("../engine/milestone.zig");
+const fields_fmt = @import("../format/fields.zig");
+const state_mod = @import("state.zig");
+
+const fingerprint = state_mod.fingerprint;
+
+pub fn Sync(comptime B: type, comptime F: type) type {
+    return struct {
+        const Repo = repo_mod.Repo(B);
+        const Catalog = milestone_mod.Catalog(B);
+        const Hub = milestone_mod.Milestone;
+
+        pub const Target = struct {
+            name: []const u8,
+            forge: *F,
+            state: *state_mod.State,
+            budget: ?*ic.WriteBudget = null,
+        };
+
+        pub const Failure = struct { target: usize, err: anyerror };
+
+        pub const Outcome = struct {
+            /// Per target: its state changed.
+            changed: []bool,
+            failures: []const Failure,
+            /// Catalog milestones made or changed.
+            hub_writes: u32 = 0,
+            forge_writes: u32 = 0,
+        };
+
+        pub const Error = Repo.Error || error{OutOfMemory};
+
+        pub fn run(arena: Allocator, repo: Repo, targets: []const Target) Error!Outcome {
+            const cat = Catalog.fromRepo(repo);
+            var out: Outcome = .{
+                .changed = try arena.alloc(bool, targets.len),
+                .failures = &.{},
+            };
+            @memset(out.changed, false);
+            var failures: std.ArrayList(Failure) = .empty;
+            const remote = try arena.alloc(?[]const ic.Milestone, targets.len);
+            // In.
+            for (targets, 0..) |t, i| {
+                remote[i] = t.forge.milestones(arena) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try failures.append(arena, .{ .target = i, .err = err });
+                    continue;
+                };
+                try pullOne(arena, cat, targets, i, remote[i].?, &out);
+            }
+            // Out.
+            for (targets, 0..) |_, i| {
+                const there = remote[i] orelse continue;
+                for (try cat.list(arena)) |m| {
+                    pushOne(arena, targets, i, m, there, &out) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try failures.append(arena, .{ .target = i, .err = err });
+                        break;
+                    };
+                }
+            }
+            out.failures = failures.items;
+            return out;
+        }
+
+        fn dueText(arena: Allocator, d: ?fields_fmt.Date) Allocator.Error!?[]const u8 {
+            const date = d orelse return null;
+            return try std.fmt.allocPrint(arena, "{f}", .{date});
+        }
+
+        fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
+            return std.mem.eql(u8, a orelse "", b orelse "");
+        }
+
+        fn stateOf(s: fields_fmt.MilestoneStatus) ic.State {
+            return if (s == .open) .open else .closed;
+        }
+
+        fn snapOf(uuid: []const u8, r: ic.Milestone) state_mod.Milestone {
+            return .{
+                .uuid = uuid,
+                .id = r.id,
+                .title = r.title,
+                .description = fingerprint(std.mem.trim(u8, r.description, " \t\r\n")),
+                .due = r.due,
+                .state = r.state,
+            };
+        }
+
+        fn byId(st: *state_mod.State, id: u64) ?*state_mod.Milestone {
+            for (st.milestones.items) |*m| if (m.id == id) return m;
+            return null;
+        }
+
+        fn findHub(all: []const Hub, uuid: []const u8) ?Hub {
+            for (all) |m| if (std.mem.eql(u8, m.id, uuid)) return m;
+            return null;
+        }
+
+        /// A catalog milestone not paired on this forge yet, by name.
+        fn unpairedByName(st: *state_mod.State, all: []const Hub, name: []const u8) ?Hub {
+            for (all) |m| {
+                if (!std.mem.eql(u8, m.name, name)) continue;
+                if (st.milestoneOf(m.id) == null) return m;
+            }
+            return null;
+        }
+
+        fn pullOne(
+            arena: Allocator,
+            cat: Catalog,
+            targets: []const Target,
+            i: usize,
+            there: []const ic.Milestone,
+            out: *Outcome,
+        ) Error!void {
+            const st = targets[i].state;
+            var all = try cat.list(arena);
+            for (there) |r| {
+                const snap = byId(st, r.id) orelse {
+                    if (unpairedByName(st, all, r.title)) |m| {
+                        // Paired; the catalog's goes out.
+                        try st.milestones.append(arena, snapOf(m.id, r));
+                    } else {
+                        const made = try cat.create(arena, .{
+                            .name = r.title,
+                            .description = r.description,
+                            .due = if (r.due) |d| fields_fmt.Date.parse(d) else null,
+                            .status = if (r.state == .closed) .completed else .open,
+                        }, .{});
+                        out.hub_writes += 1;
+                        try st.milestones.append(arena, snapOf(made.id, r));
+                        all = try cat.list(arena);
+                    }
+                    out.changed[i] = true;
+                    continue;
+                };
+                const h = findHub(all, snap.uuid) orelse {
+                    // Gone from the catalog: paired anew next time.
+                    removeSnap(st, snap.uuid);
+                    out.changed[i] = true;
+                    continue;
+                };
+                var spec: Catalog.EditSpec = .{};
+                var any = false;
+                // The forge's change wins, unless the catalog's is later.
+                const theirs = r.updated >= h.updated;
+                const desc = std.mem.trim(u8, r.description, " \t\r\n");
+                const hub_due = try dueText(arena, h.due);
+                if (!std.mem.eql(u8, r.title, snap.title)) {
+                    if (theirs or std.mem.eql(u8, h.name, snap.title)) {
+                        if (!std.mem.eql(u8, h.name, r.title)) {
+                            spec.name = r.title;
+                            any = true;
+                        }
+                    }
+                }
+                if (!std.mem.eql(u8, &fingerprint(desc), &snap.description)) {
+                    const hub_same = std.mem.eql(
+                        u8,
+                        &fingerprint(std.mem.trim(u8, h.description, " \t\r\n")),
+                        &snap.description,
+                    );
+                    if (theirs or hub_same) {
+                        spec.description = desc;
+                        any = true;
+                    }
+                }
+                if (!eqlOpt(r.due, snap.due) and (theirs or eqlOpt(hub_due, snap.due))) {
+                    if (!eqlOpt(r.due, hub_due)) {
+                        spec.due = if (r.due) |d|
+                            if (fields_fmt.Date.parse(d)) |x| .{ .set = x } else null
+                        else
+                            .clear;
+                        any = any or spec.due != null;
+                    }
+                }
+                if (r.state != snap.state and (theirs or stateOf(h.status) == snap.state)) {
+                    const want: fields_fmt.MilestoneStatus = if (r.state == .open)
+                        .open
+                    else if (h.status == .retired) .retired else .completed;
+                    if (want != h.status) {
+                        spec.status = want;
+                        any = true;
+                    }
+                }
+                const old_title = snap.title;
+                snap.* = snapOf(snap.uuid, r);
+                out.changed[i] = true;
+                if (!any) continue;
+                _ = cat.edit(arena, h.id, spec, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Refused here (a name in use): the catalog's goes out.
+                    else => continue,
+                };
+                out.hub_writes += 1;
+                if (spec.name) |new| try renamedOn(arena, st, old_title, new);
+                all = try cat.list(arena);
+            }
+            // Gone there: retired here, never deleted.
+            var k: usize = 0;
+            while (k < st.milestones.items.len) {
+                const s = st.milestones.items[k];
+                const still = for (there) |r| {
+                    if (r.id == s.id) break true;
+                } else false;
+                if (still) {
+                    k += 1;
+                    continue;
+                }
+                _ = st.milestones.orderedRemove(k);
+                out.changed[i] = true;
+                const h = findHub(all, s.uuid) orelse continue;
+                if (h.status == .retired) continue;
+                _ = cat.edit(arena, h.id, .{
+                    .status = .retired,
+                    .message = "Retire milestone\n\nIt was deleted on a mirror.",
+                }, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                out.hub_writes += 1;
+            }
+        }
+
+        fn removeSnap(st: *state_mod.State, uuid: []const u8) void {
+            for (st.milestones.items, 0..) |m, n| if (std.mem.eql(u8, m.uuid, uuid)) {
+                _ = st.milestones.orderedRemove(n);
+                return;
+            };
+        }
+
+        fn pushOne(
+            arena: Allocator,
+            targets: []const Target,
+            i: usize,
+            m: Hub,
+            there: []const ic.Milestone,
+            out: *Outcome,
+        ) !void {
+            const forge = targets[i].forge;
+            const st = targets[i].state;
+            const due = try dueText(arena, m.due);
+            const desc = std.mem.trim(u8, m.description, " \t\r\n");
+            const want_state = stateOf(m.status);
+            if (st.milestoneOf(m.id) == null) for (there) |r| {
+                if (!std.mem.eql(u8, r.title, m.name) or byId(st, r.id) != null) continue;
+                try st.milestones.append(arena, snapOf(m.id, r));
+                out.changed[i] = true;
+                break;
+            };
+            const snap = st.milestoneOf(m.id) orelse {
+                // A retired one nobody there has seen stays here.
+                if (m.status == .retired) return;
+                if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
+                const made = try forge.createMilestone(arena, .{
+                    .title = m.name,
+                    .description = desc,
+                    .due = due,
+                    .state = want_state,
+                });
+                out.forge_writes += 1;
+                try st.milestones.append(arena, .{
+                    .uuid = m.id,
+                    .id = made.id,
+                    .title = m.name,
+                    .description = fingerprint(desc),
+                    .due = due,
+                    .state = want_state,
+                });
+                out.changed[i] = true;
+                return;
+            };
+            var p: ic.MilestonePatch = .{};
+            var any = false;
+            if (!std.mem.eql(u8, snap.title, m.name)) {
+                p.title = m.name;
+                any = true;
+            }
+            if (!std.mem.eql(u8, &snap.description, &fingerprint(desc))) {
+                p.description = desc;
+                any = true;
+            }
+            if (!eqlOpt(snap.due, due)) {
+                p.due = due orelse "";
+                any = true;
+            }
+            if (snap.state != want_state) {
+                p.state = want_state;
+                any = true;
+            }
+            if (!any) return;
+            if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
+            try forge.editMilestone(arena, snap.id, p);
+            out.forge_writes += 1;
+            const old_title = snap.title;
+            snap.* = .{
+                .uuid = m.id,
+                .id = snap.id,
+                .title = m.name,
+                .description = fingerprint(desc),
+                .due = due,
+                .state = want_state,
+            };
+            out.changed[i] = true;
+            if (p.title) |new| try renamedOn(arena, targets[i].state, old_title, new);
+        }
+
+        /// Issue snapshots naming `old` name `new`: the forge renamed it on
+        /// its issues itself.
+        fn renamedOn(
+            arena: Allocator,
+            st: *state_mod.State,
+            old: []const u8,
+            new: []const u8,
+        ) Allocator.Error!void {
+            const copy = try arena.dupe(u8, new);
+            for (st.issues.items) |*x| if (x.milestone) |ms| {
+                if (std.mem.eql(u8, ms, old)) x.milestone = copy;
+            };
+        }
+    };
+}

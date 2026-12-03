@@ -10,7 +10,7 @@ const term = @import("markdown-term");
 const ui = @import("ui.zig");
 const text_mod = @import("text.zig");
 
-const palette = ui.palette;
+const palette = &ui.palette;
 
 /// A text's blocks, measured for one width.
 pub const Doc = struct {

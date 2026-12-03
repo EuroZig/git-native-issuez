@@ -27,6 +27,10 @@ pub const Filter = struct {
     /// `<uuid> <email>` value.
     assignee: ?[]const u8 = null,
     priority: ?Priority = null,
+    /// The workflow state it is in: its own, else the first of
+    /// `workflow_states` (format.md §3). A done issue is in none.
+    workflow: ?[]const u8 = null,
+    workflow_states: []const []const u8 = &fields_fmt.default_workflow,
     /// false hides deleted issues, true shows only those, null both.
     deleted: ?bool = false,
 
@@ -37,7 +41,15 @@ pub const Filter = struct {
         if (f.label) |l| if (!labels_fmt.contains(issue.labels, l)) return false;
         if (f.assignee) |a| if (!anyAssignee(issue, a)) return false;
         if (f.priority) |p| if (issue.priority != p) return false;
+        if (f.workflow) |w| if (!f.inWorkflow(issue, w)) return false;
         return true;
+    }
+
+    fn inWorkflow(f: Filter, issue: Issue, wanted: []const u8) bool {
+        if (issue.state.isDone(f.done_states)) return false;
+        const own = issue.workflow orelse
+            if (f.workflow_states.len > 0) f.workflow_states[0] else return false;
+        return std.mem.eql(u8, own, wanted);
     }
 
     /// Any of the assignees (format.md §3); "" matches none assigned.
@@ -369,6 +381,21 @@ test "filter and sort like git issue ls" {
     try testing.expectEqual(@as(usize, 2), critical.len);
     const unassigned = try list(arena, &issues, .{ .assignee = "" }, .{});
     try testing.expectEqual(@as(usize, 3), unassigned.len);
+
+    // A workflow state: its own, else the first; a done issue is in none.
+    var staged = issues;
+    staged[0].workflow = "review";
+    staged[1].workflow = "review";
+    const review = try list(arena, &staged, .{ .done = null, .workflow = "review" }, .{});
+    try testing.expectEqual(@as(usize, 1), review.len);
+    try testing.expectEqualStrings("a", review[0].id);
+    const backlog = try list(arena, &staged, .{ .workflow = "backlog" }, .{});
+    try testing.expectEqual(@as(usize, 2), backlog.len);
+    const todo = try list(arena, &staged, .{
+        .workflow = "todo",
+        .workflow_states = &.{ "todo", "doing" },
+    }, .{});
+    try testing.expectEqual(@as(usize, 2), todo.len);
 }
 
 test "search finds fixed strings line by line" {

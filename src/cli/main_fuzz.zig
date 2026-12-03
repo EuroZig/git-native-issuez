@@ -754,9 +754,10 @@ fn generate(arena: Allocator, rand: std.Random, ids: []const []const u8) Allocat
                 .accept = rand.boolean(),
                 .id = try genPrefix(arena, rand, ids),
             } } };
-            // Without a remote, merge and sync must refuse and change nothing.
+            // Without a remote, merge must refuse and change nothing (sync
+            // takes the default remote).
             const verbs = [_][]const u8{
-                "init", "version", "frobnicate", "merge", "sync", "status",
+                "init", "version", "frobnicate", "merge", "status",
             };
             const verb = pick(rand, &verbs);
             if (std.mem.eql(u8, verb, "init")) return .{ .cmd = .{ .init = .{} } };

@@ -54,6 +54,8 @@ pub const Target = union(enum) {
     tl_command: TimelineCommand,
     /// The star notice's buttons.
     star: StarChoice,
+    /// Text to the clipboard.
+    copy: Copy,
     /// Modals.
     modal: ModalTarget,
     /// Anywhere outside the open modal.
@@ -96,6 +98,23 @@ pub const Command = enum {
 };
 
 pub const StarChoice = enum { star, later, never };
+
+/// What a click copies, found when clicked: the issue shown may have
+/// been reloaded since the frame.
+pub const Copy = union(enum) {
+    /// The shown issue's short ID.
+    id,
+    /// The shown issue's description, as written.
+    description,
+    /// A comment of the shown issue, as written, by its position in
+    /// `comments`.
+    comment: u32,
+    /// A link to the shown issue on a forge, by its position in
+    /// `provider_ids`.
+    link: u8,
+    /// The status bar's message.
+    status,
+};
 
 pub const TimelineCommand = enum {
     earlier,
@@ -202,34 +221,246 @@ pub const Frame = struct {
     }
 };
 
-// Colors from the 256-color palette, which terminals without truecolor
-// still have.
-pub const palette = struct {
-    pub const accent: vaxis.Color = .{ .index = 75 };
-    pub const accent_bg: vaxis.Color = .{ .index = 24 };
-    pub const bar_bg: vaxis.Color = .{ .index = 236 };
-    pub const panel_bg: vaxis.Color = .{ .index = 235 };
-    pub const input_bg: vaxis.Color = .{ .index = 238 };
-    pub const select_bg: vaxis.Color = .{ .index = 237 };
-    pub const hover_bg: vaxis.Color = .{ .index = 239 };
-    pub const button_bg: vaxis.Color = .{ .index = 240 };
-    pub const muted: vaxis.Color = .{ .index = 245 };
-    pub const faint: vaxis.Color = .{ .index = 241 };
+/// Light or dark: which background the palette is for.
+pub const Theme = vaxis.Color.Scheme;
+
+/// Colors from the 256-color palette, which terminals without truecolor
+/// still have. Plain text is the terminal's own color (`.default`), so it
+/// follows the terminal's theme by itself; these are what goes with it.
+pub const Palette = struct {
+    /// The background and text of cells that set none, when the colors
+    /// aren't the terminal's own (`paintDefaults`).
+    base_bg: vaxis.Color,
+    base_fg: vaxis.Color,
+    accent: vaxis.Color,
+    accent_bg: vaxis.Color,
+    /// Text on `accent_bg`.
+    on_accent: vaxis.Color,
+    bar_bg: vaxis.Color,
+    panel_bg: vaxis.Color,
+    input_bg: vaxis.Color,
+    select_bg: vaxis.Color,
+    hover_bg: vaxis.Color,
+    button_bg: vaxis.Color,
+    /// Text on `button_bg`.
+    button_fg: vaxis.Color,
+    muted: vaxis.Color,
+    faint: vaxis.Color,
     /// Marked rows.
-    pub const mark_bg: vaxis.Color = .{ .index = 22 };
+    mark_bg: vaxis.Color,
     /// The empty part of a progress bar.
-    pub const faint_bg: vaxis.Color = .{ .index = 238 };
-    pub const open: vaxis.Color = .{ .index = 114 };
-    pub const done: vaxis.Color = .{ .index = 140 };
-    pub const err: vaxis.Color = .{ .index = 203 };
-    pub const ok: vaxis.Color = .{ .index = 114 };
-    pub const critical: vaxis.Color = .{ .index = 196 };
-    pub const high: vaxis.Color = .{ .index = 208 };
-    pub const medium: vaxis.Color = .{ .index = 220 };
-    pub const low: vaxis.Color = .{ .index = 110 };
-    pub const label: vaxis.Color = .{ .index = 180 };
-    pub const id: vaxis.Color = .{ .index = 109 };
+    faint_bg: vaxis.Color,
+    /// Text on a badge of `open`, `done`, `err`, `medium` or `label`.
+    on_color: vaxis.Color,
+    open: vaxis.Color,
+    done: vaxis.Color,
+    err: vaxis.Color,
+    ok: vaxis.Color,
+    critical: vaxis.Color,
+    high: vaxis.Color,
+    medium: vaxis.Color,
+    low: vaxis.Color,
+    label: vaxis.Color,
+    id: vaxis.Color,
+
+    pub const dark: Palette = .{
+        .base_bg = .{ .index = 234 },
+        .base_fg = .{ .index = 252 },
+        .accent = .{ .index = 75 },
+        .accent_bg = .{ .index = 24 },
+        .on_accent = .{ .index = 231 },
+        .bar_bg = .{ .index = 236 },
+        .panel_bg = .{ .index = 235 },
+        .input_bg = .{ .index = 238 },
+        .select_bg = .{ .index = 237 },
+        .hover_bg = .{ .index = 239 },
+        .button_bg = .{ .index = 240 },
+        .button_fg = .{ .index = 252 },
+        .muted = .{ .index = 245 },
+        .faint = .{ .index = 241 },
+        .mark_bg = .{ .index = 22 },
+        .faint_bg = .{ .index = 238 },
+        .on_color = .{ .index = 16 },
+        .open = .{ .index = 114 },
+        .done = .{ .index = 140 },
+        .err = .{ .index = 203 },
+        .ok = .{ .index = 114 },
+        .critical = .{ .index = 196 },
+        .high = .{ .index = 208 },
+        .medium = .{ .index = 220 },
+        .low = .{ .index = 110 },
+        .label = .{ .index = 180 },
+        .id = .{ .index = 109 },
+    };
+
+    /// Grays the other way round, and darker hues that read on white.
+    pub const light: Palette = .{
+        .base_bg = .{ .index = 231 },
+        .base_fg = .{ .index = 235 },
+        .accent = .{ .index = 25 },
+        .accent_bg = .{ .index = 153 },
+        .on_accent = .{ .index = 16 },
+        .bar_bg = .{ .index = 254 },
+        .panel_bg = .{ .index = 255 },
+        .input_bg = .{ .index = 252 },
+        .select_bg = .{ .index = 253 },
+        .hover_bg = .{ .index = 251 },
+        .button_bg = .{ .index = 250 },
+        .button_fg = .{ .index = 235 },
+        .muted = .{ .index = 242 },
+        .faint = .{ .index = 247 },
+        .mark_bg = .{ .index = 194 },
+        .faint_bg = .{ .index = 252 },
+        .on_color = .{ .index = 231 },
+        .open = .{ .index = 28 },
+        .done = .{ .index = 97 },
+        .err = .{ .index = 160 },
+        .ok = .{ .index = 28 },
+        .critical = .{ .index = 124 },
+        .high = .{ .index = 166 },
+        .medium = .{ .index = 136 },
+        .low = .{ .index = 31 },
+        .label = .{ .index = 137 },
+        .id = .{ .index = 30 },
+    };
+
+    /// The grays as steps from the background `bg` towards the text `fg`:
+    /// the steps the indexed palettes take on their own background.
+    pub fn mixGrays(p: *Palette, bg: [3]u8, fg: [3]u8) void {
+        p.base_bg = .{ .rgb = bg };
+        p.base_fg = .{ .rgb = fg };
+        p.panel_bg = mix(bg, fg, 60);
+        p.bar_bg = mix(bg, fg, 110);
+        p.select_bg = mix(bg, fg, 170);
+        p.input_bg = mix(bg, fg, 220);
+        p.faint_bg = mix(bg, fg, 220);
+        p.hover_bg = mix(bg, fg, 270);
+        p.button_bg = mix(bg, fg, 320);
+        p.button_fg = .{ .rgb = fg };
+        p.faint = mix(bg, fg, 420);
+        p.muted = mix(bg, fg, 640);
+    }
+
+    pub fn of(t: Theme) Palette {
+        return switch (t) {
+            .dark => dark,
+            .light => light,
+        };
+    }
 };
+
+/// The colors every view draws with. One terminal, one UI thread: set by
+/// `useTheme` between frames.
+pub var palette: Palette = .dark;
+pub var theme: Theme = .dark;
+
+/// The terminal's own background and text, as it told them (OSC 11 and
+/// OSC 10), and whether it takes 24-bit colors.
+pub var terminal_bg: ?[3]u8 = null;
+pub var terminal_fg: ?[3]u8 = null;
+pub var truecolor = false;
+
+pub fn useTheme(t: Theme) void {
+    theme = t;
+    palette = .of(t);
+    // As lazygit does: grays mixed from the terminal's background and
+    // text, so they sit on its theme, whatever its shades.
+    const bg = terminal_bg orelse return;
+    const fg = terminal_fg orelse return;
+    if (truecolor and themeOf(bg) == t) palette.mixGrays(bg, fg);
+}
+
+/// `useTheme` again with what the terminal told meanwhile.
+pub fn terminalColors(kind: enum { bg, fg }, value: [3]u8) void {
+    switch (kind) {
+        .bg => terminal_bg = value,
+        .fg => terminal_fg = value,
+    }
+    useTheme(theme);
+}
+
+/// `permille` of the way from `from` to `to`.
+fn mix(from: [3]u8, to: [3]u8, permille: u16) vaxis.Color {
+    var out: [3]u8 = undefined;
+    for (&out, from, to) |*o, a, b| {
+        const x: i32 = a;
+        o.* = @intCast(x + @divTrunc((@as(i32, b) - x) * permille, 1000));
+    }
+    return .{ .rgb = out };
+}
+
+/// The palette's background and text in every cell that sets none, which
+/// the terminal would draw in its own: for dark or light colors chosen on
+/// a terminal of the other kind.
+pub fn paintDefaults(cells: []vaxis.Cell) void {
+    for (cells) |*c| {
+        // A cleared cell is marked default, which vaxis's diff skips when
+        // the last frame's was too: not any more.
+        c.default = false;
+        if (c.style.bg == .default) c.style.bg = palette.base_bg;
+        if (c.style.fg == .default) c.style.fg = palette.base_fg;
+    }
+}
+
+test paintDefaults {
+    const saved = palette;
+    defer palette = saved;
+    palette = .light;
+    const colored: vaxis.Style = .{ .fg = .{ .index = 25 }, .bg = .{ .index = 153 } };
+    var cells = [_]vaxis.Cell{ .{}, .{ .style = colored } };
+    paintDefaults(&cells);
+    try std.testing.expect(cells[0].style.bg.eql(Palette.light.base_bg));
+    try std.testing.expect(cells[0].style.fg.eql(Palette.light.base_fg));
+    try std.testing.expect(cells[1].style.bg.eql(.{ .index = 153 }));
+    try std.testing.expect(cells[1].style.fg.eql(.{ .index = 25 }));
+}
+
+/// The theme for a terminal background: light when its luminance is past
+/// the middle.
+pub fn themeOf(background: [3]u8) Theme {
+    // Rec. 709 luma weights, times 10000.
+    const y = 2126 * @as(u32, background[0]) + 7152 * @as(u32, background[1]) +
+        722 * @as(u32, background[2]);
+    return if (y > 10000 * 255 / 2) .light else .dark;
+}
+
+test "mixed grays: steps from the terminal's background to its text" {
+    const saved = .{ palette, theme, terminal_bg, terminal_fg, truecolor };
+    defer palette, theme, terminal_bg, terminal_fg, truecolor = saved;
+    truecolor = true;
+    terminal_bg = .{ 0xfd, 0xf6, 0xe3 }; // Solarized light
+    terminal_fg = .{ 0x65, 0x7b, 0x83 };
+    useTheme(.light);
+    try std.testing.expect(palette.base_bg.eql(.{ .rgb = .{ 0xfd, 0xf6, 0xe3 } }));
+    try std.testing.expect(palette.bar_bg.eql(.{ .rgb = .{ 0xed, 0xe9, 0xd9 } }));
+    // Hues stay the palette's.
+    try std.testing.expect(palette.accent.eql(Palette.light.accent));
+    // Dark colors on that light terminal: the indexed grays.
+    useTheme(.dark);
+    try std.testing.expect(palette.bar_bg.eql(Palette.dark.bar_bg));
+    // Without 24-bit colors, too.
+    truecolor = false;
+    useTheme(.light);
+    try std.testing.expect(palette.bar_bg.eql(Palette.light.bar_bg));
+}
+
+test themeOf {
+    try std.testing.expectEqual(Theme.dark, themeOf(.{ 0, 0, 0 }));
+    try std.testing.expectEqual(Theme.dark, themeOf(.{ 0x28, 0x2c, 0x34 }));
+    try std.testing.expectEqual(Theme.light, themeOf(.{ 0xff, 0xff, 0xff }));
+    try std.testing.expectEqual(Theme.light, themeOf(.{ 0xfd, 0xf6, 0xe3 }));
+    // Solarized dark: blue-ish, dark.
+    try std.testing.expectEqual(Theme.dark, themeOf(.{ 0x00, 0x2b, 0x36 }));
+}
+
+test "palettes: the light one differs where the background shows" {
+    const d = Palette.dark;
+    const l = Palette.light;
+    const fields = .{ "bar_bg", "panel_bg", "select_bg", "accent_bg", "on_accent", "on_color" };
+    inline for (fields) |name| {
+        try std.testing.expect(!@field(d, name).eql(@field(l, name)));
+    }
+}
 
 /// `── name ───`, faint: where a group starts, in the list and on the board.
 pub fn divider(line: Window, name: []const u8) void {
@@ -399,9 +630,9 @@ pub fn button(
 
 pub fn buttonStyle(active: bool) Style {
     return if (active)
-        .{ .fg = .{ .index = 231 }, .bg = palette.accent_bg, .bold = true }
+        .{ .fg = palette.on_accent, .bg = palette.accent_bg, .bold = true }
     else
-        .{ .fg = .{ .index = 252 }, .bg = palette.button_bg };
+        .{ .fg = palette.button_fg, .bg = palette.button_bg };
 }
 
 /// A box with a title in its top border; returns the inside.

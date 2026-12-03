@@ -15,6 +15,8 @@ pub const text =
     \\   edit        Change issue metadata
     \\   state       Close or reopen an issue
     \\   search      Search issues by text
+    \\   import      Import issues from GitHub, Gitea or Forgejo
+    \\   export      Export issues to GitHub, Gitea or Forgejo
     \\   merge       Merge issues from a remote
     \\   fsck        Check issue data integrity
     \\   init        Configure the repository for issue tracking
@@ -22,7 +24,9 @@ pub const text =
     \\
     \\git-native-issuez commands:
     \\   push        Push issues to a remote
-    \\   sync        Merge from and push to a remote
+    \\   sync        Merge from and push to a remote, or sync with a provider
+    \\   mirror      Set up the forges issues are mirrored to (.gitissuez)
+    \\   auth        Sign in to GitHub, Gitea and Forgejo with a token
     \\   close       Close an issue (state --close)
     \\   reopen      Reopen an issue (state --open)
     \\   delete      Delete an issue (restore brings it back)
@@ -46,8 +50,8 @@ pub const text =
     \\Run 'git issue <command> --help' for details on a command.
 ++ (if (build_options.tui) "\nIn a terminal, 'git issue' alone opens the terminal UI." else "") ++
     \\
-    \\Provider import/export (GitHub, GitLab, ...): use upstream git-native-issue's
-    \\git-issue-import / git-issue-export on the same repository, see
+    \\GitLab and Azure DevOps: use upstream git-native-issue's git-issue-import /
+    \\git-issue-export / git-issue-sync on the same repository, see
     \\https://github.com/remenoscodes/git-native-issue#platform-bridges
     \\
 ;

@@ -70,11 +70,21 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const ref = common.resolveOne(B, repo, arena, ctx.err, prefix) orelse return common.exit_error;
     const issue = repo.load(arena, ref) catch |e| return common.repoFailed(B, ctx, e);
+    // Sent through the forge, not back yet.
+    const waiting_all = common.waiting(B, ctx, repo);
+    const waiting = if (waiting_all) |w| w.of(issue.id) else null;
 
     if (as_json) {
         const proj = ext_flags.projectAround(B, ctx, repo, ref) orelse return common.exit_error;
         var s = json.begin(ctx.out);
-        json.issue(&s, arena, issue, .{ .full = true, .projection = proj }) catch |e|
+        json.issue(&s, arena, issue, .{
+            .full = true,
+            .projection = proj,
+            .waiting = if (waiting_all) |w|
+                .{ .site = if (waiting != null) w.site else null }
+            else
+                null,
+        }) catch |e|
             return json.failed(ctx.err, e);
         json.end(&s) catch |e| return json.failed(ctx.err, e);
         return common.exit_ok;
@@ -91,6 +101,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         },
     ) catch {};
     w.print("Title:   {s}\n", .{issue.title}) catch {};
+    if (waiting) |x| w.print("Waiting: sent to {s}, {s}\n", .{
+        waiting_all.?.site,
+        if (x.new) "not mirrored yet" else "not all mirrored yet",
+    }) catch {};
     if (issue.number) |n| w.print("Number:  #{d}\n", .{n}) catch {};
     if (issue.locked) w.print("Locked{s}{s}\n", .{
         if (issue.lock_reason != null) ": " else "",
@@ -164,13 +178,15 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         for (issue.comments) |c| {
             if (c.deleted) continue;
             const hex = c.oid.hex();
+            const comment_waits = if (waiting) |x| x.hasComment(c.oid) else false;
             w.print(
-                "\n  {s} ({f}){s}{s}{s}{s}:\n",
+                "\n  {s} ({f}){s}{s}{s}{s}{s}:\n",
                 .{
                     c.author.name,
                     common.IsoDate{ .time = c.author.time, .tz = c.author.tz_offset_minutes },
                     if (c.edited) " (edited)" else "",
                     if (c.purged) " (purged)" else "",
+                    if (comment_waits) " (waiting: sent, not mirrored yet)" else "",
                     if (ids) " " else "",
                     if (ids) hex.short() else "",
                 },
@@ -329,7 +345,10 @@ fn printExtensions(
         }) catch {};
         w.writeAll("\n") catch {};
     }
-    if (x.workflow) |s| w.print("Workflow: {s}\n", .{s}) catch {};
+    // Done, it waits for nothing: the state it was closed in isn't shown.
+    if (!issue.state.isDone(repo.doneStates())) {
+        if (x.workflow) |s| w.print("Workflow: {s}\n", .{s}) catch {};
+    }
     if (x.rank) |r| w.print("Rank:    {s}\n", .{r}) catch {};
 }
 

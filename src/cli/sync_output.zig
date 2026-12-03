@@ -47,6 +47,17 @@ pub fn printMerge(
                 ) catch {},
             .up_to_date, .local_ahead => {},
             .purged => if (!check) out.print("Purged {s}\n", .{short}) catch {},
+            .replaced => if (check)
+                out.print("[arrived] {s}\n", .{short}) catch {}
+            else
+                out.print(
+                    "Arrived {s}: what you sent is on '{s}' now\n",
+                    .{ short, remote },
+                ) catch {},
+            .waiting => out.print(
+                "Waiting {s}: sent, not on '{s}' yet\n",
+                .{ short, remote },
+            ) catch {},
             .quarantined => |reason| if (!e.kept_local) err.print("{s} {s}: {s}\n", .{
                 if (check) "[quarantine]" else "Quarantined",
                 short,

@@ -3,7 +3,7 @@
 # cross-compile git-issue in both flavors (default, with the terminal UI and
 # the MCP server, and -Dminimal, the CLI only) for Linux, macOS and Windows and publishes a
 # GitHub release with the archives (libissuez, the C library, too), SHA256SUMS and the CHANGELOG.md entry
-# as notes. See CONTRIBUTING.md, "Releasing".
+# as notes; then copies the minimal builds to Codeberg for issuez-sync. See CONTRIBUTING.md, "Releasing".
 
 name: release
 
@@ -251,6 +251,25 @@ jobs:
             git tag "$tag"
             git push origin "refs/tags/$tag"
           fi
+
+  # The minimal builds and SHA256SUMS, as published, to the releases of
+  # codeberg.org/EuroZig/issuez-sync (git-native-issuez-v<version>): the
+  # action installs them from there when GitHub is down. Binaries only, no
+  # source code. CODEBERG_TOKEN: a Codeberg token that may write that
+  # repository. A failure here leaves the GitHub release as it is; a rerun
+  # uploads what is missing.
+  codeberg:
+    needs: [check, release]
+    if: ${{ !contains(needs.check.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Copy the minimal builds to Codeberg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+        run: .github/codeberg-release.sh "$GITHUB_REF_NAME"
 
   # Writes the Go module with the archives (EuroZig/git-native-issuez-go) for
   # the new release, from what was published. Pushes straight to its main with

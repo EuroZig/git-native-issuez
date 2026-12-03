@@ -19,12 +19,13 @@ const star = @import("star.zig");
 const AppState = @import("State.zig");
 const custom_view = @import("custom_view.zig");
 const user_state = @import("user_state.zig");
+const mirror_setup = @import("mirror_setup.zig");
 
 const Id = store.Id;
 const TextArea = text_mod.TextArea;
 const Action = AppState.Action;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const fields_fmt = issuez.format.fields;
 const Date = fields_fmt.Date;
 const core = issuez.format.core;
@@ -100,6 +101,18 @@ pub const Purpose = union(enum) {
     templates,
     /// A name for the views as a template.
     template_name,
+    /// Where to import issues from: `github:owner/repo`, ...
+    import_source,
+    /// A token for the forge something was refused by (`App.askToken`).
+    token,
+    /// Which issues of the plan to import.
+    import,
+    /// The forges' setup (F).
+    mirror: mirror_setup.Purpose,
+    /// The chosen value to the clipboard (C).
+    copy,
+    /// The colors (P).
+    theme,
 
     pub const MilestonePart = struct { id: Id, tip: issuez.engine.Oid, what: enum { name, due } };
 
@@ -113,6 +126,7 @@ pub const Purpose = union(enum) {
             .move, .pane_pick, .quick_add, .add_to, .adopt => null,
             .stage_date, .stage_estimate, .stage_ms_due, .stage_milestone, .stage_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
+            .import_source, .import, .token, .mirror, .copy, .theme => null,
         };
     }
 };
@@ -128,6 +142,8 @@ pub const Prompt = struct {
     original: ?[]const u8 = null,
     /// The text it opened with: closing with that loses nothing.
     opened: []const u8 = "",
+    /// Shown as dots: a token.
+    secret: bool = false,
     purpose: Purpose,
 };
 
@@ -261,9 +277,13 @@ pub const SyncPanel = struct {
     rows: []const Row,
     selected: u32 = 0,
     scroll: u32 = 0,
+    /// `.gitissuez` names mirrors: `m` runs them.
+    mirrors: bool = false,
 
     pub const Row = union(enum) {
         heading: []const u8,
+        /// A mirror: its name, and its last change and how much is there.
+        mirror: struct { name: []const u8, detail: []const u8, trusted: bool },
         /// Nothing in a section.
         empty: []const u8,
         unpushed: struct { id: Id, label: []const u8, new: bool, milestone: bool },
@@ -280,7 +300,7 @@ pub const SyncPanel = struct {
 
     fn selectable(r: Row) bool {
         return switch (r) {
-            .heading, .empty => false,
+            .heading, .empty, .mirror => false,
             else => true,
         };
     }
@@ -313,6 +333,7 @@ pub const Modal = union(enum) {
     menu: Menu,
     picker: Picker,
     sync_panel: SyncPanel,
+    mirror_setup: mirror_setup.MirrorSetup,
     form: Form,
     milestone_form: MilestoneForm,
     confirm: Confirm,
@@ -325,7 +346,7 @@ pub const Modal = union(enum) {
             .form => |*f| f.deinit(gpa),
             .milestone_form => |*f| f.deinit(gpa),
             .picker => |*p| p.filter.deinit(gpa),
-            .menu, .help, .confirm, .sync_panel => {},
+            .menu, .help, .confirm, .sync_panel, .mirror_setup => {},
         }
     }
 
@@ -334,7 +355,7 @@ pub const Modal = union(enum) {
             .prompt => |*p| p.purpose.issue(),
             .editor => |*e| e.purpose.issue(),
             .menu => |*mn| mn.purpose.issue(),
-            .form, .help, .milestone_form, .confirm, .picker, .sync_panel => null,
+            .form, .help, .milestone_form, .confirm, .picker, .sync_panel, .mirror_setup => null,
         };
     }
 
@@ -346,7 +367,7 @@ pub const Modal = union(enum) {
             .form => |*f| f.hasText(),
             .milestone_form => |*f| f.changed(),
             .picker => |*p| p.marked() > 0,
-            .menu, .help, .confirm, .sync_panel => false,
+            .menu, .help, .confirm, .sync_panel, .mirror_setup => false,
         };
     }
 
@@ -362,8 +383,14 @@ pub const Modal = union(enum) {
             .form => "tab/↑↓ next field  ←→ choose  ctrl+s create  esc cancel",
             .milestone_form => "tab/↑↓ next field  ctrl+s save  esc cancel",
             .confirm => "←→ choose  ⏎ select  esc cancel",
-            .sync_panel => "y sync  f fetch & merge  p push  ←→ remote  ↑↓ j k choose  ⏎ open  " ++
-                "a accept remote  l keep local  esc close",
+            .sync_panel => |*p| if (p.mirrors)
+                "y sync  f fetch & merge  p push  m mirror  F forges  ←→ remote  ↑↓ choose  " ++
+                    "⏎ open  a accept remote  l keep local  esc close"
+            else
+                "y sync  f fetch & merge  p push  F forges  ←→ remote  ↑↓ choose  ⏎ open  " ++
+                    "a accept remote  l keep local  esc close",
+            .mirror_setup => "a add a forge  ⏎ edit  p primary  t trust  d remove  " ++
+                "↑↓ j k choose  esc close",
             .picker => |*p| if (p.multi) "type to filter  ↑↓ choose  tab mark several  ⏎ add  " ++
                 "esc cancel" else "type to filter  ↑↓ choose  ⏎ select  esc cancel",
             .help => "↑↓ j k scroll  space pgup pgdn a page  g G ends  esc q ? or click to close",
@@ -381,6 +408,7 @@ pub const Modal = union(enum) {
             .confirm => |*c| try drawConfirm(f, win, c),
             .picker => |*p| try drawPicker(f, win, p),
             .sync_panel => |*p| try drawSyncPanel(s, f, win, p),
+            .mirror_setup => |*p| try mirror_setup.draw(f, win, p),
             .help => |*h| try drawHelp(f, win, h),
         }
     }
@@ -408,6 +436,7 @@ pub const Modal = union(enum) {
             ),
             .prompt, .confirm => {},
             .sync_panel => |*p| p.step(std.math.sign(delta)),
+            .mirror_setup => |*p| p.step(std.math.sign(delta)),
             .picker => |*p| {
                 const n: i64 = @intCast((try p.shown(a)).len);
                 p.selected = @intCast(
@@ -425,7 +454,7 @@ pub const Modal = union(enum) {
             .backdrop => {
                 switch (m.*) {
                     .picker => |*p| closePicker(s, p),
-                    .menu, .help, .confirm, .sync_panel => s.closeModal(),
+                    .menu, .help, .confirm, .sync_panel, .mirror_setup => s.closeModal(),
                     else => {},
                 }
                 return .none;
@@ -457,6 +486,14 @@ pub const Modal = union(enum) {
                     if (c >= p.rows.len or !SyncPanel.selectable(p.rows[c])) return .none;
                     p.selected = c;
                     return syncPanelOpen(s, p);
+                },
+                .mirror_setup => |*p| {
+                    if (c >= p.rows.len) return .none;
+                    const was = p.selected;
+                    p.selected = c;
+                    p.step(0);
+                    if (was != c) return .none;
+                    return mirror_setup.open(s, p);
                 },
                 .picker => |*p| {
                     const shown = try p.shown(a);
@@ -491,8 +528,11 @@ pub const Modal = union(enum) {
                 else => {},
             },
             .option => |o| switch (m.*) {
+                .mirror_setup => |*p| return mirror_setup.button(s, p, o.option),
                 .sync_panel => |*p| {
                     if (o.field == 0) return nextRemote(s, p, if (o.option == 0) -1 else 1);
+                    if (o.option == 4) return .{ .mirror_setup = .open };
+                    if (o.option == 3) return .mirror_run;
                     return .{ .sync = switch (o.option) {
                         0 => .sync,
                         1 => .merge,
@@ -791,6 +831,30 @@ fn openSortMenu(
     } });
 }
 
+/// P: the terminal's colors, or dark or light always; saved for the
+/// next session.
+pub fn openTheme(s: *AppState) void {
+    s.closeModal();
+    const choices = [_]struct { user_state.Theme, []const u8 }{
+        .{ .system, "system    the terminal's, light or dark, as it changes" },
+        .{ .dark, "dark" },
+        .{ .light, "light" },
+    };
+    const options = s.modalArena().alloc(Menu.Option, choices.len) catch
+        return s.fail("out of memory", .{});
+    var selected: u16 = 0;
+    for (choices, options, 0..) |c, *o, n| {
+        if (c[0] == s.theme) selected = @intCast(n);
+        o.* = .{ .label = c[1], .value = @tagName(c[0]), .current = c[0] == s.theme };
+    }
+    s.openModal(.{ .menu = .{
+        .title = "Colors",
+        .options = options,
+        .selected = selected,
+        .purpose = .theme,
+    } });
+}
+
 /// Choosing the key in use flips the order; another sorts by it.
 fn toggleSort(q: anytype, comptime Key: type, value: []const u8) void {
     const k = std.meta.stringToEnum(Key, value).?;
@@ -897,6 +961,7 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!Action {
         .form => |*fm| return fm.key(s, k, save),
         .milestone_form => |*fm| return fm.key(s, k, save),
         .sync_panel => |*p| return syncPanelKey(s, p, k),
+        .mirror_setup => |*p| return mirror_setup.key(s, p, k),
         .picker => |*p| return pickerKey(s, p, k, save),
         .confirm => |*c| {
             const n: i32 = @intCast(c.choices.len);
@@ -1051,7 +1116,7 @@ fn pasteKey(s: *AppState, m: *Modal, k: vaxis.Key) Allocator.Error!void {
         .form => |*fm| fm.textArea(fm.focus) orelse return,
         .milestone_form => |*fm| fm.textArea(fm.focus),
         .picker => |*p| &p.filter,
-        .menu, .help, .confirm, .sync_panel => return,
+        .menu, .help, .confirm, .sync_panel, .mirror_setup => return,
     };
     s.discard_armed = false;
     try ta.pasteKey(s.gpa, k);
@@ -1079,7 +1144,7 @@ pub fn rebase(s: *AppState) void {
             const em = &ch.action.edit_milestone;
             if (s.snap.findMilestone(em.id.slice())) |n| em.edit.expect = s.snap.milestones[n].tip;
         },
-        .form, .help, .picker, .sync_panel => {},
+        .form, .help, .picker, .sync_panel, .mirror_setup => {},
         .milestone_form => |*f| if (f.editing) |*e| {
             if (s.snap.findMilestone(e.id.slice())) |n| e.tip = s.snap.milestones[n].tip;
         },
@@ -1140,6 +1205,7 @@ fn submit(s: *AppState) Action {
         },
         .picker => |*p| return pickerSubmit(s, p),
         .sync_panel => |*p| return syncPanelOpen(s, p),
+        .mirror_setup => |*p| return mirror_setup.open(s, p),
         .editor => |*e| {
             const t = e.input.text();
             switch (e.purpose) {
@@ -1163,9 +1229,12 @@ fn submit(s: *AppState) Action {
 
 fn menuSubmit(s: *AppState, mn: *Menu) Action {
     const o = mn.options[mn.selected];
+    if (o.disabled and mn.purpose == .mirror)
+        return s.failed("{s}: a forge already", .{o.label});
     if (o.disabled and mn.purpose != .templates)
         return s.failed("{s}: reopen it first to add open work", .{o.label});
     switch (mn.purpose) {
+        .mirror => |mp| return mirror_setup.menuSubmit(s, mp, o),
         .stage_milestone => |id| {
             const link: draft_mod.Link = switch (linkOf(o.value)) {
                 .none => .none,
@@ -1229,6 +1298,8 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             });
             return .none;
         },
+        .copy => @import("copy.zig").chosen(s, o),
+        .theme => s.chooseTheme(std.meta.stringToEnum(user_state.Theme, o.value).?),
         .view_key => |name| return .{ .save_view = .{
             .slot = custom_view.slotOf(o.value[0]).?,
             .name = name,
@@ -1306,6 +1377,21 @@ fn promptSubmit(s: *AppState, p: *Prompt) Action {
                 .title = t,
                 .milestone_id = if (scope == .id) dupe(s, scope.id.slice()) else null,
             } };
+        },
+        .token => {
+            if (t.len == 0 or std.mem.findAny(u8, t, " \t") != null)
+                return s.failed("a token is one word", .{});
+            return .{ .sign_in = t };
+        },
+        .mirror => |mp| return mirror_setup.promptSubmit(s, mp, t),
+        .import_source => {
+            const a = s.input_arena.allocator();
+            _ = @import("import_job.zig").parseSource(a, t) catch return s.failed(
+                "the repository's URL, or github:owner/repo, forgejo:owner/repo, " ++
+                    "gitea:owner/repo, with another instance before the owner",
+                .{},
+            );
+            return .{ .import_plan = t };
         },
         .template_name => {
             if (!custom_view.validName(t)) return s.failed(
@@ -1480,7 +1566,13 @@ fn drawPrompt(s: *AppState, f: ui.Frame, win: ui.Window, p: *Prompt) Allocator.E
     const box = ui.centered(win, 72, 7);
     const inner = ui.panel(box, p.title, .{ .bg = palette.panel_bg });
     const input = inner.child(.{ .x_off = 1, .y_off = 1, .width = inner.width -| 2, .height = 1 });
-    try p.input.draw(f.arena, input, .{ .bg = palette.input_bg }, true, "");
+    if (p.secret) {
+        input.fill(.{ .style = .{ .bg = palette.input_bg } });
+        const n = @min(p.input.text().len, input.width -| 1);
+        const dots = try f.arena.alloc(u8, n * "•".len);
+        for (0..n) |k| @memcpy(dots[k * "•".len ..][0.."•".len], "•");
+        _ = ui.text(input, 0, 0, dots, .{ .bg = palette.input_bg });
+    } else try p.input.draw(f.arena, input, .{ .bg = palette.input_bg }, true, "");
     try f.hit(input, .{ .modal = .{ .field = 0 } });
     const typed = std.mem.trim(u8, p.input.text(), " \t");
     const bg = palette.panel_bg;
@@ -1582,6 +1674,11 @@ fn syncPanelKey(s: *AppState, p: *SyncPanel, k: vaxis.Key) Action {
         return .{ .sync = .merge };
     } else if (k.matches('p', .{})) {
         return .{ .sync = .push };
+    } else if (k.matches('m', .{})) {
+        if (!p.mirrors) return s.noted("no mirrors: F adds a forge", .{});
+        return .mirror_run;
+    } else if (k.matches('F', .{})) {
+        return .{ .mirror_setup = .open };
     } else if (k.matches(K.left, .{}) or k.matches(K.right, .{})) {
         return nextRemote(s, p, if (k.matches(K.left, .{})) -1 else 1);
     } else if (k.matches('a', .{}) or k.matches('l', .{})) {
@@ -1641,7 +1738,7 @@ fn syncPanelOpen(s: *AppState, p: *SyncPanel) Action {
             return .none;
         } else .{ q.id, null },
         .conflict => |c| .{ c.id, c.field },
-        .heading, .empty => return .none,
+        .heading, .empty, .mirror => return .none,
     };
     if (s.snap.find(id.slice()) == null) return .none;
     s.closeModal();
@@ -1717,6 +1814,16 @@ fn drawSyncPanel(s: *AppState, f: ui.Frame, win: ui.Window, p: *SyncPanel) Alloc
                 e,
                 .{ .fg = palette.faint, .bg = bg, .italic = true },
             ),
+            .mirror => |m| {
+                var cells: ui.Line = .{ .f = f, .win = row, .x = 3 };
+                cells.text(m.name, .{ .bg = bg, .bold = true });
+                cells.x += 2;
+                cells.text(m.detail, .{ .fg = palette.medium, .bg = bg });
+                if (!m.trusted) {
+                    cells.x += 2;
+                    cells.text("not trusted here", .{ .fg = palette.err, .bg = bg });
+                }
+            },
             .unpushed => |u| {
                 _ = ui.text(row, 3, 0, u.label, .{ .bg = rbg, .bold = sel });
                 const tag = if (u.new) "new" else "edited";
@@ -1744,7 +1851,11 @@ fn drawSyncPanel(s: *AppState, f: ui.Frame, win: ui.Window, p: *SyncPanel) Alloc
     // Actions.
     const bar = inner.height -| 1;
     var acts: ui.Line = .{ .f = f, .win = inner, .x = 1, .y = bar };
-    for ([_][]const u8{ "Sync  y", "Fetch & merge  f", "Push  p" }, 0..) |label, i| {
+    const labels = [_][]const u8{
+        "Sync  y", "Fetch & merge  f", "Push  p", "Mirror  m", "Forges  F",
+    };
+    for (labels, 0..) |label, i| {
+        if (i == 3 and !p.mirrors) continue;
         try acts.button(label, .option(1, @intCast(i)), ui.buttonStyle(i == 0));
         acts.x += 1;
     }
@@ -1788,6 +1899,11 @@ fn pickerSubmit(s: *AppState, p: *Picker) Action {
             const ids = a.alloc(Id, values.items.len) catch return .none;
             for (ids, values.items) |*id, v| id.* = .of(v);
             return .{ .adopt = .{ .parent = parent, .ids = ids } };
+        },
+        .import => {
+            const indices = a.alloc(u32, values.items.len) catch return .none;
+            for (indices, values.items) |*n, v| n.* = std.fmt.parseInt(u32, v, 10) catch 0;
+            return .{ .import_apply = indices };
         },
         else => return .none,
     }
@@ -2007,11 +2123,17 @@ pub fn openTemplates(s: *AppState, templates: []const user_state.Template) void 
 /// `X` in a view of the user's.
 pub fn confirmDeleteView(s: *AppState, slot: u8) void {
     const v = s.views[slot].?;
+    if (v.shared) {
+        _ = s.noted("{s} is the repository's view: change it in .gitissuez", .{v.name});
+        return;
+    }
     openConfirm(s, "Delete this view", &.{
         s.fmtInput("{c} {s} goes, for good.", .{ custom_view.keys[slot], v.name }),
-        "Its issues stay as they are.",
+        "Its issues stay as they are. Or share it: .gitissuez gets it, for everyone",
+        "who clones the repository once you commit it.",
     }, &.{
         .{ .label = "Keep it", .action = .none },
+        .{ .label = "Share in .gitissuez", .action = .{ .share_view = slot } },
         .{ .label = "Delete", .action = .{ .delete_view = slot } },
     });
 }
@@ -2269,8 +2391,11 @@ const help_lines = [_][]const u8{
     "  /               filter                s / S    sort by… / reverse",
     "  b / B           then by…: order within the sort's groups / reverse it",
     "  f               open, done, all       ctrl+r   reload",
-    "  M               milestones            p        sync with the remote",
+    "  M               milestones            P        colors (not in an issue)",
+    "  F               forges: mirrors, people, settings (.gitissuez), and this",
+    "                  clone's Send as you: auto, on, off",
     "  ?               this help             q        quit (back in an issue)",
+    "  C               copy from the selected issue; a click on a message copies it",
     "  !               star git issue on GitHub, while the status bar asks",
     "  in menus a letter jumps to an option; j k q still move and close",
     "",
@@ -2289,6 +2414,9 @@ const help_lines = [_][]const u8{
     "  s state  w workflow  p priority  u assignee  l labels  m milestone",
     "  P parent  b blocked by  S start  d due  E estimate  o go to parent",
     "  r               Markdown as written / rendered",
+    "  C               copy: ID, title, reference, branch name, description, link",
+    "                  (also in lists and on the board); ⧉ copies a description or",
+    "                  comment, a click on #ID the ID, on a link the link",
     "  esc ← h         back",
     "",
     "Milestones",
@@ -2313,13 +2441,21 @@ const help_lines = [_][]const u8{
     "  D               blocker lines: selected, all, off    v  grouping",
     "  ◀ ▶ in the gutter: what the selected issue waits for / blocks; ⚠ doesn't fit",
     "",
-    "Sync with the remote (the ⇅ badge: ↑ unpushed, ! quarantined, ✕ in conflict)",
-    "  y               sync now: fetch, merge, push, in the background",
-    "  Y               the sync panel: what's unpushed, quarantined (a accept remote,",
-    "                  l keep local) and in conflict (⏎ opens the field); f fetch only,",
-    "                  p push only, ←→ another remote",
-    "  git config issue.remote <name> picks it; issue.autoSync <minutes> fetches",
-    "  and merges on its own (never pushes)",
+    "Sync (the ⇅ badge: ↑ unpushed, ! quarantined, ✕ in conflict)",
+    "  y               sync now, in the background: fetch and merge, send your",
+    "                  issues and comments to the forge as you (F), run the",
+    "                  mirrors where they're on (issue.mirrorOnSync, CI), push",
+    "  Y               the sync panel: what's unpushed, quarantined, in conflict",
+    "    in the panel  ⏎ open the field   a accept remote   l keep local",
+    "                  f fetch only   p push only   m run the mirrors",
+    "                  ←→ another remote   F forges",
+    "  a refused push asks whether to send as you instead (Send, Don't send);",
+    "  what wants a token asks for one, saves it as git issue auth login does,",
+    "  and runs again",
+    "  git config issue.remote <name> picks the remote; issue.autoSync <minutes>",
+    "  fetches and merges on its own (never pushes)",
+    "  I               import from GitHub, Gitea or Forgejo (over HTTP, or gh/gt):",
+    "                  pick them, tab marks, ⏎ imports; again later adds what's new",
     "",
     "Timeline edit mode (E): nothing is written until applied",
     "  ←→ h l          move the bar a day    shift / H L  a week",
@@ -2594,7 +2730,7 @@ pub const Form = struct {
             const focused = f.focus == n;
             const rows: u16 = if (n == 1) desc_rows else 1;
             const chosen: ui.Style = .{
-                .fg = .{ .index = 231 },
+                .fg = palette.on_accent,
                 .bg = if (focused) palette.accent_bg else palette.button_bg,
                 .bold = true,
             };

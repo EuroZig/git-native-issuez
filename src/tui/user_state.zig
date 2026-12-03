@@ -1,8 +1,8 @@
 //! What the TUI keeps for the user between sessions, in one ZON file
 //! outside every repository: `git-issue/tui.zon` in the user's local
-//! configuration folder, as known-folders has it (`$XDG_CONFIG_HOME`, by
-//! default `~/.config`; `~/Library/Application Support` on macOS;
-//! `%LOCALAPPDATA%` on Windows).
+//! configuration folder, beside the tokens of `git issue auth login`
+//! (issuez.userdir: `$XDG_CONFIG_HOME`, by default `~/.config`;
+//! `~/Library/Application Support` on macOS; `%LOCALAPPDATA%` on Windows).
 //!
 //! Fields are only ever added, each with a default, so any version reads
 //! any file: what a file lacks is the default, what a version doesn't know
@@ -12,7 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
-const known_folders = @import("known-folders");
+const userdir = @import("issuez").userdir;
 
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
@@ -24,7 +24,17 @@ pub const State = struct {
     projects: []const Project = &.{},
     /// Sets of views by name, for any repository.
     templates: []const Template = &.{},
+    /// The colors: the terminal's light or dark, or one of them always.
+    /// A `Theme` by name, so a choice a newer version adds is `.system`
+    /// here (`themeOf`), not a file this version can't read.
+    theme: []const u8 = "system",
 };
+
+pub const Theme = enum { system, dark, light };
+
+pub fn themeOf(state: State) Theme {
+    return std.meta.stringToEnum(Theme, state.theme) orelse .system;
+}
 
 pub const Project = struct {
     /// The repository's git common directory, absolute, symlinks resolved:
@@ -97,13 +107,8 @@ const header =
 ;
 
 /// Where the file is; null without a folder to keep it in.
-pub fn path(io: std.Io, a: Allocator, environ_map: *const Environ.Map) ?[]const u8 {
-    const dir = known_folders.getPath(io, a, environ_map, .local_configuration) catch |e| {
-        // Quitting: whoever waits on the task must see it too.
-        if (e == error.Canceled) io.recancel();
-        return null;
-    } orelse return null;
-    return std.fs.path.join(a, &.{ dir, "git-issue", "tui.zon" }) catch null;
+pub fn path(a: Allocator, environ_map: *const Environ.Map) ?[]const u8 {
+    return userdir.configFile(a, environ_map, "tui.zon") catch null;
 }
 
 /// What reading takes at most: views of hundreds of repositories, and
@@ -238,13 +243,16 @@ test "state: written and read back; missing fields default, unknown ones are ski
             .{ .name = "Due", .key = 0, .view = "milestones", .scope = "all", .reverse = true },
             .{ .name = "Soon", .key = 6, .sort = "due", .then = "priority", .then_reverse = true },
         } }},
+        .theme = "light",
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try write(s, &out.writer);
     try testing.expectEqualDeep(s, parse(a, out.written()).?);
     try testing.expectEqualDeep(State{}, parse(a, ".{}").?);
-    const newer = parse(a, ".{ .star = .{ .shown = 3, .later = 1 }, .theme = .dark }").?;
+    const newer = parse(a, ".{ .star = .{ .shown = 3, .later = 1 }, .font = .serif }").?;
     try testing.expectEqualDeep(State{ .star = .{ .shown = 3 } }, newer);
+    try testing.expectEqual(.light, themeOf(parse(a, ".{ .theme = \"light\" }").?));
+    try testing.expectEqual(.system, themeOf(parse(a, ".{ .theme = \"solarized\" }").?));
 }
 
 test "state: damage is refused, not read as defaults" {

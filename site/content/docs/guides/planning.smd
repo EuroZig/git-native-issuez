@@ -22,13 +22,16 @@ or loops back.
 ```console
 $ git issue edit a7f3 --start today --due fri --estimate 1h30m
 $ git issue edit a7f3 --workflow review
+$ git issue ls --workflow review
 ```
 
 Dates take `YYYY-MM-DD`, `today` or `tomorrow`, an offset such as `+3d`,
 `-1w` or `+2m`, a weekday such as `fri`, or `eow` and `eom` for the end of
 the week and the month.
 The workflow states are `backlog`, `ready`, `in-progress` and `review` by
-default; `git config issue.workflowStates` sets your own.
+default; `git config issue.workflowStates` sets your own. An open issue
+without one is in the first. Closing keeps the state as written, but a done
+issue is in none: `show` leaves it out and `ls --workflow` doesn't list it.
 
 # [Milestones]($heading.id('milestones'))
 

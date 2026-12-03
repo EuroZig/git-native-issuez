@@ -29,7 +29,12 @@ const cmd_attach = @import("cmd/attach.zig");
 const cmd_react = @import("cmd/react.zig");
 const cmd_purge = @import("cmd/purge.zig");
 const cmd_push_check = @import("cmd/push_check.zig");
+const cmd_import = @import("cmd/import.zig");
+const cmd_export = @import("cmd/export.zig");
+const cmd_mirror = @import("cmd/mirror.zig");
+const cmd_auth = @import("cmd/auth.zig");
 const completion = @import("completion.zig");
+const json = @import("json.zig");
 const manpage = @import("manpage.zig");
 const tui = if (build_options.tui) @import("tui") else struct {};
 const mcp = if (build_options.mcp) @import("mcp") else struct {};
@@ -48,6 +53,8 @@ pub const Command = enum {
     import,
     @"export",
     sync,
+    mirror,
+    auth,
     merge,
     fsck,
     init,
@@ -92,9 +99,27 @@ fn bare(comptime B: type, ctx: *context.Context(B)) u8 {
             ctx.out,
             ctx.err,
             &.{},
+            tuiSync,
         );
     }
     return cmd_help.usage(B, ctx);
+}
+
+fn tuiSync(call: tui.SyncCall) u8 {
+    const B = @import("issuez").GitProcess;
+    var ctx: context.Context(B) = .{
+        .io = call.io,
+        .gpa = call.gpa,
+        .arena = call.arena,
+        .out = call.out,
+        .err = &call.err.writer,
+        .err_kept = call.err,
+        .environ_map = call.env,
+        .backend = call.git,
+        .sync_progress = call.progress,
+        .sync_offer = true,
+    };
+    return cmd_merge.main(B, &ctx, &.{ "--json", call.remote orelse "--no-remote" }, .sync);
 }
 
 pub const Invocation = struct {
@@ -147,13 +172,90 @@ pub fn run(
     args: []const []const u8,
 ) u8 {
     const inv = resolve(argv0, args);
+    if (!jsonAsked(inv)) return command(B, ctx, inv);
+    // `--json`: one object on stdout, also from a command that failed
+    // before it printed one.
+    var kept: std.Io.Writer.Allocating = .init(ctx.arena);
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var out: Tee = .init(ctx.out, null, &out_buf);
+    var err: Tee = .init(ctx.err, &kept.writer, &err_buf);
+    const real_out = ctx.out;
+    const real_err = ctx.err;
+    ctx.out = &out.writer;
+    ctx.err = &err.writer;
+    ctx.err_kept = &kept;
+    const code = command(B, ctx, inv);
+    out.writer.flush() catch {};
+    err.writer.flush() catch {};
+    ctx.out = real_out;
+    ctx.err = real_err;
+    ctx.err_kept = null;
+    if (code != common.exit_ok and out.count == 0)
+        json.failure(ctx.out, code, json.problemOf(ctx.err, &kept)) catch {};
+    return code;
+}
+
+/// `--json` given to a command that takes it.
+fn jsonAsked(inv: Invocation) bool {
+    const text = completion.helpOf(inv.sub orelse return false) orelse return false;
+    if (std.mem.find(u8, text, "--json") == null) return false;
+    for (inv.args) |a| {
+        if (std.mem.eql(u8, a, "--")) return false;
+        if (std.mem.eql(u8, a, "--json")) return true;
+    }
+    return false;
+}
+
+/// Writes through to `to`, counting, and keeps a copy in `copy`.
+const Tee = struct {
+    to: *std.Io.Writer,
+    copy: ?*std.Io.Writer,
+    count: usize = 0,
+    writer: std.Io.Writer,
+
+    fn init(to: *std.Io.Writer, copy: ?*std.Io.Writer, buffer: []u8) Tee {
+        return .{ .to = to, .copy = copy, .writer = .{
+            .vtable = &.{ .drain = drain, .flush = flush },
+            .buffer = buffer,
+        } };
+    }
+
+    fn put(t: *Tee, bytes: []const u8) std.Io.Writer.Error!void {
+        try t.to.writeAll(bytes);
+        if (t.copy) |c| try c.writeAll(bytes);
+        t.count += bytes.len;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const t: *Tee = @alignCast(@fieldParentPtr("writer", w));
+        try t.put(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try t.put(d);
+            n += d.len;
+        }
+        for (0..splat) |_| try t.put(data[data.len - 1]);
+        return n + splat * data[data.len - 1].len;
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const t: *Tee = @alignCast(@fieldParentPtr("writer", w));
+        try t.put(w.buffered());
+        w.end = 0;
+        try t.to.flush();
+    }
+};
+
+fn command(comptime B: type, ctx: *context.Context(B), inv: Invocation) u8 {
     const sub = inv.sub orelse return bare(B, ctx);
     const cmd = std.meta.stringToEnum(Command, sub) orelse return unknown(B, ctx, sub);
     return switch (cmd) {
         .version, .@"--version", .@"-v" => cmd_version.main(B, ctx, inv.args),
         .help, .@"--help", .@"-h" => cmd_help.usage(B, ctx),
         .tui => if (build_options.tui)
-            tui.main(ctx.io, ctx.gpa, ctx.environ_map, ctx.out, ctx.err, inv.args)
+            tui.main(ctx.io, ctx.gpa, ctx.environ_map, ctx.out, ctx.err, inv.args, tuiSync)
         else
             unavailable(B, ctx, sub, "-Dtui=true"),
         .mcp => if (build_options.mcp)
@@ -188,14 +290,19 @@ pub fn run(
         .sync => if (hasHelp(inv.args))
             cmd_merge.main(B, ctx, inv.args, .sync)
         else if (firstPositional(inv.args)) |target|
-            (if (isProvider(target))
+            (if (std.mem.startsWith(u8, target, "gitlab:") or
+                std.mem.startsWith(u8, target, "azuredevops:"))
                 unsupportedBridge(B, ctx, sub)
+            else if (isProvider(target))
+                cmd_mirror.syncProvider(B, ctx, inv.args)
             else
                 cmd_merge.main(B, ctx, inv.args, .sync))
         else
-            common.missing(ctx.err, sub, "remote or provider is required"),
-        // Always upstream's, with or without a provider or --help.
-        .import, .@"export" => unsupportedBridge(B, ctx, sub),
+            cmd_merge.main(B, ctx, inv.args, .sync),
+        .import => cmd_import.main(B, ctx, inv.args),
+        .@"export" => cmd_export.main(B, ctx, inv.args),
+        .mirror => cmd_mirror.main(B, ctx, inv.args),
+        .auth => cmd_auth.main(B, ctx, inv.args),
     };
 }
 
@@ -223,14 +330,26 @@ fn isProvider(target: []const u8) bool {
     return false;
 }
 
+/// The first argument that isn't an option or an option's value.
 fn firstPositional(args: []const []const u8) ?[]const u8 {
-    for (args) |a| if (a.len == 0 or a[0] != '-') return a;
+    const with_value = [_][]const u8{
+        "--mirror", "--issue", "--max-writes", "--transport", "--state",
+    };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (a.len == 0 or a[0] != '-') return a;
+        for (with_value) |f| if (std.mem.eql(u8, a, f)) {
+            i += 1;
+            break;
+        };
+    }
     return null;
 }
 
 fn unsupportedBridge(comptime B: type, ctx: *context.Context(B), sub: []const u8) u8 {
     ctx.err.print(
-        "git-issue: '{s}' with a provider (GitHub, GitLab, ...) is upstream's: run\n" ++
+        "git-issue: '{s}' with GitLab or Azure DevOps is upstream's: run\n" ++
             "git-native-issue's git-issue-{s} in this repository, see\n" ++
             "https://github.com/remenoscodes/git-native-issue#platform-bridges\n",
         .{ sub, sub },

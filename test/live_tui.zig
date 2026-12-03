@@ -396,8 +396,54 @@ test "y syncs with a real remote; a dead one fails without a prompt" {
     try tui.type("\x12"); // ctrl+r: reread it all, the remote too
     try expectShows(&all, &tui, "⇅ dead", "issue.remote");
     try tui.type("y");
-    try expectShows(&all, &tui, "sync with dead failed", "y on a dead remote");
+    try expectShows(&all, &tui, "sync with dead: 0 in, 0 out", "y on a dead remote");
+    try expectShows(&all, &tui, "merge failed", "the partial summary explains the failure");
     try expectShows(&all, &tui, "⇅ dead ⚠", "the failure");
+    try testing.expectEqual(@as(u8, 0), try tui.quit(&all));
+}
+
+test "y offers delivery to the selected remote without prompting on stdin" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    const Server = @import("issuez").import.http.TestServer;
+    var server: Server = undefined;
+    var routes = [_]Server.Route{
+        .{
+            .target = "/repos/selected/project",
+            .authorization = "Bearer tok",
+            .body = "{\"id\":1,\"private\":false,\"permissions\":{\"push\":false}}",
+        },
+        .{ .target = "/user", .authorization = "Bearer tok", .body = "{\"login\":\"ada\"}" },
+    };
+    try server.start(io, testing.allocator, &routes);
+    defer server.stop();
+    try sb.env.put("GH_TOKEN", "tok");
+    try sb.env.put("GIT_ISSUE_API_URL", try server.origin(a));
+    try sb.git(&.{ "config", "issue.transport", "http" });
+    _ = try sb.originHub();
+    const hub = try std.fmt.allocPrint(a, "{s}-selected.git", .{sb.repo});
+    try sb.git(&.{ "init", "-q", "--bare", hub });
+    try sb.git(&.{ "remote", "add", "selected", "https://github.com/selected/project" });
+    const rewrite = try std.fmt.allocPrint(a, "url.{s}.insteadOf", .{hub});
+    try sb.git(&.{ "config", rewrite, "https://github.com/selected/project" });
+    try sb.git(&.{ "config", "issue.remote", "selected" });
+    const hook = try std.fmt.allocPrint(a, "{s}/hooks/pre-receive", .{hub});
+    try writeScript(&sb, hook, "#!/bin/sh\nexit 1\n");
+    _ = try gitIssue(&sb, &.{ "create", "Made here" });
+
+    var tui: Tui = undefined;
+    try tui.start(&sb, "tui");
+    defer tui.deinit();
+    const all = [_]*Tui{&tui};
+    try expectShows(&all, &tui, "⇅ selected ↑1", "starting");
+    try tui.type("y");
+    try expectShows(&all, &tui, "selected refused the push", "y");
+    try expectShows(&all, &tui, "selected/project on github.com as @ada", "delivery offer");
+    try tui.type("\x1b"); // dismiss the consent modal without sending
+    // Gone first: a q right after the esc would read as alt+q.
+    try expectGone(&all, &tui, "selected/project on github.com as @ada", "dismissed the offer");
+    try expectShows(&all, &tui, "⇅ selected ⚠", "dismissed the offer");
     try testing.expectEqual(@as(u8, 0), try tui.quit(&all));
 }
 

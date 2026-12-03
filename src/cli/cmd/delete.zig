@@ -16,6 +16,7 @@ pub const delete_help =
     \\
     \\Options:
     \\   -m, --message <text>   Message for the deletion
+    \\   --local                Here only, though this clone sends through a forge
     \\   -h, --help             Show this help
     \\
 ;
@@ -27,6 +28,7 @@ pub const restore_help =
     \\
     \\Options:
     \\   -m, --message <text>   Message for the restore
+    \\   --local                Here only, though this clone sends through a forge
     \\   -h, --help             Show this help
     \\
 ;
@@ -42,12 +44,13 @@ pub fn main(
     var message: ?[]const u8 = null;
     if (common.parseArgs(ctx, argv, .{
         .command = name,
+        .writes = true,
         .help = if (deleted) delete_help else restore_help,
         .positionals = .{ .first = &prefix },
         .flags = &.{.{ "-m --message", .{ .text = &message } }},
     })) |exit| return exit;
     const p = prefix orelse return common.missing(ctx.err, name, "issue ID is required");
-    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const ref = common.resolveOne(B, repo, ctx.arena, ctx.err, p) orelse
         return common.exit_error;
     const issue = repo.load(ctx.arena, ref) catch |e| return common.repoFailed(B, ctx, e);

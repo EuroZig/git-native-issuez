@@ -20,6 +20,7 @@ pub const help =
     \\   --fixed-by <sha>       Commit that fixes the issue
     \\   --release <version>    Release that ships the fix
     \\   --reason <reason>      Why it was closed (duplicate, wontfix, invalid, completed)
+    \\   --local                Here only, though this clone sends through a forge
     \\   -h, --help             Show this help
     \\
 ;
@@ -36,6 +37,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
 
     if (common.parseArgs(ctx, argv, .{
         .command = "state",
+        .writes = true,
         .help = help,
         .positionals = .{ .first = &issue_prefix },
         .flags = &.{
@@ -77,7 +79,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         };
     }
 
-    var repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    var repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     var skipped = false;
     repo.call.skipped = &skipped;
     const ref = common.resolveOne(B, repo, arena, ctx.err, prefix) orelse return common.exit_error;

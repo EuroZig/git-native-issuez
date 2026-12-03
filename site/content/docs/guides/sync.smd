@@ -1,7 +1,7 @@
 ---
 .title = "Syncing",
-.description = "Sharing issues through any git remote.",
-.date = .date("2026-11-27T00:00:00"),
+.description = "Sharing issues through any git remote, and with the forges.",
+.date = .date("2026-12-01T00:00:00"),
 .layout = "docs.shtml",
 ---
 
@@ -12,8 +12,21 @@ $ git issue sync origin
 ```
 
 `sync` fetches the remote's issues and milestones, merges them with yours
-and pushes the result. The remote is a remote's name, or a URL or a path.
+and pushes the result. The remote is a remote's name, or a URL or a path;
+without it, the one `git config issue.remote` names, else `origin`.
 `git issue push <remote>` only pushes.
+
+When `.gitissuez` names forges this clone trusts, `sync` can also keep
+their issues the same, between its merge and its push: in CI by default,
+elsewhere with `--mirror` or `git config issue.mirrorOnSync true`. See
+[Mirroring forges]($link.page('docs/guides/mirror')). `--no-mirror` leaves
+them out, `--no-remote` the git remote, `--no-send` sending your own to
+the forge as you.
+
+>[]($block.attrs('note'))
+>Without push access, `sync` offers to send your own issues and comments
+>to the repository's forge as you instead, and the forge's mirror brings
+>them in: see [Without push access]($link.page('docs/guides/mirror').ref('without-push-access')).
 
 # [Concurrent edits]($heading.id('concurrent-edits'))
 

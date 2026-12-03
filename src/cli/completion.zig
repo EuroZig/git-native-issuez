@@ -11,6 +11,7 @@ const common = @import("common.zig");
 const entry_points = @import("entry_points.zig");
 const cmd_help = @import("cmd/help.zig");
 const cmd_version = @import("cmd/version.zig");
+const issuez = @import("issuez");
 
 pub const help =
     \\usage: git issue completion <shell>
@@ -26,7 +27,11 @@ pub const help =
     \\`zig build install` installs them under share/ of the prefix.
     \\
     \\Options:
-    \\   -h, --help    Show this help
+    \\   --workflow-states   Print the repository's workflow states, one per line
+    \\                       (git config issue.workflowStates), for the scripts
+    \\   --mirrors           Print the mirrors .gitissuez names, one per line, for the
+    \\                       scripts
+    \\   -h, --help          Show this help
     \\
 ;
 
@@ -46,6 +51,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         } else if (common.isHelp(arg)) {
             ctx.out.writeAll(help) catch {};
             return common.exit_ok;
+        } else if (std.mem.eql(u8, arg, "--workflow-states")) {
+            return printWorkflowStates(B, ctx);
+        } else if (std.mem.eql(u8, arg, "--mirrors")) {
+            return printMirrors(B, ctx);
         } else {
             return common.unknownOption(ctx.err, "completion", arg);
         }
@@ -59,6 +68,22 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     return common.exit_ok;
 }
 
+/// What `--workflow` takes here, the default when the setting is invalid.
+fn printWorkflowStates(comptime B: type, ctx: *context.Context(B)) u8 {
+    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const states = repo.workflowStates() orelse &issuez.format.fields.default_workflow;
+    for (states) |s| ctx.out.print("{s}\n", .{s}) catch return common.exit_error;
+    return common.exit_ok;
+}
+
+/// What `--mirror` and `mirror` take here: `.gitissuez`'s mirrors.
+fn printMirrors(comptime B: type, ctx: *context.Context(B)) u8 {
+    _ = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const cfg = ctx.repo_config orelse return common.exit_ok;
+    for (cfg.mirrors) |m| ctx.out.print("{s}\n", .{m.name}) catch return common.exit_error;
+    return common.exit_ok;
+}
+
 /// A test checks that this matches the top-level usage.
 const command_helps = [_]struct { []const u8, []const u8 }{
     .{ "create", @import("cmd/create.zig").help },
@@ -68,6 +93,10 @@ const command_helps = [_]struct { []const u8, []const u8 }{
     .{ "edit", @import("cmd/edit.zig").help },
     .{ "state", @import("cmd/state.zig").help },
     .{ "search", @import("cmd/search.zig").help },
+    .{ "import", @import("cmd/import.zig").help },
+    .{ "export", @import("cmd/export.zig").help },
+    .{ "mirror", @import("cmd/mirror.zig").help },
+    .{ "auth", @import("cmd/auth.zig").help },
     .{ "merge", @import("cmd/merge.zig").merge_help },
     .{ "fsck", @import("cmd/fsck.zig").help },
     .{ "init", @import("cmd/init.zig").help },
@@ -87,10 +116,16 @@ const command_helps = [_]struct { []const u8, []const u8 }{
     .{ "purge", @import("cmd/purge.zig").help },
     .{ "push-check", @import("cmd/push_check.zig").help },
     .{ "completion", help },
-    .{ "tui", "usage: git issue tui\n\nInteractive terminal UI: a list, a kanban board, " ++
-        "milestones, a timeline\nand a detail view.\n" ++
-        "Press ? inside for the keys; the mouse works everywhere.\n\n" ++
-        "Options:\n   -h, --help    Show this help\n" },
+    .{ "tui", "usage: git issue tui [--dark | --light]\n\nInteractive terminal UI: a list, " ++
+        "a kanban board, milestones, a timeline\nand a detail view.\n" ++
+        "Press ? inside for the keys; the mouse works everywhere.\n" ++
+        "Colors follow the terminal's light or dark theme, and its changes\n" ++
+        "(in Ghostty, dark); P inside picks dark or light instead, with their\n" ++
+        "own background, kept for the next session.\n\n" ++
+        "Options:\n" ++
+        "   --dark        Colors for a dark background, this session\n" ++
+        "   --light       Colors for a light background, this session\n" ++
+        "   -h, --help    Show this help\n" },
     .{ "mcp", @import("mcp_help").text },
 };
 
@@ -180,8 +215,10 @@ fn placeholders(
     var n: usize = 0;
     while (words.next()) |raw| : (n += 1) {
         if (n < skip) continue;
-        const repeats = std.mem.endsWith(u8, raw, "...");
-        const w = std.mem.trim(u8, if (repeats) raw[0 .. raw.len - 3] else raw, "[]");
+        // `<file>...`, `[<name>...]`.
+        const inner = std.mem.trim(u8, raw, "[]");
+        const repeats = std.mem.endsWith(u8, inner, "...");
+        const w = if (repeats) inner[0 .. inner.len - 3] else inner;
         if (w.len > 2 and w[0] == '<' and w[w.len - 1] == '>') {
             try out.append(arena, .{ .name = w[1 .. w.len - 1], .repeats = repeats });
         }
@@ -252,8 +289,23 @@ const Kind = union(enum) {
     issue,
     remote,
     file,
+    /// The repository's, from `git issue completion --workflow-states`.
+    workflow,
+    /// `.gitissuez`'s, from `git issue completion --mirrors`.
+    mirror,
     words: []const u8,
 };
+
+fn optionKind(command: []const u8, o: Option) Kind {
+    const long = o.long orelse "";
+    if (std.mem.eql(u8, long, "--workflow")) return .workflow;
+    if (std.mem.eql(u8, long, "--mirror")) return .mirror;
+    if (std.mem.eql(u8, long, "--transport")) return .{ .words = "auto http cli" };
+    // What edit sets: `all` only lists.
+    if (std.mem.eql(u8, long, "--state") and std.mem.eql(u8, command, "edit"))
+        return .{ .words = "open closed" };
+    return kindOf(command, o.value);
+}
 
 fn kindOf(command: []const u8, placeholder: ?[]const u8) Kind {
     const p = placeholder orelse return .none;
@@ -266,6 +318,8 @@ fn kindOf(command: []const u8, placeholder: ?[]const u8) Kind {
     if (eql(u8, p, "field")) return .{ .words = "created updated priority state" };
     if (eql(u8, p, "reason")) return .{ .words = "duplicate wontfix invalid completed" };
     if (eql(u8, p, "shell")) return .{ .words = "bash zsh fish" };
+    if (eql(u8, p, "mirror")) return .mirror;
+    if (eql(u8, p, "forge")) return .{ .words = "github gitea forgejo" };
     if (eql(u8, p, "state")) return .{ .words = "open closed all" };
     if (eql(u8, p, "value") and eql(u8, command, "state")) return .{ .words = "open closed" };
     return .none;
@@ -347,7 +401,7 @@ fn writeBash(arena: Allocator, w: *Writer, spec: Spec) Error!void {
             try w.writeAll("            ");
             try writeJoined(w, o, "|");
             try w.writeAll(") ");
-            try bashKind(w, kindOf(c.name, o.value));
+            try bashKind(w, optionKind(c.name, o));
             try w.writeAll("; return ;;\n");
         }
         try w.writeAll("        esac\n        case \"$cur\" in\n");
@@ -455,6 +509,12 @@ fn bashKind(w: *Writer, kind: Kind) Writer.Error!void {
         .none => try w.writeAll("COMPREPLY=()"),
         .issue => try w.writeAll("__git_issue_reply \"$(__git_issue_ids)\""),
         .remote => try w.writeAll("__git_issue_reply \"$(git remote 2>/dev/null)\""),
+        .workflow => try w.writeAll(
+            "__git_issue_reply \"$(git issue completion --workflow-states 2>/dev/null)\"",
+        ),
+        .mirror => try w.writeAll(
+            "__git_issue_reply \"$(git issue completion --mirrors 2>/dev/null)\"",
+        ),
         .file => try w.writeAll("COMPREPLY=($(compgen -f -- \"$cur\"))"),
         .words => |words| try w.print("__git_issue_reply \"{s}\"", .{words}),
     }
@@ -482,6 +542,18 @@ fn writeZsh(w: *Writer, spec: Spec) Writer.Error!void {
         \\    local -a remotes
         \\    remotes=(${(f)"$(git remote 2>/dev/null)"})
         \\    _describe -t remotes 'remote' remotes
+        \\}
+        \\
+        \\__git_issue_workflow_states() {
+        \\    local -a states
+        \\    states=(${(f)"$(git issue completion --workflow-states 2>/dev/null)"})
+        \\    _describe -t states 'workflow state' states
+        \\}
+        \\
+        \\__git_issue_mirrors() {
+        \\    local -a mirrors
+        \\    mirrors=(${(f)"$(git issue completion --mirrors 2>/dev/null)"})
+        \\    _describe -t mirrors 'mirror' mirrors
         \\}
         \\
         \\_git-issue() {
@@ -575,7 +647,7 @@ fn zshArguments(
         try w.writeAll("]");
         if (o.value) |v| {
             try w.print(":{s}:", .{v});
-            try zshAction(w, kindOf(c.name, o.value));
+            try zshAction(w, optionKind(c.name, o));
         }
         try w.writeAll("'");
     }
@@ -593,6 +665,8 @@ fn zshAction(w: *Writer, kind: Kind) Writer.Error!void {
         .none => try w.writeAll(" "),
         .issue => try w.writeAll("__git_issue_ids"),
         .remote => try w.writeAll("__git_issue_remotes"),
+        .workflow => try w.writeAll("__git_issue_workflow_states"),
+        .mirror => try w.writeAll("__git_issue_mirrors"),
         .file => try w.writeAll("_files"),
         .words => |words| try w.print("({s})", .{words}),
     }
@@ -680,7 +754,7 @@ fn writeFish(arena: Allocator, w: *Writer, spec: Spec) Error!void {
             if (o.short) |s| try w.print(" -s {s}", .{s[1..]});
             if (o.long) |l| try w.print(" -l {s}", .{l[2..]});
             if (o.value != null) {
-                const kind = kindOf(c.name, o.value);
+                const kind = optionKind(c.name, o);
                 // -x is -r and -f, and -f can't go with -F.
                 try w.writeAll(if (kind == .file) " -r" else " -x");
                 try fishArgs(w, kind);
@@ -744,6 +818,10 @@ fn fishArgs(w: *Writer, kind: Kind) Writer.Error!void {
         .file => try w.writeAll(" -F"),
         .issue => try w.writeAll(" -a '(__git_issue_ids)'"),
         .remote => try w.writeAll(" -a '(command git remote 2>/dev/null)'"),
+        .workflow => try w.writeAll(
+            " -a '(command git issue completion --workflow-states 2>/dev/null)'",
+        ),
+        .mirror => try w.writeAll(" -a '(command git issue completion --mirrors 2>/dev/null)'"),
         .words => |words| try w.print(" -a '{s}'", .{words}),
     }
 }
@@ -857,5 +935,57 @@ test "scripts generate for every shell" {
         try write(arena_state.allocator(), &out.writer, shell, spec);
         try testing.expect(std.mem.find(u8, out.written(), "create") != null);
         try testing.expect(std.mem.find(u8, out.written(), "add-label") != null);
+        // --workflow takes the repository's states, never the issue states.
+        try testing.expect(std.mem.find(u8, out.written(), "--workflow-states") != null);
     }
+    const find = struct {
+        fn opt(sp: Spec, command: []const u8, long: []const u8) Option {
+            for (sp.commands) |c| if (std.mem.eql(u8, c.name, command)) {
+                for (c.options) |o| if (o.long != null and std.mem.eql(u8, o.long.?, long))
+                    return o;
+            };
+            unreachable;
+        }
+    };
+    for ([_][]const u8{ "create", "edit", "ls" }) |command| {
+        const o = find.opt(spec, command, "--workflow");
+        try testing.expectEqual(Kind.workflow, optionKind(command, o));
+    }
+    const edit_state = optionKind("edit", find.opt(spec, "edit", "--state"));
+    try testing.expectEqualStrings("open closed", edit_state.words);
+    const ls_state = optionKind("ls", find.opt(spec, "ls", "--state"));
+    try testing.expectEqualStrings("open closed all", ls_state.words);
+    try testing.expectEqual(Kind.mirror, optionKind("sync", find.opt(spec, "sync", "--mirror")));
+    const transport = optionKind("import", find.opt(spec, "import", "--transport"));
+    try testing.expectEqualStrings("auto http cli", transport.words);
+    const forge = optionKind("auth", find.opt(spec, "auth", "--forge"));
+    try testing.expectEqualStrings("github gitea forgejo", forge.words);
+}
+
+test "mirror and auth: their subcommands, a mirror's name where one goes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const spec = try parse(arena_state.allocator());
+    const cmd = struct {
+        fn f(s: Spec, name: []const u8) Command {
+            for (s.commands) |c| if (std.mem.eql(u8, c.name, name)) return c;
+            unreachable;
+        }
+    }.f;
+    const subs = struct {
+        fn f(a: Allocator, c: Command) ![]const u8 {
+            var w: Writer.Allocating = .init(a);
+            for (c.subcommands) |s| try w.writer.print("{s} ", .{s.name});
+            return w.written();
+        }
+    }.f;
+    const a = arena_state.allocator();
+    const mirror = cmd(spec, "mirror");
+    try testing.expectEqualStrings("add remove status trust link people ", try subs(a, mirror));
+    try testing.expectEqualStrings("address", mirror.subcommands[0].positionals[0].name);
+    for (mirror.subcommands[1..4]) |s| {
+        try testing.expectEqual(Kind.mirror, kindOf("mirror", s.positionals[0].name));
+    }
+    const auth = try subs(a, cmd(spec, "auth"));
+    try testing.expectEqualStrings("login status logout token ", auth);
 }

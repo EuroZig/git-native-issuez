@@ -14,8 +14,10 @@ const sync_job = @import("sync_job.zig");
 const star = @import("star.zig");
 const user_state = @import("user_state.zig");
 const custom_view = @import("custom_view.zig");
+const import_job = @import("import_job.zig");
 const modal = @import("modal.zig");
 const TextArea = @import("text.zig").TextArea;
+const ui = @import("ui.zig");
 const local_time = issuez.local_time;
 
 const GitProcess = issuez.backend.GitProcess;
@@ -23,13 +25,18 @@ const App = app_mod.App(GitProcess);
 
 /// completion.zig keeps a copy for builds without the TUI.
 pub const help =
-    \\usage: git issue tui
+    \\usage: git issue tui [--dark | --light]
     \\
     \\Interactive terminal UI: a list, a kanban board, milestones, a timeline
     \\and a detail view.
     \\Press ? inside for the keys; the mouse works everywhere.
+    \\Colors follow the terminal's light or dark theme, and its changes
+    \\(in Ghostty, dark); P inside picks dark or light instead, with their
+    \\own background, kept for the next session.
     \\
     \\Options:
+    \\   --dark        Colors for a dark background, this session
+    \\   --light       Colors for a light background, this session
     \\   -h, --help    Show this help
     \\
 ;
@@ -39,6 +46,10 @@ const Event = union(enum) {
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
     focus_in,
+    /// The terminal's theme, now or after it changed (mode 2031).
+    color_scheme: vaxis.Color.Scheme,
+    /// The terminal's background, for terminals without mode 2031.
+    color_report: vaxis.Color.Report,
     paste_start,
     paste_end,
     /// The watcher saw others write; what they changed is in `Live`.
@@ -53,6 +64,14 @@ const Event = union(enum) {
     star_checked,
     /// The star was given: `StarWorker.outcome`.
     star_done,
+    /// The import's plan is read: `ImportWorker.rows`.
+    import_planned,
+    /// The import is over, or its plan failed: `ImportWorker.summary`.
+    import_done,
+    /// The mirror run is over: `MirrorWorker.text`.
+    mirror_done,
+    /// The token is checked: `SignInWorker.result`.
+    signed_in,
     /// The user's editor is done: `EditorWorker.finish`, with the edit.
     editor_done: u32,
 };
@@ -86,6 +105,8 @@ const SyncWorker = struct {
     phase: std.atomic.Value(u8) = .init(0),
     /// Written by the task before it posts `sync_done`.
     summary: sync_job.Summary = .{},
+    /// The task's git, while it runs: what sending reads.
+    job_git: ?*GitProcess = null,
 
     /// error.SyncRunning when one runs already.
     fn start(
@@ -102,6 +123,11 @@ const SyncWorker = struct {
         w.kind = kind;
         w.auto = auto;
         w.fetched = fetched;
+        w.readSshConfig();
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn readSshConfig(w: *SyncWorker) void {
         // Read each time: git config may have changed meanwhile.
         var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
         defer arena_state.deinit();
@@ -109,7 +135,6 @@ const SyncWorker = struct {
             "GIT_SSH_COMMAND",
         ) != null or w.environ_map.get("GIT_SSH") != null or
             (w.config.configGet(arena_state.allocator(), "core.sshCommand") catch null) != null;
-        w.task = try w.io.concurrent(work, .{w});
     }
 
     fn work(w: *SyncWorker) void {
@@ -119,28 +144,30 @@ const SyncWorker = struct {
         w.post(.sync_done);
     }
 
+    fn environment(w: *SyncWorker, a: std.mem.Allocator) !std.process.Environ.Map {
+        // Without a terminal, ssh can't ask there or open an askpass window.
+        var env = try w.environ_map.clone(a);
+        try env.put("SSH_ASKPASS_REQUIRE", "never");
+        if (!w.own_ssh) {
+            var ssh_buf: [512]u8 = undefined;
+            try env.put("GIT_SSH_COMMAND", sync_job.sshCommand(&ssh_buf, w.controlDir(a)));
+        }
+        return env;
+    }
+
+    fn openGit(w: *SyncWorker, env: *const std.process.Environ.Map) !GitProcess {
+        return GitProcess.open(w.io, w.gpa, .{
+            .path = ".",
+            .environ_map = env,
+            .no_terminal = true,
+        });
+    }
+
     fn job(w: *SyncWorker, a: std.mem.Allocator) sync_job.Summary {
         const remote = w.remote_buf[0..w.remote_len];
         var out: sync_job.Summary = .{ .kind = w.kind, .auto = w.auto };
         out.setRemote(remote);
-        const git_or_error = blk: {
-            // Without the terminal (`no_terminal`), ssh can't ask there,
-            // and no askpass window asks instead.
-            var env = w.environ_map.clone(a) catch |e| break :blk e;
-            env.put("SSH_ASKPASS_REQUIRE", "never") catch |e| break :blk e;
-            if (!w.own_ssh) {
-                var ssh_buf: [512]u8 = undefined;
-                env.put(
-                    "GIT_SSH_COMMAND",
-                    sync_job.sshCommand(&ssh_buf, w.controlDir(a)),
-                ) catch |e| break :blk e;
-            }
-            break :blk GitProcess.open(
-                w.io,
-                w.gpa,
-                .{ .path = ".", .environ_map = &env, .no_terminal = true },
-            );
-        };
+        const git_or_error = if (w.environment(a)) |env| w.openGit(&env) else |e| e;
         var git = git_or_error catch |e| {
             out.fail(
                 "{s} with {s} failed: {f}",
@@ -149,9 +176,136 @@ const SyncWorker = struct {
             return out;
         };
         defer git.close();
+        w.job_git = &git;
+        defer w.job_git = null;
         return sync_job.run(GitProcess, &git, a, remote, w.kind, w.auto, w.fetched, .{
             .context = w,
             .phase = onPhase,
+        }, .{ .context = w, .run = send, .author = sendAsMe, .offer = offer });
+    }
+
+    const connect = issuez.import.connect;
+
+    /// The forge sending goes to, connected with your token; null after
+    /// failing `out` (`quiet`: leaves `out` as it is).
+    fn forgeFor(
+        w: *SyncWorker,
+        a: std.mem.Allocator,
+        git: *GitProcess,
+        remote: []const u8,
+        out: *sync_job.Summary,
+        quiet: bool,
+    ) ?struct { connect.Connection, issuez.import.contract.Repository } {
+        const sender = issuez.mirror.sender;
+        const cfg = issuez.repo_config.load(GitProcess, a, git) catch null;
+        const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
+        const r = sender.targetOf(GitProcess, git, a, remote, cfg_ptr) orelse {
+            if (!quiet) out.fail(
+                "can't tell which forge to send to for {s}: trust the primary mirror (F)",
+                .{remote},
+            );
+            return null;
+        };
+        const conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
+            .tokens = tokenOptionsOf(w.io, a, w.environ_map, git),
+        }) catch {
+            if (!quiet) out.fail("out of memory", .{});
+            return null;
+        };
+        return .{ conn, r };
+    }
+
+    /// Before the push, where `sender.asMe` says: your new issues and
+    /// comments go to the forge as you, and are linked here.
+    fn sendAsMe(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        remote: []const u8,
+        out: *sync_job.Summary,
+    ) void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        const git = w.job_git orelse return;
+        const sender = issuez.mirror.sender;
+        const cfg = issuez.repo_config.load(GitProcess, a, git) catch null;
+        const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
+        const ci = w.environ_map.get("CI") != null;
+        const as_me = sender.asMe(GitProcess, git, a, remote, cfg_ptr, ci) orelse return;
+        const r = as_me.repository;
+        var conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
+            .tokens = tokenOptionsOf(w.io, a, w.environ_map, git),
+        }) catch return;
+        defer conn.deinit();
+        const saved = if (conn.credential) |c| sender.AsMe.takes(c.source) else false;
+        if (!saved) return out.setSignIn(r.forge, r.host, .as_you);
+        const repo = issuez.Repo(GitProcess).open(a, git) catch return;
+        var s = issuez.mirror.Sender(GitProcess, connect.AnyForge).init(repo, &conn.forge);
+        const key = sender.remoteKeyOf(a, remote) catch remote;
+        const res = s.run(a, .{ .remote = key, .mode = .author }) catch return;
+        out.as_me += res.posted();
+        _ = sender.link(GitProcess, repo, a, key, r) catch {};
+    }
+
+    /// After a refused push: whether the forge says you can't push there;
+    /// then the TUI asks whether to send through it.
+    fn offer(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        remote: []const u8,
+        out: *sync_job.Summary,
+    ) void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        const git = w.job_git orelse return;
+        var conn, const r = w.forgeFor(a, git, remote, out, true) orelse return;
+        defer conn.deinit();
+        const site = r.forge.displayName();
+        const forge = &conn.forge;
+        const can = forge.canPush(a) catch null;
+        if (can == null) {
+            if (conn.anonymous()) {
+                out.setSignIn(r.forge, r.host, .push);
+                out.fail("can't push to {s}. Without push access, your issues and comments " ++
+                    "can go to {s} as you, with your token", .{ remote, site });
+            }
+            return;
+        }
+        if (can.?) return;
+        const me = forge.me(a) catch return;
+        out.setOffer("Send your issues and comments to {s} ({s}/{s}) as @{s}?", .{
+            site, r.owner, r.name, me.login,
+        });
+    }
+
+    /// In place of a push, with `issue.<remote>.send`: your writes go to
+    /// the forge as you.
+    fn send(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        remote: []const u8,
+        out: *sync_job.Summary,
+    ) void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        const git = w.job_git orelse return;
+        const sender = issuez.mirror.sender;
+        var conn, const r = w.forgeFor(a, git, remote, out, false) orelse return;
+        defer conn.deinit();
+        if (conn.anonymous()) {
+            out.setSignIn(r.forge, r.host, .send);
+            return out.fail("sending to {s} takes your token", .{r.forge.displayName()});
+        }
+        const repo = issuez.Repo(GitProcess).open(a, git) catch |e|
+            return out.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
+        var s = issuez.mirror.Sender(GitProcess, connect.AnyForge).init(repo, &conn.forge);
+        const key = sender.remoteKeyOf(a, remote) catch remote;
+        const res = s.run(a, .{ .remote = key }) catch |e|
+            return out.fail("sending to {s}: {s}", .{ r.forge.displayName(), @errorName(e) });
+        out.outgoing = res.posted();
+        if (res.failures.len > 0) {
+            const f = res.failures[0];
+            out.fail("{d} not sent to {s}: {s} {s}", .{
+                res.failures.len, r.forge.displayName(), @errorName(f.err), f.problem,
+            });
+        } else if (res.stopped) |e| out.fail("sending to {s} stopped: {s} {s}", .{
+            r.forge.displayName(), @errorName(e), res.problem,
         });
     }
 
@@ -220,7 +374,7 @@ const ViewsFile = struct {
         var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return;
+        const file = user_state.path(a, vf.environ_map) orelse return;
         const state = user_state.load(vf.io, a, file) orelse
             return s.fail("your views couldn't be read: {s} isn't as it should be", .{file});
         _ = custom_view.load(s, user_state.viewsOf(state, vf.project)) catch
@@ -232,7 +386,7 @@ const ViewsFile = struct {
         var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return false;
+        const file = user_state.path(a, vf.environ_map) orelse return false;
         return user_state.update(vf.io, a, file, .{ vf.project, views }, struct {
             fn set(
                 c: struct { []const u8, []const custom_view.Saved },
@@ -244,9 +398,44 @@ const ViewsFile = struct {
         }.set);
     }
 
+    /// A view into the work tree's `.gitissuez`, with `git config -f`,
+    /// which keeps the file's comments and order: only what differs from
+    /// the view's defaults; a key left from sharing it before goes.
+    fn share(context: *anyopaque, v: custom_view.Saved) bool {
+        const vf: *ViewsFile = @ptrCast(@alignCast(context));
+        var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const top = std.process.run(a, vf.io, .{
+            .argv = &.{ "git", "rev-parse", "--show-toplevel" },
+            .environ_map = vf.environ_map,
+        }) catch return false;
+        if (top.term != .exited or top.term.exited != 0) return false;
+        const file = std.fmt.allocPrint(a, "{s}/.gitissuez", .{
+            std.mem.trim(u8, top.stdout, " \r\n"),
+        }) catch return false;
+        for (custom_view.sharedFields(v)) |f| {
+            const key = std.fmt.allocPrint(a, "view.{s}.{s}", .{ v.name, f.key }) catch
+                return false;
+            const argv: []const []const u8 = if (f.value) |value|
+                &.{ "git", "config", "-f", file, key, value }
+            else
+                &.{ "git", "config", "-f", file, "--unset-all", key };
+            const r = std.process.run(a, vf.io, .{
+                .argv = argv,
+                .environ_map = vf.environ_map,
+            }) catch return false;
+            if (r.term != .exited) return false;
+            // 5: --unset-all of a key that isn't there.
+            const ok = r.term.exited == 0 or (f.value == null and r.term.exited == 5);
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     fn templates(context: *anyopaque, a: std.mem.Allocator) ?[]const user_state.Template {
         const vf: *ViewsFile = @ptrCast(@alignCast(context));
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return null;
+        const file = user_state.path(a, vf.environ_map) orelse return null;
         const state = user_state.load(vf.io, a, file) orelse return null;
         return state.templates;
     }
@@ -256,7 +445,7 @@ const ViewsFile = struct {
         var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const file = user_state.path(vf.io, a, vf.environ_map) orelse return false;
+        const file = user_state.path(a, vf.environ_map) orelse return false;
         return user_state.update(vf.io, a, file, .{ name, views }, struct {
             fn set(
                 c: struct { []const u8, ?[]const custom_view.Saved },
@@ -268,6 +457,54 @@ const ViewsFile = struct {
         }.set);
     }
 };
+
+/// Ghostty, by its own variables: inside it, or over ssh with its terminfo.
+fn isGhostty(environ_map: *const std.process.Environ.Map) bool {
+    const program = environ_map.get("TERM_PROGRAM") orelse "";
+    const term = environ_map.get("TERM") orelse "";
+    return std.ascii.eqlIgnoreCase(program, "ghostty") or std.mem.eql(u8, term, "xterm-ghostty");
+}
+
+/// The colors of `choice`: with `.system`, the terminal's, once known.
+fn applyTheme(choice: user_state.Theme, terminal: ?ui.Theme) void {
+    switch (choice) {
+        .dark => ui.useTheme(.dark),
+        .light => ui.useTheme(.light),
+        .system => if (terminal) |t| ui.useTheme(t),
+    }
+}
+
+/// The colors chosen last time; the terminal's without a readable file.
+fn savedTheme(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) user_state.Theme {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const file = user_state.path(a, environ_map) orelse return .system;
+    const state = user_state.load(io, a, file) orelse return .system;
+    return user_state.themeOf(state);
+}
+
+/// False when it couldn't be written.
+fn saveTheme(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    theme: user_state.Theme,
+) bool {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const file = user_state.path(a, environ_map) orelse return false;
+    return user_state.update(io, a, file, theme, struct {
+        fn set(t: user_state.Theme, _: std.mem.Allocator, st: *user_state.State) !void {
+            st.theme = @tagName(t);
+        }
+    }.set);
+}
 
 /// The star notice's checks and clicks, as a task of their own: `gh`
 /// talks to GitHub meanwhile. Quitting cancels the task.
@@ -343,6 +580,439 @@ const StarWorker = struct {
         w.task = null;
     }
 };
+
+/// Imports as a task of their own, with a git of their own and the
+/// forge's CLI (`gh`, `gt`), which never prompts. The plan, the git and
+/// the source live from the plan to its apply, or to the next plan.
+const ImportWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    task: ?std.Io.Future(void) = null,
+    /// Set before cancelling: the task posts nothing more.
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// Stops a running import between requests and writes.
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// What the plan needs until its apply; reset by the next plan.
+    arena: std.heap.ArenaAllocator,
+    git: ?GitProcess = null,
+    conn: ?connect.Connection = null,
+    forge: connect.AnyForge = undefined,
+    job: ?import_job.Job(GitProcess, connect.AnyForge) = null,
+    what: enum { plan, apply } = .plan,
+    source_text: []const u8 = "",
+    selected: []const bool = &.{},
+    /// Written by the task before it posts.
+    rows: []const import_job.Row = &.{},
+    items: u32 = 0,
+    summary: import_job.Summary = .{},
+
+    const connect = issuez.import.connect;
+    const auth = issuez.auth;
+
+    fn plan(context: *anyopaque, text: []const u8) anyerror!void {
+        const w: *ImportWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.ImportRunning;
+        w.reset();
+        w.source_text = try w.arena.allocator().dupe(u8, text);
+        w.what = .plan;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn apply(context: *anyopaque, selected: []const bool) anyerror!void {
+        const w: *ImportWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.ImportRunning;
+        w.selected = try w.arena.allocator().dupe(bool, selected);
+        w.what = .apply;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    /// The last plan's git and source go.
+    fn reset(w: *ImportWorker) void {
+        w.job = null;
+        if (w.conn) |*c| c.deinit();
+        w.conn = null;
+        if (w.git) |*g| g.close();
+        w.git = null;
+        _ = w.arena.reset(.retain_capacity);
+        w.rows = &.{};
+        w.items = 0;
+        w.summary = .{};
+    }
+
+    fn work(w: *ImportWorker) void {
+        switch (w.what) {
+            .plan => if (w.planned()) w.post(.import_planned) else w.post(.import_done),
+            .apply => {
+                var scratch: std.heap.ArenaAllocator = .init(w.gpa);
+                defer scratch.deinit();
+                // The plan's own memory holds what apply reads.
+                w.summary = if (w.job) |*j| j.apply(w.arena.allocator(), w.selected) else blk: {
+                    var out: import_job.Summary = .{};
+                    out.fail("nothing planned", .{});
+                    break :blk out;
+                };
+                w.post(.import_done);
+            },
+        }
+    }
+
+    fn planned(w: *ImportWorker) bool {
+        const a = w.arena.allocator();
+        w.summary = .{ .planning = true };
+        const r = import_job.parseSource(a, w.source_text) catch {
+            w.summary.fail("not a provider: {s}", .{w.source_text});
+            return false;
+        };
+        w.summary.setSource(r);
+        // Without the terminal, as the sync's git.
+        w.git = GitProcess.open(w.io, w.gpa, .{
+            .path = ".",
+            .environ_map = w.environ_map,
+            .no_terminal = true,
+        }) catch |e| {
+            w.summary.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
+            return false;
+        };
+        const repo = issuez.Repo(GitProcess).open(a, &w.git.?) catch |e| {
+            w.summary.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
+            return false;
+        };
+        w.conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
+            .preference = w.preference(a),
+            .tokens = w.tokenOptions(a),
+            .cancel = &w.cancel,
+        }) catch {
+            w.summary.fail("out of memory", .{});
+            return false;
+        };
+        w.forge = w.conn.?.forge;
+        w.job = .init(repo, &w.forge);
+        w.job.?.cancel = &w.cancel;
+        const rows = w.job.?.planRows(a, &w.summary);
+        if (w.job.?.plan) |p| w.items = @intCast(p.items.len);
+        w.rows = rows orelse return false;
+        return true;
+    }
+
+    /// `issue.transport`, as `git issue import` reads it.
+    fn preference(w: *ImportWorker, a: std.mem.Allocator) connect.Preference {
+        if (w.git) |*g| {
+            const v = (g.configGet(a, "issue.transport") catch null) orelse return .auto;
+            return connect.Preference.parse(v) orelse .auto;
+        }
+        return .auto;
+    }
+
+    /// Where tokens come from, as for `git issue import`.
+    fn tokenOptions(w: *ImportWorker, a: std.mem.Allocator) auth.token.Options {
+        return tokenOptionsOf(w.io, a, w.environ_map, if (w.git) |*g| g else null);
+    }
+
+    fn sourceName(w: *const ImportWorker) []const u8 {
+        return w.summary.source();
+    }
+
+    /// Like `SyncWorker.post`.
+    fn post(w: *ImportWorker, e: Event) void {
+        if (w.stopping.load(.acquire)) return;
+        w.loop.postEvent(e) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    /// After it posted: the task is over.
+    fn finish(w: *ImportWorker) void {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+    }
+
+    /// Quitting: an import still running stops, and is over before what
+    /// it uses goes.
+    fn stop(w: *ImportWorker) void {
+        w.stopping.store(true, .release);
+        w.cancel.store(true, .release);
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+        w.reset();
+        w.arena.deinit();
+    }
+};
+
+/// Checks a token with its forge and saves it (`issuez.auth.login`), as
+/// a task of its own: the forge is asked meanwhile.
+const SignInWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    task: ?std.Io.Future(void) = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// The host, the token and the result, until the next start.
+    arena: std.heap.ArenaAllocator,
+    forge: issuez.import.contract.Forge = .github,
+    host: []const u8 = "",
+    token_buf: [512]u8 = undefined,
+    token_len: usize = 0,
+    /// Written by the task before it posts `signed_in`.
+    result: issuez.auth.login.Result = undefined,
+
+    fn start(
+        context: *anyopaque,
+        forge: issuez.import.contract.Forge,
+        host: []const u8,
+        token: []const u8,
+    ) anyerror!void {
+        const w: *SignInWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.SignInRunning;
+        if (token.len > w.token_buf.len) return error.TokenTooLong;
+        _ = w.arena.reset(.retain_capacity);
+        w.forge = forge;
+        w.host = try w.arena.allocator().dupe(u8, host);
+        @memcpy(w.token_buf[0..token.len], token);
+        w.token_len = token.len;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn work(w: *SignInWorker) void {
+        defer @memset(&w.token_buf, 0);
+        w.result = issuez.auth.login.login(w.io, w.gpa, w.arena.allocator(), w.environ_map, .{
+            .forge = w.forge,
+            .host = w.host,
+            .token = w.token_buf[0..w.token_len],
+            .cancel = &w.cancel,
+        }) catch .{ .forge = w.forge, .host = w.host, .outcome = .{
+            .unchecked = "out of memory",
+        } };
+        if (w.stopping.load(.acquire)) return;
+        w.loop.postEvent(.signed_in) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    fn finish(w: *SignInWorker) void {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+    }
+
+    fn stop(w: *SignInWorker) void {
+        w.stopping.store(true, .release);
+        w.cancel.store(true, .release);
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+        w.arena.deinit();
+    }
+};
+
+/// The CLI's sync pipeline, with the TUI worker's Git process and progress.
+pub const SyncCall = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    git: *GitProcess,
+    env: *std.process.Environ.Map,
+    out: *std.Io.Writer,
+    /// Kept: `--json`'s `problem` is its first `error:` line.
+    err: *std.Io.Writer.Allocating,
+    remote: ?[]const u8,
+    progress: ?issuez.sync.Progress,
+};
+const SyncCommand = *const fn (SyncCall) u8;
+
+const MirrorWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    worker: *SyncWorker,
+    command: SyncCommand,
+    loop: *vaxis.Loop(Event),
+    task: ?std.Io.Future(void) = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    ok: bool = true,
+    text_buf: [400]u8 = undefined,
+    text_len: usize = 0,
+    /// The remote ("" for the mirrors only), the send offer and the forge
+    /// to sign in to, for `App.mirrorDone`.
+    summary: sync_job.Summary = .{},
+
+    fn start(context: *anyopaque, remote: ?[]const u8) anyerror!void {
+        const w: *MirrorWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.MirrorRunning;
+        w.worker.readSshConfig();
+        const name = if (remote) |n| try w.gpa.dupe(u8, n) else null;
+        errdefer if (name) |n| w.gpa.free(n);
+        w.task = try w.io.concurrent(work, .{ w, name });
+    }
+
+    fn text(w: *const MirrorWorker) []const u8 {
+        return w.text_buf[0..w.text_len];
+    }
+
+    fn say(w: *MirrorWorker, ok: bool, comptime format: []const u8, args: anytype) void {
+        w.ok = ok;
+        w.text_len = sync_job.printCut(&w.text_buf, format, args).len;
+    }
+
+    fn work(w: *MirrorWorker, remote: ?[]const u8) void {
+        defer if (remote) |n| w.gpa.free(n);
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        w.run(a, remote) catch |e| w.say(false, "sync failed: {t}", .{e});
+        if (w.stopping.load(.acquire)) return;
+        w.loop.postEvent(.mirror_done) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    fn run(w: *MirrorWorker, a: std.mem.Allocator, remote: ?[]const u8) !void {
+        w.summary = .{};
+        w.summary.setRemote(remote orelse "");
+        var env = try w.worker.environment(a);
+        var git = try w.worker.openGit(&env);
+        defer git.close();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err: std.Io.Writer.Allocating = .init(a);
+        const code = w.command(.{
+            .io = w.io,
+            .gpa = w.gpa,
+            .arena = a,
+            .git = &git,
+            .env = &env,
+            .out = &out.writer,
+            .err = &err,
+            .remote = remote,
+            .progress = if (remote != null) .{
+                .context = w.worker,
+                .phase = SyncWorker.onPhase,
+            } else null,
+        });
+        if (out.written().len > 0) return w.summarize(a, out.written(), code == 0);
+        const why = firstError(err.written());
+        if (remote) |name| return w.say(false, "sync with {s} failed: {s}", .{ name, why });
+        w.say(false, "mirror: {s}", .{why});
+    }
+
+    /// The first `error:` line, without it; else the first line: not a
+    /// note or warning before it.
+    fn firstError(stderr: []const u8) []const u8 {
+        var lines = std.mem.splitScalar(u8, stderr, '\n');
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "error: ")) {
+            return std.mem.trim(u8, line["error: ".len..], " \t\r");
+        };
+        lines.reset();
+        return std.mem.trim(u8, lines.first(), " \t\r");
+    }
+
+    /// "mirrored: github 2 in, 1 out · codeberg 0 in, 3 out".
+    fn summarize(
+        w: *MirrorWorker,
+        a: std.mem.Allocator,
+        out: []const u8,
+        ok: bool,
+    ) !void {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{});
+        var b: std.Io.Writer.Allocating = .init(a);
+        const bw = &b.writer;
+        const remote = v.object.get("remote") orelse .null;
+        if (remote == .object) {
+            const fields = remote.object;
+            const merged = fields.get("merged").?.object;
+            var incoming: i64 = 0;
+            for ([_][]const u8{ "created", "fast_forwarded", "merged", "replaced" }) |key| {
+                if (merged.get(key)) |n| incoming += n.integer;
+            }
+            const name = fields.get("name").?.string;
+            try bw.print("{s} with {s}: {d} in, {d} out", .{
+                if (ok) "synced" else "sync", name, incoming, fields.get("pushed").?.integer,
+            });
+            if (v.object.get("send_offer")) |offer| if (offer == .object) {
+                const repo = offer.object.get("repository").?.object;
+                w.summary.setOffer("Send your issues and comments to {s}/{s} on {s} as @{s}?", .{
+                    repo.get("owner").?.string,
+                    repo.get("name").?.string,
+                    repo.get("host").?.string,
+                    offer.object.get("login").?.string,
+                });
+            };
+        }
+        if (v.object.get("sign_in")) |x| if (x == .object) {
+            const forge = issuez.import.contract.Forge.parse(x.object.get("forge").?.string);
+            const purpose = std.meta.stringToEnum(
+                issuez.auth.login.Purpose,
+                x.object.get("for").?.string,
+            );
+            if (forge != null and purpose != null)
+                w.summary.setSignIn(forge.?, x.object.get("host").?.string, purpose.?);
+        };
+        if (v.object.get("delivery")) |delivery| if (delivery == .object) {
+            var sent: i64 = 0;
+            for (delivery.object.get("sent").?.object.values()) |n| sent += n.integer;
+            try bw.print(" · {d} sent as @{s}", .{ sent, delivery.object.get("login").?.string });
+        };
+        const pulled = v.object.get("pulled").?.array.items;
+        if (pulled.len > 0 or remote == .null) {
+            if (remote != .null) try bw.writeAll(" · ");
+            try bw.writeAll(if (ok) "mirrored:" else "mirrored, with failures:");
+        }
+        const pushed = v.object.get("pushed").?.array.items;
+        for (pulled, 0..) |p, i| {
+            const o = p.object;
+            const in = o.get("imported").?.integer + o.get("applied").?.integer;
+            const name = o.get("target").?.string;
+            const report = for (pushed) |write| {
+                const target = write.object.get("target").?.string;
+                if (std.mem.eql(u8, target, name)) break write.object;
+            } else null;
+            const writes = if (report) |r| r.get("writes").?.integer else 0;
+            try bw.print("{s} {s} {d} in, {d} out", .{
+                if (i == 0) "" else " ·",
+                name,
+                in,
+                writes,
+            });
+            if (report) |r| {
+                const failure = r.get("stopped").?;
+                if (failure == .string) try bw.print(" ({s})", .{failure.string});
+            }
+        }
+        sync_job.noteAsYou(bw, &w.summary);
+        if (!ok) if (v.object.get("failed_phase")) |p| if (p == .string) {
+            try bw.print(" · {s} failed", .{p.string});
+        };
+        if (v.object.get("problem")) |pr| if (pr == .string) try bw.print(": {s}", .{pr.string});
+        w.say(ok, "{s}", .{b.written()});
+    }
+
+    fn finish(w: *MirrorWorker) void {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+    }
+
+    fn stop(w: *MirrorWorker) void {
+        w.stopping.store(true, .release);
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+    }
+};
+
+test "a mirror run says the JSON's problem and what a token would do" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var w: MirrorWorker = undefined;
+    w.summary = .{};
+    w.summary.setRemote("origin");
+    const json =
+        \\{"exit_code":1,"failed_phase":"send","pulled":[],"pushed":[],
+        \\"problem":"sending to GitHub takes your token","send_offer":null,
+        \\"sign_in":{"forge":"github","host":"github.com","for":"send"},
+        \\"delivery":null,"remote":{"name":"origin","merged":{},"pushed":0}}
+    ;
+    try w.summarize(arena_state.allocator(), json, false);
+    try std.testing.expectEqualStrings("sync with origin: 0 in, 0 out · send failed: " ++
+        "sending to GitHub takes your token", w.text());
+    try std.testing.expect(!w.ok);
+    try std.testing.expectEqual(.send, w.summary.sign_in.?.purpose);
+    try std.testing.expectEqualStrings("github.com", w.summary.sign_in.?.host());
+    const stderr = "warning: .gitissuez:3: unknown key\nerror: no mirror 'x'\n       mirrors: a\n";
+    try std.testing.expectEqualStrings("no mirror 'x'", MirrorWorker.firstError(stderr));
+    try std.testing.expectEqualStrings("just this", MirrorWorker.firstError("just this\nand"));
+}
 
 /// Edits a description or comment in the flow whose terminal this runs
 /// in: `flow FILE` opens the file there and exits once its buffer is
@@ -521,14 +1191,28 @@ pub fn main(
     out: *std.Io.Writer,
     err: *std.Io.Writer,
     args: []const []const u8,
+    sync_command: SyncCommand,
 ) u8 {
+    // Null: the terminal's.
+    var theme: ?ui.Theme = null;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             out.writeAll(help) catch {};
             return 0;
         }
-        err.print("git-issue: tui takes no arguments, not '{s}'\n", .{arg}) catch {};
-        return 2;
+        const t: ui.Theme = if (std.mem.eql(u8, arg, "--dark"))
+            .dark
+        else if (std.mem.eql(u8, arg, "--light"))
+            .light
+        else {
+            err.print("git-issue: tui takes --dark or --light, not '{s}'\n", .{arg}) catch {};
+            return 2;
+        };
+        if (theme != null and theme.? != t) {
+            err.writeAll("git-issue: tui takes --dark or --light, not both\n") catch {};
+            return 2;
+        }
+        theme = t;
     }
     const interactive = (std.Io.File.stdin().isTty(io) catch false) and
         (std.Io.File.stdout().isTty(io) catch false);
@@ -560,7 +1244,7 @@ pub fn main(
         return 1;
     };
 
-    run(io, gpa, environ_map, app, git.common_dir.?) catch |e| {
+    run(io, gpa, environ_map, app, git.common_dir.?, sync_command, theme) catch |e| {
         err.print("git-issue: tui failed: {t}\n", .{e}) catch {};
         return 1;
     };
@@ -589,6 +1273,9 @@ fn run(
     environ_map: *std.process.Environ.Map,
     app: *App,
     git_dir: []const u8,
+    sync_command: SyncCommand,
+    /// --dark or --light, for this session; null: the saved choice.
+    theme_flag: ?ui.Theme,
 ) !void {
     var buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &buffer);
@@ -615,6 +1302,28 @@ fn run(
     try vx.setMouseMode(writer, true);
     try vx.setBracketedPaste(writer, true);
     try vx.setTitle(writer, "git issue");
+    // The colors: the flag's for this session, else the saved choice.
+    app.state.theme = if (theme_flag) |t| switch (t) {
+        .dark => .dark,
+        .light => .light,
+    } else savedTheme(io, gpa, environ_map);
+    // The terminal's theme, followed even when not used, for P's System:
+    // told now and on every change where it can (mode 2031); otherwise
+    // its background, asked again with the focus. Ghostty's answers
+    // can't be trusted: there it is dark.
+    // Its background and text colors too, where it takes 24-bit colors:
+    // the grays are mixed from them.
+    const ghostty = isGhostty(environ_map);
+    var terminal_theme: ?ui.Theme = if (ghostty) .dark else null;
+    const colorterm = environ_map.get("COLORTERM") orelse "";
+    ui.truecolor = vx.caps.rgb or std.mem.eql(u8, colorterm, "truecolor") or
+        std.mem.eql(u8, colorterm, "24bit");
+    applyTheme(app.state.theme, terminal_theme);
+    if (!ghostty) {
+        if (vx.caps.color_scheme_updates) try vx.subscribeToColorSchemeUpdates(writer);
+        try vx.queryColor(writer, .bg);
+        try vx.queryColor(writer, .fg);
+    }
 
     // Without it, what others write shows when the terminal gets the
     // focus back, or on `r`.
@@ -661,11 +1370,13 @@ fn run(
         .project = project,
     };
     views_file.load(&app.state);
+    app.loadTeamViews();
     app.views_store = .{
         .context = &views_file,
         .save = ViewsFile.save,
         .templates = ViewsFile.templates,
         .set_template = ViewsFile.setTemplate,
+        .share = ViewsFile.share,
     };
     defer app.views_store = null;
     // Now and then, a star on GitHub.
@@ -687,6 +1398,46 @@ fn run(
     defer {
         app.star_runner = null;
         star_worker.stop();
+    }
+    var import_worker: ImportWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .arena = .init(gpa),
+    };
+    app.import_runner = .{
+        .context = &import_worker,
+        .plan = ImportWorker.plan,
+        .apply = ImportWorker.apply,
+    };
+    defer {
+        app.import_runner = null;
+        import_worker.stop();
+    }
+    var sign_in_worker: SignInWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .arena = .init(gpa),
+    };
+    app.sign_in_runner = .{ .context = &sign_in_worker, .start = SignInWorker.start };
+    defer {
+        app.sign_in_runner = null;
+        sign_in_worker.stop();
+    }
+    var mirror_worker: MirrorWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .worker = &worker,
+        .command = sync_command,
+        .loop = &loop,
+    };
+    app.mirror_runner = .{ .context = &mirror_worker, .start = MirrorWorker.start };
+    defer {
+        app.mirror_runner = null;
+        mirror_worker.stop();
     }
     // In a flow terminal, descriptions and comments are edited in flow.
     var editor_worker: EditorWorker = .{
@@ -735,6 +1486,36 @@ fn run(
             .focus_in => blk: {
                 // Others may have written meanwhile, git config too.
                 app.changedElsewhere(true);
+                // And the terminal's theme may have changed.
+                if (!ghostty and !vx.caps.color_scheme_updates) {
+                    try vx.queryColor(writer, .bg);
+                    try vx.queryColor(writer, .fg);
+                }
+                break :blk null;
+            },
+            .color_scheme => |scheme| blk: {
+                if (ghostty) break :blk null;
+                terminal_theme = scheme;
+                applyTheme(app.state.theme, terminal_theme);
+                // Its new shades, for the grays.
+                try vx.queryColor(writer, .bg);
+                try vx.queryColor(writer, .fg);
+                break :blk null;
+            },
+            .color_report => |report| blk: {
+                if (ghostty) break :blk null;
+                switch (report.kind) {
+                    .bg => {
+                        // Mode 2031's word comes first, where it is told.
+                        if (!vx.caps.color_scheme_updates) {
+                            terminal_theme = ui.themeOf(report.value);
+                        }
+                        ui.terminalColors(.bg, report.value);
+                    },
+                    .fg => ui.terminalColors(.fg, report.value),
+                    else => {},
+                }
+                applyTheme(app.state.theme, terminal_theme);
                 break :blk null;
             },
             .repo_changed => null,
@@ -760,16 +1541,53 @@ fn run(
                 app.starDone(star_worker.outcome);
                 break :blk null;
             },
+            .import_planned => blk: {
+                import_worker.finish();
+                const w = &import_worker;
+                app.importPlanned(w.sourceName(), w.rows, w.items);
+                break :blk null;
+            },
+            .import_done => blk: {
+                import_worker.finish();
+                app.importDone(import_worker.summary);
+                break :blk null;
+            },
+            .mirror_done => blk: {
+                mirror_worker.finish();
+                app.mirrorDone(mirror_worker.ok, mirror_worker.text(), &mirror_worker.summary);
+                break :blk null;
+            },
+            .signed_in => blk: {
+                sign_in_worker.finish();
+                app.signedIn(sign_in_worker.result);
+                break :blk null;
+            },
             .editor_done => |edit| blk: {
                 if (editor_worker.finish(edit)) |result| app.editorDone(result);
                 break :blk null;
             },
         };
         if (input) |in| if (!try app.handle(in, nowMs(io))) break;
+        // To the system clipboard, by the terminal (OSC 52).
+        if (app.state.takeClipboard()) |text| {
+            vx.copyToSystemClipboard(writer, text, gpa) catch |e| {
+                app.state.fail("couldn't copy: {t}", .{e});
+            };
+        }
+        // P's choice: used, and saved for the next session.
+        if (app.state.takeTheme()) |t| {
+            applyTheme(t, terminal_theme);
+            if (!saveTheme(io, gpa, environ_map, t)) {
+                app.state.fail("the colors couldn't be saved for the next session", .{});
+            }
+        }
         if (live.take()) |change| app.changedElsewhere(change.config);
         const now = nowS(io);
         app.state.utc_offset_s = zone.offsetAt(now);
         try app.draw(vx.window(), now);
+        // Colors of the other kind than the terminal's (unknown: dark)
+        // bring their own background and text.
+        if (ui.theme != (terminal_theme orelse .dark)) ui.paintDefaults(vx.screen.buf);
         try vx.render(writer);
         try writer.flush();
     }
@@ -778,6 +1596,7 @@ fn run(
 test {
     _ = @import("text.zig");
     _ = @import("markdown.zig");
+    _ = @import("copy.zig");
     _ = @import("filter.zig");
     _ = @import("ui.zig");
     _ = @import("store.zig");
@@ -785,9 +1604,26 @@ test {
     _ = @import("timeline_view.zig");
     _ = @import("timeline_draft.zig");
     _ = @import("sync_job.zig");
+    _ = import_job;
     _ = star;
     _ = user_state;
     _ = custom_view;
     _ = app_mod;
     _ = @import("app_test.zig");
+}
+
+/// Where tokens come from, as for `git issue import`.
+fn tokenOptionsOf(
+    io: std.Io,
+    a: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    git: ?*GitProcess,
+) issuez.auth.token.Options {
+    const auth = issuez.auth;
+    var o: auth.token.Options = .{};
+    if (git) |g| o.toolsFromConfig(a, g);
+    const path = (auth.store.path(a, environ_map) catch null) orelse return o;
+    o.store_path = path;
+    o.store = auth.store.load(io, a, path) catch null;
+    return o;
 }

@@ -13,6 +13,9 @@ It reads and writes the format of
 - **More than format 1:** parent issues, blockers, dates, estimates,
   workflow states, milestones and image attachments, as extra trailers that
   upstream keeps and shows.
+- **GitHub, Gitea and Forgejo:** one `git issue sync` keeps mirrors on the
+  forges the same, both ways, from a clone, cron or CI; import and export
+  over HTTP, without `gh` or `gt`.
 - **A terminal UI:** a list, a kanban board, milestones and an editable
   timeline, usable with the mouse, updating live when anyone else writes.
 - **For coding agents:** `git issue mcp`, a Model Context Protocol server.
@@ -43,13 +46,14 @@ It reads and writes the format of
   - [Terminal UI](#terminal-ui)
   - [Coding agents (MCP)](#coding-agents-mcp)
   - [Scripts and other tools](#scripts-and-other-tools)
-  - [Importing from GitHub, GitLab and others](#importing-from-github-gitlab-and-others)
+  - [GitHub, Gitea and Forgejo](#github-gitea-and-forgejo)
 - [Using the library](#using-the-library)
 - [Docs](#docs)
 - [Installing in detail](#installing-in-detail)
   - [Flavors and archives](#flavors-and-archives)
   - [install.sh](#installsh)
   - [Homebrew](#homebrew)
+  - [mise](#mise)
   - [From source](#from-source)
 - [Development](#development)
 - [License](#license)
@@ -66,8 +70,8 @@ brew trust eurozig/tap
 brew install git-native-issuez
 ```
 
-Windows archives, the CLI-only flavor, the installer's options and building
-from source: [Installing in detail](#installing-in-detail).
+Windows archives, the CLI-only flavor, the installer's options, [mise](#mise)
+and building from source: [Installing in detail](#installing-in-detail).
 
 ## Quick start
 
@@ -119,6 +123,10 @@ git issue milestone show v1.0          # its issues and progress
   was rewritten is quarantined until you decide (`git issue status`,
   `git issue quarantine`).
 - Clones can also sync with upstream's `git issue merge` and `git push`.
+- With mirrors set up (`git issue mirror add`), the same sync keeps the
+  issues on GitHub, Gitea and Forgejo the same too, and without push
+  access it sends your issues and comments through the forge as you: see
+  [GitHub, Gitea and Forgejo](#github-gitea-and-forgejo).
 
 ### Attachments
 
@@ -186,11 +194,30 @@ are, and an estimate's day is `git config issue.hoursPerDay` hours
 The `⇅` badge in the top bar says what isn't pushed (`↑`), what the
 remote's history was refused for (`!`) and what is left in conflict
 (`✕`). `y` syncs (fetch, merge, push, as `git issue sync`) in the
-background; `Y` opens the sync panel, where quarantines are resolved and
-conflicts opened. `git config issue.remote` picks the remote, and `git
+background, and sends your issues to the forge as you or runs the
+mirrors where that's on; `Y` opens the sync panel, where quarantines are
+resolved, conflicts opened and `m` runs the mirrors. `F` sets up the
+forges the issues are mirrored to (see [docs/mirror.md](docs/mirror.md))
+and this clone's Send as you; `I` imports issues from GitHub, Gitea or
+Forgejo, and whatever wants a token asks for one. `git config issue.remote` picks the remote, and `git
 config issue.autoSync 10` fetches and merges every 10 minutes (it never
 pushes on its own). git never prompts: it runs without a terminal, ssh in
 batch mode unless you set your own ssh command, so a key needs an agent.
+
+`C` copies the selected issue's ID, title, `#id title`, a branch name,
+description, links or `git issue show` command; in an issue, ⧉ copies the
+description or a comment as written, and a click copies an `#ID`, a forge
+link or the status bar's message. The copy goes through the terminal
+(OSC 52), so it works over ssh where the terminal allows it.
+
+The colors follow the terminal's light or dark theme, also when it
+changes while the UI runs. `P` picks the terminal's, dark or light; in a
+terminal of the other kind they bring their own background. The choice
+is kept in `tui.zon` (`--dark` or `--light` pick for one session).
+Where the terminal tells its colors and takes 24-bit ones, the grays
+are mixed from its background and text, as lazygit does. In Ghostty,
+whose light or dark answer can't be trusted, the terminal is taken as
+dark.
 
 Views of your own sit next to the four on `1` to `4`: `V`, or the
 `+ View` button after the tabs, saves the filter and sort shown (of the
@@ -253,13 +280,38 @@ Setup, with `git-issue` on the PATH: `git issue mcp install`, or
 - [lazygit](https://github.com/jesseduffield/lazygit): an issues menu under
   one key ([docs/lazygit.md](docs/lazygit.md)).
 
-### Importing from GitHub, GitLab and others
+### GitHub, Gitea and Forgejo
 
-Import, export and sync with GitHub, GitLab and Gitea/Forgejo, and import
-from Azure DevOps, come from upstream: install
+```sh
+git issue auth login                # a token for github.com; --host codeberg.org
+git issue import                    # the issues of the remote's forge
+git issue import github:owner/repo --state all
+git issue import forgejo:owner/repo --url https://git.example.com
+git issue export forgejo:owner/repo # these issues there; again sends what changed
+git issue sync github:owner/repo    # both ways with one forge
+git issue sync                      # the remote and every forge .gitissuez names
+```
+
+They talk to the forges over HTTP with a token: the one `git issue auth
+login` saved, or `GH_TOKEN` / `FORGEJO_TOKEN` / `GITEA_TOKEN` (cron), or git's credential
+helper's. Without a token they use `gh` (GitHub's CLI) or `gt` (Gitea's,
+for Gitea and Forgejo) when installed and signed in
+([docs/auth.md](docs/auth.md)). Running it again adds new comments and follows a remote close or reopen. In the
+terminal UI, `I` lists the issues to pick. Imported issues keep their
+remote number when it is free, and carry upstream's `Provider-ID`, so
+either tool re-imports the other's imports without duplicates. Export
+creates what isn't there, then sends edits, new, edited and deleted
+comments and deleted issues; neither tool's export duplicates the
+other's. `git issue sync` keeps this repository, its git remote and
+several forges the same, both ways: the forges go into a committed
+`.gitissuez` ([docs/config.md](docs/config.md)), and a clone, cron or CI
+runs it; in the terminal UI, `Y` then `m`. Details: [docs/import.md](docs/import.md),
+[docs/mirror.md](docs/mirror.md).
+
+GitLab and Azure DevOps come from upstream: install
 [git-native-issue](https://github.com/remenoscodes/git-native-issue) next to
-this one and run its `git-issue-import`, `git-issue-export` and
-`git-issue-sync` in the same repository. Both share the issue refs, so
+this one and run its `git-issue-sync`, `git-issue-import` and
+`git-issue-export` in the same repository. Both share the issue refs, so
 imported issues work here as they are. Install upstream first: both install
 `git-issue` and its `git-issue-<command>` entry points, so upstream
 installed after this one into the same prefix overwrites ours (run
@@ -295,8 +347,7 @@ for (open) |issue| std.debug.print("{s} {s}\n", .{ issue.state.text(), issue.tit
   `GitSim` is an in-memory repository for tests, or bring your own
   ([docs/design.md](docs/design.md)).
 - As a dependency the package builds only the library: libvaxis,
-  known-folders, blitzmcp, nightwatch, markdownz and uucode are never
-  fetched. Pass `.tui = true` or `.mcp = true` to build them into
+  blitzmcp, nightwatch, markdownz and uucode are never fetched. Pass `.tui = true` or `.mcp = true` to build them into
   `git-issue`.
 
 | Example                                           | Shows                                                                                  | Run                                        |
@@ -321,6 +372,14 @@ own, with `go get github.com/EuroZig/git-native-issuez-go/issuez`:
 - [docs/attachments.md](docs/attachments.md): attachments in the CLI and the
   library.
 - [docs/json.md](docs/json.md): the `--json` output.
+- [docs/mirror.md](docs/mirror.md): mirrors on GitHub, Gitea and Forgejo,
+  export, and sending as yourself.
+- [docs/import.md](docs/import.md): importing from the forges.
+- [docs/auth.md](docs/auth.md): tokens for the forges.
+- [docs/config.md](docs/config.md): `.gitissuez`, the repository's own
+  settings.
+- [docs/contributing-issues.md](docs/contributing-issues.md): issues from
+  people without push access, through the forge.
 - [docs/lazygit.md](docs/lazygit.md): an issues menu for lazygit.
 - [docs/mcp.md](docs/mcp.md): the MCP server for coding agents.
 - [docs/design.md](docs/design.md): how the library is put together.
@@ -346,8 +405,8 @@ docs under `share/`. The Windows archive has `git-issue.exe` only: run
 one by hand, unpack it into a prefix with `bin/` on your `PATH`:
 
 ```sh
-gh release download v0.6.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
-tar -xzf git-native-issuez-0.6.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+gh release download v0.7.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+tar -xzf git-native-issuez-0.7.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
 ```
 
 On macOS, an archive downloaded with a browser is quarantined and
@@ -359,7 +418,7 @@ On macOS, an archive downloaded with a browser is quarantined and
 It downloads the latest release for your machine, checks it against
 `SHA256SUMS` and unpacks it into `~/.local`.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.6.0`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - It doesn't touch your shell configuration: if `~/.local/bin` isn't on
@@ -381,6 +440,23 @@ only loads formulae from taps outside its own once you trust them, so
 `brew trust eurozig/tap` is needed once; after that, `brew upgrade` keeps
 git-native-issuez up to date with your other packages. A Homebrew without
 `brew trust` doesn't need that line.
+
+### mise
+
+[mise](https://mise.jdx.dev) installs the release archives with its
+`github` backend. Name the archive in `mise.toml`: a release also has
+`libissuez` archives, which mise would otherwise pick.
+
+```toml
+[tools."github:EuroZig/git-native-issuez"]
+version = "latest"
+asset_pattern = "git-native-issuez-*-full-{{ arch(x64='x86_64', arm64='aarch64') }}-{{ os() }}.tar.gz"
+```
+
+Then `mise install`. Write `minimal` for `full` for the CLI only. mise puts
+the archive's `bin/` on `PATH`, `git-issue-<command>` entry points included,
+and `mise upgrade` keeps it up to date. This works on Linux and macOS; for
+Windows, take the `.zip` archive.
 
 ### From source
 

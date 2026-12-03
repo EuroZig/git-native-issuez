@@ -1,0 +1,764 @@
+//! The forge commands over HTTP, end to end: the binary against a
+//! loopback server that plays GitHub, with the token store in the sandbox.
+
+const std = @import("std");
+const testing = std.testing;
+const paths = @import("paths");
+const issuez = @import("issuez");
+const Sandbox = @import("sandbox.zig");
+
+const TestServer = issuez.import.http.TestServer;
+
+const octo = "{\"login\":\"octo\"}";
+
+fn sh(sb: *Sandbox, script: []const u8) !Sandbox.Output {
+    return sb.run(&.{ "sh", "-c", script });
+}
+
+/// No token or forge login of the machine's, and every API at `server`.
+fn isolate(sb: *Sandbox, server: *const TestServer) !void {
+    const a = sb.arena();
+    for ([_][]const u8{
+        "GH_TOKEN",    "GITHUB_TOKEN",  "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "GITEA_TOKEN", "FORGEJO_TOKEN", "GITEA_INSTANCE_URL",  "GITEA_CLI_HOST",
+    }) |name| _ = sb.env.swapRemove(name);
+    try sb.env.put("GIT_ISSUE_API_URL", try server.origin(a));
+    try sb.git(&.{ "config", "issue.gh", "/nonexistent/gh" });
+    try sb.git(&.{ "config", "issue.gt", "/nonexistent/gt" });
+}
+
+test "auth login, token, status, logout" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{
+            .target = "/user",
+            .authorization = "Bearer good",
+            .body = octo,
+            .headers = &.{.{ .name = "X-OAuth-Scopes", .value = "repo, workflow" }},
+        },
+        .{
+            .target = "/user",
+            .authorization = "Bearer weak",
+            .body = octo,
+            .headers = &.{.{ .name = "X-OAuth-Scopes", .value = "gist" }},
+        },
+        .{ .target = "/user", .status = 401, .body = "{\"message\":\"Bad credentials\"}" },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+
+    try isolate(&sb, &server);
+    const creds = try std.fmt.allocPrint(a, "{s}/creds/credentials.zon", .{sb.env.get("HOME").?});
+    try sb.env.put("GIT_ISSUE_CREDENTIALS", creds);
+    const exe = try sb.exe(paths.git_issue_exe);
+    const cmd = struct {
+        fn f(ar: std.mem.Allocator, e: []const u8, rest: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(ar, "'{s}' auth {s}", .{ e, rest });
+        }
+    }.f;
+
+    var out = try sh(&sb, try std.fmt.allocPrint(a, "printf bad | {s}", .{
+        try cmd(a, exe, "login --host github.com --with-token"),
+    }));
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "refused the token") != null);
+
+    out = try sh(&sb, try std.fmt.allocPrint(a, "printf weak | {s}", .{
+        try cmd(a, exe, "login --host github.com --with-token"),
+    }));
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "lacks the scope repo") != null);
+
+    out = try sh(&sb, try std.fmt.allocPrint(a, "printf 'good\\n' | {s}", .{
+        try cmd(a, exe, "login --host github.com --with-token"),
+    }));
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expect(std.mem.find(u8, out.stdout, "Signed in to github.com as octo") != null);
+
+    out = try sb.run(&.{ exe, "auth", "token", "--host", "github.com" });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expectEqualStrings("good\n", out.stdout);
+
+    out = try sb.run(&.{ exe, "auth", "status", "--host", "github.com" });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expect(std.mem.find(u8, out.stdout, "account: octo") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "repo, workflow") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, creds) != null);
+
+    // The environment wins over the saved token.
+    try sb.env.put("GH_TOKEN", "weak");
+    out = try sb.run(&.{ exe, "auth", "token", "--host", "github.com" });
+    try testing.expectEqualStrings("weak\n", out.stdout);
+    out = try sb.run(&.{ exe, "auth", "status", "--host", "github.com" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stdout, "GH_TOKEN") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "missing the scope repo") != null);
+    _ = sb.env.swapRemove("GH_TOKEN");
+
+    out = try sb.run(&.{ exe, "auth", "logout", "--host", "github.com" });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    out = try sb.run(&.{ exe, "auth", "token", "--host", "github.com" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "git issue auth login") != null);
+    out = try sb.run(&.{ exe, "auth", "logout", "--host", "github.com" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+
+    // No --host: the primary mirror's, once trusted here.
+    try Sandbox.expectSuccess(try sb.run(&.{
+        exe, "mirror", "add", "https://codeberg.org/octo/demo", "--primary",
+    }));
+    out = try sb.run(&.{ exe, "auth", "token" });
+    try testing.expect(std.mem.find(u8, out.stderr, "no token for codeberg.org") != null);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "--off", "--all" }));
+    out = try sb.run(&.{ exe, "auth", "token" });
+    try testing.expect(std.mem.find(u8, out.stderr, "no token for github.com") != null);
+}
+
+test "import over HTTP, with the token from the environment" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{
+            .target = "/repos/octo/demo",
+            .authorization = "Bearer tok",
+            .body = "{\"id\":1,\"private\":false,\"has_issues\":true}",
+        },
+        .{
+            .target = "/repos/octo/demo/issues?state=open&per_page=100&sort=created&direction=asc",
+            .authorization = "Bearer tok",
+            .body =
+            \\[{"number":7,"title":"Over HTTP","user":{"login":"octo","id":1},
+            \\"labels":[{"name":"bug"}],"state":"open","assignees":[],"comments":0,
+            \\"created_at":"2024-01-01T10:00:00Z","updated_at":"2024-01-01T10:00:00Z",
+            \\"body":"Fetched with std.http."}]
+            ,
+        },
+        .{ .target = "/users/octo", .authorization = "Bearer tok", .body = octo },
+        .{ .target = "/repos/octo/demo/issues/7/comments?per_page=100", .body = "[]" },
+        .{ .target = "/repos/octo/demo", .status = 401, .body = "{\"message\":\"Bad\"}" },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    const exe = try sb.exe(paths.git_issue_exe);
+
+    // No token: anonymous HTTP, refused.
+    var out = try sb.run(&.{ exe, "import", "github:octo/demo" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "GH_TOKEN") != null);
+
+    try sb.env.put("GH_TOKEN", "tok");
+    out = try sb.run(&.{ exe, "import", "github:octo/demo" });
+    if (out.code != 0) std.debug.print("{s}\n", .{out.stderr});
+    try testing.expectEqual(@as(u8, 0), out.code);
+    out = try sb.run(&.{ exe, "ls" });
+    try testing.expect(std.mem.find(u8, out.stdout, "Over HTTP") != null);
+    // The same repository by its web URL, or with its host: nothing new.
+    for ([_][]const u8{ "https://github.com/octo/demo", "github:github.com/octo/demo" }) |at| {
+        out = try sb.run(&.{ exe, "import", at, "--dry-run" });
+        try Sandbox.expectSuccess(out);
+        try testing.expect(std.mem.find(u8, out.stdout, "Would import 0 issues") != null);
+    }
+
+    // `cli` names gh, which isn't there.
+    out = try sb.run(&.{ exe, "import", "github:octo/demo", "--transport", "cli" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "not found") != null);
+    try sb.git(&.{ "config", "issue.transport", "bogus" });
+    out = try sb.run(&.{ exe, "import", "github:octo/demo" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "auto, http or cli") != null);
+}
+
+test "sync without push access: told how, then sends to the forge as you" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{
+            .target = "/repos/octo/demo",
+            .authorization = "Bearer tok",
+            .body = "{\"id\":1,\"private\":false,\"permissions\":{\"push\":false}}",
+        },
+        .{
+            .target = "/user",
+            .authorization = "Bearer tok",
+            .body = "{\"login\":\"ada\",\"id\":7}",
+        },
+        .{
+            .target = "/repos/octo/demo/issues?state=all&creator=ada",
+            .prefix = true,
+            .authorization = "Bearer tok",
+            .body = "[]",
+        },
+        .{
+            .method = .POST,
+            .target = "/repos/octo/demo/issues",
+            .authorization = "Bearer tok",
+            .status = 201,
+            .body = "{\"number\":5,\"id\":55,\"updated_at\":\"2026-01-01T10:00:00Z\"}",
+        },
+        .{
+            .method = .POST,
+            .target = "/repos/octo/demo/issues/5/comments",
+            .authorization = "Bearer tok",
+            .status = 201,
+            .body = "{\"id\":77,\"updated_at\":\"2026-01-01T10:00:01Z\"}",
+        },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    try sb.env.put("GH_TOKEN", "tok");
+    const exe = try sb.exe(paths.git_issue_exe);
+
+    // A hub that refuses every push.
+    const hub = try sb.originHub();
+    const hook = try std.fmt.allocPrint(a, "{s}/hooks/pre-receive", .{hub});
+    const refuse = "#!/bin/sh\nexit 1\n";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = hook, .data = refuse });
+    try Sandbox.expectSuccess(try sb.run(&.{ "chmod", "+x", hook }));
+    const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+    });
+    // Sending goes only to a primary mirror trusted here; trusted, a
+    // sync outside CI still doesn't run it (issue.mirrorOnSync).
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "github" }));
+
+    var out = try sb.run(&.{ exe, "create", "Mine", "-m", "Details." });
+    try Sandbox.expectSuccess(out);
+    const short = std.mem.trim(u8, out.stdout["Created issue ".len..], " \t\r\n");
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "comment", short, "-m", "And more" }));
+
+    // No terminal to ask on: it says what to set.
+    out = try sb.run(&.{ exe, "sync", "origin" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "git config issue.origin.send true") != null);
+    try testing.expect(std.mem.find(u8, out.stderr, "as @ada") != null);
+
+    // --no-send: the refused push, and nothing sent.
+    try sb.git(&.{ "config", "issue.origin.send", "true" });
+    out = try sb.run(&.{ exe, "sync", "--no-send", "origin" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    out = try sb.run(&.{ exe, "push", "--no-send", "origin" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    for (server.seen.items) |x| try testing.expect(x.method != .POST);
+    // Without a token: --json names the forge to sign in to, and why.
+    _ = sb.env.swapRemove("GH_TOKEN");
+    out = try sb.run(&.{ exe, "sync", "--json", "--no-mirror", "origin" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    const failed = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("send", failed.object.get("failed_phase").?.string);
+    const wanted = failed.object.get("sign_in").?.object;
+    try testing.expectEqualStrings("github.com", wanted.get("host").?.string);
+    try testing.expectEqualStrings("send", wanted.get("for").?.string);
+    const problem = failed.object.get("problem").?.string;
+    try testing.expect(std.mem.startsWith(u8, problem, "sending to GitHub takes your token"));
+    try sb.env.put("GH_TOKEN", "tok");
+
+    // A dry run says what would go.
+    out = try sb.run(&.{ exe, "sync", "--dry-run", "origin" });
+    try Sandbox.expectSuccess(out);
+    const would = "Would send 1 issue, 1 comment to octo/demo as you";
+    try testing.expect(std.mem.find(u8, out.stdout, would) != null);
+    for (server.seen.items) |x| try testing.expect(x.method != .POST);
+
+    out = try sb.run(&.{ exe, "sync", "origin" });
+    if (out.code != 0) std.debug.print("{s}\n{s}\n", .{ out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    const said = "Sent to octo/demo as @ada: 1 issue, 1 comment";
+    try testing.expect(std.mem.find(u8, out.stdout, said) != null);
+    var posts: usize = 0;
+    for (server.seen.items) |s| if (s.method == .POST) {
+        posts += 1;
+        try testing.expect(std.mem.find(u8, s.body, "<!-- git-issue:") != null);
+    };
+    try testing.expectEqual(@as(usize, 2), posts);
+
+    // Sent once: the next sync sends nothing.
+    out = try sb.run(&.{ exe, "sync", "origin" });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expect(std.mem.find(u8, out.stdout, "Sent to") == null);
+    posts = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST);
+    try testing.expectEqual(@as(usize, 2), posts);
+
+    // Sent, not mirrored back yet: ls and show say so.
+    out = try sb.run(&.{ exe, "ls" });
+    try testing.expect(std.mem.find(u8, out.stdout, "waiting for octo/demo") != null);
+    out = try sb.run(&.{ exe, "show", short });
+    try testing.expect(std.mem.find(u8, out.stdout, "Waiting: sent to octo/demo") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "(waiting: sent, not mirrored yet)") != null);
+    out = try sb.run(&.{ exe, "ls", "--json" });
+    const waits = std.mem.find(u8, out.stdout, "\"waiting\"") orelse return error.NoWaiting;
+    try testing.expect(std.mem.find(u8, out.stdout[waits..], "octo/demo") != null);
+
+    // What GitHub wouldn't take from ada fails at once; --local keeps it here.
+    out = try sb.run(&.{ exe, "edit", short, "--add-label", "bug" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "--local") != null);
+    out = try sb.run(&.{ exe, "edit", short, "--add-label", "bug", "--local" });
+    try Sandbox.expectSuccess(out);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Not for the forge", "--local" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin" }));
+    posts = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST);
+    try testing.expectEqual(@as(usize, 2), posts);
+
+    // --no-mirror runs no mirror, and still sends in place of the push.
+    out = try sb.run(&.{ exe, "sync", "--json", "--no-mirror", "origin" });
+    try Sandbox.expectSuccess(out);
+    var sent = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expect(sent.object.get("failed_phase").? == .null);
+    try testing.expect(sent.object.get("delivery").? == .object);
+    // --no-send: the git push, not contributor delivery.
+    out = try sb.run(&.{ exe, "sync", "--json", "--no-send", "origin" });
+    try testing.expect(out.code != 0);
+    sent = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("push", sent.object.get("failed_phase").?.string);
+    try testing.expectEqual(@as(i64, out.code), sent.object.get("exit_code").?.integer);
+    try testing.expect(sent.object.get("delivery").? == .null);
+}
+
+test "sync with push access: as you before the push, with a token you saved" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{
+            .target = "/repos/octo/demo",
+            .authorization = "Bearer tok",
+            .body = "{\"id\":1,\"private\":false,\"permissions\":{\"push\":true}}",
+        },
+        .{
+            .target = "/user",
+            .authorization = "Bearer tok",
+            .body = "{\"login\":\"ada\",\"id\":7}",
+            .headers = &.{.{ .name = "X-OAuth-Scopes", .value = "repo" }},
+        },
+        .{
+            .target = "/repos/octo/demo/issues?state=all&creator=ada",
+            .prefix = true,
+            .authorization = "Bearer tok",
+            .body = "[]",
+        },
+        .{
+            .method = .POST,
+            .target = "/repos/octo/demo/issues",
+            .authorization = "Bearer tok",
+            .status = 201,
+            .body = "{\"number\":5,\"id\":55,\"updated_at\":\"2026-01-01T10:00:00Z\"}",
+            .once = true,
+        },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    const exe = try sb.exe(paths.git_issue_exe);
+    _ = try sb.originHub();
+    const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+    });
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "github" }));
+    const posts = struct {
+        fn count(srv: *const TestServer) usize {
+            var n: usize = 0;
+            for (srv.seen.items) |x| n += @intFromBool(x.method == .POST);
+            return n;
+        }
+    }.count;
+
+    // The environment's token is a bot's in CI: not taken; pushed.
+    try sb.env.put("GH_TOKEN", "tok");
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "First", "-m", "One." }));
+    var out = try sb.run(&.{ exe, "sync", "origin" });
+    try Sandbox.expectSuccess(out);
+    try testing.expectEqual(@as(usize, 0), posts(&server));
+    // Not in CI either: a note says what a saved token would do.
+    if (sb.env.get("CI") == null) {
+        try testing.expect(std.mem.find(u8, out.stderr, "not posting to GitHub as you") != null);
+        out = try sb.run(&.{ exe, "sync", "--json", "origin" });
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+        const for_ = v.object.get("sign_in").?.object.get("for").?.string;
+        try testing.expectEqualStrings("as_you", for_);
+    }
+    _ = sb.env.swapRemove("GH_TOKEN");
+
+    // A token you saved: --no-send and issue.origin.send false send none.
+    const creds = try std.fmt.allocPrint(a, "{s}/creds/credentials.zon", .{sb.env.get("HOME").?});
+    try sb.env.put("GIT_ISSUE_CREDENTIALS", creds);
+    out = try sh(&sb, try std.fmt.allocPrint(a, "printf 'tok\\n' | '{s}' auth login " ++
+        "--host github.com --with-token", .{exe}));
+    try Sandbox.expectSuccess(out);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Second", "-m", "Two." }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "push", "--no-send", "origin" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Third", "-m", "Three." }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "--no-send", "origin" }));
+    try sb.git(&.{ "config", "issue.origin.send", "false" });
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Fourth", "-m", "Four." }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin" }));
+    try testing.expectEqual(@as(usize, 0), posts(&server));
+    try sb.git(&.{ "config", "--unset", "issue.origin.send" });
+
+    // Pushed already: the hub's mirror posts those. A new one goes as
+    // you, also with --no-mirror, and the push hands over its link.
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Fifth", "-m", "Five." }));
+    out = try sb.run(&.{ exe, "sync", "--dry-run", "origin" });
+    try Sandbox.expectSuccess(out);
+    const would = "Would send 1 issue, 0 comments to octo/demo as you";
+    try testing.expect(std.mem.find(u8, out.stdout, would) != null);
+    try testing.expectEqual(@as(usize, 0), posts(&server));
+    out = try sb.run(&.{ exe, "sync", "--no-mirror", "origin" });
+    if (out.code != 0) std.debug.print("{s}\n{s}\n", .{ out.stdout, out.stderr });
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stdout, "Sent to octo/demo as @ada: 1 issue") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "Pushed 1 issue(s) to origin") != null);
+    try testing.expectEqual(@as(usize, 1), posts(&server));
+    out = try sb.run(&.{ exe, "ls", "--json" });
+    try testing.expect(std.mem.find(u8, out.stdout, "github:octo/demo#5") != null or
+        std.mem.find(u8, out.stdout, "octo/demo/issues/5") != null);
+    // Sent once.
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin" }));
+    try testing.expectEqual(@as(usize, 1), posts(&server));
+}
+
+test "provider sync filters new imports, defaulting to open" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/octo/demo", .body = "{\"private\":false}" },
+        .{ .target = "/user", .body = "{\"login\":\"ada\",\"id\":7}" },
+        .{
+            .target = "/repos/octo/demo/issues/1",
+            .body =
+            \\{"number":1,"title":"Open one","state":"open","user":{"login":"ada"},
+            \\ "created_at":"2026-01-01T10:00:00Z"}
+            ,
+        },
+        .{
+            .target = "/repos/octo/demo/issues/2",
+            .body =
+            \\{"number":2,"title":"Closed two","state":"closed","user":{"login":"ada"},
+            \\ "created_at":"2026-01-01T10:00:00Z"}
+            ,
+        },
+        .{
+            .target = "/repos/octo/demo/issues?state=all&per_page=100",
+            .prefix = true,
+            .body =
+            \\[{"number":1,"title":"Open one","state":"open","user":{"login":"ada"},
+            \\  "created_at":"2026-01-01T10:00:00Z"},
+            \\ {"number":2,"title":"Closed two","state":"closed","user":{"login":"ada"},
+            \\  "created_at":"2026-01-01T10:00:00Z"}]
+            ,
+        },
+        .{ .target = "/repos/octo/demo/", .prefix = true, .body = "[]" },
+        .{
+            .method = .POST,
+            .target = "/graphql",
+            .body = "{\"data\":{\"repository\":{\"issues\":{\"nodes\":[]," ++
+                "\"pageInfo\":{\"hasNextPage\":false}}}}}",
+        },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    const exe = try sb.exe(paths.git_issue_exe);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "github:octo/demo" }));
+    const first = try sb.run(&.{ exe, "ls", "-a" });
+    try testing.expect(std.mem.find(u8, first.stdout, "Open one") != null);
+    try testing.expect(std.mem.find(u8, first.stdout, "Closed two") == null);
+    const closed = try sb.run(&.{ exe, "sync", "github:octo/demo", "--state", "closed" });
+    try Sandbox.expectSuccess(closed);
+    const second = try sb.run(&.{ exe, "ls", "-a" });
+    try testing.expect(std.mem.find(u8, second.stdout, "Closed two") != null);
+}
+
+test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, --json" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    // An empty GitHub repository: every listing empty.
+    var routes = [_]TestServer.Route{
+        .{
+            .target = "/repos/octo/demo",
+            .body = "{\"id\":1,\"private\":false,\"has_issues\":true," ++
+                "\"permissions\":{\"push\":true}}",
+        },
+        .{ .target = "/user", .body = "{\"login\":\"octo\",\"id\":1}" },
+        .{
+            .method = .POST,
+            .target = "/repos/octo/demo/issues",
+            .status = 201,
+            .body = "{\"number\":1,\"id\":11,\"updated_at\":\"2026-01-01T10:00:00Z\"}",
+            .once = true,
+        },
+        .{
+            .method = .POST,
+            .target = "/repos/octo/demo/issues",
+            .status = 201,
+            .body = "{\"number\":2,\"id\":12,\"updated_at\":\"2026-01-01T10:00:01Z\"}",
+            .once = true,
+        },
+        .{ .target = "/repos/octo/demo/", .prefix = true, .body = "[]" },
+        .{
+            .method = .POST,
+            .target = "/graphql",
+            .body = "{\"data\":{\"repository\":{\"issues\":{\"nodes\":[]," ++
+                "\"pageInfo\":{\"hasNextPage\":false}}}}}",
+        },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    try sb.env.put("GH_TOKEN", "tok");
+    const exe = try sb.exe(paths.git_issue_exe);
+    const hub = try sb.originHub();
+    const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+    });
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "First" }));
+
+    // Nothing to sync, or flags for mirrors without them: refused at once.
+    var out = try sb.run(&.{ exe, "sync", "--no-mirror", "--no-remote" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    out = try sb.run(&.{ exe, "sync", "--no-mirror", "--full" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    out = try sb.run(&.{ exe, "sync", "--no-remote", "origin" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    out = try sb.run(&.{ exe, "sync", "--mirror", "nope" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "names no mirror 'nope'") != null);
+
+    // In CI a sync runs the mirrors by default. Not trusted: skipped
+    // with the hint, the remote synced; named, refused.
+    try sb.env.put("CI", "true");
+    out = try sb.run(&.{ exe, "sync" });
+    _ = sb.env.swapRemove("CI");
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stderr, "git issue mirror trust github") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "Pushed 1 issue(s) to origin") != null);
+    // Outside CI it runs none unless told (issue.mirrorOnSync): no hint.
+    out = try sb.run(&.{ exe, "sync" });
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stderr, "mirror trust") == null);
+    try sb.git(&.{ "config", "issue.mirrorOnSync", "true" });
+    out = try sb.run(&.{ exe, "sync" });
+    try testing.expect(std.mem.find(u8, out.stderr, "git issue mirror trust github") != null);
+    try sb.git(&.{ "config", "--unset", "issue.mirrorOnSync" });
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    out = try sb.run(&.{ exe, "sync", "--no-remote" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "not trusted in this clone: github") != null);
+    // --json: one object, failed or not, with the mirror that couldn't run.
+    out = try sb.run(&.{ exe, "sync", "--no-remote", "--json" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    var failed = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("setup", failed.object.get("failed_phase").?.string);
+    const failure = failed.object.get("failures").?.array.items[0].object;
+    try testing.expectEqualStrings("github", failure.get("target").?.string);
+    try testing.expectEqualStrings("NotTrusted", failure.get("error").?.string);
+    out = try sb.run(&.{ exe, "sync", "--mirror", "nope", "--json" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    failed = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    const problem = failed.object.get("problem").?.string;
+    try testing.expectEqualStrings(".gitissuez names no mirror 'nope'; mirrors: github", problem);
+    // Any --json command: its failure as an object.
+    out = try sb.run(&.{ exe, "export", "--json", "--dry-run", "--remote", "nowhere" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    failed = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqual(@as(i64, 1), failed.object.get("exit_code").?.integer);
+    const why = failed.object.get("problem").?.string;
+    try testing.expectEqualStrings("remote 'nowhere' does not exist", why);
+
+    // `mirror` alone: its usage; an unknown subcommand: which ones there are.
+    out = try sb.run(&.{ exe, "mirror" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.startsWith(u8, out.stdout, "usage: git issue mirror"));
+    out = try sb.run(&.{ exe, "mirror", "run" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "unknown mirror command 'run'") != null);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "--help" }));
+    out = try sb.run(&.{ exe, "mirror", "trust", "github", "typo" });
+    try testing.expect(out.code != 0);
+    const unknown = ".gitissuez names no mirror 'typo'; mirrors: github\n";
+    try testing.expect(std.mem.endsWith(u8, out.stderr, unknown));
+    out = try sb.run(&.{ "git", "config", "--get", "issue.mirror.github.trusted" });
+    try testing.expect(out.code != 0);
+    out = try sb.run(&.{ exe, "mirror", "trust" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "--all") != null);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "--all" }));
+
+    // A fresh clone sees the issue on the hub but does not cache it.
+    const fresh = try sb.clone("preview-clone", hub);
+    const fresh_refs = try sb.runIn(fresh, &.{ "git", "for-each-ref" });
+    out = try sb.runIn(fresh, &.{ exe, "sync", "--no-mirror", "--dry-run", "--json", "origin" });
+    try Sandbox.expectSuccess(out);
+    const preview = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    const merged = preview.object.get("remote").?.object.get("merged").?.object;
+    try testing.expectEqual(@as(i64, 1), merged.get("created").?.integer);
+    const fresh_after = try sb.runIn(fresh, &.{ "git", "for-each-ref" });
+    try testing.expectEqualStrings(fresh_refs.stdout, fresh_after.stdout);
+
+    // Trusted: a dry run, then the forges only, as JSON; the mirror
+    // posts the issue there.
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Second" }));
+    const before = try sb.run(&.{ "git", "for-each-ref" });
+    for ([_][]const u8{ "origin", hub }) |remote| {
+        out = try sb.run(&.{ exe, "sync", "--dry-run", "--mirror", "github", remote });
+        try Sandbox.expectSuccess(out);
+        const after = try sb.run(&.{ "git", "for-each-ref" });
+        try testing.expectEqualStrings(before.stdout, after.stdout);
+    }
+    var posts: usize = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
+        std.mem.endsWith(u8, s.target, "/issues"));
+    try testing.expectEqual(@as(usize, 0), posts);
+    // The git remote (a path here) isn't the public mirror: it may be
+    // private, so its issues don't go to a public forge unasked.
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "origin" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "the git remote") != null);
+    try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "issue.mirror.github.allowPublic", "true",
+    }));
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "issue.mirrorOnSync", "false",
+    }));
+    out = try sb.run(&.{ exe, "sync", "--no-remote", "--json" });
+    if (out.code != 0) std.debug.print("{s}\n{s}\n", .{ out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expect(std.mem.find(u8, out.stdout, "\"remote\":null") != null or
+        std.mem.find(u8, out.stdout, "\"remote\": null") != null);
+    posts = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
+        std.mem.endsWith(u8, s.target, "/issues"));
+    try testing.expectEqual(@as(usize, 2), posts);
+    out = try sb.run(&.{ exe, "sync", "--json", "--no-mirror" });
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stdout, "\"remote\":{\"name\":\"origin\"") != null or
+        std.mem.find(u8, out.stdout, "\"name\": \"origin\"") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "Pushed") == null);
+
+    // A mirror state present locally must not reach the hub on a rejected issue push.
+    const hook = try std.fmt.allocPrint(a, "{s}/hooks/pre-receive", .{hub});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = hook,
+        .data = "#!/bin/sh\nwhile read old new ref; do\n" ++
+            "  case \"$ref\" in refs/issues/*) exit 1 ;; esac\ndone\n",
+    });
+    try Sandbox.expectSuccess(try sb.run(&.{ "chmod", "+x", hook }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Git only", "--local" }));
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "--json", "origin" });
+    try testing.expect(out.code != 0);
+    const partial = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("push", partial.object.get("failed_phase").?.string);
+    const hub_refs = try sb.runIn(hub, &.{ "git", "for-each-ref", "refs/issuez-mirror" });
+    try Sandbox.expectSuccess(hub_refs);
+    try testing.expectEqualStrings("", hub_refs.stdout);
+
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "--unset", "issue.mirror.github.allowPublic",
+    }));
+    // Selecting only the public target must not bypass an uninspected private source.
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n" ++
+            "\turl = github:octo/demo\n[mirror \"private\"]\n\turl = github:octo/private\n",
+    });
+    out = try sb.run(&.{ exe, "sync", "--no-remote", "--mirror", "github" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
+    out = try sb.run(&.{ exe, "export", "github:octo/demo", "--cross-platform" });
+    try testing.expect(out.code != 0);
+    try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
+    posts = 0;
+    for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
+        std.mem.endsWith(u8, s.target, "/issues"));
+    try testing.expectEqual(@as(usize, 2), posts);
+}
+
+test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    for ([_][]const u8{ "GH_TOKEN", "GITHUB_TOKEN", "GITEA_TOKEN", "FORGEJO_TOKEN" }) |name|
+        _ = sb.env.swapRemove(name);
+    try sb.env.put("GIT_ISSUE_API_URL", "http://127.0.0.1:9");
+    const exe = try sb.exe(paths.git_issue_exe);
+    const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
+    const read = struct {
+        fn f(path: []const u8, ar: std.mem.Allocator) ![]const u8 {
+            return std.Io.Dir.cwd().readFileAlloc(testing.io, path, ar, .limited(4096));
+        }
+    }.f;
+
+    var out = try sb.run(&.{ exe, "mirror", "add", "https://github.com/octo/demo", "--primary" });
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stdout, "auth login --host github.com") != null);
+    try testing.expect(std.mem.find(u8, out.stdout, "sync --mirror github --dry-run") != null);
+    try testing.expectEqualStrings(
+        "[mirrors]\n\tprimary = github\n\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+        try read(cfg, a),
+    );
+    out = try sb.run(&.{ "git", "config", "issue.mirror.github.trusted" });
+    try testing.expectEqualStrings("github:github.com/octo/demo\n", out.stdout);
+
+    // An instance it can't tell: which forge; with --forge, its own name.
+    out = try sb.run(&.{ exe, "mirror", "add", "https://git.example.com/octo/demo" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "--forge") != null);
+    out = try sb.run(&.{
+        exe, "mirror", "add", "https://git.example.com/octo/demo", "--forge", "forgejo",
+    });
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stdout, "auth login --host git.example.com") != null);
+    out = try sb.run(&.{ exe, "mirror", "add", "forgejo:git.example.com/octo/demo" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "already: 'example'") != null);
+    // A token at hand: no sign-in to do.
+    try sb.env.put("FORGEJO_TOKEN", "tok");
+    out = try sb.run(&.{ exe, "mirror", "add", "forgejo:octo/demo", "--name", "cb" });
+    try Sandbox.expectSuccess(out);
+    try testing.expect(std.mem.find(u8, out.stdout, "auth login") == null);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "remove", "cb" }));
+
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "--off", "example" }));
+    out = try sb.run(&.{ "git", "config", "issue.mirror.example.trusted" });
+    try testing.expect(out.code != 0);
+    out = try sb.run(&.{ exe, "mirror", "remove", "github" });
+    try Sandbox.expectSuccess(out);
+    try testing.expectEqualStrings(
+        "[mirror \"example\"]\n\turl = forgejo:git.example.com/octo/demo\n",
+        try read(cfg, a),
+    );
+    out = try sb.run(&.{ "git", "config", "issue.mirror.github.trusted" });
+    try testing.expect(out.code != 0);
+    out = try sb.run(&.{ exe, "mirror", "remove", "github" });
+    try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.endsWith(u8, out.stderr, "mirrors: example\n"));
+}

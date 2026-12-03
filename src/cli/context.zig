@@ -19,11 +19,31 @@ pub fn Context(comptime B: type) type {
         backend: B.Error!*B,
         /// What `openRepo` read from git config. Null before.
         settings: ?@import("issuez").Settings = null,
+        /// `.gitissuez`, read by `openRepo`; null without one.
+        repo_config: ?@import("issuez").repo_config.RepoConfig = null,
+        /// `--local`: a write stays here, though this clone sends through a
+        /// forge that wouldn't take it.
+        local_only: bool = false,
+        /// The local rules check `openRepoForWrite` installed, and the
+        /// forge it speaks for ("GitHub"), for the message when it refuses.
+        send_policy: ?*@import("issuez").mirror.sender.Policy(B) = null,
+        send_site: []const u8 = "",
         /// What relative dates (`+3d`, `fri`) count from. Null: the local
         /// date now, read when first needed.
         today: ?@import("issuez").format.fields.Date = null,
+        /// `--json`: what went to `err` (dispatch keeps it), for the
+        /// object's `problem` when the command fails.
+        err_kept: ?*std.Io.Writer.Allocating = null,
+        sync_progress: ?@import("issuez").sync.Progress = null,
+        sync_offer: bool = false,
+        /// A forge a token would have done more with; the first one.
+        sign_in: ?@import("issuez").auth.login.Wanted = null,
 
         const Self = @This();
+
+        pub fn repoConfig(ctx: *const Self) ?*const @import("issuez").repo_config.RepoConfig {
+            return if (ctx.repo_config) |*c| c else null;
+        }
 
         /// A date as typed (`2026-12-01`, `today`, `+3d`, `fri`, `eom`).
         /// Null when it isn't one.

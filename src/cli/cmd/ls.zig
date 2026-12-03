@@ -24,6 +24,8 @@ pub const help =
     \\   -l, --label <label>     Only issues with this label
     \\   --assignee <email>      Only issues assigned to this address
     \\   --priority <level>      Only issues with this priority
+    \\   --workflow <state>      Only open issues in this workflow state (git config
+    \\                           issue.workflowStates; without one, the first)
     \\   -a, --all               Same as --state all
     \\   -f, --format <format>   short (default), full or oneline
     \\   --sort <field>          created (default), updated, priority, state or rank
@@ -55,6 +57,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var label_filter: ?[]const u8 = null;
     var assignee_filter: ?[]const u8 = null;
     var priority_filter: ?core.Priority = null;
+    var workflow_filter: ?[]const u8 = null;
     var format: Format = .short;
     var sort: query.SortKey = .created;
     var reverse = false;
@@ -66,6 +69,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     const flags = [_]common.Flag{
         .{ "-l --label", .{ .text = &label_filter } },
         .{ "--assignee", .{ .text = &assignee_filter } },
+        .{ "--workflow", .{ .text = &workflow_filter } },
         .{ "--reverse", .{ .on = &reverse } },
         .{ "--problems", .{ .on = &only_problems } },
         .{ "--conflicts", .{ .on = &only_conflicts } },
@@ -112,6 +116,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .label = label_filter,
         .assignee = assignee_filter,
         .priority = priority_filter,
+        .workflow = workflow_filter,
+        .workflow_states = repo.workflowStates() orelse &issuez.format.fields.default_workflow,
         .deleted = only_deleted,
     };
     const sorted = query.list(arena, all, filter, .{
@@ -133,15 +139,20 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         kept.append(arena, issue) catch return common.oom(ctx.err);
     }
     const listed = kept.items;
+    // Sent through the forge, not back yet.
+    const waiting = common.waiting(B, ctx, repo);
     if (as_json) {
         var s = json.begin(ctx.out);
-        writeJson(&s, arena, listed, proj.?) catch |e| return json.failed(ctx.err, e);
+        writeJson(&s, arena, listed, proj.?, waiting) catch |e| return json.failed(ctx.err, e);
         json.end(&s) catch |e| return json.failed(ctx.err, e);
         return common.exit_ok;
     }
 
     for (listed) |issue| {
         const short = uuid.shortId(issue.id);
+        defer if (format != .oneline) if (waiting) |w| if (w.of(issue.id) != null) {
+            ctx.out.print("       waiting for {s}: sent, not mirrored yet\n", .{w.site}) catch {};
+        };
         switch (format) {
             .oneline => ctx.out.print(
                 "{s} {s} {s}\n",
@@ -199,8 +210,15 @@ fn writeJson(
     arena: std.mem.Allocator,
     listed: []const issuez.engine.Issue,
     proj: issuez.projection.Projection,
+    waiting: ?common.Waiting,
 ) json.Error!void {
     try s.beginArray();
-    for (listed) |issue| try json.issue(s, arena, issue, .{ .projection = proj });
+    for (listed) |issue| try json.issue(s, arena, issue, .{
+        .projection = proj,
+        .waiting = if (waiting) |w|
+            .{ .site = if (w.of(issue.id) != null) w.site else null }
+        else
+            null,
+    });
     try s.endArray();
 }

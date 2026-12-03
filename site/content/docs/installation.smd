@@ -15,7 +15,7 @@ The script downloads the latest release for your machine, checks it
 against `SHA256SUMS` and unpacks it into `~/.local`. It doesn't touch your
 shell configuration: if `~/.local/bin` isn't on `PATH`, it says so.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.6.0`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - To read it first, download it and run `sh install.sh`.
@@ -37,6 +37,28 @@ full flavor with the man pages and the bash, zsh and fish completions.
 `brew trust` is needed once, as Homebrew only loads formulae from taps
 outside its own once you trust them; a Homebrew without `brew trust`
 doesn't need that line. After that, `brew upgrade` keeps it up to date.
+
+# [mise]($heading.id('mise'))
+
+[mise](https://mise.jdx.dev) installs the release archives with its
+`github` backend. Name the archive in `mise.toml`: a release also has
+`libissuez` archives, which mise would otherwise pick.
+
+```toml
+[tools."github:EuroZig/git-native-issuez"]
+version = "latest"
+asset_pattern = "git-native-issuez-*-full-{{ arch(x64='x86_64', arm64='aarch64') }}-{{ os() }}.tar.gz"
+```
+
+```console
+$ mise install
+$ mise exec -- git issue version
+```
+
+Write `minimal` for `full` for the CLI only. mise puts the archive's
+`bin/` on `PATH`, `git-issue-<command>` entry points included, and
+`mise upgrade` keeps it up to date. This works on Linux and macOS; for
+Windows, take the `.zip` archive.
 
 # [Flavors and archives]($heading.id('flavors-and-archives'))
 

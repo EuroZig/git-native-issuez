@@ -17,6 +17,10 @@ const timeline_edit = @import("timeline_edit.zig");
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const user_state = @import("user_state.zig");
+const import_job = @import("import_job.zig");
+const mirror_setup = @import("mirror_setup.zig");
+const rc = issuez.repo_config;
+const Forge = issuez.import.contract.Forge;
 
 const core = issuez.format.core;
 const shortId = issuez.format.uuid.shortId;
@@ -41,9 +45,72 @@ pub fn App(comptime B: type) type {
         /// Writes the user's views to the state file; null keeps them for
         /// the session, as in the tests.
         views_store: ?ViewsStore = null,
+        /// Runs imports: reads the source into a plan, writes what is
+        /// picked. Null: importing isn't there.
+        import_runner: ?ImportRunner = null,
+        /// Runs `git issue sync` with the mirrors for the sync panel's `m`; it posts its
+        /// result back to `mirrorDone`. Null: mirroring isn't there.
+        mirror_runner: ?MirrorRunner = null,
         /// Edits descriptions and comments in the user's editor, in the
         /// background; null edits them in the dialog, as in the tests.
         editor_runner: ?EditorRunner = null,
+        /// Checks a token with its forge and saves it, in the background;
+        /// posts back to `signedIn`. Null: no signing in here.
+        sign_in_runner: ?SignInRunner = null,
+        /// The token prompt's forge, and what runs again once signed in.
+        sign_in: SignIn = .{},
+        /// Asked this session for the token that posts as you.
+        asked_as_you: bool = false,
+
+        pub const SignInRunner = struct {
+            context: *anyopaque,
+            /// `issuez.auth.login`; error.SignInRunning when one runs.
+            start: *const fn (
+                context: *anyopaque,
+                forge: Forge,
+                host: []const u8,
+                token: []const u8,
+            ) anyerror!void,
+        };
+
+        /// A token prompt's forge and host, and what to do again with
+        /// the token: an import of `text`, a sync with the remote `text`,
+        /// the mirrors.
+        pub const SignIn = struct {
+            forge: Forge = .github,
+            host_buf: [128]u8 = undefined,
+            host_len: u8 = 0,
+            retry: Retry = .none,
+            text_buf: [256]u8 = undefined,
+            text_len: u16 = 0,
+
+            pub const Retry = union(enum) { none, import, sync: sync_job.Kind, mirror };
+
+            pub fn host(p: *const SignIn) []const u8 {
+                return p.host_buf[0..p.host_len];
+            }
+
+            pub fn text(p: *const SignIn) []const u8 {
+                return p.text_buf[0..p.text_len];
+            }
+        };
+
+        pub const MirrorRunner = struct {
+            context: *anyopaque,
+            /// error.MirrorRunning when one is running already.
+            start: *const fn (context: *anyopaque, remote: ?[]const u8) anyerror!void,
+        };
+
+        /// Each posts its result back: `plan` to `importPlanned`, `apply`
+        /// to `importDone`. A runner without a thread of its own calls
+        /// back before it returns.
+        pub const ImportRunner = struct {
+            context: *anyopaque,
+            /// The prompt's text, checked by `import_job.parseSource`.
+            plan: *const fn (context: *anyopaque, source: []const u8) anyerror!void,
+            /// One flag per item of the plan.
+            apply: *const fn (context: *anyopaque, selected: []const bool) anyerror!void,
+        };
 
         /// The result comes back to `editorDone`.
         pub const EditorRunner = struct {
@@ -92,6 +159,8 @@ pub fn App(comptime B: type) type {
                 name: []const u8,
                 views: ?[]const custom_view.Saved,
             ) bool,
+            /// Into the work tree's `.gitissuez`; null: not there.
+            share: ?*const fn (context: *anyopaque, view: custom_view.Saved) bool = null,
         };
 
         /// In place: the state points into the store.
@@ -101,7 +170,12 @@ pub fn App(comptime B: type) type {
             self.runner = null;
             self.star_runner = null;
             self.views_store = null;
+            self.import_runner = null;
+            self.mirror_runner = null;
             self.editor_runner = null;
+            self.sign_in_runner = null;
+            self.sign_in = .{};
+            self.asked_as_you = false;
             self.inline_arena = .init(gpa);
         }
 
@@ -135,6 +209,7 @@ pub fn App(comptime B: type) type {
         /// says what changed unless an error is showing.
         pub fn changedElsewhere(self: *Self, settings: bool) void {
             const s = &self.state;
+            if (settings) self.loadTeamViews();
             const found = self.store.reloadIfChanged(settings) catch |e| return self.failWith(e);
             const out = found orelse return;
             if (s.status_kind == .err and s.status().len > 0) return;
@@ -166,6 +241,7 @@ pub fn App(comptime B: type) type {
                 .quit => return false,
                 .reload => {
                     st.reload() catch |e| return self.failed(e);
+                    self.loadTeamViews();
                     s.info("reloaded: {d} issues", .{st.snap.issues.len});
                 },
                 .create => |input| {
@@ -320,6 +396,11 @@ pub fn App(comptime B: type) type {
                     }
                 },
                 .sync => |kind| self.startSync(kind, false),
+                .send_through_forge => |choice| self.sendThroughForge(
+                    choice.remote,
+                    choice.kind,
+                    choice.yes,
+                ),
                 .open_sync_panel => {
                     // Looked at: the badge isn't red anymore.
                     s.sync.failed = false;
@@ -346,10 +427,17 @@ pub fn App(comptime B: type) type {
                 .star => |choice| self.starChoice(choice),
                 .save_view => |sv| self.saveView(sv.slot, sv.name),
                 .delete_view => |slot| self.deleteView(slot),
+                .share_view => |slot| self.shareView(slot),
                 .templates_menu => self.templatesMenu(),
                 .save_template => |t| self.saveTemplate(t.name, t.replace),
                 .load_template => |t| self.loadTemplate(t.name, t.confirmed),
                 .delete_template => |name| self.deleteTemplate(name),
+                .import_open => self.openImport(),
+                .mirror_run => self.startMirror(),
+                .mirror_setup => |op| self.mirrorSetup(op),
+                .import_plan => |text| self.startImportPlan(text),
+                .import_apply => |indices| self.startImportApply(indices),
+                .sign_in => |t| self.startSignIn(t),
                 .quick_create => |input| {
                     const id = st.create(input) catch |e| return self.failed(e);
                     s.info(
@@ -363,6 +451,284 @@ pub fn App(comptime B: type) type {
             // The write went through; showing it didn't.
             if (st.takeReloadError()) |e| self.failWith(e);
             return true;
+        }
+
+        /// The prompt for where to import from, with the remote's provider.
+        fn openImport(self: *Self) void {
+            const s = &self.state;
+            if (self.import_runner == null)
+                return s.fail("importing isn't available here", .{});
+            if (s.import.phase) |ph| return s.info("an import is {s} already", .{
+                if (ph == .planning) "reading issues" else "running",
+            });
+            const a = s.input_arena.allocator();
+            const url: ?[]const u8 = if (self.store.snap.remote.name) |name|
+                self.store.remoteUrl(a, name)
+            else
+                null;
+            const value = import_job.prefill(a, url) catch "";
+            modal.openPrompt(
+                s,
+                "Import issues",
+                "the repository's URL, or github:owner/repo, forgejo:owner/repo, " ++
+                    "gitea:host/owner/repo; signed in with git issue auth, or gh/gt",
+                value,
+                .import_source,
+                true,
+            );
+        }
+
+        fn startImportPlan(self: *Self, text: []const u8) void {
+            const s = &self.state;
+            const r = self.import_runner orelse
+                return s.fail("importing isn't available here", .{});
+            const source = s.fmtInput("{s}", .{text});
+            s.closeModal();
+            s.import.phase = .planning;
+            s.info("reading the issues of {s}…", .{source});
+            r.plan(r.context, source) catch |e| {
+                s.import.phase = null;
+                var buf: [400]u8 = undefined;
+                s.fail("import couldn't start: {s}", .{self.store.describe(e, &buf)});
+            };
+        }
+
+        /// The plan is read: the picker of what to import. `rows` are
+        /// copied; `items` is the plan's length.
+        pub fn importPlanned(
+            self: *Self,
+            source: []const u8,
+            rows: []const import_job.Row,
+            items: u32,
+        ) void {
+            const s = &self.state;
+            s.import.phase = null;
+            s.import.items = items;
+            const up_to_date = items - @as(u32, @intCast(rows.len));
+            if (rows.len == 0) return s.info(
+                "nothing new to import from {s} ({d} up to date)",
+                .{ source, up_to_date },
+            );
+            // Not over a dialog the user opened meanwhile.
+            if (s.modal != null) return s.info(
+                "issues of {s} read: close the dialog, then I again",
+                .{source},
+            );
+            s.closeModal();
+            const a = s.modalArena();
+            const list = a.alloc(modal.Picker.Item, rows.len) catch
+                return s.fail("out of memory", .{});
+            for (rows, list) |row, *it| it.* = .{
+                .label = std.fmt.allocPrint(a, "#{d} {s}", .{ row.number, row.title }) catch "",
+                .detail = a.dupe(u8, row.detail) catch "",
+                .value = std.fmt.allocPrint(a, "{d}", .{row.index}) catch "0",
+                .done = row.closed,
+                .marked = row.premark,
+            };
+            const title = if (up_to_date > 0)
+                std.fmt.allocPrint(a, "Import from {s} · {d} up to date", .{
+                    source, up_to_date,
+                }) catch ""
+            else
+                std.fmt.allocPrint(a, "Import from {s}", .{source}) catch "";
+            s.openModal(.{ .picker = .{
+                .title = title,
+                .items = list,
+                .multi = true,
+                .purpose = .import,
+                .verb = "Import",
+            } });
+        }
+
+        /// Whether a token prompt may open now: no runner, or a dialog
+        /// with what the user typed, and it waits.
+        fn mayAskToken(self: *Self) bool {
+            const m = self.state.modal orelse return self.sign_in_runner != null;
+            return self.sign_in_runner != null and m == .sync_panel;
+        }
+
+        /// The token prompt for `forge` at `host`, saying `why`; once the
+        /// token is saved, `retry` runs again with `text`.
+        fn askToken(
+            self: *Self,
+            forge: Forge,
+            host: []const u8,
+            retry: SignIn.Retry,
+            text: []const u8,
+            comptime why: []const u8,
+            args: anytype,
+        ) void {
+            const s = &self.state;
+            // `host` and `text` may be the old prompt's.
+            var next: SignIn = .{ .forge = forge, .retry = retry };
+            next.host_len = @intCast(@min(host.len, next.host_buf.len));
+            @memcpy(next.host_buf[0..next.host_len], host[0..next.host_len]);
+            next.text_len = @intCast(@min(text.len, next.text_buf.len));
+            @memcpy(next.text_buf[0..next.text_len], text[0..next.text_len]);
+            self.sign_in = next;
+            const p = &self.sign_in;
+            const a = s.input_arena.allocator();
+            const token = issuez.auth.token;
+            const page = token.tokenPage(a, forge, p.host()) catch "";
+            // Short enough for the dialog: no scheme, no query.
+            var shown = page;
+            if (std.mem.find(u8, shown, "://")) |i| shown = shown[i + 3 ..];
+            if (std.mem.findScalar(u8, shown, '?')) |q| shown = shown[0..q];
+            const title = std.fmt.allocPrint(a, "Sign in to {s}", .{p.host()}) catch "Sign in";
+            const hint = std.fmt.allocPrint(a, "a token from {s}, saved like auth login", .{
+                shown,
+            }) catch "";
+            s.closeModal();
+            modal.openPrompt(s, title, hint, "", .token, true);
+            if (s.modal) |*m| if (m.* == .prompt) {
+                m.prompt.secret = true;
+            };
+            s.fail(why ++ ": paste a token with {s}, or esc", args ++ .{token.neededScopes(forge)});
+        }
+
+        fn startSignIn(self: *Self, token: []const u8) void {
+            const s = &self.state;
+            const r = self.sign_in_runner orelse return;
+            // Out of the modal's memory before it closes; the worker
+            // copies it before `start` returns.
+            var buf: [512]u8 = undefined;
+            if (token.len > buf.len) return s.fail("that token is too long", .{});
+            @memcpy(buf[0..token.len], token);
+            defer @memset(&buf, 0);
+            s.closeModal();
+            const p = &self.sign_in;
+            s.info("checking the token with {s}…", .{p.host()});
+            r.start(r.context, p.forge, p.host(), buf[0..token.len]) catch |e| {
+                var why: [400]u8 = undefined;
+                return s.fail("couldn't check the token: {s}", .{self.store.describe(e, &why)});
+            };
+        }
+
+        /// The token is checked: saved, and what wanted it runs again;
+        /// refused, the prompt again.
+        pub fn signedIn(self: *Self, r: issuez.auth.login.Result) void {
+            const s = &self.state;
+            const p = &self.sign_in;
+            const login = switch (r.outcome) {
+                .saved => |l| l,
+                .refused => return self.askToken(p.forge, p.host(), p.retry, p.text(), "{s} " ++
+                    "refused the token", .{r.host}),
+                else => return s.fail("{f}", .{r}),
+            };
+            s.info("signed in to {s} as @{s}", .{ r.host, login });
+            const retry = p.retry;
+            p.retry = .none;
+            switch (retry) {
+                .none => {},
+                .import => self.startImportPlan(p.text()),
+                .sync => |kind| self.startSyncWith(p.text(), kind, false),
+                .mirror => self.startMirror(),
+            }
+        }
+
+        fn startImportApply(self: *Self, indices: []const u32) void {
+            const s = &self.state;
+            const r = self.import_runner orelse return;
+            const selected = s.input_arena.allocator().alloc(bool, s.import.items) catch
+                return s.fail("out of memory", .{});
+            @memset(selected, false);
+            for (indices) |n| if (n < selected.len) {
+                selected[n] = true;
+            };
+            s.closeModal();
+            s.import.phase = .applying;
+            const plural = if (indices.len == 1) "" else "s";
+            s.info("importing {d} issue{s}…", .{ indices.len, plural });
+            r.apply(r.context, selected) catch |e| {
+                s.import.phase = null;
+                var buf: [400]u8 = undefined;
+                s.fail("import couldn't start: {s}", .{self.store.describe(e, &buf)});
+            };
+        }
+
+        fn startMirror(self: *Self) void {
+            const s = &self.state;
+            const r = self.mirror_runner orelse
+                return s.fail("mirroring needs git issue sync (not in this build)", .{});
+            self.startForgeSync(r, null);
+        }
+
+        fn startForgeSync(self: *Self, r: MirrorRunner, remote: ?[]const u8) void {
+            const s = &self.state;
+            if (self.refuseWhileSyncing()) return;
+            r.start(r.context, remote) catch |e| {
+                if (e == error.MirrorRunning) return s.info("a mirror run is going already", .{});
+                var buf: [400]u8 = undefined;
+                return s.fail("mirror couldn't start: {s}", .{self.store.describe(e, &buf)});
+            };
+            s.sync.running = .sync;
+            s.sync.setRunningRemote(remote orelse "the forges");
+            if (remote) |name| s.info("sync with {s}…", .{name}) else s.info("mirroring…", .{});
+        }
+
+        /// A mirror run is over: what it did shows, and what it brought;
+        /// `done` has its remote, offer and forge to sign in to.
+        pub fn mirrorDone(
+            self: *Self,
+            ok: bool,
+            text: []const u8,
+            done: *const sync_job.Summary,
+        ) void {
+            const s = &self.state;
+            s.sync.running = null;
+            s.sync.phase = null;
+            s.sync.failed = !ok;
+            s.sync.last_at = s.now_s;
+            if (ok) s.info("{s}", .{text}) else s.fail("{s}", .{text});
+            self.store.reload() catch |e| return self.failWith(e);
+            if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
+            self.afterSync(done);
+        }
+
+        /// After a sync the user ran: whether to send through the forge,
+        /// or the token that would have done more; the sync runs again
+        /// with it. The token to post as you is asked once a session.
+        fn afterSync(self: *Self, done: *const sync_job.Summary) void {
+            if (done.offer_len > 0) return self.offerSend(done);
+            const x = done.sign_in orelse return;
+            if (!self.mayAskToken()) return;
+            const site = x.forge.displayName();
+            const remote = done.remote();
+            const retry: SignIn.Retry = if (remote.len == 0) .mirror else .{ .sync = done.kind };
+            switch (x.purpose) {
+                .as_you => {
+                    if (self.asked_as_you) return;
+                    self.asked_as_you = true;
+                    self.askToken(x.forge, x.host(), .none, "", "not posted to {s} as you, " ++
+                        "for want of a token", .{site});
+                },
+                .send => self.askToken(x.forge, x.host(), retry, remote, "sending to {s} " ++
+                    "takes your token", .{site}),
+                .push => self.askToken(x.forge, x.host(), retry, remote, "can't push to {s}; " ++
+                    "your issues and comments can go to {s} as you", .{ remote, site }),
+                .mirror => self.askToken(x.forge, x.host(), retry, remote, "{s} refused the " ++
+                    "mirror's login", .{x.host()}),
+            }
+        }
+
+        /// An import is over, or its plan failed: what it did shows.
+        pub fn importDone(self: *Self, summary: import_job.Summary) void {
+            const s = &self.state;
+            s.import.phase = null;
+            const refused = summary.planning and summary.signed_out;
+            if (refused and self.mayAskToken()) return self.askToken(
+                summary.forge,
+                summary.host(),
+                .import,
+                summary.source(),
+                "{s} refused the login",
+                .{summary.host()},
+            );
+            var buf: [640]u8 = undefined;
+            const text = summary.report(&buf);
+            if (summary.ok) s.info("{s}", .{text}) else s.fail("{s}", .{text});
+            if (summary.planning) return;
+            self.store.reload() catch |e| return self.failWith(e);
         }
 
         fn saveView(self: *Self, slot: u8, name: []const u8) void {
@@ -384,6 +750,41 @@ pub fn App(comptime B: type) type {
             custom_view.delete(s, slot);
             if (self.saveViews()) return s.info("view {s} deleted", .{name});
             s.fail("view {s} is gone for this session only: {s}", .{ name, unwritten });
+        }
+
+        /// The repository's views, from `.gitissuez`, beside the user's.
+        pub fn loadTeamViews(self: *Self) void {
+            const s = &self.state;
+            var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            const cfg = (issuez.repo_config.load(B, a, self.store.backend) catch null) orelse
+                issuez.repo_config.RepoConfig{};
+            var team: std.ArrayList(custom_view.Saved) = .empty;
+            for (cfg.views) |v| team.append(a, .{
+                .name = v.name,
+                .key = if (v.key) |k| k - '0' else null,
+                .view = v.view,
+                .filter = v.filter,
+                .scope = v.scope,
+                .sort = v.sort,
+                .reverse = v.reverse,
+                .then = v.then,
+                .then_reverse = v.then_reverse,
+                .tree = v.tree,
+            }) catch return s.fail("out of memory", .{});
+            _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
+        }
+
+        fn shareView(self: *Self, slot: u8) void {
+            const s = &self.state;
+            s.closeModal();
+            const v = s.views[slot] orelse return;
+            const vs = self.views_store orelse return s.fail("sharing views isn't there", .{});
+            const share = vs.share orelse return s.fail("sharing views isn't there", .{});
+            if (!share(vs.context, v.toSaved(slot)))
+                return s.fail("view {s} couldn't be written to .gitissuez", .{v.name});
+            s.info("view {s} is in .gitissuez: commit it to share it", .{v.name});
         }
 
         const unwritten = "the state file couldn't be written";
@@ -494,11 +895,15 @@ pub fn App(comptime B: type) type {
 
         /// A sync with the remote, in the background with a runner.
         pub fn startSync(self: *Self, kind: sync_job.Kind, auto: bool) void {
-            const s = &self.state;
             const name = self.store.snap.remote.name orelse {
                 if (!auto) self.noRemote();
                 return;
             };
+            self.startSyncWith(name, kind, auto);
+        }
+
+        fn startSyncWith(self: *Self, name: []const u8, kind: sync_job.Kind, auto: bool) void {
+            const s = &self.state;
             if (s.sync.running) |r| {
                 if (!auto) s.info(
                     "a {s} with {s} is running already",
@@ -506,6 +911,9 @@ pub fn App(comptime B: type) type {
                 );
                 return;
             }
+            // A full sync uses the CLI pipeline once, with the selected remote.
+            if (kind == .sync and !auto) if (self.mirror_runner) |r|
+                return self.startForgeSync(r, name);
             // Fetched from it just now: a push needs one connection only.
             const fetched = kind == .push and s.sync.fetched_at > 0 and
                 std.mem.eql(
@@ -544,8 +952,33 @@ pub fn App(comptime B: type) type {
                 auto,
                 fetched,
                 null,
+                null,
             );
             self.syncDone(summary, s.now_s);
+        }
+
+        fn sendThroughForge(
+            self: *Self,
+            name: []const u8,
+            kind: sync_job.Kind,
+            yes: bool,
+        ) void {
+            const s = &self.state;
+            var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+            defer arena_state.deinit();
+            const remote = arena_state.allocator().dupe(u8, name) catch return;
+            s.closeModal();
+            issuez.mirror.sender.remember(
+                B,
+                self.store.backend,
+                arena_state.allocator(),
+                remote,
+                yes,
+            ) catch return s.fail("couldn't write git config issue.{s}.send", .{remote});
+            // The local rules check comes with it.
+            self.store.reload() catch |e| return self.failWith(e);
+            if (!yes) return s.info("not sending; F, Send as you, changes your mind", .{});
+            self.startSyncWith(remote, if (self.mirror_runner == null) .push else kind, false);
         }
 
         /// Writes that would race the running sync's are refused.
@@ -604,6 +1037,33 @@ pub fn App(comptime B: type) type {
             self.store.reload() catch |e| return self.failWith(e);
             // An open panel shows the new state.
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
+            // Refused, and the forge says you can't push there: ask.
+            if (!summary.auto) self.afterSync(&s.sync.last.?);
+        }
+
+        pub fn offerSend(self: *Self, offer: *const sync_job.Summary) void {
+            const s = &self.state;
+            const remote = offer.remote();
+            const question = s.fmtInput("{s}", .{offer.offer()});
+            const name = s.modalArena().dupe(u8, remote) catch return;
+            modal.openConfirm(s, "You can't push here", &.{
+                s.fmtInput("{s} refused the push.", .{remote}),
+                question,
+                s.fmtInput("Your answer stays in git config issue.{s}.send; F changes it.", .{
+                    remote,
+                }),
+            }, &.{
+                .{ .label = "Send", .action = .{ .send_through_forge = .{
+                    .yes = true,
+                    .remote = name,
+                    .kind = offer.kind,
+                } } },
+                .{ .label = "Don't send", .action = .{ .send_through_forge = .{
+                    .yes = false,
+                    .remote = name,
+                    .kind = offer.kind,
+                } } },
+            });
         }
 
         /// Every few seconds: an automatic fetch and merge when
@@ -726,7 +1186,7 @@ pub fn App(comptime B: type) type {
                     .unpushed => |u| .{ .tag = .unpushed, .id = u.id },
                     .quarantined => |q| .{ .tag = .quarantined, .id = q.id },
                     .conflict => |c| .{ .tag = .conflict, .id = c.id },
-                    .heading, .empty => null,
+                    .heading, .empty, .mirror => null,
                 };
             };
             s.closeModal();
@@ -829,7 +1289,29 @@ pub fn App(comptime B: type) type {
                 a,
                 .{ .empty = "no concurrent edits left over" },
             ) catch {};
+            // The mirrors of `.gitissuez`, as their state refs have them.
+            const mirrors = st.mirrors(a) catch &.{};
+            if (mirrors.len > 0) {
+                const head = std.fmt.allocPrint(a, "Mirrors ({d})", .{mirrors.len}) catch "";
+                rows.append(a, .{ .heading = head }) catch {};
+            }
+            for (mirrors) |m| {
+                const when = if (m.last_run == 0)
+                    "never run"
+                else
+                    std.fmt.allocPrint(a, "last change {s}", .{
+                        ago(a, s.now_s, m.last_run),
+                    }) catch "";
+                rows.append(a, .{ .mirror = .{
+                    .name = m.name,
+                    .detail = std.fmt.allocPrint(a, "{s} · {s} · {d} of {d} issues there", .{
+                        m.url, when, m.linked, snap.issues.len,
+                    }) catch "",
+                    .trusted = m.trusted,
+                } }) catch {};
+            }
             var panel: modal.SyncPanel = .{
+                .mirrors = mirrors.len > 0,
                 .remote = a.dupe(u8, name) catch "",
                 .url = st.remoteUrl(a, name),
                 // The snapshot's arena goes with the next reload.
@@ -842,7 +1324,7 @@ pub fn App(comptime B: type) type {
                     .unpushed => |u| u.id,
                     .quarantined => |q| q.id,
                     .conflict => |c| c.id,
-                    .heading, .empty => continue,
+                    .heading, .empty, .mirror => continue,
                 };
                 if (row == w.tag and std.mem.eql(u8, id.slice(), w.id.slice())) {
                     panel.selected = @intCast(n);
@@ -850,6 +1332,479 @@ pub fn App(comptime B: type) type {
                 }
             };
             s.openModal(.{ .sync_panel = panel });
+        }
+
+        /// The forges' setup (F): opened, or what it asked carried out on
+        /// `.gitissuez` and this clone's trust; then it shows again.
+        fn mirrorSetup(self: *Self, op: mirror_setup.Op) void {
+            switch (op) {
+                .open => self.openMirrorSetup(null),
+                .add_start => self.mirrorAddStart(),
+                .add => |x| self.mirrorAdd(x.input, x.forge),
+                .add_named => |x| self.mirrorAddNamed(x.name, x.url),
+                .set => |x| self.mirrorSet(x.setting, x.value),
+                .trust => |x| self.mirrorTrust(x.name, x.on),
+                .remove => |name| self.mirrorRemove(name),
+                .url => |x| self.mirrorUrl(x.name, x.input),
+                .add_people => self.addPeople(false),
+                .add_people_now => self.addPeople(true),
+                .send => |x| self.mirrorSend(x.remote, x.value),
+                .add_person => |name| self.addPerson(name),
+                .person_field => |x| {
+                    const field: rc.Edit = rc.personField(
+                        x.person,
+                        if (x.email) .email else .name,
+                        x.value,
+                    );
+                    self.personEdit(x.person, &.{field}, if (x.email) "email" else "name");
+                },
+                .person_logins => |x| {
+                    const ia = self.state.input_arena.allocator();
+                    const edits = rc.personLogins(ia, x.person, x.mirror, x.logins) catch
+                        return self.state.fail("out of memory", .{});
+                    self.personEdit(x.person, edits, "logins");
+                },
+                .person_remove => |key| {
+                    const kept = self.state.fmtInput("{s}", .{key});
+                    const ia = self.state.input_arena.allocator();
+                    if (!self.editRepoConfig(ia, &.{rc.removePerson(kept)})) return;
+                    self.openMirrorSetup(null);
+                    self.state.info("removed {s} from .gitissuez", .{kept});
+                },
+                .issue_set => |x| self.issueSet(x.setting, x.value),
+            }
+        }
+
+        const SetupFocus = mirror_setup.MirrorSetup.Focus;
+
+        fn openMirrorSetup(self: *Self, focus: ?SetupFocus) void {
+            const s = &self.state;
+            const st = &self.store;
+            // What to select, out of the modal arena closing resets.
+            const kept: ?SetupFocus = if (focus) |f| switch (f) {
+                .mirror => |n| .{ .mirror = s.fmtInput("{s}", .{n}) },
+                .person => |n| .{ .person = s.fmtInput("{s}", .{n}) },
+                .setting, .issue_setting, .send => f,
+            } else null;
+            s.closeModal();
+            const a = s.modalArena();
+            const Row = mirror_setup.MirrorSetup.Row;
+            var rows: std.ArrayList(Row) = .empty;
+            var notes: std.ArrayList([]const u8) = .empty;
+            const cfg: rc.RepoConfig = (rc.load(B, a, st.backend) catch blk: {
+                notes.append(a, ".gitissuez couldn't be read") catch {};
+                break :blk null;
+            }) orelse .{};
+            for (cfg.problems) |p| notes.append(a, std.fmt.allocPrint(a, ".gitissuez:{d}: {s}", .{
+                p.line, p.message,
+            }) catch "") catch {};
+            const infos = st.mirrors(a) catch &.{};
+            rows.append(a, .{ .heading = std.fmt.allocPrint(a, "Forges ({d})", .{
+                cfg.mirrors.len,
+            }) catch "" }) catch {};
+            for (cfg.mirrors) |m| {
+                var detail: []const u8 = "never run";
+                var trusted = false;
+                for (infos) |info| if (std.mem.eql(u8, info.name, m.name)) {
+                    trusted = info.trusted;
+                    if (info.last_run != 0) detail = std.fmt.allocPrint(
+                        a,
+                        "last change {s} · {d} of {d} issues there",
+                        .{ ago(a, s.now_s, info.last_run), info.linked, st.snap.issues.len },
+                    ) catch "";
+                };
+                rows.append(a, .{ .mirror = .{
+                    .name = m.name,
+                    .url = m.url,
+                    .primary = m.primary,
+                    .trusted = trusted,
+                    .detail = detail,
+                } }) catch {};
+            }
+            if (cfg.mirrors.len == 0) rows.append(a, .{
+                .empty = "none yet: add one, and its issues come here and go there",
+            }) catch {};
+            rows.append(a, .add) catch {};
+            rows.append(a, .{ .heading = "Settings  [mirrors]" }) catch {};
+            for (std.enums.values(rc.Setting)) |setting| {
+                const value = setting.current(a, cfg.settings) catch "";
+                rows.append(a, .{ .setting = .{
+                    .setting = setting,
+                    .value = value,
+                    .default = std.mem.eql(u8, value, setting.default()),
+                } }) catch {};
+            }
+            rows.append(a, .{ .heading = std.fmt.allocPrint(a, "People  [person] ({d})", .{
+                cfg.people.len,
+            }) catch "" }) catch {};
+            for (cfg.people) |person| {
+                var who: std.ArrayList(u8) = .empty;
+                if (person.name) |n| who.appendSlice(a, n) catch {};
+                if (person.email) |e| who.print(a, "{s}<{s}>", .{
+                    if (who.items.len > 0) " " else "", e,
+                }) catch {};
+                var logins: std.ArrayList(u8) = .empty;
+                for (person.logins, 0..) |l, n| logins.print(a, "{s}{s} {s}", .{
+                    if (n > 0) " · " else "",
+                    l.mirror,
+                    l.login,
+                }) catch {};
+                rows.append(a, .{ .person = .{
+                    .key = person.key,
+                    .who = who.items,
+                    .logins = logins.items,
+                } }) catch {};
+            }
+            if (cfg.mirrors.len > 0) rows.append(a, .add_people) catch {};
+            rows.append(a, .add_person) catch {};
+            rows.append(a, .{ .heading = "Issues  [issue]" }) catch {};
+            for (std.enums.values(rc.IssueSetting)) |setting| {
+                const value = setting.current(cfg) orelse "";
+                const effective = if (value.len > 0) value else setting.default();
+                const git = st.backend.configGet(a, setting.configKey()) catch null;
+                rows.append(a, .{ .issue_setting = .{
+                    .setting = setting,
+                    .value = value,
+                    .overridden = if (git) |g|
+                        if (!std.mem.eql(u8, g, effective)) g else null
+                    else
+                        null,
+                } }) catch {};
+            }
+            if (st.snap.remote.name) |remote| {
+                const head = std.fmt.allocPrint(a, "This clone  git config issue.{s}.send", .{
+                    remote,
+                }) catch "";
+                rows.append(a, .{ .heading = head }) catch {};
+                rows.append(a, .{ .send = .{
+                    .remote = a.dupe(u8, remote) catch "",
+                    .value = issuez.mirror.sender.configured(B, st.backend, a, remote),
+                } }) catch {};
+            }
+            var panel: mirror_setup.MirrorSetup = .{ .rows = rows.items, .notes = notes.items };
+            panel.first();
+            if (kept) |f| panel.select(f);
+            s.openModal(.{ .mirror_setup = panel });
+        }
+
+        /// `.gitissuez` with `edits`; false after saying why not.
+        fn editRepoConfig(self: *Self, a: Allocator, edits: []const rc.Edit) bool {
+            rc.editFile(B, a, self.store.backend, edits) catch |e| {
+                switch (e) {
+                    error.NoWorkTree => self.state.fail(
+                        "a bare clone has no .gitissuez to change",
+                        .{},
+                    ),
+                    error.InvalidName, error.InvalidValue => self.state.fail(
+                        "that can't go into .gitissuez",
+                        .{},
+                    ),
+                    else => {
+                        var buf: [400]u8 = undefined;
+                        self.state.fail(".gitissuez couldn't be written: {s}", .{
+                            self.store.describe(e, &buf),
+                        });
+                    },
+                }
+                return false;
+            };
+            return true;
+        }
+
+        fn repoConfig(self: *Self, a: Allocator) rc.RepoConfig {
+            return (rc.load(B, a, self.store.backend) catch null) orelse .{};
+        }
+
+        /// The git remotes that aren't forges yet, and "Another URL…".
+        fn mirrorAddStart(self: *Self) void {
+            const s = &self.state;
+            const st = &self.store;
+            const ia = s.input_arena.allocator();
+            const cfg = self.repoConfig(ia);
+            var options: std.ArrayList(modal.Menu.Option) = .empty;
+            for (st.snap.remote.remotes) |name| {
+                const url = st.remoteUrl(ia, name);
+                if (url.len == 0) continue;
+                const p = rc.proposeMirror(ia, cfg, url, null) catch continue;
+                options.append(ia, switch (p) {
+                    .already => |m| .{
+                        .label = std.fmt.allocPrint(ia, "{s}  {s}  (the forge {s})", .{
+                            name, url, m,
+                        }) catch "",
+                        .value = url,
+                        .disabled = true,
+                    },
+                    else => .{
+                        .label = std.fmt.allocPrint(ia, "{s}  {s}", .{ name, url }) catch "",
+                        .value = url,
+                    },
+                }) catch {};
+            }
+            if (options.items.len == 0) return mirror_setup.openUrlPrompt(s, "");
+            options.append(ia, .{ .label = "Another URL…", .value = "", .other = true }) catch {};
+            s.closeModal();
+            const a = s.modalArena();
+            const kept = a.alloc(modal.Menu.Option, options.items.len) catch return;
+            for (kept, options.items) |*k, o| k.* = .{
+                .label = a.dupe(u8, o.label) catch "",
+                .value = a.dupe(u8, o.value) catch "",
+                .other = o.other,
+                .disabled = o.disabled,
+            };
+            var selected: u16 = 0;
+            while (selected < kept.len and kept[selected].disabled) selected += 1;
+            s.openModal(.{ .menu = .{
+                .title = "Add a forge: one of the git remotes?",
+                .options = kept,
+                .selected = selected,
+                .purpose = .{ .mirror = .pick },
+            } });
+        }
+
+        fn mirrorAdd(self: *Self, input: []const u8, forge: ?issuez.import.contract.Forge) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const in = s.fmtInput("{s}", .{input});
+            const p = rc.proposeMirror(ia, self.repoConfig(ia), in, forge) catch |e| {
+                if (e == error.OutOfMemory) return s.fail("out of memory", .{});
+                mirror_setup.openUrlPrompt(s, in);
+                return s.fail("not a repository's URL: like https://codeberg.org/acme/app", .{});
+            };
+            switch (p) {
+                .which_forge => |host| mirror_setup.openForgeMenu(s, in, host),
+                .already => |name| {
+                    self.openMirrorSetup(.{ .mirror = name });
+                    s.fail("that repository is the forge {s} already", .{name});
+                },
+                .mirror => |m| mirror_setup.openNamePrompt(s, m.url, m.name),
+            }
+        }
+
+        fn mirrorAddNamed(self: *Self, name_in: []const u8, url_in: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            const url = s.fmtInput("{s}", .{url_in});
+            if (self.repoConfig(ia).mirror(name) != null) {
+                mirror_setup.openNamePrompt(s, url, name);
+                return s.fail("a forge is named {s} already", .{name});
+            }
+            if (!self.editRepoConfig(ia, &.{rc.addMirror(name, url)})) return;
+            const cfg = self.repoConfig(ia);
+            // Added here by you: trusted here.
+            if (cfg.mirror(name)) |m| _ = rc.trust(B, ia, self.store.backend, m) catch {};
+            self.openMirrorSetup(.{ .mirror = name });
+            s.info("added {s} ({s}) and trusted it here; commit .gitissuez to share it", .{
+                name, url,
+            });
+        }
+
+        fn mirrorSet(self: *Self, setting: rc.Setting, value_in: []const u8) void {
+            const s = &self.state;
+            const from_mirror = if (s.modal) |*m| switch (m.*) {
+                .mirror_setup => true,
+                .menu => |*mn| mn.purpose == .mirror and mn.purpose.mirror == .actions,
+                else => false,
+            } else false;
+            const ia = s.input_arena.allocator();
+            const value = s.fmtInput("{s}", .{value_in});
+            const edit = rc.settingEdit(self.repoConfig(ia), setting, value) catch {
+                self.openMirrorSetup(.{ .setting = setting });
+                return s.fail("{s}: {s}", .{ mirror_setup.label(setting), switch (setting) {
+                    .primary, .commit_numbers => "one of the forges, or none",
+                    .deletions => "mirror or hub",
+                    .max_deletes => "a whole number",
+                    .max_writes => "a whole number, 1 or more",
+                    .priority_label, .workflow_label => "one word, like priority:",
+                } });
+            };
+            if (!self.editRepoConfig(ia, &.{edit})) return;
+            // p on a forge: that forge stays selected.
+            if (setting == .primary and value.len > 0 and from_mirror) {
+                self.openMirrorSetup(.{ .mirror = value });
+            } else self.openMirrorSetup(.{ .setting = setting });
+            const shown = if (value.len > 0) value else "none";
+            s.info("{s}: {s}", .{ mirror_setup.label(setting), shown });
+        }
+
+        /// `issue.<remote>.send`, from F: auto (null), on or off.
+        fn mirrorSend(self: *Self, remote_in: []const u8, value: ?bool) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const remote = s.fmtInput("{s}", .{remote_in});
+            issuez.mirror.sender.remember(B, self.store.backend, ia, remote, value) catch
+                return s.fail("couldn't write git config issue.{s}.send", .{remote});
+            // The local rules check comes or goes with it.
+            self.store.reload() catch |e| return self.failWith(e);
+            self.openMirrorSetup(.send);
+            s.info("sending to the forge as you for {s}: {s}", .{ remote, if (value) |v|
+                if (v) "on, in place of the push" else "off"
+            else
+                "auto" });
+        }
+
+        fn mirrorTrust(self: *Self, name_in: []const u8, on: bool) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            const m = self.repoConfig(ia).mirror(name) orelse
+                return s.fail("no forge {s}", .{name});
+            if (on) {
+                const value = rc.trust(B, ia, self.store.backend, m) catch |e|
+                    return self.failWith(e);
+                self.openMirrorSetup(.{ .mirror = name });
+                s.info("trusted {s} in this clone: {s}", .{ name, value });
+            } else {
+                rc.untrust(B, ia, self.store.backend, name) catch |e| return self.failWith(e);
+                self.openMirrorSetup(.{ .mirror = name });
+                s.info("{s} isn't trusted in this clone now: it doesn't run here", .{name});
+            }
+        }
+
+        fn mirrorRemove(self: *Self, name_in: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            const edits = rc.removeMirror(ia, self.repoConfig(ia), name) catch
+                return s.fail("out of memory", .{});
+            if (!self.editRepoConfig(ia, edits)) return;
+            rc.untrust(B, ia, self.store.backend, name) catch {};
+            self.openMirrorSetup(null);
+            s.info("removed {s} from .gitissuez; commit it to share that", .{name});
+        }
+
+        fn mirrorUrl(self: *Self, name_in: []const u8, input: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            const in = s.fmtInput("{s}", .{input});
+            const p = rc.proposeMirror(ia, self.repoConfig(ia), in, null) catch {
+                self.openMirrorSetup(.{ .mirror = name });
+                return s.fail("not a repository's URL: like https://codeberg.org/acme/app", .{});
+            };
+            const url = switch (p) {
+                .mirror => |m| m.url,
+                .already => |other| {
+                    self.openMirrorSetup(.{ .mirror = name });
+                    if (std.mem.eql(u8, other, name)) return s.info("unchanged", .{});
+                    return s.fail("that repository is the forge {s} already", .{other});
+                },
+                .which_forge => {
+                    self.openMirrorSetup(.{ .mirror = name });
+                    return s.fail("an instance not known: forgejo:host/owner/repo or " ++
+                        "gitea:host/owner/repo", .{});
+                },
+            };
+            const edit: rc.Edit = .{ .set = .{
+                .section = "mirror",
+                .subsection = name,
+                .key = "url",
+                .value = url,
+            } };
+            if (!self.editRepoConfig(ia, &.{edit})) return;
+            if (self.repoConfig(ia).mirror(name)) |m| {
+                _ = rc.trust(B, ia, self.store.backend, m) catch {};
+            }
+            self.openMirrorSetup(.{ .mirror = name });
+            s.info("{s} is {s} now, trusted here", .{ name, url });
+        }
+
+        /// The people the forges saw that no `[person]` names: asked
+        /// about, then (`now`) added.
+        fn addPeople(self: *Self, now: bool) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const cfg = self.repoConfig(ia);
+            const issues = self.store.repo().loadAll(ia) catch |e| return self.failWith(e);
+            const people = issuez.mirror.people;
+            const seen = people.authors(ia, issues) catch return s.fail("out of memory", .{});
+            const found = people.suggest(ia, cfg, seen) catch return s.fail("out of memory", .{});
+            if (found.len == 0) {
+                self.openMirrorSetup(null);
+                return s.info("no one new: each login the forges' issues show has a person", .{});
+            }
+            if (!now) {
+                var lines: std.ArrayList([]const u8) = .empty;
+                for (found[0..@min(found.len, 8)]) |p| {
+                    var line: std.ArrayList(u8) = .empty;
+                    line.print(ia, "{s}:", .{p.name}) catch {};
+                    for (p.logins) |l| line.print(ia, "  {s} {s}", .{ l.mirror, l.login }) catch {};
+                    lines.append(ia, line.items) catch {};
+                }
+                if (found.len > 8) lines.append(ia, std.fmt.allocPrint(ia, "and {d} more", .{
+                    found.len - 8,
+                }) catch "") catch {};
+                s.closeModal();
+                const title = s.fmtInput("Add {d} people to .gitissuez?", .{found.len});
+                modal.openConfirm(s, title, lines.items, &.{
+                    .{ .label = "Not now", .action = .{ .mirror_setup = .open } },
+                    .{ .label = "Add them", .action = .{ .mirror_setup = .add_people_now } },
+                });
+                return;
+            }
+            const edits = people.edits(ia, found) catch return s.fail("out of memory", .{});
+            if (!self.editRepoConfig(ia, edits)) return;
+            self.openMirrorSetup(.{ .person = found[0].key });
+            s.info("added {d} people; ⏎ on one adds their email", .{found.len});
+        }
+
+        fn addPerson(self: *Self, name_in: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            const p = rc.addPerson(ia, self.repoConfig(ia), name) catch
+                return s.fail("a name is one line", .{});
+            if (!self.editRepoConfig(ia, &.{p.edit})) return;
+            self.openMirrorSetup(.{ .person = p.key });
+            s.info("added {s} as {s}: ⏎ adds their logins and email", .{ name, p.key });
+        }
+
+        fn personEdit(
+            self: *Self,
+            person_in: []const u8,
+            edits: []const rc.Edit,
+            what: []const u8,
+        ) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const person = s.fmtInput("{s}", .{person_in});
+            if (!self.editRepoConfig(ia, edits)) return;
+            self.openMirrorSetup(.{ .person = person });
+            s.info("{s}: {s} written", .{ person, what });
+        }
+
+        fn issueSet(self: *Self, setting: rc.IssueSetting, value_in: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const value = s.fmtInput("{s}", .{value_in});
+            const edit = rc.issueSettingEdit(ia, setting, value) catch |e| {
+                if (e == error.OutOfMemory) return s.fail("out of memory", .{});
+                self.openMirrorSetup(.{ .issue_setting = setting });
+                return s.fail("{s}: not one it takes", .{mirror_setup.issueLabel(setting)});
+            };
+            if (!self.editRepoConfig(ia, &.{edit})) return;
+            // The issues' settings changed: read them again.
+            self.store.reload() catch |e| return self.failWith(e);
+            self.openMirrorSetup(.{ .issue_setting = setting });
+            s.info("{s}: {s}", .{
+                mirror_setup.issueLabel(setting),
+                if (edit == .set) value else "the default",
+            });
+        }
+
+        /// "5m ago", "3h ago", "2d ago"; the date when older than weeks.
+        fn ago(a: Allocator, now: i64, t: i64) []const u8 {
+            const d = now - t;
+            if (now == 0) return std.fmt.allocPrint(a, "at {d}", .{t}) catch "";
+            if (d < 60) return "just now";
+            const unit: struct { i64, []const u8 } = if (d < 3600)
+                .{ 60, "m" }
+            else if (d < 86400)
+                .{ 3600, "h" }
+            else
+                .{ 86400, "d" };
+            const n = @divFloor(d, unit[0]);
+            return std.fmt.allocPrint(a, "{d}{s} ago", .{ n, unit[1] }) catch "";
         }
 
         /// The detail view's field a conflicting trailer is.
@@ -1104,7 +2059,9 @@ pub fn App(comptime B: type) type {
                 if (c.len > name_buf.len) return self.failWith(error.UnknownWorkflowState);
                 @memcpy(name_buf[0..c.len], c);
                 const workflow = if (std.mem.eql(u8, c, "(none)")) "" else name_buf[0..c.len];
-                const current = st.snap.proj.workflow(i) orelse "";
+                // A done issue's own, kept for when it is reopened.
+                const current = st.snap.proj.workflow(i) orelse
+                    st.snap.proj.issues[i].workflow orelse "";
                 if (!std.mem.eql(u8, current, workflow)) spec.workflow = .fromInput(workflow);
                 if (st.snap.isDone(i)) spec.state = .open;
                 name = name_buf[0..c.len];

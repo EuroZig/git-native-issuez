@@ -15,12 +15,13 @@ const text_mod = @import("text.zig");
 const md_view = @import("markdown.zig");
 const modal = @import("modal.zig");
 const AppState = @import("State.zig");
+const copy_mod = @import("copy.zig");
 
 const Id = store.Id;
 const Snapshot = store.Snapshot;
 const Field = modal.Field;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const shortId = issuez.format.uuid.shortId;
 
 const max_stack = 32;
@@ -156,6 +157,30 @@ const Canvas = struct {
     found: bool = false,
     /// Items so far showing the focused issue.
     seen: u8 = 0,
+    /// ⧉ buttons, clickable over the items they are drawn on: hit last.
+    copies: std.ArrayList(CopyHit) = .empty,
+
+    const CopyHit = struct { win: ui.Window, what: ui.Copy };
+
+    /// A ⧉ button at the right of `l`, before `right_of` columns, if
+    /// that is past `after`: not over what the row shows.
+    fn copyButton(
+        c: *Canvas,
+        l: ui.Window,
+        right_of: u16,
+        after: u16,
+        what: ui.Copy,
+        bg: vaxis.Color,
+    ) Allocator.Error!void {
+        const label = "⧉ copy";
+        const w = l.gwidth(label);
+        if (l.width < right_of + w + 2) return;
+        const x = l.width - right_of - w - 1;
+        if (x <= after) return;
+        _ = ui.text(l, x, 0, label, .{ .fg = palette.muted, .bg = bg });
+        const win = l.child(.{ .x_off = x, .width = w });
+        try c.copies.append(c.f.arena, .{ .win = win, .what = what });
+    }
 
     /// The next row, if in view.
     fn line(c: *Canvas) ?ui.Window {
@@ -254,6 +279,7 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
         var c: Canvas = .{ .s = s, .f = f, .win = content, .scroll = d.scroll };
         content.clear();
         try drawContent(&c, i);
+        for (c.copies.items) |h| try f.hit(h.win, .{ .copy = h.what });
         d.content_rows = c.y;
         assert(d.items.items.len > d.first);
         if (!c.found) {
@@ -328,10 +354,16 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         const badge_bg: vaxis.Color = if (done) palette.done else palette.open;
         l.word(
             f.fmt(" {s} ", .{issue.state.text()}),
-            .{ .fg = .{ .index = 16 }, .bg = badge_bg, .bold = true },
+            .{ .fg = palette.on_color, .bg = badge_bg, .bold = true },
         );
         if (snap.proj.workflow(i)) |wf| l.word(wf, .{ .fg = palette.accent });
+        const id_x = l.x;
         l.word(f.fmt("#{s}", .{shortId(issue.id)}), .{ .fg = palette.id });
+        // A click copies it.
+        try c.copies.append(f.arena, .{
+            .win = row.child(.{ .x_off = id_x, .width = l.x -| id_x -| 1 }),
+            .what = .id,
+        });
         if (issue.number) |num| l.word(f.fmt("#{d}", .{num}), .{ .fg = palette.id, .bold = true });
         const updated = ui.ago(f, issue.updated);
         l.word(f.fmt("opened by {s} on {s}, updated {s}{s}", .{
@@ -343,11 +375,11 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         if (snap.proj.activelyBlocked(i)) l.word("⊘ blocked", .{ .fg = palette.err, .bold = true });
         if (issue.deleted) l.word(
             " deleted ",
-            .{ .fg = .{ .index = 16 }, .bg = palette.err, .bold = true },
+            .{ .fg = palette.on_color, .bg = palette.err, .bold = true },
         );
         if (issue.locked) l.word(
             " locked ",
-            .{ .fg = .{ .index = 16 }, .bg = palette.medium, .bold = true },
+            .{ .fg = palette.on_color, .bg = palette.medium, .bold = true },
         );
     }
     // What the issue is about, where it came from, who reacted.
@@ -363,6 +395,18 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         if (rx.len > 0) try parts.append(f.arena, rx);
         const joined = try std.mem.join(f.arena, " · ", parts.items);
         if (parts.items.len > 0) c.text(0, joined, .{ .fg = palette.muted });
+        // Where it is on forges: every Provider-ID, as a URL (terminals
+        // open those on a click).
+        for (issue.provider_ids, 0..) |pid, n| {
+            const url = (try forgeUrl(f.arena, pid)) orelse continue;
+            const l = c.line() orelse continue;
+            const used = ui.text(l, 0, 0, f.fmt("on {s}", .{url}), .{ .fg = palette.faint });
+            // A click copies it.
+            if (n <= std.math.maxInt(u8)) try c.copies.append(f.arena, .{
+                .win = l.child(.{ .width = used }),
+                .what = .{ .link = @intCast(n) },
+            });
+        }
     }
     c.skip(1);
 
@@ -379,6 +423,19 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 .{ .fg = palette.err },
             );
             c.skip(1);
+        } else if (snap.remote.sends_to) |site| {
+            // A clone that sends through the forge.
+            if (snap.remote.waiting.contains(issue.id)) {
+                c.text(0, f.fmt("⧗ sent to {s}, not mirrored back yet: y syncs", .{site}), .{
+                    .fg = palette.muted,
+                });
+                c.skip(1);
+            } else if (snap.remote.unpushed.contains(issue.id)) {
+                c.text(0, f.fmt("↑ not sent to {s} yet: y sends", .{site}), .{
+                    .fg = palette.muted,
+                });
+                c.skip(1);
+            }
         } else if (snap.remote.unpushed.get(issue.id)) |new| {
             const what = if (new) "not" else "these changes aren't";
             const note = f.fmt("↑ {s} on {s} yet: y syncs", .{ what, remote });
@@ -398,8 +455,15 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
     // Description.
     {
         const span = try c.begin(.description);
-        try sectionHeader(c, span, "Description", "✎ edit  e");
-        if (std.mem.trim(u8, issue.description, " \n").len == 0) {
+        const written = std.mem.trim(u8, issue.description, " \n").len > 0;
+        try sectionHeaderCopy(
+            c,
+            span,
+            "Description",
+            "✎ edit  e",
+            if (written) .description else null,
+        );
+        if (!written) {
             c.itemText(
                 span,
                 "No description. Click or press e to write one.",
@@ -458,7 +522,7 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         }
         try sectionHeader(c, span, f.fmt("Activity  {d}", .{n}), "✉ comment  c");
         try c.end(span);
-        for (issue.comments) |cm| {
+        for (issue.comments, 0..) |cm, at| {
             if (cm.deleted) continue;
             const when = ui.ago(f, cm.author.time);
             if (cm.kind == .update) {
@@ -484,14 +548,12 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 if (cm.state_change) |st| {
                     l.word(f.fmt("→ {s}", .{st.text()}), .{ .fg = palette.done });
                 }
+                if (!cm.purged) {
+                    try c.copyButton(row, 0, l.x, .{ .comment = @intCast(at) }, .default);
+                }
             }
             // The subject is the text's first paragraph.
-            const body = try std.mem.join(f.arena, "\n", cm.body);
-            const shown = if (std.mem.trim(u8, body, " \n").len == 0)
-                cm.subject
-            else
-                try std.mem.concat(f.arena, u8, &.{ cm.subject, "\n\n", body });
-            try markdown(c, std.mem.trimEnd(u8, shown, "\n"), 4);
+            try markdown(c, try copy_mod.commentText(f.arena, cm), 4);
             const rx = try reactionsText(f, issue, cm.oid);
             if (rx.len > 0) c.text(4, rx, .{ .fg = palette.muted });
         }
@@ -500,6 +562,15 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
 }
 
 /// `:+1: 2  heart 1` for the reactions on `target` (null: the issue).
+/// `github:acme/app#12` as `https://github.com/acme/app/issues/12`.
+pub fn forgeUrl(a: std.mem.Allocator, pid: []const u8) !?[]const u8 {
+    const contract = issuez.import.contract;
+    const hash = std.mem.findScalarLast(u8, pid, '#') orelse return null;
+    const r = contract.Repository.parse(pid[0..hash]) catch return null;
+    const n = r.numberOf(pid) orelse return null;
+    return try issuez.mirror.exporter.issueUrl(a, r, n);
+}
+
 fn reactionsText(
     f: ui.Frame,
     issue: issuez.engine.Issue,
@@ -519,21 +590,35 @@ fn sectionHeader(
     title: []const u8,
     action: []const u8,
 ) Allocator.Error!void {
+    return sectionHeaderCopy(c, span, title, action, null);
+}
+
+/// `sectionHeader` with a ⧉ button before the action.
+fn sectionHeaderCopy(
+    c: *Canvas,
+    span: Canvas.Span,
+    title: []const u8,
+    action: []const u8,
+    copy: ?ui.Copy,
+) Allocator.Error!void {
     const l = c.line() orelse return;
     l.fill(.{ .style = itemStyle(span) });
     const bg = itemStyle(span).bg;
     var x = ui.text(l, 0, 0, title, .{ .fg = palette.accent, .bold = true, .bg = bg });
+    const title_end = x;
     x += 1;
     const aw = l.gwidth(action) + 2;
-    const rule_end = l.width -| aw;
+    const copy_w: u16 = if (copy != null) l.gwidth("⧉ copy") + 2 else 0;
+    const rule_end = l.width -| aw -| copy_w;
     while (x < rule_end) : (x += 1) _ = ui.text(l, x, 0, "─", .{ .fg = palette.faint, .bg = bg });
     _ = ui.text(
         l,
-        rule_end + 1,
+        l.width -| aw + 1,
         0,
         action,
         .{ .fg = if (span.focused) palette.accent else palette.muted, .bg = bg },
     );
+    if (copy) |what| try c.copyButton(l, aw, title_end, what, bg);
 }
 
 fn paragraph(c: *Canvas, body: []const u8, indent: u16, style: ui.Style) Allocator.Error!void {
@@ -715,7 +800,7 @@ fn drawField(c: *Canvas, cell: ui.Window, i: u32, field: Field, focused: bool) v
             }
             var l: ui.Line = .{ .f = f, .win = v };
             for (issue.labels) |lab| {
-                l.word(f.fmt(" {s} ", .{lab}), .{ .fg = .{ .index = 16 }, .bg = palette.label });
+                l.word(f.fmt(" {s} ", .{lab}), .{ .fg = palette.on_color, .bg = palette.label });
             }
         },
         .milestone => {

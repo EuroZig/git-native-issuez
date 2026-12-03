@@ -36,6 +36,9 @@ cat_file: ?*CatFile,
 hash_objects: [std.enums.values(ObjectKind).len]?*HashObject = @splat(null),
 /// Absolute, resolved at open.
 common_dir: ?[]u8 = null,
+/// The work tree's top, absolute, resolved at open; null in a bare clone
+/// or when opened inside `.git`.
+work_tree: ?[]u8 = null,
 /// `$GIT_DIR/issuez/tmp`, created and swept on the first object write.
 tmp_dir: ?[]u8 = null,
 /// git-lfs's object directory, resolved on first use.
@@ -67,7 +70,8 @@ pub const Error = error{
     /// Took longer than its `Timeouts` allow, and was killed.
     GitTimedOut,
     Canceled,
-    /// Reading or writing an LFS store file failed.
+    /// Reading or writing an LFS store file, or a file of the work
+    /// tree's (`writeRepoFile`), failed.
     StoreFailed,
 };
 
@@ -165,7 +169,10 @@ pub fn open(io: Io, gpa: Allocator, options: OpenOptions) Error!GitProcess {
     const both = try gp.runPair(
         arena,
         &.{ "git", "version" },
-        &.{ "git", "rev-parse", "--show-object-format", "--git-common-dir" },
+        &.{
+            "git",              "rev-parse",             "--show-object-format",
+            "--git-common-dir", "--is-inside-work-tree", "--show-cdup",
+        },
     );
     if (!both[0].ok()) {
         gp.keepStderr(both[0].stderr);
@@ -183,6 +190,10 @@ pub fn open(io: Io, gpa: Allocator, options: OpenOptions) Error!GitProcess {
     // Absolute for real: git reads the temp files' paths from its own cwd.
     const cwd = std.process.currentPathAlloc(io, arena) catch return error.GitFailed;
     gp.common_dir = try std.fs.path.resolve(gpa, &.{ cwd, repo_path, common });
+    if (std.mem.eql(u8, lines.next() orelse "", "true")) {
+        const cdup = lines.next() orelse "";
+        gp.work_tree = try std.fs.path.resolve(gpa, &.{ cwd, repo_path, cdup });
+    }
     gp.cancel = null;
     return gp;
 }
@@ -310,10 +321,58 @@ pub fn beginImport(gp: *GitProcess, arena: Allocator) Error!Import {
     return .{ .git = git, .path = path, .target_dir = try gp.gpa.dupe(u8, gp.common_dir.?) };
 }
 
+/// A private ref view for a sync preview. The merge can run normally without
+/// publishing refs or replacing the caller's FETCH_HEAD.
+pub fn beginSyncPreview(
+    gp: *GitProcess,
+    arena: Allocator,
+    remote: []const u8,
+) (Error || error{ FetchFailed, RefConflict })!Import {
+    var stage = try gp.beginImport(arena);
+    errdefer stage.deinit();
+    const cwd = try std.fs.path.resolve(arena, &.{
+        std.process.currentPathAlloc(gp.io, arena) catch return error.GitFailed,
+        gp.repo_path,
+    });
+    const named = contract.isValidRemoteName(remote);
+    const src = if (named) blk: {
+        const result = try gp.run(arena, &.{ "git", "remote", "get-url", remote }, null);
+        if (!result.ok()) return error.FetchFailed;
+        break :blk std.mem.trimEnd(u8, result.stdout, "\r\n");
+    } else remote;
+    const url = if (std.mem.findScalar(u8, src, ':') != null or std.fs.path.isAbsolute(src))
+        src
+    else
+        try std.fs.path.resolve(arena, &.{ cwd, src });
+    const name = if (named) remote else try @import("../engine/sync.zig").remoteKey(arena, remote);
+    const key = try std.fmt.allocPrint(arena, "remote.{s}.url", .{name});
+    try stage.git.configAdd(key, url);
+    // What was sent through a forge too: a dry run says what would be.
+    for ([_][]const u8{
+        "refs/issues/",        "refs/milestones/",  "refs/attachments/",
+        "refs/issuez-mirror/", "refs/issuez-sync/", "refs/issuez-purged/",
+        "refs/issuez-sent/",
+    }) |prefix| try copyPreviewRefs(gp, &stage.git, arena, prefix);
+    return stage;
+}
+
+fn copyPreviewRefs(
+    gp: *GitProcess,
+    stage: *GitProcess,
+    arena: Allocator,
+    prefix: []const u8,
+) (Error || error{RefConflict})!void {
+    const refs = try gp.listRefs(arena, prefix);
+    const updates = try arena.alloc(contract.RefUpdate, refs.len);
+    for (refs, updates) |ref, *op| op.* = .{ .name = ref.name, .op = .{ .create = ref.oid } };
+    if (updates.len > 0) try stage.updateRefs(updates);
+}
+
 pub fn close(gp: *GitProcess) void {
     if (gp.cat_file) |cf| cf.deinit(gp.io, gp.gpa);
     for (gp.hash_objects) |h| if (h) |ho| ho.deinit(gp.io, gp.gpa);
     if (gp.common_dir) |d| gp.gpa.free(d);
+    if (gp.work_tree) |d| gp.gpa.free(d);
     if (gp.tmp_dir) |d| gp.gpa.free(d);
     if (gp.git_lfs_dir) |d| gp.gpa.free(d);
     gp.env.deinit();
@@ -643,6 +702,48 @@ pub fn configUnsetValue(gp: *GitProcess, key: []const u8, value: []const u8) Err
 }
 
 pub const ConfigEntry = contract.ConfigEntry;
+
+/// A file of the repository's own (`.gitissuez`): the work tree's when
+/// there is one (null when it isn't there: deleted means gone, not
+/// HEAD's), else the blob at `HEAD` (bare clones). StoreFailed when the
+/// work tree's can't be read.
+pub fn repoFile(gp: *GitProcess, arena: Allocator, path: []const u8) Error!?[]const u8 {
+    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    if (gp.work_tree) |dir| {
+        const full = try std.fs.path.join(arena, &.{ dir, path });
+        return Io.Dir.cwd().readFileAlloc(gp.io, full, arena, .limited(1 << 20)) catch |e|
+            switch (e) {
+                error.FileNotFound => null,
+                error.OutOfMemory => error.OutOfMemory,
+                error.Canceled => error.Canceled,
+                else => error.StoreFailed,
+            };
+    }
+    const spec = try std.fmt.allocPrint(arena, "HEAD:{s}", .{path});
+    const blob = try gp.run(arena, &.{ "git", "cat-file", "blob", spec }, null);
+    if (!blob.ok()) return null;
+    return blob.stdout;
+}
+
+/// A file of the work tree's own (`.gitissuez`), written whole through a
+/// temporary beside it, so a reader never sees half of it. False when
+/// there is no work tree (a bare clone).
+pub fn writeRepoFile(
+    gp: *GitProcess,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Error!bool {
+    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    const dir = gp.work_tree orelse return false;
+    const full = try std.fs.path.join(arena, &.{ dir, path });
+    var file = Io.Dir.cwd().createFileAtomic(gp.io, full, .{ .replace = true }) catch
+        return error.StoreFailed;
+    defer file.deinit(gp.io);
+    file.file.writeStreamingAll(gp.io, data) catch return error.StoreFailed;
+    file.replace(gp.io) catch return error.StoreFailed;
+    return true;
+}
 
 /// Every config entry in git's order, keys as `git config --list` prints
 /// them (section and name lowercase): the contract's optional

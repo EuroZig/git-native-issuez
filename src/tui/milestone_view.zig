@@ -23,7 +23,7 @@ const Id = store.Id;
 const Snapshot = store.Snapshot;
 const Scope = filter.MilestoneScope;
 const K = vaxis.Key;
-const palette = ui.palette;
+const palette = &ui.palette;
 const shortId = issuez.format.uuid.shortId;
 const none = std.math.maxInt(u32);
 
@@ -315,7 +315,7 @@ fn drawPane(
         const focused = v.pane == p;
         title.fill(.{ .style = .{ .bg = if (focused) palette.accent_bg else palette.bar_bg } });
         const st: ui.Style = .{
-            .fg = if (focused) .{ .index = 231 } else palette.muted,
+            .fg = if (focused) palette.on_accent else palette.muted,
             .bg = if (focused) palette.accent_bg else palette.bar_bg,
             .bold = focused,
         };

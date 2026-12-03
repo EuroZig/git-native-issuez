@@ -23,6 +23,8 @@ const sync_job = @import("sync_job.zig");
 const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
+const copy_mod = @import("copy.zig");
+const user_state = @import("user_state.zig");
 
 const State = @This();
 const Id = store.Id;
@@ -84,6 +86,13 @@ pub const Action = union(enum) {
     leave_timeline: struct { apply: bool, then: timeline_view.edit.Leave },
     /// With the remote, in the background.
     sync: sync_job.Kind,
+    /// The answer to "send through the forge?" after a refused push:
+    /// remembered in `issue.<remote>.send`; yes sends now.
+    send_through_forge: struct { yes: bool, remote: []const u8, kind: sync_job.Kind },
+    /// Run the mirrors of `.gitissuez` (`git issue sync`).
+    mirror_run,
+    /// The forges' setup (F): open it, or change `.gitissuez`.
+    mirror_setup: @import("mirror_setup.zig").Op,
     open_sync_panel,
     /// A quarantined issue or milestone, by full ID.
     resolve: struct { id: Id, how: issuez.sync.Resolution },
@@ -95,6 +104,8 @@ pub const Action = union(enum) {
     /// is in the modal arena.
     save_view: struct { slot: u8, name: []const u8 },
     delete_view: u8,
+    /// Into the work tree's `.gitissuez`, for everyone who clones it.
+    share_view: u8,
     /// The templates of views, in a menu: `App` reads them.
     templates_menu,
     /// The views of this repository as the template `name` (in the modal
@@ -104,6 +115,23 @@ pub const Action = union(enum) {
     /// once the user said yes to replacing them.
     load_template: struct { name: []const u8, confirmed: bool = false },
     delete_template: []const u8,
+    /// The import prompt, prefilled from the remote: `App` reads its URL.
+    import_open,
+    /// Read what the prompt names into a plan, in the background; the
+    /// text is in the modal arena.
+    import_plan: []const u8,
+    /// Write these items of the plan (indices into it), in the background.
+    import_apply: []const u32,
+    /// Check and save this token for the token prompt's forge, then
+    /// run again what wanted it; in the modal arena.
+    sign_in: []const u8,
+};
+
+/// An import running in the background.
+pub const ImportUi = struct {
+    phase: ?enum { planning, applying } = null,
+    /// The plan's items, for `import_apply`.
+    items: u32 = 0,
 };
 
 /// Where syncing stands, for the badge and the panel.
@@ -190,6 +218,7 @@ today: issuez.format.fields.Date = .{ .year = 1970, .month = 1, .day = 1 },
 /// changes with summer time.
 utc_offset_s: i32 = 0,
 sync: SyncUi = .{},
+import: ImportUi = .{},
 star: star_mod.Ui = .{},
 /// Unix seconds of the last frame drawn.
 now_s: i64 = 0,
@@ -210,6 +239,14 @@ input_arena: std.heap.ArenaAllocator,
 status_buf: [512]u8 = undefined,
 status_len: u16 = 0,
 status_kind: enum { info, err } = .info,
+/// Text for the clipboard, until the frame goes to the terminal
+/// (`takeClipboard`).
+clipboard: std.ArrayList(u8) = .empty,
+clipboard_ready: bool = false,
+/// The colors chosen: the terminal's, dark or light. Set by the program
+/// at the start; a choice in P's menu waits for it in `theme_chosen`.
+theme: user_state.Theme = .system,
+theme_chosen: bool = false,
 last_click: ?Click = null,
 drag: ?Drag = null,
 pasting: bool = false,
@@ -262,6 +299,7 @@ pub fn deinit(s: *State) void {
     s.milestone.deinit(s.gpa);
     s.hits.deinit(s.gpa);
     s.detail.deinit(s.gpa);
+    s.clipboard.deinit(s.gpa);
     s.modal_arena.deinit();
     s.frame_arena.deinit();
     s.input_arena.deinit();
@@ -339,6 +377,53 @@ fn setStatus(
 
 pub fn status(s: *const State) []const u8 {
     return s.status_buf[0..s.status_len];
+}
+
+// Clipboard.
+
+/// Puts `text` on the clipboard with the next frame, and says so. `text`
+/// may be the status message.
+pub fn copyText(s: *State, text: []const u8, what: []const u8) void {
+    s.clipboard.clearRetainingCapacity();
+    s.clipboard.appendSlice(s.gpa, text) catch {
+        s.clipboard_ready = false;
+        return s.fail("out of memory", .{});
+    };
+    s.clipboard_ready = true;
+    if (text.len == 0) return s.info("copied {s}: it is empty", .{what});
+    s.info("copied {s} ({d} {s})", .{
+        what,
+        text.len,
+        if (text.len == 1) "byte" else "bytes",
+    });
+}
+
+// Theme.
+
+/// P's choice: the colors from the next frame on, and saved for the
+/// next session by the program (`takeTheme`).
+pub fn chooseTheme(s: *State, t: user_state.Theme) void {
+    s.theme = t;
+    s.theme_chosen = true;
+    s.info("colors: {s}", .{switch (t) {
+        .system => "the terminal's, light or dark",
+        .dark => "dark",
+        .light => "light",
+    }});
+}
+
+/// The theme chosen since the last call, once.
+pub fn takeTheme(s: *State) ?user_state.Theme {
+    if (!s.theme_chosen) return null;
+    s.theme_chosen = false;
+    return s.theme;
+}
+
+/// What `copyText` put there, once: for the terminal.
+pub fn takeClipboard(s: *State) ?[]const u8 {
+    if (!s.clipboard_ready) return null;
+    s.clipboard_ready = false;
+    return s.clipboard.items;
 }
 
 pub fn clearStatus(s: *State) void {
@@ -710,7 +795,11 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         for (s.views, 0..) |maybe, n| if (maybe) |v| {
             const slot: u8 = @intCast(n);
             const shown = custom_view.shown(s, slot);
-            const label = f.fmt("{c} {s}", .{ custom_view.keys[slot], v.name });
+            // ⌂: the repository's, from `.gitissuez`.
+            const label = if (v.shared)
+                f.fmt("{c} ⌂ {s}", .{ custom_view.keys[slot], v.name })
+            else
+                f.fmt("{c} {s}", .{ custom_view.keys[slot], v.name });
             const w = bar.gwidth(label) + 3 + if (shown) bar.gwidth("×") + 2 else 0;
             if (!fits(&l, w, keep)) {
                 l.text("…", .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg });
@@ -763,11 +852,7 @@ fn syncBadge(s: *State, f: ui.Frame) struct { text: []const u8, style: ui.Style 
     const r = &s.snap.remote;
     const trouble: ui.Style = .{ .fg = .{ .index = 231 }, .bg = ui.palette.err, .bold = true };
     if (s.sync.running) |_| {
-        const what = if (s.sync.phase) |p| switch (p) {
-            .fetching => "fetching",
-            .merging => "merging",
-            .pushing => "pushing",
-        } else "starting";
+        const what = if (s.sync.phase) |p| @tagName(p) else "starting";
         return .{
             .text = f.fmt("⇅ {s} {s}…", .{ s.sync.runningRemote(), what }),
             .style = .{ .fg = ui.palette.accent, .bg = ui.palette.bar_bg, .bold = true },
@@ -803,7 +888,7 @@ fn syncBadge(s: *State, f: ui.Frame) struct { text: []const u8, style: ui.Style 
     return .{
         .text = buf.items,
         .style = .{
-            .fg = if (attention) ui.palette.medium else .{ .index = 252 },
+            .fg = if (attention) ui.palette.medium else ui.palette.button_fg,
             .bg = ui.palette.button_bg,
             .bold = attention,
         },
@@ -814,7 +899,9 @@ fn syncBadge(s: *State, f: ui.Frame) struct { text: []const u8, style: ui.Style 
 /// pending, with the ways out.
 fn drawEditBanner(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
     const t = &s.timeline;
-    const st: ui.Style = .{ .fg = .{ .index = 16 }, .bg = ui.palette.medium, .bold = true };
+    // The same amber in either theme.
+    const banner_bg: vaxis.Color = .{ .index = 220 };
+    const st: ui.Style = .{ .fg = .{ .index = 16 }, .bg = banner_bg, .bold = true };
     bar.fill(.{ .style = st });
     var l: ui.Line = .{ .f = f, .win = bar, .x = 1 };
     l.text("✎ EDIT MODE", st);
@@ -824,19 +911,19 @@ fn drawEditBanner(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         "{d} {s} not applied",
         .{ n, if (n == 1) "change" else "changes" },
     );
-    l.text(what, .{ .fg = .{ .index = 16 }, .bg = ui.palette.medium });
+    l.text(what, .{ .fg = .{ .index = 16 }, .bg = banner_bg });
     if (t.plan) |p| if (p.stale.len > 0) {
         l.x += 2;
         l.text(
             f.fmt("! {d} changed elsewhere", .{p.stale.len}),
-            .{ .fg = .{ .index = 160 }, .bg = ui.palette.medium, .bold = true },
+            .{ .fg = .{ .index = 160 }, .bg = banner_bg, .bold = true },
         );
     };
     if (t.linking) |id| {
         l.x += 2;
         l.text(
             f.fmt("linking #{s}: pick its blocker", .{issuez.format.uuid.shortId(id.slice())}),
-            .{ .fg = .{ .index = 16 }, .bg = ui.palette.medium, .italic = true },
+            .{ .fg = .{ .index = 16 }, .bg = banner_bg, .italic = true },
         );
     }
     const buttons = [_]struct { []const u8, ui.TimelineCommand, bool }{
@@ -872,6 +959,8 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             s.status(),
             .{ .fg = fg, .bg = ui.palette.bar_bg, .bold = s.status_kind == .err },
         );
+        // A click copies it: errors name commands to run.
+        try f.hit(bar.child(.{ .x_off = 1, .width = used }), .{ .copy = .status });
         // Beside a message, never over it.
         return s.drawStarNotice(f, bar, 1 + used + 2);
     }
@@ -1022,6 +1111,19 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     }
     if (k.matches('y', .{})) return .{ .sync = .sync };
     if (k.matches('Y', .{})) return .open_sync_panel;
+    if (k.matches('F', .{})) return .{ .mirror_setup = .open };
+    if (k.matches('I', .{})) return .import_open;
+    if (k.matches('C', .{}) and !(s.view == .timeline and s.timeline.editing)) {
+        const i = s.current() orelse return s.noted("no issue selected to copy from", .{});
+        copy_mod.openMenu(s, i);
+        return .none;
+    }
+    // In an issue, P is its parent.
+    const colors = s.view != .detail and !(s.view == .timeline and s.timeline.editing);
+    if (k.matches('P', .{}) and colors) {
+        modal_mod.openTheme(s);
+        return .none;
+    }
     if (k.matches('?', .{}) or k.matches(K.f1, .{})) {
         s.openModal(.{ .help = .{} });
         return .none;
@@ -1216,7 +1318,9 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
 
     // A press starts afresh: a drag whose release never came is over.
     s.drag = null;
-    s.clearStatus();
+    // Not when it is the message clicked, to copy it.
+    const on_status = if (found) |h| h.target.eql(.{ .copy = .status }) else false;
+    if (!on_status) s.clearStatus();
     const h = found orelse return .none;
     const double = if (s.last_click) |c|
         c.target.eql(h.target) and now_ms - c.ms <= double_click_ms
@@ -1278,6 +1382,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .tl_zoom => |z| timeline_view.setZoom(s, z),
         .tl_command => |c| timeline_view.command(s, c),
         .star => |c| return .{ .star = c },
+        .copy => |c| copy_mod.clicked(s, c),
         .modal, .backdrop => {},
     }
     return .none;

@@ -1,0 +1,3793 @@
+//! A mirror run (docs/mirror.md): every forge's changes into this
+//! repository, then every forge brought to it.
+//!
+//! 1. **Pull**, per forge: its issues, compared with what the forge showed
+//!    at the last run (the snapshot in `refs/issuez-mirror/<name>`). An
+//!    issue whose `updated_at` and comment count didn't move is skipped.
+//!    What differs is a change, with who made it and when from the
+//!    forge's timeline. Issues opened there are imported; copies this
+//!    repository made are recognised by their marker; linked issues gone
+//!    from the list are looked up: deleted (404/410) or transferred.
+//! 2. **Apply**, per issue, the changes of every forge in time order:
+//!    title, body, state and milestone are written when the change is
+//!    later than this repository's own last change of that field (its
+//!    author time, kept between the last run and now so a wrong clock
+//!    can't win); labels and assignees are added and removed as on the
+//!    forge; comments are added, edited and deleted. Nothing is left in
+//!    conflict. More deletes than `max_deletes` in one run are held until
+//!    `confirm`.
+//! 3. **Push**, per forge: `Exporter`. The snapshot of an issue a pull
+//!    changed is dropped first, so the push compares with what the forge
+//!    shows now and sends only what this repository's winners are.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ic = @import("../import/contract.zig");
+const repo_mod = @import("../engine/repo.zig");
+const issue_model = @import("../model/issue.zig");
+const repo_config = @import("../engine/repo_config.zig");
+const state_mod = @import("state.zig");
+const text = @import("text.zig");
+const refs = @import("refs.zig");
+const labels_mod = @import("labels.zig");
+const core_fmt = @import("../format/core.zig");
+const exporter = @import("Exporter.zig");
+const milestones_mod = @import("milestones.zig");
+const milestone_mod = @import("../engine/milestone.zig");
+const images = @import("images.zig");
+const attachments_mod = @import("../engine/attachments.zig");
+const importer = @import("../import/Importer.zig");
+const import_cli = @import("../import/cli.zig");
+const object = @import("../backend/object.zig");
+const fields_fmt = @import("../format/fields.zig");
+const uuid_fmt = @import("../format/uuid.zig");
+const purge = @import("../engine/purge.zig");
+
+const Oid = object.Oid;
+const Signature = object.Signature;
+const HubIssue = issue_model.Issue;
+const fingerprint = state_mod.fingerprint;
+
+pub const Options = struct {
+    dry_run: bool = false,
+    /// Filter new imports, without hiding existing copies from reconciliation.
+    import_state: ic.StateFilter = .all,
+    /// Forge writes per forge in one run.
+    max_writes: u32 = 500,
+    /// Deletes (issues, comments, a label off issues) held beyond this.
+    max_deletes: u32 = 10,
+    /// Let held deletes through.
+    confirm: bool = false,
+    /// Link the proposed pairs (`mirror link`).
+    link: bool = false,
+    /// Keep the proposed pairs apart for good (`mirror link --reject`).
+    reject: bool = false,
+    /// `mirrors.deletions = mirror`: deletes go everywhere.
+    deletions: bool = true,
+    /// Only these issues (an event's, a webhook's): each read from the
+    /// forges by its number instead of listing them all, and only they
+    /// are pushed. Empty: every issue. What only a whole listing shows
+    /// (other issues' deletes and transfers, look-alikes) waits for the
+    /// next full run.
+    only: []const Only = &.{},
+    /// List every issue on every forge this run, not only what changed
+    /// since the last listing.
+    full: bool = false,
+    /// A listing of every issue at least this often (seconds, the hub's
+    /// clock): what a listing of changes doesn't show (deletes,
+    /// transfers, reactions, on some forges comment edits and links) waits
+    /// for it.
+    full_every: i64 = 24 * 60 * 60,
+    cancel: ?*const std.atomic.Value(bool) = null,
+};
+
+/// How far back before the last listing a listing of changes reaches:
+/// for writes that landed while it ran, and for clocks a little apart.
+pub const listing_overlap: i64 = 10 * 60;
+
+/// An issue for `Options.only`.
+pub const Only = union(enum) {
+    /// An issue here, by its full ID.
+    issue: []const u8,
+    /// Issue `number` on the mirror named `target`: linked to one here,
+    /// or opened there and imported.
+    forge: struct { target: []const u8, number: u64 },
+};
+
+pub const Pulled = struct {
+    target: []const u8,
+    /// Issues opened on that forge, imported here.
+    imported: u32 = 0,
+    /// Hub writes for changes made there.
+    applied: u32 = 0,
+    /// Changes there older than this repository's own: kept here, sent back.
+    kept_here: u32 = 0,
+    /// Copies of this repository's issues found by their marker, linked.
+    linked: u32 = 0,
+    /// Issues there that left the repository (transferred).
+    transferred: u32 = 0,
+    /// Closed there by a commit that names another issue: reopened.
+    wrong_closes: u32 = 0,
+    /// Issues there that look like one here: waiting for `mirror link`.
+    proposed: u32 = 0,
+    /// Issues and comments there marked as copies by someone other than
+    /// the mirror's accounts: their marker dropped, taken as theirs.
+    foreign_markers: u32 = 0,
+    /// Copies the mirror made of an issue or comment this repository
+    /// doesn't have (purged, or another hub's): left alone.
+    unknown_markers: u32 = 0,
+    /// Issues and comments people sent through the forge from their
+    /// clones: an issue under the UUID it has there, a comment with
+    /// `X-Sent-Commit`.
+    sent: u32 = 0,
+    /// Comments a moderator hid there (deleted here and elsewhere), or
+    /// unhid (restored here). Looked at in a full listing.
+    hidden: u32 = 0,
+    unhidden: u32 = 0,
+};
+
+pub const Result = struct {
+    pulled: []const Pulled,
+    pushed: []const exporter.Result,
+    /// Deletes not applied: more than `max_deletes`, without `confirm`.
+    held: []const Held = &.{},
+    failures: []const Failure = &.{},
+    /// A forge that stopped the run (rate limit, network).
+    stopped: ?anyerror = null,
+    problem: []const u8 = "",
+};
+
+pub const Held = struct { target: []const u8, number: u64, what: []const u8 };
+pub const Failure = struct { target: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
+
+pub fn Mirror(comptime B: type, comptime F: type) type {
+    ic.assertForge(F);
+    return struct {
+        const Self = @This();
+        const Repo = repo_mod.Repo(B);
+        const Store = state_mod.Store(B);
+        const Import = importer.Importer(B, F);
+
+        pub const Error = Repo.Error || ic.SourceError || Store.Error || error{WriteBudget};
+
+        pub const Target = struct {
+            /// Its name in `.gitissuez`: the state ref's.
+            name: []const u8,
+            forge: *F,
+            primary: bool = false,
+        };
+
+        repo: Repo,
+        targets: []const Target,
+        config: ?*const repo_config.RepoConfig = null,
+        /// The git remote the run syncs with (this clone's, as `git issue
+        /// sync` picks it); null: none.
+        remote: ?[]const u8 = null,
+
+        /// Decision 7: priority and workflow state as prefixed labels.
+        fn labelMap(self: *const Self) labels_mod.Map {
+            var m: labels_mod.Map = .{
+                .workflow_states = self.repo.workflowStates() orelse &.{},
+            };
+            if (self.config) |c| {
+                const p = c.settings.priority_label;
+                const w = c.settings.workflow_label;
+                m.priority = if (p.len > 0) p else null;
+                m.workflow = if (w.len > 0) w else null;
+            }
+            return m;
+        }
+
+        pub fn init(repo: Repo, targets: []const Target) Self {
+            return .{ .repo = repo, .targets = targets };
+        }
+
+        /// A change a forge made, to apply here.
+        const Change = struct {
+            uuid: []const u8,
+            target: usize,
+            time: i64,
+            actor: ic.User,
+            what: What,
+            /// A body or comment edit whose editor the forge doesn't say:
+            /// credited to the author, with a note (decision 13).
+            editor_unknown: bool = false,
+            /// A new comment its author sent from their clone: the commit
+            /// it was there (`X-Sent-Commit`).
+            sent: ?[]const u8 = null,
+            observed_body: ?state_mod.Fingerprint = null,
+
+            const What = union(enum) {
+                title: []const u8,
+                body: []const u8,
+                state: struct { state: ic.State, reason: ?ic.StateReason },
+                milestone: []const u8,
+                priority: ?core_fmt.Priority,
+                workflow: ?[]const u8,
+                labels: struct { add: []const []const u8, remove: []const []const u8 },
+                assignees: struct { add: []const ic.User, remove: []const []const u8 },
+                comment_new: ic.Comment,
+                comment_edit: struct { oid: Oid, text: []const u8, at: i64 },
+                comment_delete: Oid,
+                comment_restore: Oid,
+                issue_delete,
+                /// Its conversation locked (with the reason) or unlocked.
+                lock: struct { on: bool, reason: ?[]const u8 },
+            };
+
+            fn order(_: void, a: Change, b: Change) bool {
+                if (a.time != b.time) return a.time < b.time;
+                return a.target < b.target;
+            }
+
+            fn isDelete(c: Change) bool {
+                return switch (c.what) {
+                    .comment_delete, .issue_delete => true,
+                    else => false,
+                };
+            }
+        };
+
+        /// `#n` of a forge's text to this repository's numbers.
+        const RefIn = struct {
+            ctx: *const Ctx,
+            target: usize,
+
+            fn textIn(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                t: []const u8,
+            ) Allocator.Error![]const u8 {
+                const numbers: refs.Map = .{ .context = context, .call = map };
+                const mentions: refs.Mentions = .{ .context = context, .call = mentionIn };
+                // Text coming in is someone's own: a marker in it (theirs,
+                // or copied) says nothing, and isn't kept.
+                const own = text.withoutMarker(t);
+                const out = try refs.rewriteAll(arena, own, numbers, mentions);
+                return images.rewriteIn(arena, out, .{ .context = context, .call = imageIn });
+            }
+
+            /// A URL of an image some forge has for an attachment here.
+            fn imageIn(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                url: []const u8,
+            ) Allocator.Error!?[]const u8 {
+                _ = arena;
+                const r: *const RefIn = @ptrCast(@alignCast(context.?));
+                return imageHere(r.ctx, url);
+            }
+
+            /// A login there, as this repository's (the primary's) people.
+            fn mentionIn(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                login: []const u8,
+            ) Allocator.Error!?[]const u8 {
+                const r: *const RefIn = @ptrCast(@alignCast(context.?));
+                return mentionTo(r.ctx, r.target, primaryOf(r.ctx.self), arena, login);
+            }
+
+            fn map(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                n: u64,
+            ) Allocator.Error!?refs.Target {
+                const r: *const RefIn = @ptrCast(@alignCast(context.?));
+                const forge = r.ctx.self.targets[r.target].forge.repository();
+                for (r.ctx.hub) |h| if (numberOn(r.ctx, r.target, h) == n) {
+                    if (h.number) |num| return .{ .number = num };
+                    return .{ .text = @import("../format/uuid.zig").shortId(h.id) };
+                };
+                const t = r.ctx.self.targets[r.target];
+                if (t.primary and r.ctx.incoming[r.target].contains(n)) return .{ .number = n };
+                return .{ .text = try exporter.issueUrl(arena, forge, n) };
+            }
+        };
+
+        fn primaryOf(self: *const Self) ?usize {
+            for (self.targets, 0..) |t, n| if (t.primary) return n;
+            return if (self.targets.len > 0) 0 else null;
+        }
+
+        /// `@login` of `from`'s forge, for `to`'s: the person's login there,
+        /// else plain text naming the forge, so nobody else is pinged.
+        fn mentionTo(
+            ctx: *const Ctx,
+            from: usize,
+            to: ?usize,
+            arena: Allocator,
+            login: []const u8,
+        ) Allocator.Error!?[]const u8 {
+            const dest = to orelse return null;
+            if (from == dest) return null;
+            const targets = ctx.self.targets;
+            if (ctx.self.config) |c| if (c.personOn(targets[from].name, login)) |p| {
+                if (p.loginOn(targets[dest].name)) |l|
+                    return try std.fmt.allocPrint(arena, "@{s}", .{l});
+            };
+            const forge = targets[from].forge.repository().siteName();
+            return try std.fmt.allocPrint(arena, "{s} ({s})", .{ login, forge });
+        }
+
+        /// For the push to `target`: from the primary's logins to its.
+        fn imageHere(ctx: *const Ctx, url: []const u8) ?[]const u8 {
+            for (ctx.states) |*st| if (st.imageOf(url)) |u| return u;
+            return null;
+        }
+
+        /// An attachment's URL on target `i`: uploaded, else in the
+        /// repository's LFS there when the run's git remote is that
+        /// repository, else none (a note).
+        const ImageOut = struct {
+            ctx: *const Ctx,
+            target: usize,
+
+            fn call(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                uuid: []const u8,
+            ) Allocator.Error!?[]const u8 {
+                const m: *const ImageOut = @ptrCast(@alignCast(context.?));
+                const ctx = m.ctx;
+                if (ctx.states[m.target].imageUrl(uuid)) |u| return u;
+                if (!ctx.lfs_link[m.target]) return null;
+                const at = ctx.attachment_of.get(uuid) orelse return null;
+                const ref = try attachments_mod.refName(arena, at.issue);
+                const tip = (ctx.self.repo.backend.resolveRef(ref) catch null) orelse return null;
+                const r = ctx.self.targets[m.target].forge.repository();
+                const file = try std.fmt.allocPrint(arena, "{s}.{s}", .{
+                    uuid, at.media.extension(),
+                });
+                return try switch (r.forge) {
+                    .github => std.fmt.allocPrint(arena, "https://{s}/{s}/{s}/raw/{f}/{s}", .{
+                        r.host, r.owner, r.name, tip, file,
+                    }),
+                    .gitea, .forgejo => std.fmt.allocPrint(
+                        arena,
+                        "https://{s}/{s}/{s}/media/commit/{f}/{s}",
+                        .{ r.host, r.owner, r.name, tip, file },
+                    ),
+                };
+            }
+        };
+
+        const AttachmentAt = struct {
+            issue: []const u8,
+            media: @FieldType(issue_model.Attachment, "media"),
+        };
+
+        fn indexAttachments(ctx: *Ctx) Allocator.Error!void {
+            ctx.attachment_of = .empty;
+            for (ctx.hub) |h| for (h.attachments) |a| {
+                try ctx.attachment_of.put(ctx.arena, a.id, .{ .issue = h.id, .media = a.media });
+            };
+        }
+
+        /// The mirrors' git remote is this forge's repository: the
+        /// attachments' LFS objects are there after the run's sync.
+        fn lfsThere(self: *const Self, arena: Allocator, r: ic.Repository) bool {
+            const remote = self.remote orelse return false;
+            const url = (import_cli.remoteUrl(arena, self.repo.backend, remote) catch null) orelse
+                return false;
+            const want = std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{
+                r.host, r.owner, r.name,
+            }) catch return false;
+            var u = std.mem.trimEnd(u8, url, "/");
+            if (std.mem.endsWith(u8, u, ".git")) u = u[0 .. u.len - 4];
+            u = u[0..u.len];
+            // https://host/o/r, git@host:o/r, ssh://git@host/o/r
+            const colon = std.mem.replaceOwned(u8, arena, u, ":", "/") catch return false;
+            return std.ascii.endsWithIgnoreCase(colon, want);
+        }
+
+        const MentionOut = struct {
+            ctx: *const Ctx,
+            target: usize,
+
+            fn call(
+                context: ?*const anyopaque,
+                arena: Allocator,
+                login: []const u8,
+            ) Allocator.Error!?[]const u8 {
+                const m: *const MentionOut = @ptrCast(@alignCast(context.?));
+                const from = primaryOf(m.ctx.self) orelse return null;
+                return mentionTo(m.ctx, from, m.target, arena, login);
+            }
+        };
+
+        fn refIn(ctx: *const Ctx, target: usize, t: []const u8) Allocator.Error![]const u8 {
+            var r: RefIn = .{ .ctx = ctx, .target = target };
+            return RefIn.textIn(&r, ctx.arena, t);
+        }
+
+        /// A change of one issue on one forge, with who and when from the
+        /// timeline: its latest event of that kind since the snapshot.
+        const Attribution = struct {
+            ctx: *Ctx,
+            target: usize,
+            uuid: []const u8,
+            events: []const ic.Event,
+            since: i64 = 0,
+
+            fn change(
+                a: *Attribution,
+                kind: ic.Event.Kind,
+                fallback: ic.User,
+                at: ?ic.Time,
+                what: Change.What,
+            ) Error!void {
+                var actor = fallback;
+                var time = if (at) |x| x.seconds else a.ctx.now;
+                var k = a.events.len;
+                while (k > 0) {
+                    k -= 1;
+                    const e = a.events[k];
+                    if (e.kind == kind and e.time.seconds > a.since) {
+                        actor = e.actor;
+                        time = e.time.seconds;
+                        break;
+                    }
+                }
+                try a.ctx.changes.append(a.ctx.arena, .{
+                    .uuid = a.uuid,
+                    .target = a.target,
+                    .time = time,
+                    .actor = actor,
+                    .what = what,
+                });
+            }
+        };
+
+        const ReactComments = std.StringHashMapUnmanaged(std.ArrayList(u64));
+
+        const Ctx = struct {
+            self: *Self,
+            arena: Allocator,
+            options: Options,
+            states: []state_mod.State,
+            stores: []Store,
+            budgets: []ic.WriteBudget,
+            imports: []Import,
+            pulled: []Pulled,
+            hub: []HubIssue,
+            changes: std.ArrayList(Change) = .empty,
+            /// Issues a pull linked or changed, for scoped runs.
+            touched: []std.StringHashMapUnmanaged(void),
+            /// What the forge actually showed, before applying hub changes.
+            observed: []std.StringHashMapUnmanaged(state_mod.Issue),
+            /// Per target, numbers there this run imports: on the primary
+            /// forge they keep their number here, so `#n` stays.
+            incoming: []std.AutoHashMapUnmanaged(u64, void),
+            /// Per target, every issue there, by number.
+            remotes: []std.AutoHashMapUnmanaged(u64, ic.Issue),
+            /// Per target, issues this run imported from there: number → uuid.
+            imported: []std.AutoHashMapUnmanaged(u64, []const u8),
+            /// Pulled already, this run.
+            done: []bool,
+            /// Per target, the account the mirror writes as there.
+            me: []ic.User = &.{},
+            /// Per target: list only what changed since then (forge time,
+            /// `Query.since`); null: every issue, and deletes are looked for.
+            since: []?i64 = &.{},
+            /// Per target: a change pulled from there was held or failed
+            /// here, so its listing time stays and the next run sees it
+            /// again.
+            unsettled: []bool = &.{},
+            /// While a pull is held or fails, do not overwrite it on that forge.
+            held_ids: []std.StringHashMapUnmanaged(void),
+            /// Per target, in a dry run: copies its pull would link.
+            would_link: []std.StringHashMapUnmanaged(u64),
+            /// A stopped export must not mutate that forge in later phases.
+            export_stopped: []bool,
+            /// Per target: deletes made here held, more than `max_deletes`.
+            hub_deletes_held: []bool = &.{},
+            /// Per target, where it was migrated from.
+            original: []?[]const u8,
+            /// Per target, comments whose reactions to read: issue uuid →
+            /// comment IDs there.
+            react_comments: []ReactComments,
+            /// Per target, issues the pull looked at closely.
+            examined: []std.StringHashMapUnmanaged(void),
+            now: i64,
+            failures: std.ArrayList(Failure) = .empty,
+            label_map: labels_mod.Map,
+            /// Per target and issue (`editorOf`).
+            editors: std.AutoHashMapUnmanaged(u64, ?[]const ic.Editor) = .empty,
+            /// Per target: link attachments in its LFS (`ImageOut`).
+            lfs_link: []bool,
+            attachment_of: std.StringHashMapUnmanaged(AttachmentAt) = .empty,
+            /// Catalog milestones' names by ID.
+            milestone_names: std.StringHashMapUnmanaged([]const u8) = .empty,
+            /// With `Options.only`, the issues here the run is about; null:
+            /// every issue.
+            scope: ?std.StringHashMapUnmanaged(void) = null,
+            /// With `Options.only`, per target: numbers there linked to no
+            /// issue here, read too (opened there).
+            unlinked: []std.ArrayList(u64) = &.{},
+
+            fn canWrite(ctx: *const Ctx, i: usize, h: HubIssue) bool {
+                return !ctx.export_stopped[i] and !h.deleted and !h.has_local_only and
+                    !ctx.held_ids[i].contains(h.id);
+            }
+
+            fn inScope(ctx: *const Ctx, uuid: []const u8) bool {
+                const s = ctx.scope orelse return true;
+                return s.contains(uuid);
+            }
+
+            fn milestoneOf(ctx: *const Ctx, issue: HubIssue) ?[]const u8 {
+                if (issue.milestone_id) |id| if (ctx.milestone_names.get(id)) |n| return n;
+                return issue.milestone;
+            }
+        };
+
+        /// One run: pull every forge, apply, push. Each mirror's state
+        /// ref gets one commit for it, none when nothing changed.
+        pub fn run(self: *Self, arena: Allocator, options: Options) Error!Result {
+            const since = try arena.alloc(?Oid, self.targets.len);
+            for (self.targets, since) |t, *s| {
+                var store = try Store.init(self.repo.backend, t.name);
+                s.* = try self.repo.backend.resolveRef(try store.refName(arena));
+            }
+            const result = try self.steps(arena, options);
+            if (!options.dry_run) for (self.targets, since) |t, s| {
+                var store = try Store.init(self.repo.backend, t.name);
+                const who = try self.repo.identity(arena, null);
+                store.squash(arena, s, who, try std.fmt.allocPrint(arena, "Mirror run, {s}", .{
+                    t.name,
+                })) catch |err| switch (err) {
+                    // Another run meanwhile: its commits stay as they are.
+                    error.RefConflict => {},
+                    else => |e| return e,
+                };
+            };
+            return result;
+        }
+
+        fn steps(self: *Self, arena: Allocator, options: Options) Error!Result {
+            const n = self.targets.len;
+            var ctx: Ctx = .{
+                .self = self,
+                .arena = arena,
+                .options = options,
+                .states = try arena.alloc(state_mod.State, n),
+                .stores = try arena.alloc(Store, n),
+                .budgets = try arena.alloc(ic.WriteBudget, n),
+                .imports = try arena.alloc(Import, n),
+                .pulled = try arena.alloc(Pulled, n),
+                .hub = try self.repo.loadAll(arena),
+                .touched = try arena.alloc(std.StringHashMapUnmanaged(void), n),
+                .observed = try arena.alloc(std.StringHashMapUnmanaged(state_mod.Issue), n),
+                .held_ids = try arena.alloc(std.StringHashMapUnmanaged(void), n),
+                .would_link = try arena.alloc(std.StringHashMapUnmanaged(u64), n),
+                .export_stopped = try arena.alloc(bool, n),
+                .incoming = try arena.alloc(std.AutoHashMapUnmanaged(u64, void), n),
+                .remotes = try arena.alloc(std.AutoHashMapUnmanaged(u64, ic.Issue), n),
+                .imported = try arena.alloc(std.AutoHashMapUnmanaged(u64, []const u8), n),
+                .done = try arena.alloc(bool, n),
+                .original = try arena.alloc(?[]const u8, n),
+                .react_comments = try arena.alloc(ReactComments, n),
+                .examined = try arena.alloc(std.StringHashMapUnmanaged(void), n),
+                .now = (try self.repo.identity(arena, null)).committer.time,
+                .label_map = self.labelMap(),
+                .lfs_link = try arena.alloc(bool, n),
+            };
+            for (self.targets, ctx.lfs_link) |t, *l| {
+                l.* = self.lfsThere(arena, t.forge.repository());
+            }
+            var result: Result = .{ .pulled = ctx.pulled, .pushed = &.{} };
+            for (self.targets, 0..) |t, i| {
+                ctx.stores[i] = try Store.init(self.repo.backend, t.name);
+                if (try ctx.stores[i].load(arena, null)) |saved| {
+                    if (!saved.matches(t.forge.repository())) return error.InvalidValue;
+                    ctx.states[i] = saved;
+                } else ctx.states[i] = try adoptExport(self, arena, t);
+                ctx.imports[i] = .init(self.repo, t.forge);
+                ctx.imports[i].people = self.config;
+                ctx.imports[i].mirror_name = t.name;
+                const ri = try arena.create(RefIn);
+                ri.* = .{ .ctx = &ctx, .target = i };
+                ctx.imports[i].text_in = .{ .context = ri, .call = RefIn.textIn };
+                ctx.imports[i].label_map = ctx.label_map;
+                ctx.pulled[i] = .{ .target = t.name };
+                ctx.touched[i] = .empty;
+                ctx.observed[i] = .empty;
+                ctx.held_ids[i] = .empty;
+                ctx.would_link[i] = .empty;
+                ctx.export_stopped[i] = false;
+                ctx.incoming[i] = .empty;
+                ctx.remotes[i] = .empty;
+                ctx.imported[i] = .empty;
+                ctx.done[i] = false;
+                ctx.original[i] = null;
+                ctx.react_comments[i] = .empty;
+                ctx.examined[i] = .empty;
+            }
+
+            for (self.targets, ctx.budgets) |t, *budget| {
+                budget.* = .{ .limit = options.max_writes };
+                if (comptime ic.WriteBudget.countsRequests(F)) t.forge.setWriteBudget(budget);
+            }
+            defer if (comptime ic.WriteBudget.countsRequests(F)) for (self.targets) |t| {
+                t.forge.setWriteBudget(null);
+            };
+            if (!options.dry_run) try syncMilestones(&ctx);
+            for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
+                try ctx.milestone_names.put(arena, m.id, m.name);
+            }
+            if (options.only.len > 0) try scopeOf(&ctx);
+            ctx.since = try arena.alloc(?i64, n);
+            for (ctx.since, 0..) |*s, i| s.* = sinceOf(&ctx, i);
+            ctx.unsettled = try arena.alloc(bool, n);
+            @memset(ctx.unsettled, false);
+            ctx.me = try arena.alloc(ic.User, n);
+            for (ctx.me) |*m| m.* = .{ .login = "" };
+
+            // List every forge, then pull them (a migration's source before
+            // its copy), then apply them all in time order.
+            for (0..n) |i| {
+                listTarget(&ctx, i) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try stopBy(&ctx, &result, i, err);
+                    break;
+                };
+            }
+            if (result.stopped == null and ctx.scope != null) {
+                readSources(&ctx) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    result.stopped = err;
+                };
+            }
+            if (result.stopped == null) for (0..2) |round| for (0..n) |i| {
+                const copy = migratedFromTarget(&ctx, i) != null;
+                if ((round == 0) == copy or ctx.done[i]) continue;
+                pullTarget(&ctx, i) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try stopBy(&ctx, &result, i, err);
+                    break;
+                };
+                ctx.done[i] = true;
+            };
+            // Hidden comments: a full listing looks at them (hiding one
+            // moves no issue's update time).
+            if (result.stopped == null and ctx.scope == null) for (0..n) |i| {
+                if (ctx.since[i] != null) continue;
+                pullHidden(&ctx, i) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try failure(&ctx, i, null, err);
+                };
+            };
+            // What the pull imported or linked is the run's too.
+            if (ctx.scope) |*sc| for (ctx.touched, ctx.imported) |t, im| {
+                var ti = t.keyIterator();
+                while (ti.next()) |u| try sc.put(arena, u.*, {});
+                var ii = im.valueIterator();
+                while (ii.next()) |u| try sc.put(arena, u.*, {});
+            };
+            if (result.stopped == null) {
+                result.held = try apply(&ctx);
+                if (!options.dry_run) for (self.targets, 0..) |t, i| {
+                    const st = &ctx.states[i];
+                    var it = ctx.observed[i].iterator();
+                    while (it.next()) |e| {
+                        if (ctx.held_ids[i].contains(e.key_ptr.*)) continue;
+                        try st.put(arena, e.value_ptr.*);
+                    }
+                    st.last_run = ctx.now;
+                    if (ctx.scope == null and !ctx.unsettled[i]) {
+                        st.listed = ctx.now;
+                        if (ctx.since[i] == null) st.full = ctx.now;
+                    }
+                    const r = t.forge.repository();
+                    // As spelled now; a run that changed the spelling listed
+                    // everything (`sinceOf`).
+                    const relisted = ctx.scope == null and !ctx.unsettled[i];
+                    if (st.url.len == 0 or (relisted and !sameSpelling(st, r))) {
+                        st.url = try std.fmt.allocPrint(arena, "{f}", .{r});
+                        st.host = r.host;
+                    }
+                    const who = try self.repo.identity(arena, null);
+                    const msg = try std.fmt.allocPrint(arena, "Mirror pull from {s}\n", .{t.name});
+                    try ctx.stores[i].save(arena, st, who, msg);
+                };
+            }
+
+            // Images there become attachments here, before the push.
+            if (result.stopped == null and !options.dry_run) try imagesIn(&ctx);
+            ctx.hub = try self.repo.loadAll(arena);
+            try indexAttachments(&ctx);
+            if (result.stopped == null) {
+                const hub_held = try holdHubDeletes(&ctx);
+                if (hub_held.len > 0) {
+                    result.held = try std.mem.concat(arena, Held, &.{ result.held, hub_held });
+                }
+            }
+
+            // Push. Copies made on a later forge add links to the headers on
+            // the earlier ones, and uploaded images are linked only once
+            // they are there: another pass then, which writes only those.
+            const pushed = try arena.alloc(?exporter.Result, n);
+            @memset(pushed, null);
+            var pass: u8 = 0;
+            while (result.stopped == null) : (pass += 1) {
+                const created = try self.push(arena, &ctx, options, pushed);
+                if (options.dry_run) break;
+                const uploaded = try imagesOut(&ctx);
+                const again = (created > 0 and n > 1) or uploaded > 0;
+                if (!again or pass == 2) break;
+            }
+            if (result.stopped == null and !options.dry_run) for (0..n) |i| {
+                syncReactions(&ctx, i) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try failure(&ctx, i, null, err);
+                };
+            };
+            if (result.stopped == null and !options.dry_run) try syncRelations(&ctx);
+            const reports = try arena.alloc(exporter.Result, n);
+            var len: usize = 0;
+            for (pushed, ctx.budgets) |report, budget| {
+                reports[len] = report orelse continue;
+                reports[len].writes = budget.used;
+                len += 1;
+            }
+            result.pushed = reports[0..len];
+            result.failures = ctx.failures.items;
+            return result;
+        }
+
+        // --- Images (84043eb).
+
+        /// Images a forge hosts, linked from text here, become attachments
+        /// of their issue, and the text links those.
+        fn imagesIn(ctx: *Ctx) Error!void {
+            const arena = ctx.arena;
+            const repo = ctx.self.repo;
+            const att = attachments_mod.Attachments(B).fromRepo(repo);
+            att.ready(arena) catch return; // No git-lfs: links stay URLs.
+            const max = repo.limits.max_attachment_bytes;
+            for (ctx.self.targets, 0..) |t, i| {
+                const r = t.forge.repository();
+                const st = &ctx.states[i];
+                var wrote = false;
+                for (try repo.loadAll(arena)) |h| {
+                    if (h.deleted or numberOnState(st, r, h) == null) continue;
+                    if (!ctx.inScope(h.id)) continue;
+                    var texts: std.ArrayList([]const u8) = .empty;
+                    try texts.append(arena, h.description);
+                    for (h.comments) |c| if (c.kind == .comment and !c.deleted and !c.purged) {
+                        try texts.append(arena, try c.currentText(arena));
+                    };
+                    var stop = false;
+                    for (texts.items) |x| for (try images.urls(arena, x)) |url| {
+                        if (!images.ofForge(r, url) or imageHere(ctx, url) != null) continue;
+                        if (st.refusedImage(url) or stop) continue;
+                        const data = t.forge.download(arena, url, max) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.Rejected, error.NotFound => {
+                                try st.refused_images.append(arena, try arena.dupe(u8, url));
+                                wrote = true;
+                                continue;
+                            },
+                            // Again next run.
+                            else => {
+                                stop = true;
+                                continue;
+                            },
+                        };
+                        const added = att.add(arena, h.id, .{
+                            .files = &.{.{ .name = images.nameOf(url), .data = data }},
+                        }, .{}) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => {
+                                // Not an image this repository takes.
+                                try st.refused_images.append(arena, try arena.dupe(u8, url));
+                                wrote = true;
+                                continue;
+                            },
+                        };
+                        try st.images.append(arena, .{
+                            .uuid = added.ids[0],
+                            .url = try arena.dupe(u8, url),
+                        });
+                        wrote = true;
+                    };
+                    try relinkTexts(ctx, h.id);
+                }
+                if (!wrote) continue;
+                const who = try repo.identity(arena, null);
+                try ctx.stores[i].save(arena, st, who, "Mirror images\n");
+            }
+        }
+
+        /// The issue's text with URLs of images here as attachment links.
+        fn relinkTexts(ctx: *Ctx, uuid: []const u8) Error!void {
+            const arena = ctx.arena;
+            const repo = ctx.self.repo;
+            const h = (try repo.find(arena, uuid)) orelse return;
+            const in: images.In = .{ .context = ctx, .call = imageInCtx };
+            const desc = try images.rewriteIn(arena, h.description, in);
+            if (desc.ptr != h.description.ptr) {
+                _ = try repo.edit(arena, uuid, .{ .description = desc }, .{});
+            }
+            for (h.comments) |c| {
+                if (c.kind != .comment or c.deleted or c.purged) continue;
+                const now = try c.currentText(arena);
+                const new = try images.rewriteIn(arena, now, in);
+                if (new.ptr == now.ptr) continue;
+                _ = try repo.commentEvent(arena, uuid, .{
+                    .target = c.oid,
+                    .event = .edit,
+                    .text = new,
+                }, .{});
+            }
+        }
+
+        fn imageInCtx(
+            context: ?*const anyopaque,
+            arena: Allocator,
+            url: []const u8,
+        ) Allocator.Error!?[]const u8 {
+            _ = arena;
+            const ctx: *const Ctx = @ptrCast(@alignCast(context.?));
+            return imageHere(ctx, url);
+        }
+
+        /// Attachments the forges' text links and that can be uploaded
+        /// there (Forgejo): uploaded, to the issue. Returns how many.
+        fn imagesOut(ctx: *Ctx) Error!u32 {
+            const arena = ctx.arena;
+            const repo = ctx.self.repo;
+            const att = attachments_mod.Attachments(B).fromRepo(repo);
+            att.ready(arena) catch return 0;
+            var count: u32 = 0;
+            const hub = try repo.loadAll(arena);
+            for (ctx.self.targets, 0..) |t, i| {
+                var store = try Store.init(repo.backend, t.name);
+                var st = (try store.load(arena, null)) orelse continue;
+                const r = t.forge.repository();
+                var made: u32 = 0;
+                each: for (hub) |h| {
+                    if (!ctx.canWrite(i, h) or !ctx.inScope(h.id)) continue;
+                    const number = numberOnState(&st, r, h) orelse continue;
+                    var wanted: std.ArrayList([]const u8) = .empty;
+                    try wanted.appendSlice(arena, try images.attachments(arena, h.description));
+                    for (h.comments) |c| if (c.kind == .comment and !c.deleted and !c.purged) {
+                        const ids = try images.attachments(arena, try c.currentText(arena));
+                        try wanted.appendSlice(arena, ids);
+                    };
+                    for (wanted.items) |id| {
+                        if (st.imageUrl(id) != null) continue;
+                        const a = for (h.attachments) |x| {
+                            if (std.mem.eql(u8, x.id, id)) break x;
+                        } else continue;
+                        const data = switch (att.read(arena, a) catch continue) {
+                            .bytes => |b| b,
+                            else => continue,
+                        };
+                        ic.WriteBudget.before(F, &ctx.budgets[i]) catch break :each;
+                        const url = t.forge.uploadImage(arena, number, .{
+                            .name = a.name,
+                            .media_type = a.media.mediaType(),
+                            .data = data,
+                        }) catch |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            try failure(ctx, i, number, err);
+                            break :each;
+                        } orelse break :each; // It can't: links or notes.
+                        const entry: state_mod.Image = .{ .uuid = id, .url = url };
+                        try st.images.append(arena, entry);
+                        try ctx.states[i].images.append(arena, entry);
+                        made += 1;
+                    }
+                }
+                if (made == 0) continue;
+                count += made;
+                const who = try repo.identity(arena, null);
+                store.save(arena, &st, who, "Mirror images\n") catch |e| switch (e) {
+                    error.RefConflict => {},
+                    else => |x| return x,
+                };
+            }
+            return count;
+        }
+
+        /// Milestones first (4baf63b): the issues then name the same ones.
+        fn syncMilestones(ctx: *Ctx) Error!void {
+            const arena = ctx.arena;
+            const S = milestones_mod.Sync(B, F);
+            const ts = try arena.alloc(S.Target, ctx.self.targets.len);
+            for (ctx.self.targets, ts, 0..) |t, *x, i| {
+                x.* = .{
+                    .name = t.name,
+                    .forge = t.forge,
+                    .state = &ctx.states[i],
+                    .budget = &ctx.budgets[i],
+                };
+            }
+            const out = try S.run(arena, ctx.self.repo, ts);
+            for (out.failures) |f| try failure(ctx, f.target, null, f.err);
+            for (ctx.self.targets, out.changed, 0..) |t, changed, i| {
+                if (!changed) continue;
+                const st = &ctx.states[i];
+                const r = t.forge.repository();
+                if (st.url.len == 0) {
+                    st.url = try std.fmt.allocPrint(arena, "{f}", .{r});
+                    st.host = r.host;
+                }
+                const who = try ctx.self.repo.identity(arena, null);
+                try ctx.stores[i].save(arena, st, who, "Mirror milestones\n");
+            }
+            if (out.hub_writes > 0) ctx.hub = try ctx.self.repo.loadAll(arena);
+        }
+
+        // --- Sub-issues and blockers (62bb7b7): a three-way merge per issue
+        // against what the forge showed last (`state.Relations`). What
+        // changed there comes here first, from every forge; then each forge
+        // gets the hub's. Forgejo has no sub-issues: there a parent depends
+        // on its child (decision 11), and those dependencies, the
+        // snapshot's `children`, are never read back as blockers.
+
+        const Sets = struct { blocked: []const u64, children: []const u64 };
+
+        /// One forge's numbers for the hub's issues, and the hub's tree.
+        const Numbering = struct {
+            by_number: std.AutoArrayHashMapUnmanaged(u64, *const HubIssue) = .empty,
+            by_uuid: std.StringHashMapUnmanaged(u64) = .empty,
+            children: std.StringHashMapUnmanaged(std.ArrayList(u64)) = .empty,
+
+            fn init(
+                arena: Allocator,
+                st: *const state_mod.State,
+                r: ic.Repository,
+                hub: []const HubIssue,
+            ) Allocator.Error!Numbering {
+                var m: Numbering = .{};
+                for (hub) |*h| {
+                    if (h.deleted) continue;
+                    const n = numberOnState(st, r, h.*) orelse continue;
+                    try m.by_number.put(arena, n, h);
+                    try m.by_uuid.put(arena, h.id, n);
+                }
+                for (hub) |h| {
+                    const p = h.parent orelse continue;
+                    const n = m.by_uuid.get(h.id) orelse continue;
+                    if (!m.by_uuid.contains(p)) continue;
+                    const g = try m.children.getOrPut(arena, p);
+                    if (!g.found_existing) g.value_ptr.* = .empty;
+                    try g.value_ptr.append(arena, n);
+                }
+                return m;
+            }
+
+            /// What the hub says, in numbers there.
+            fn want(m: *const Numbering, arena: Allocator, h: *const HubIssue) !Sets {
+                var blocked: std.ArrayList(u64) = .empty;
+                for (h.blocked_by) |u| if (m.by_uuid.get(u)) |n| try blocked.append(arena, n);
+                const kids = if (m.children.get(h.id)) |l| l.items else &.{};
+                return .{ .blocked = blocked.items, .children = kids };
+            }
+        };
+
+        fn has(set: []const u64, n: u64) bool {
+            return std.mem.findScalar(u64, set, n) != null;
+        }
+
+        fn syncRelations(ctx: *Ctx) Error!void {
+            const arena = ctx.arena;
+            const n = ctx.self.targets.len;
+            const states = try arena.alloc(?state_mod.State, n);
+            const stores = try arena.alloc(Store, n);
+            const seen = try arena.alloc(std.AutoHashMapUnmanaged(u64, Sets), n);
+            const hub = try ctx.self.repo.loadAll(arena);
+            // In: what changed there, from every forge.
+            for (ctx.self.targets, 0..) |t, i| {
+                seen[i] = .empty;
+                stores[i] = try Store.init(ctx.self.repo.backend, t.name);
+                states[i] = try stores[i].load(arena, null);
+                const st = if (states[i]) |*x| x else continue;
+                const map: Numbering = try .init(arena, st, t.forge.repository(), hub);
+                var it = map.by_number.iterator();
+                while (it.next()) |e| {
+                    const number = e.key_ptr.*;
+                    const snap = st.relationsOf(number);
+                    const ri = ctx.remotes[i].get(number) orelse continue;
+                    if (ctx.since[i] != null) if (snap) |x| {
+                        const moved = if (ri.updated) |u| u.seconds != x.updated else true;
+                        const counted = if (ri.relations) |c|
+                            x.count == null or x.count.? != c
+                        else
+                            false;
+                        if (!moved and !counted) continue;
+                    };
+                    const s = readRelations(ctx, i, number, snap) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try failure(ctx, i, number, err);
+                        break;
+                    };
+                    try seen[i].put(arena, number, s);
+                    try relationsIn(ctx, i, &map, e.value_ptr.*, s, snap);
+                }
+            }
+            // Out: the hub's, to every forge.
+            const after = try ctx.self.repo.loadAll(arena);
+            for (ctx.self.targets, 0..) |t, i| {
+                const st = if (states[i]) |*x| x else continue;
+                const map: Numbering = try .init(arena, st, t.forge.repository(), after);
+                const wrote = try relationsOut(ctx, i, st, &map, &seen[i]);
+                if (!wrote and seen[i].count() == 0) continue;
+                const who = try ctx.self.repo.identity(arena, null);
+                stores[i].save(arena, st, who, "Mirror relations\n") catch |e| switch (e) {
+                    // Another run meanwhile: the next one looks again.
+                    error.RefConflict => {},
+                    else => |x| return x,
+                };
+            }
+        }
+
+        /// What target `i` failed at, in `failures` with its words.
+        fn failure(ctx: *Ctx, i: usize, number: ?u64, err: anyerror) Allocator.Error!void {
+            const t = ctx.self.targets[i];
+            try ctx.failures.append(ctx.arena, .{
+                .target = t.name,
+                .number = number,
+                .err = err,
+                .problem = try ctx.arena.dupe(u8, t.forge.problem()),
+            });
+        }
+
+        fn readRelations(ctx: *Ctx, i: usize, number: u64, snap: ?*state_mod.Relations) !Sets {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge;
+            const deps = try forge.blockedBy(arena, number);
+            if (try forge.children(arena, number)) |kids|
+                return .{ .blocked = deps, .children = kids };
+            // Forgejo: the dependencies made for children are children.
+            const made = if (snap) |x| x.children else &.{};
+            var blocked: std.ArrayList(u64) = .empty;
+            var kids: std.ArrayList(u64) = .empty;
+            for (deps) |d| try (if (has(made, d)) &kids else &blocked).append(arena, d);
+            return .{ .blocked = blocked.items, .children = kids.items };
+        }
+
+        /// Changes there since the snapshot, to the hub.
+        fn relationsIn(
+            ctx: *Ctx,
+            i: usize,
+            map: *const Numbering,
+            h: *const HubIssue,
+            now: Sets,
+            snap: ?*state_mod.Relations,
+        ) Error!void {
+            const arena = ctx.arena;
+            const base: Sets = if (snap) |x|
+                .{ .blocked = x.blocked_by, .children = x.children }
+            else
+                .{ .blocked = &.{}, .children = &.{} };
+            var add: std.ArrayList([]const u8) = .empty;
+            var remove: std.ArrayList([]const u8) = .empty;
+            for (now.blocked) |b| if (!has(base.blocked, b)) {
+                const o = map.by_number.get(b) orelse continue;
+                if (!contains(h.blocked_by, o.id)) try add.append(arena, o.id);
+            };
+            for (base.blocked) |b| if (!has(now.blocked, b)) {
+                const o = map.by_number.get(b) orelse continue;
+                if (contains(h.blocked_by, o.id)) try remove.append(arena, o.id);
+            };
+            if (add.items.len + remove.items.len > 0) {
+                const spec: repo_mod.EditSpec = .{
+                    .add_blocked_by = add.items,
+                    .remove_blocked_by = remove.items,
+                };
+                try hubEdit(ctx, i, h.id, spec);
+            }
+            for (now.children) |c| if (!has(base.children, c)) {
+                const o = map.by_number.get(c) orelse continue;
+                const same = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
+                if (!same) try hubEdit(ctx, i, o.id, .{ .parent = .{ .set = h.id } });
+            };
+            for (base.children) |c| if (!has(now.children, c)) {
+                const o = map.by_number.get(c) orelse continue;
+                const same = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
+                if (same) try hubEdit(ctx, i, o.id, .{ .parent = .clear });
+            };
+        }
+
+        /// A change from a forge the hub may refuse (a cycle, say): then
+        /// it stays as it is here, and the push writes the hub's back.
+        fn hubEdit(ctx: *Ctx, i: usize, uuid: []const u8, spec: repo_mod.EditSpec) Error!void {
+            _ = i;
+            _ = ctx.self.repo.edit(ctx.arena, uuid, spec, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
+
+        const Write = struct { kind: @FieldType(ic.Link, "kind"), number: u64, other: u64 };
+
+        /// The hub's to forge `i`: removals first (a child moving to
+        /// another parent leaves the old one first), then additions.
+        fn relationsOut(
+            ctx: *Ctx,
+            i: usize,
+            st: *state_mod.State,
+            map: *const Numbering,
+            seen: *std.AutoHashMapUnmanaged(u64, Sets),
+        ) Error!bool {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge;
+            // Without sub-issues, children and blockers share dependencies.
+            const shared = forge.repository().forge != .github;
+            var removes: std.ArrayList(Write) = .empty;
+            var adds: std.ArrayList(Write) = .empty;
+            var result: std.AutoArrayHashMapUnmanaged(u64, Sets) = .empty;
+            var it = map.by_number.iterator();
+            while (it.next()) |e| {
+                const number = e.key_ptr.*;
+                const h = e.value_ptr.*;
+                if (!ctx.canWrite(i, h.*) or !ctx.inScope(h.id)) continue;
+                const want = try map.want(arena, h);
+                const have: Sets = if (seen.get(number)) |x| x else if (st.relationsOf(number)) |x|
+                    .{ .blocked = x.blocked_by, .children = x.children }
+                else blk: {
+                    // Never read there (not listed since it was made, a
+                    // listing of changes): read now what the hub wants.
+                    if (want.blocked.len == 0 and want.children.len == 0) continue;
+                    const read = readRelations(ctx, i, number, null) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try failure(ctx, i, number, err);
+                        continue;
+                    };
+                    try seen.put(arena, number, read);
+                    break :blk read;
+                };
+                try result.put(arena, number, have);
+                inline for (.{ .blocked_by, .child }) |kind| {
+                    const w = if (kind == .blocked_by) want.blocked else want.children;
+                    const hv = if (kind == .blocked_by) have.blocked else have.children;
+                    for (w) |o| if (!has(hv, o)) {
+                        const other = map.by_number.get(o) orelse continue;
+                        if (!ctx.canWrite(i, other.*)) continue;
+                        // Forgejo: a parent's dependency on its child is
+                        // the one dependency for both.
+                        if (shared and kind == .blocked_by and has(want.children, o)) continue;
+                        try adds.append(arena, .{ .kind = kind, .number = number, .other = o });
+                    };
+                    // Only what links issues here: the rest isn't ours.
+                    for (hv) |o| if (!has(w, o)) {
+                        const other = map.by_number.get(o) orelse continue;
+                        if (!ctx.canWrite(i, other.*)) continue;
+                        if (shared and kind == .blocked_by and has(want.children, o)) continue;
+                        try removes.append(arena, .{ .kind = kind, .number = number, .other = o });
+                    };
+                }
+            }
+            var wrote = false;
+            for ([_][]const Write{ removes.items, adds.items }, 0..) |list, pass| for (list) |w| {
+                const add = pass == 1;
+                ic.WriteBudget.before(F, &ctx.budgets[i]) catch |err| {
+                    try failure(ctx, i, w.number, err);
+                    break;
+                };
+                forge.link(arena, .{
+                    .kind = w.kind,
+                    .number = w.number,
+                    .other = w.other,
+                    .other_id = forgeId(ctx, i, st, w.other),
+                }, add) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try failure(ctx, i, w.number, err);
+                    continue;
+                };
+                wrote = true;
+                const r = result.getPtr(w.number).?;
+                const set = if (w.kind == .blocked_by) &r.blocked else &r.children;
+                var l: std.ArrayList(u64) = .empty;
+                for (set.*) |o| if (o != w.other) try l.append(arena, o);
+                if (add) try l.append(arena, w.other);
+                set.* = l.items;
+            };
+            var ri = result.iterator();
+            while (ri.next()) |e| {
+                const number = e.key_ptr.*;
+                const old = st.relationsOf(number);
+                const looked = seen.contains(number);
+                const remote = ctx.remotes[i].get(number);
+                try st.putRelations(arena, .{
+                    .number = number,
+                    .updated = if (looked) updatedOf(remote) else old.?.updated,
+                    .count = if (looked) if (remote) |x| x.relations else null else old.?.count,
+                    .blocked_by = e.value_ptr.blocked,
+                    .children = e.value_ptr.children,
+                });
+            }
+            return wrote;
+        }
+
+        fn updatedOf(remote: ?ic.Issue) i64 {
+            const r = remote orelse return 0;
+            return if (r.updated) |u| u.seconds else 0;
+        }
+
+        fn forgeId(ctx: *const Ctx, i: usize, st: *const state_mod.State, number: u64) ?u64 {
+            if (ctx.remotes[i].get(number)) |x| if (x.id) |id| return id;
+            for (st.issues.items) |x| if (x.number == number) return x.id;
+            return null;
+        }
+
+        // --- Reactions (0cdf957): each person's reactions on a forge are
+        // theirs here; on a forge, the sync account shows an emoji where
+        // someone not there reacted with it. Counts can't be mirrored.
+
+        fn syncReactions(ctx: *Ctx, i: usize) Error!void {
+            const arena = ctx.arena;
+            const t = ctx.self.targets[i];
+            var store = try Store.init(ctx.self.repo.backend, t.name);
+            var st = (try store.load(arena, null)) orelse return;
+            const account: ic.User = t.forge.me(arena) catch |err| switch (err) {
+                // The account the push learned, or none yet: then the
+                // reactions wait for a run that knows its own there.
+                error.Forbidden => st.account orelse return,
+                else => return err,
+            };
+            if (account.login.len == 0) return;
+            const hub = try ctx.self.repo.loadAll(arena);
+            var wrote = false;
+            for (hub) |h| {
+                if (!ctx.canWrite(i, h) or !ctx.inScope(h.id)) continue;
+                const number = numberOnState(&st, t.forge.repository(), h) orelse continue;
+                const snap = st.findPtr(h.id) orelse continue;
+                const remote = ctx.remotes[i].get(number);
+                const total_moved = if (remote) |r| if (r.reactions) |n|
+                    snap.reaction_total == null or snap.reaction_total.? != n
+                else
+                    ctx.examined[i].contains(h.id) else false;
+                // Any there (the account's own too) is looked at every run.
+                const any_there = if (remote) |r| (r.reactions orelse 0) > 0 else false;
+                const has_hub = h.reactions.len > 0 or any_there;
+                const comments = ctx.react_comments[i].get(h.id);
+                const nothing = !total_moved and !has_hub and snap.reactions.len == 0;
+                if (nothing and comments == null) continue;
+                // Not listed this run (a listing of changes), the pull
+                // flagged nothing, the hub's the same as last synced: the
+                // forge's wait for the next full listing.
+                const hub_print = try reactionsPrint(arena, h.reactions);
+                const same_here = if (snap.hub_reactions) |x|
+                    std.mem.eql(u8, &x, &hub_print)
+                else
+                    false;
+                if (remote == null and ctx.since[i] != null and comments == null and same_here and
+                    !ctx.examined[i].contains(h.id)) continue;
+                try syncIssueReactions(ctx, i, h, number, snap, account, comments);
+                snap.hub_reactions = hub_print;
+                if (remote) |r| snap.reaction_total = r.reactions;
+                wrote = true;
+            }
+            if (!wrote) return;
+            const who = try ctx.self.repo.identity(arena, null);
+            store.save(arena, &st, who, "Mirror reactions\n") catch |e| switch (e) {
+                // Another run meanwhile: the next one sees them again.
+                error.RefConflict => {},
+                else => |x| return x,
+            };
+        }
+
+        fn numberOnState(st: *const state_mod.State, r: ic.Repository, h: HubIssue) ?u64 {
+            for (h.provider_ids) |pid| if (r.numberOf(pid)) |n| {
+                if (!st.isGone(n)) return n;
+            };
+            return null;
+        }
+
+        /// The hub's reactions on an issue and its comments, as a
+        /// fingerprint: the same reactions, in any order, the same print.
+        fn reactionsPrint(
+            arena: Allocator,
+            reactions: []const issue_model.Reaction,
+        ) Allocator.Error!state_mod.Fingerprint {
+            var lines: std.ArrayList([]const u8) = .empty;
+            for (reactions) |r| for (r.users) |u| {
+                const hex = if (r.target) |t| t.hex() else null;
+                const target = if (hex) |*x| x.slice() else "-";
+                try lines.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{
+                    target, r.emoji, u.email,
+                }));
+            };
+            std.mem.sort([]const u8, lines.items, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lt);
+            return state_mod.fingerprint(try std.mem.join(arena, "\n", lines.items));
+        }
+
+        fn syncIssueReactions(
+            ctx: *Ctx,
+            i: usize,
+            h: HubIssue,
+            number: u64,
+            snap: *state_mod.Issue,
+            account: ic.User,
+            extra: ?std.ArrayList(u64),
+        ) Error!void {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge;
+            const r = forge.repository();
+            const oid_of = try commentOids(arena, r, h.comments);
+            // Which targets: the issue, comments with reactions here, seen
+            // before, or flagged by the pull.
+            var targets: std.ArrayList(u64) = .empty;
+            try targets.append(arena, 0);
+            var oi = oid_of.iterator();
+            while (oi.next()) |e| {
+                const oid = e.value_ptr.*;
+                var want = false;
+                for (h.reactions) |hr| if (hr.target) |x| {
+                    want = want or x.eql(oid);
+                };
+                for (snap.reactions) |sr| want = want or sr.comment == e.key_ptr.*;
+                if (extra) |x| want = want or std.mem.findScalar(u64, x.items, e.key_ptr.*) != null;
+                if (want) try targets.append(arena, e.key_ptr.*);
+            }
+            var seen: std.ArrayList(state_mod.SeenReaction) = .empty;
+            for (targets.items) |cid| {
+                const comment: ?u64 = if (cid == 0) null else cid;
+                const target_oid: ?Oid = if (cid == 0) null else oid_of.get(cid).?;
+                const remote = try forge.reactions(arena, number, comment);
+                var others: std.ArrayList(ic.Reaction) = .empty;
+                var mine: std.ArrayList([]const u8) = .empty;
+                for (remote) |x| {
+                    if (std.ascii.eqlIgnoreCase(x.user.login, account.login))
+                        try mine.append(arena, x.content)
+                    else
+                        try others.append(arena, x);
+                }
+                // In: added and removed there since last seen.
+                for (others.items) |x| {
+                    try seen.append(arena, .{
+                        .comment = cid,
+                        .content = x.content,
+                        .login = x.user.login,
+                    });
+                    const was = for (snap.reactions) |sr| {
+                        if (sr.comment == cid and std.mem.eql(u8, sr.content, x.content) and
+                            std.mem.eql(u8, sr.login, x.user.login)) break true;
+                    } else false;
+                    if (was) continue;
+                    const emoji = hubEmoji(x.content) orelse continue;
+                    const sig = try signature(ctx, i, x.user, ctx.now);
+                    _ = ctx.self.repo.react(arena, h.id, .{
+                        .target = target_oid,
+                        .emoji = emoji,
+                        .author = sig,
+                    }, .{}) catch {};
+                }
+                for (snap.reactions) |sr| {
+                    if (sr.comment != cid) continue;
+                    const still = for (others.items) |x| {
+                        if (std.mem.eql(u8, sr.content, x.content) and
+                            std.mem.eql(u8, sr.login, x.user.login)) break true;
+                    } else false;
+                    if (still) continue;
+                    const emoji = hubEmoji(sr.content) orelse continue;
+                    const sig = try signature(ctx, i, .{ .login = sr.login }, ctx.now);
+                    _ = ctx.self.repo.react(arena, h.id, .{
+                        .target = target_oid,
+                        .emoji = emoji,
+                        .present = false,
+                        .author = sig,
+                    }, .{}) catch {};
+                }
+                // Out: the account shows what people not there reacted with.
+                const now = (try ctx.self.repo.find(arena, h.id)) orelse return;
+                for (forge_contents) |content| {
+                    const emoji = hubEmoji(content).?;
+                    var elsewhere = false;
+                    for (now.reactions) |hr| {
+                        const same_target = sameTarget(hr.target, target_oid);
+                        if (!same_target or !sameEmoji(hr.emoji, emoji)) continue;
+                        for (hr.users) |u| {
+                            const there = for (others.items) |x| {
+                                if (!std.mem.eql(u8, x.content, content)) continue;
+                                const sig = try signature(ctx, i, x.user, ctx.now);
+                                if (std.ascii.eqlIgnoreCase(sig.email, u.email)) break true;
+                            } else false;
+                            elsewhere = elsewhere or !there;
+                        }
+                    }
+                    const have = for (mine.items) |m| {
+                        if (std.mem.eql(u8, m, content)) break true;
+                    } else false;
+                    if (elsewhere == have) continue;
+                    try ic.WriteBudget.before(F, &ctx.budgets[i]);
+                    if (elsewhere)
+                        try forge.react(arena, number, comment, content)
+                    else
+                        try forge.unreact(arena, number, comment, content);
+                }
+            }
+            snap.reactions = seen.items;
+        }
+
+        fn push(
+            self: *Self,
+            arena: Allocator,
+            ctx: *Ctx,
+            options: Options,
+            pushed: []?exporter.Result,
+        ) Error!usize {
+            var created: usize = 0;
+            const repositories = try arena.alloc(ic.Repository, self.targets.len);
+            for (self.targets, repositories) |t, *r| r.* = t.forge.repository();
+            for (self.targets, pushed, 0..) |t, *report, idx| {
+                if (ctx.export_stopped[idx]) continue;
+                var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
+                const primary: ?ic.Repository = for (self.targets) |x| {
+                    if (x.primary) break x.forge.repository();
+                } else null;
+                const mo = try arena.create(MentionOut);
+                mo.* = .{ .ctx = ctx, .target = idx };
+                const io = try arena.create(ImageOut);
+                io.* = .{ .ctx = ctx, .target = idx };
+                const r = e.run(arena, .{
+                    .mentions = .{ .context = mo, .call = MentionOut.call },
+                    .images = .{ .context = io, .call = ImageOut.call },
+                    .labels = ctx.label_map,
+                    .primary = primary,
+                    .repositories = repositories,
+                    .dry_run = options.dry_run,
+                    .budget = &ctx.budgets[idx],
+                    .deletions = options.deletions and !ctx.hub_deletes_held[idx],
+                    .cancel = options.cancel,
+                    .only = if (ctx.scope) |*sc| sc else null,
+                    .hold = &ctx.held_ids[idx],
+                    .would_link = if (options.dry_run) &ctx.would_link[idx] else null,
+                    .logins = blk: {
+                        const l = try arena.create(LoginCtx);
+                        l.* = .{ .self = self, .target = idx };
+                        break :blk .{ .context = l, .call = LoginCtx.loginOf };
+                    },
+                }) catch |err| blk: {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    break :blk exporter.Result{
+                        .target = t.name,
+                        .repository = t.forge.repository(),
+                        .done = &.{},
+                        .failures = &.{},
+                        .writes = 0,
+                        .stopped = err,
+                        .problem = try arena.dupe(u8, t.forge.problem()),
+                    };
+                };
+                ctx.export_stopped[idx] = r.stopped != null;
+                created += r.count(.created);
+                if (report.*) |*old| {
+                    old.done = try std.mem.concat(arena, exporter.Done, &.{ old.done, r.done });
+                    old.failures = try std.mem.concat(arena, exporter.Failure, &.{
+                        old.failures, r.failures,
+                    });
+                    old.stopped = r.stopped;
+                    old.problem = r.problem;
+                    old.not_reached = r.not_reached;
+                    old.state_rebuilt = old.state_rebuilt or r.state_rebuilt;
+                } else {
+                    report.* = r;
+                }
+            }
+            return created;
+        }
+
+        const LoginCtx = struct {
+            self: *const Self,
+            target: usize,
+
+            fn loginOf(context: ?*anyopaque, email: []const u8) ?[]const u8 {
+                const l: *const LoginCtx = @ptrCast(@alignCast(context.?));
+                return l.self.loginOn(l.target, email);
+            }
+        };
+
+        /// Someone's login on target `t`, for assigning them there, from
+        /// the email the hub has:
+        ///
+        /// 1. Their `[person]`'s login there, by the email.
+        /// 2. The login a noreply address of that forge names.
+        /// 3. The login another forge's noreply address names, as
+        ///    `[person]` maps it (none there: none), else the same login:
+        ///    people mostly keep theirs, and forges assign only people with
+        ///    access to the repository (another one is refused, not retried).
+        ///
+        /// Pulls go the same way, so an assignee stays one person.
+        pub fn loginOn(self: *const Self, t: usize, email: []const u8) ?[]const u8 {
+            const name = self.targets[t].name;
+            if (self.config) |cfg| if (cfg.personByEmail(email)) |p| {
+                if (p.loginOn(name)) |l| return l;
+            };
+            if (exporter.noreplyLogin(self.targets[t].forge.repository(), email)) |l| return l;
+            for (self.targets, 0..) |o, n| {
+                if (n == t) continue;
+                const l = exporter.noreplyLogin(o.forge.repository(), email) orelse continue;
+                if (self.config) |cfg| if (cfg.personOn(o.name, l)) |p| return p.loginOn(name);
+                return l;
+            }
+            return null;
+        }
+
+        /// No state under the mirror's name: an export's, if there was one.
+        fn adoptExport(
+            self: *Self,
+            arena: Allocator,
+            t: Target,
+        ) Error!state_mod.State {
+            const r = t.forge.repository();
+            const name = try state_mod.exportName(arena, r);
+            if (std.mem.eql(u8, name, t.name)) return .{};
+            var old = try Store.init(self.repo.backend, name);
+            const s = (try old.load(arena, null)) orelse return .{};
+            return if (s.matches(r)) s else .{};
+        }
+
+        // --- Pull.
+
+        fn numberOn(ctx: *const Ctx, i: usize, issue: HubIssue) ?u64 {
+            const r = ctx.self.targets[i].forge.repository();
+            for (issue.provider_ids) |pid| if (r.numberOf(pid)) |n| {
+                if (!ctx.states[i].isGone(n)) return n;
+            };
+            return null;
+        }
+
+        fn hubByUuid(ctx: *const Ctx, uuid: []const u8) ?*HubIssue {
+            for (ctx.hub) |*h| if (std.mem.eql(u8, h.id, uuid)) return h;
+            return null;
+        }
+
+        /// The forge `target` stopped the run: in `failures` too, with
+        /// its words.
+        /// A change there whose author the forge doesn't say.
+        fn ghostChange(ctx: *Ctx, uuid: []const u8, i: usize, time: i64, what: Change.What) !void {
+            try ctx.changes.append(ctx.arena, .{
+                .uuid = uuid,
+                .target = i,
+                .time = time,
+                .actor = .{ .login = "ghost" },
+                .what = what,
+            });
+        }
+
+        fn stopBy(ctx: *Ctx, result: *Result, i: usize, err: anyerror) Allocator.Error!void {
+            try failure(ctx, i, null, err);
+            result.stopped = err;
+            result.problem = ctx.failures.getLast().problem;
+        }
+
+        fn listTarget(ctx: *Ctx, i: usize) Error!void {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge;
+            try forge.check(arena);
+            // A token that can't say which account it is (Forgejo's limited
+            // to the repository): the one the state knows; the push learns
+            // it from its first write.
+            ctx.me[i] = forge.me(arena) catch |err| switch (err) {
+                error.Forbidden => ctx.states[i].account orelse .{ .login = "" },
+                else => return err,
+            };
+            ctx.original[i] = try forge.originalUrl(arena);
+            if (ctx.scope) |sc| {
+                for (ctx.hub) |h| if (sc.contains(h.id)) if (numberOn(ctx, i, h)) |n| {
+                    try readOne(ctx, i, n);
+                };
+                for (ctx.unlinked[i].items) |n| try readOne(ctx, i, n);
+                return;
+            }
+            var cursor: ?[]const u8 = null;
+            while (true) {
+                if (ctx.options.cancel) |c| if (c.load(.acquire)) return error.Canceled;
+                const page = try forge.issues(arena, .{
+                    .state = .all,
+                    .cursor = cursor,
+                    .since = ctx.since[i],
+                });
+                for (page.issues) |ri| {
+                    if (!ri.pull_request) try ctx.remotes[i].put(arena, ri.number, ri);
+                }
+                cursor = page.next orelse break;
+            }
+        }
+
+        /// Whether `author` is the mirror there: now, or an account it
+        /// wrote as before (`State.trusted`). Only then does a marker say
+        /// the text is a copy of ours.
+        fn ours(ctx: *const Ctx, i: usize, author: ic.User) bool {
+            return ctx.me[i].sameAccount(author) or ctx.states[i].trusts(author);
+        }
+
+        /// Comments hidden there: deleted here (the push deletes them on
+        /// the other forges and leaves them there); unhidden: restored here.
+        fn pullHidden(ctx: *Ctx, i: usize) Error!void {
+            const arena = ctx.arena;
+            const t = ctx.self.targets[i];
+            const r = t.forge.repository();
+            const st = &ctx.states[i];
+            var now: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (try t.forge.hidden(arena)) |x| try now.put(arena, x.comment, {});
+            for (ctx.hub) |h| {
+                if (h.deleted or numberOn(ctx, i, h) == null) continue;
+                // The hub's comments by their ID there.
+                for (h.comments) |rec| {
+                    const cid = rec.provider_comment_id orelse continue;
+                    const id = exporter.commentNumber(r, cid) orelse continue;
+                    const target = if (rec.exported_commit) |x|
+                        Oid.parseHex(rec.oid.object_format, x) catch continue
+                    else
+                        rec.oid;
+                    const c = for (h.comments) |x| {
+                        if (x.oid.eql(target)) break x;
+                    } else continue;
+                    const is = now.contains(id);
+                    const was = st.isHidden(id);
+                    if (is) {
+                        if (!was) try st.hidden.append(arena, id);
+                        if (c.deleted) continue;
+                        ctx.pulled[i].hidden += 1;
+                        try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_delete = target });
+                    } else if (was) {
+                        const k = std.mem.findScalar(u64, st.hidden.items, id).?;
+                        _ = st.hidden.swapRemove(k);
+                        if (!c.deleted) continue;
+                        ctx.pulled[i].unhidden += 1;
+                        try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_restore = target });
+                    }
+                }
+            }
+        }
+
+        /// Whether a UUID someone sent is new here: no issue has it, and
+        /// none had it and was purged.
+        fn newHere(ctx: *const Ctx, uuid: []const u8) Error!bool {
+            if (!uuid_fmt.isCanonical(uuid) or hubByUuid(ctx, uuid) != null) return false;
+            const tomb = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ purge.ref_prefix, uuid });
+            return (try ctx.self.repo.backend.resolveRef(tomb)) == null;
+        }
+
+        /// Since when target `i` is listed: what changed since its last
+        /// listing, or null for every issue (the first run, `full`, or
+        /// `full_every` gone by).
+        fn sinceOf(ctx: *const Ctx, i: usize) ?i64 {
+            const st = &ctx.states[i];
+            // `only` lists nothing; its issues are read one by one.
+            if (ctx.scope != null) return null;
+            if (ctx.options.full or ctx.options.link or ctx.options.reject) return null;
+            if (st.listed == 0 or st.full == 0) return null;
+            if (ctx.now - st.full >= ctx.options.full_every) return null;
+            // Its url spelled otherwise since (`Acme/App` for `acme/app`):
+            // records without the instance match it exactly, so every copy
+            // is looked at once and linked again by its marker.
+            if (!sameSpelling(st, ctx.self.targets[i].forge.repository())) return null;
+            return st.listed - listing_overlap;
+        }
+
+        fn sameSpelling(st: *const state_mod.State, r: ic.Repository) bool {
+            var buf: [512]u8 = undefined;
+            const url = std.fmt.bufPrint(&buf, "{f}", .{r}) catch return false;
+            return std.mem.eql(u8, st.url, url) and
+                (st.host.len == 0 or std.mem.eql(u8, st.host, r.host));
+        }
+
+        /// One issue there, as a listing would show it; none when it's
+        /// gone (the pull then looks at why).
+        fn readOne(ctx: *Ctx, i: usize, number: u64) Error!void {
+            if (ctx.remotes[i].contains(number)) return;
+            const ri = ctx.self.targets[i].forge.issue(ctx.arena, number) catch |err| switch (err) {
+                error.NotFound => return,
+                else => |e| return e,
+            };
+            if (!ri.pull_request) try ctx.remotes[i].put(ctx.arena, number, ri);
+        }
+
+        /// `Options.only` as the issues here, and per target the numbers
+        /// linked to none.
+        fn scopeOf(ctx: *Ctx) Error!void {
+            const arena = ctx.arena;
+            var sc: std.StringHashMapUnmanaged(void) = .empty;
+            ctx.unlinked = try arena.alloc(std.ArrayList(u64), ctx.self.targets.len);
+            for (ctx.unlinked) |*u| u.* = .empty;
+            for (ctx.options.only) |o| switch (o) {
+                .issue => |id| if (hubByUuid(ctx, id) != null) try sc.put(arena, id, {}),
+                .forge => |f| for (ctx.self.targets, 0..) |t, i| {
+                    if (!std.mem.eql(u8, t.name, f.target)) continue;
+                    if (uuidOn(ctx, i, f.number)) |uuid| {
+                        try sc.put(arena, uuid, {});
+                    } else try ctx.unlinked[i].append(arena, f.number);
+                },
+            };
+            ctx.scope = sc;
+        }
+
+        /// A number opened on a migrated copy can be the same issue on its
+        /// source: read that one too, as one of the run's, so the pull
+        /// links them instead of importing it again.
+        fn readSources(ctx: *Ctx) Error!void {
+            for (ctx.self.targets, 0..) |_, i| {
+                const j = migratedFromTarget(ctx, i) orelse continue;
+                for (ctx.unlinked[i].items) |n| {
+                    const uuid = uuidOn(ctx, j, n) orelse continue;
+                    try ctx.scope.?.put(ctx.arena, uuid, {});
+                    try readOne(ctx, j, n);
+                }
+            }
+        }
+
+        /// The target this one's repository was migrated from, if it is
+        /// in the run: then their numbers are the same.
+        fn migratedFromTarget(ctx: *const Ctx, i: usize) ?usize {
+            const url = ctx.original[i] orelse return null;
+            for (ctx.self.targets, 0..) |t, j| {
+                if (j == i) continue;
+                const r = t.forge.repository();
+                var buf: [512]u8 = undefined;
+                const want = std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{
+                    r.host, r.owner, r.name,
+                }) catch continue;
+                var u = url;
+                if (std.mem.find(u8, u, "://")) |p| u = u[p + 3 ..];
+                u = std.mem.trimEnd(u8, u, "/");
+                if (std.mem.endsWith(u8, u, ".git")) u = u[0 .. u.len - 4];
+                if (std.ascii.eqlIgnoreCase(u, want)) return j;
+            }
+            return null;
+        }
+
+        /// The issue here that is `number` on target `j`: linked, or
+        /// imported from there this run.
+        fn uuidOn(ctx: *const Ctx, j: usize, number: u64) ?[]const u8 {
+            if (ctx.imported[j].get(number)) |u| return u;
+            for (ctx.hub) |h| if (numberOn(ctx, j, h) == number) return h.id;
+            return null;
+        }
+
+        fn linkedOn(ctx: *const Ctx, i: usize, uuid: []const u8) bool {
+            const h = hubByUuid(ctx, uuid) orelse return false;
+            return numberOn(ctx, i, h.*) != null;
+        }
+
+        /// An issue here that looks like `ri` (same title, created within a
+        /// minute) on a forge pulled before, not on this one yet.
+        fn lookalike(ctx: *const Ctx, i: usize, ri: ic.Issue) ?[]const u8 {
+            const title = std.mem.trim(u8, ri.title, " \t");
+            for (ctx.self.targets, 0..) |_, j| {
+                if (j == i or !ctx.done[j]) continue;
+                var it = ctx.remotes[j].valueIterator();
+                while (it.next()) |rj| {
+                    if (!std.mem.eql(u8, std.mem.trim(u8, rj.title, " \t"), title)) continue;
+                    if (@abs(rj.created.seconds - ri.created.seconds) > 60) continue;
+                    const uuid = uuidOn(ctx, j, rj.number) orelse continue;
+                    if (linkedOn(ctx, i, uuid)) continue;
+                    if (ctx.states[i].isApart(ri.number, uuid)) continue;
+                    return uuid;
+                }
+            }
+            return null;
+        }
+
+        fn linkHere(ctx: *Ctx, i: usize, uuid: []const u8, number: u64) Error!void {
+            const r = ctx.self.targets[i].forge.repository();
+            if (!ctx.options.dry_run)
+                try exporter.recordIssueLink(ctx.self.repo, ctx.arena, uuid, r, number);
+            ctx.pulled[i].linked += 1;
+            try ctx.touched[i].put(ctx.arena, uuid, {});
+        }
+
+        /// The hub's comments by their ID on `r`: an export record's
+        /// comment, or one that came from there.
+        fn commentOids(
+            arena: Allocator,
+            r: ic.Repository,
+            comments: []const issue_model.Comment,
+        ) Allocator.Error!std.AutoHashMapUnmanaged(u64, Oid) {
+            var out: std.AutoHashMapUnmanaged(u64, Oid) = .empty;
+            for (comments) |c| {
+                const cid = c.provider_comment_id orelse continue;
+                const id = exporter.commentNumber(r, cid) orelse continue;
+                const oid = if (c.exported_commit) |target|
+                    Oid.parseHex(c.oid.object_format, target) catch continue
+                else
+                    c.oid;
+                try out.put(arena, id, oid);
+            }
+            return out;
+        }
+
+        fn linkComment(
+            ctx: *Ctx,
+            uuid: []const u8,
+            r: ic.Repository,
+            number: u64,
+            oid: Oid,
+            id: u64,
+        ) Error!void {
+            if (ctx.options.dry_run) return;
+            try exporter.recordCommentLink(ctx.self.repo, ctx.arena, uuid, r, number, oid, id);
+        }
+
+        fn pullTarget(ctx: *Ctx, i: usize) Error!void {
+            const arena = ctx.arena;
+            const t = ctx.self.targets[i];
+            const forge = t.forge;
+            const r = forge.repository();
+            const remote = &ctx.remotes[i];
+            // The hub's issues linked here, by number: with `only`, the
+            // run's, the ones read.
+            var linked: std.AutoHashMapUnmanaged(u64, *HubIssue) = .empty;
+            for (ctx.hub) |*h| if (numberOn(ctx, i, h.*)) |n| {
+                if (ctx.inScope(h.id)) try linked.put(arena, n, h);
+            };
+
+            var pre = remote.iterator();
+            while (pre.next()) |e| {
+                const ri = e.value_ptr.*;
+                const copy = text.strip(ri.body).marker != null and ours(ctx, i, ri.author);
+                if (linked.contains(ri.number) or copy) continue;
+                try ctx.incoming[i].put(arena, ri.number, {});
+            }
+            var it = remote.iterator();
+            while (it.next()) |e| {
+                var ri = e.value_ptr.*;
+                if (linked.get(ri.number)) |h| {
+                    // Deleted here: its copy there is closed or gone, and
+                    // nothing of it comes back (no snapshot either, else the
+                    // push would close it again on every run).
+                    if (!h.deleted) try pullLinked(ctx, i, h, ri);
+                    continue;
+                }
+                // Marked by someone else: theirs, opened there. Sent from
+                // their clone when it names a UUID new here: it keeps it.
+                var sent_uuid: ?[]const u8 = null;
+                if (text.strip(ri.body).marker) |mk| if (!ours(ctx, i, ri.author)) {
+                    if (mk == .issue and try newHere(ctx, mk.issue)) {
+                        sent_uuid = mk.issue;
+                        ctx.pulled[i].sent += 1;
+                    } else ctx.pulled[i].foreign_markers += 1;
+                    ri.body = text.withoutMarker(ri.body);
+                };
+                // A copy this repository made, its record lost: link it.
+                if (text.strip(ri.body).marker) |mk| {
+                    if (mk == .issue) if (hubByUuid(ctx, mk.issue)) |h| {
+                        if (numberOn(ctx, i, h.*) == null) {
+                            // A dry run counts it, and its push sees it there.
+                            if (ctx.options.dry_run)
+                                try ctx.would_link[i].put(arena, h.id, ri.number);
+                            try linkHere(ctx, i, h.id, ri.number);
+                        }
+                        continue;
+                    };
+                    // Another hub's copy, or a purged issue's: not ours to take.
+                    ctx.pulled[i].unknown_markers += 1;
+                    continue;
+                }
+                switch (ctx.options.import_state) {
+                    .all => {},
+                    .open => if (ri.state != .open) continue,
+                    .closed => if (ri.state != .closed) continue,
+                }
+                // A migrated copy: the same number on its source.
+                const source = if (sent_uuid == null) migratedFromTarget(ctx, i) else null;
+                if (source) |j| if (uuidOn(ctx, j, ri.number)) |uuid| {
+                    // And the same title: one made by hand on the copy can
+                    // take a number the source uses too.
+                    const src = ctx.remotes[j].get(ri.number);
+                    const same_title = if (src) |x| sameText(x.title, ri.title) else false;
+                    if (same_title and !linkedOn(ctx, i, uuid)) {
+                        try linkHere(ctx, i, uuid, ri.number);
+                        continue;
+                    }
+                };
+                // Looks like an issue here: proposed, or linked if confirmed.
+                const st = &ctx.states[i];
+                const saved = for (st.proposals.items) |p| {
+                    if (p.number != ri.number) continue;
+                    if (hubByUuid(ctx, p.uuid) == null or linkedOn(ctx, i, p.uuid)) continue;
+                    break p.uuid;
+                } else null;
+                const proposal = if (sent_uuid == null)
+                    saved orelse lookalike(ctx, i, ri)
+                else
+                    null;
+                if (proposal) |uuid| {
+                    for (st.proposals.items, 0..) |p, k| if (p.number == ri.number) {
+                        _ = st.proposals.orderedRemove(k);
+                        break;
+                    };
+                    if (ctx.options.link) {
+                        try linkHere(ctx, i, uuid, ri.number);
+                        continue;
+                    }
+                    if (ctx.options.reject) {
+                        try st.apart.append(arena, .{ .number = ri.number, .uuid = uuid });
+                    } else {
+                        try st.proposals.append(arena, .{ .number = ri.number, .uuid = uuid });
+                        ctx.pulled[i].proposed += 1;
+                        continue;
+                    }
+                }
+                // Opened there: imported.
+                if (ctx.options.dry_run) {
+                    ctx.pulled[i].imported += 1;
+                    continue;
+                }
+                const number: ?u64 = if (t.primary) ri.number else null;
+                const done = try ctx.imports[i].importAs(arena, r, ri, null, number, sent_uuid);
+                try ctx.imported[i].put(arena, ri.number, done.id);
+                ctx.pulled[i].imported += 1;
+            }
+
+            // Linked issues no longer listed: deleted, or transferred. A
+            // listing of changes doesn't show the rest: the next full one.
+            if (ctx.since[i] != null) return;
+            var li = linked.iterator();
+            while (li.next()) |e| {
+                const number = e.key_ptr.*;
+                if (remote.contains(number)) continue;
+                const h = e.value_ptr.*;
+                if (h.deleted) continue;
+                const got = forge.issue(arena, number) catch |err| switch (err) {
+                    error.NotFound => {
+                        try ghostChange(ctx, h.id, i, ctx.now, .issue_delete);
+                        continue;
+                    },
+                    else => |x| return x,
+                };
+                const here = try std.fmt.allocPrint(arena, "{s}/{s}", .{ r.owner, r.name });
+                if (got.repo_path) |p| if (!std.ascii.eqlIgnoreCase(p, here)) {
+                    // Transferred: no longer this forge's copy.
+                    if (!ctx.options.dry_run) try ctx.states[i].gone.append(arena, number);
+                    ctx.states[i].remove(h.id);
+                    ctx.pulled[i].transferred += 1;
+                };
+            }
+        }
+
+        fn pullLinked(ctx: *Ctx, i: usize, h: *HubIssue, ri: ic.Issue) Error!void {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge;
+            const snap = ctx.states[i].find(h.id);
+            const seen_at = if (ri.updated) |u| u.seconds else 0;
+            const count = ri.comments orelse 0;
+            if (ctx.since[i] != null) if (snap) |s| {
+                if (s.updated == seen_at and s.remote_comments == count) return;
+            };
+            var seen: state_mod.Issue = if (snap) |s| s.* else .{
+                .uuid = h.id,
+                .number = ri.number,
+                .title = undefined,
+                .body = undefined,
+            };
+            try exporter.observe(arena, &seen, ri);
+            const before = ctx.changes.items.len;
+            try ctx.examined[i].put(arena, h.id, {});
+            try pullComments(ctx, i, h, ri, snap, &seen);
+            try ctx.observed[i].put(arena, h.id, seen);
+            if (snap == null) {
+                if (ctx.changes.items.len > before) try ctx.touched[i].put(arena, h.id, {});
+                return;
+            }
+            const base = snap.?;
+            const events = forge.timeline(arena, ri.number) catch &.{};
+            const since = base.updated;
+            const body = text.strip(ri.body).text;
+            var add: Attribution = .{ .ctx = ctx, .target = i, .uuid = h.id, .events = events };
+            add.since = since;
+            const at = ri.updated;
+            if (!std.mem.eql(u8, &base.title, &seen.title))
+                try add.change(.title, ri.author, at, .{ .title = ri.title });
+            if (!std.mem.eql(u8, &base.body, &seen.body)) {
+                const hub_body = try refIn(ctx, i, body);
+                const editor = try editorOf(ctx, i, ri.number, null);
+                try add.change(.body, editor orelse ri.author, at, .{ .body = hub_body });
+                const last = &ctx.changes.items[ctx.changes.items.len - 1];
+                last.editor_unknown = editor == null and
+                    std.mem.eql(u8, last.actor.login, ri.author.login);
+            }
+            const reason_moved = ri.state == .closed and ri.state_reason != null and
+                base.reason != ri.state_reason;
+            const wrong_close = ri.state == .closed and base.state == .open and
+                try closedByOthersCommit(ctx, i, h, events, since);
+            if (wrong_close) {
+                // Not taken in: the push reopens it, as it is open here.
+                ctx.pulled[i].wrong_closes += 1;
+                try ctx.touched[i].put(arena, h.id, {});
+            } else if (base.state != ri.state or reason_moved) {
+                const closing = ri.state == .closed;
+                const who = if (closing) ri.closed_by orelse ri.author else ri.author;
+                const when = if (closing) ri.closed orelse at else at;
+                try add.change(.state, who, when, .{ .state = .{
+                    .state = ri.state,
+                    .reason = ri.state_reason,
+                } });
+            }
+            const ms = ri.milestone orelse "";
+            if (!std.mem.eql(u8, base.milestone orelse "", ms))
+                try add.change(.milestone, ri.author, at, .{ .milestone = ms });
+            // Locked or unlocked there; who did it the forge doesn't say.
+            if (ri.locked) |on| if (on != base.locked) {
+                const time = if (at) |x| x.seconds else ctx.now;
+                const lock: Change.What = .{ .lock = .{ .on = on, .reason = ri.lock_reason } };
+                try ghostChange(ctx, h.id, i, time, lock);
+            };
+            const was = try labels_mod.split(arena, base.labels, ctx.label_map);
+            const now = try labels_mod.split(arena, ri.labels, ctx.label_map);
+            if (was.priority != now.priority)
+                try add.change(.labels, ri.author, at, .{ .priority = now.priority });
+            const wf_moved = !sameOpt(was.workflow, now.workflow);
+            if (wf_moved) try add.change(.labels, ri.author, at, .{ .workflow = now.workflow });
+            const ladd, const lremove = try delta(arena, was.plain, now.plain);
+            if (ladd.len > 0 or lremove.len > 0) try add.change(.labels, ri.author, at, .{
+                .labels = .{ .add = ladd, .remove = lremove },
+            });
+            const aadd, const aremove = try delta(arena, base.assignees, seen.assignees);
+            if (aadd.len > 0 or aremove.len > 0) {
+                var users: std.ArrayList(ic.User) = .empty;
+                for (ri.assignees) |u| for (aadd) |x| if (std.mem.eql(u8, u.login, x)) {
+                    try users.append(arena, u);
+                };
+                try add.change(.assignees, ri.author, at, .{
+                    .assignees = .{ .add = users.items, .remove = aremove },
+                });
+            }
+            if (ctx.changes.items.len > before) try ctx.touched[i].put(arena, h.id, {});
+        }
+
+        /// Decision 2 on 39debbe: a close by a commit whose "fixes #n"
+        /// names another issue here, in the numbers commits use (the
+        /// `commitNumbers` mirror's, else the primary's): numbers differ
+        /// between forges, so a commit pushed to all of them closes the
+        /// wrong one on some.
+        fn closedByOthersCommit(
+            ctx: *Ctx,
+            i: usize,
+            h: *const HubIssue,
+            events: []const ic.Event,
+            since: i64,
+        ) Error!bool {
+            var k = events.len;
+            const sha = while (k > 0) {
+                k -= 1;
+                const e = events[k];
+                if (e.kind == .state and e.time.seconds > since) break e.commit orelse return false;
+            } else return false;
+            const forge = ctx.self.targets[i].forge;
+            const message = (try forge.commitMessage(ctx.arena, sha)) orelse return false;
+            var buf: [8]u64 = undefined;
+            const named = closingRefs(message, &buf);
+            if (named.len == 0) return false;
+            const by_name = if (ctx.self.config) |c| c.settings.commit_numbers else null;
+            var which: usize = 0;
+            for (ctx.self.targets, 0..) |t, n| {
+                if (by_name) |want| {
+                    if (std.mem.eql(u8, t.name, want)) which = n;
+                } else if (t.primary) which = n;
+            }
+            for (named) |n| if (numberOn(ctx, which, h.*) == n) return false;
+            return true;
+        }
+
+        /// "Ada (edited on GitHub)": the author's name, for an edit whose
+        /// editor isn't known.
+        fn editedNote(ctx: *const Ctx, target: usize, name: []const u8) ![]const u8 {
+            const forge = ctx.self.targets[target].forge.repository().siteName();
+            return std.fmt.allocPrint(ctx.arena, "{s} (edited on {s})", .{ name, forge });
+        }
+
+        /// Who edited the body (`comment` null) or a comment, where the
+        /// forge says (GitHub's GraphQL), once per issue and run.
+        fn editorOf(ctx: *Ctx, i: usize, number: u64, comment: ?u64) Error!?ic.User {
+            const key = (@as(u64, @intCast(i)) << 48) | number;
+            const g = try ctx.editors.getOrPut(ctx.arena, key);
+            if (!g.found_existing) {
+                const forge = ctx.self.targets[i].forge;
+                g.value_ptr.* = forge.editors(ctx.arena, number) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // The author, with the note, as where it doesn't say.
+                    else => null,
+                };
+            }
+            const list = g.value_ptr.* orelse return null;
+            for (list) |e| if (e.comment == comment) return e.user;
+            return null;
+        }
+
+        fn pullComments(
+            ctx: *Ctx,
+            i: usize,
+            h: *HubIssue,
+            ri: ic.Issue,
+            snap: ?*const state_mod.Issue,
+            observed: *state_mod.Issue,
+        ) Error!void {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge;
+            const r = forge.repository();
+            const remote = try forge.comments(arena, ri.number);
+            const by_id = try commentOids(arena, r, h.comments);
+            var by_oid: std.StringHashMapUnmanaged(*const issue_model.Comment) = .empty;
+            for (h.comments) |*c| {
+                const hex = c.oid.hex();
+                try by_oid.put(arena, try arena.dupe(u8, hex.slice()), c);
+            }
+            var linked_oids: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
+            var bi = by_id.valueIterator();
+            while (bi.next()) |o| try linked_oids.put(arena, o.bytes, {});
+            var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            var comments: std.ArrayList(state_mod.Comment) = .empty;
+            for (remote) |rc| {
+                try seen.put(arena, rc.id, {});
+                if (rc.reactions == null or rc.reactions.? > 0) {
+                    const gop = try ctx.react_comments[i].getOrPut(arena, h.id);
+                    if (!gop.found_existing) gop.value_ptr.* = .empty;
+                    try gop.value_ptr.append(arena, rc.id);
+                }
+                var stripped = text.strip(rc.body);
+                var body = rc.body;
+                // Marked by someone else: a comment of theirs, sent from
+                // their clone when the marker names a commit.
+                var sent: ?[]const u8 = null;
+                if (stripped.marker != null and by_id.get(rc.id) == null and
+                    !ours(ctx, i, rc.author))
+                {
+                    // A commit here already is a claim, not something sent.
+                    sent = importer.sentCommit(rc.body);
+                    if (sent) |x| if (by_oid.get(x) != null) {
+                        sent = null;
+                    };
+                    if (sent != null) {
+                        ctx.pulled[i].sent += 1;
+                    } else ctx.pulled[i].foreign_markers += 1;
+                    body = text.withoutMarker(rc.body);
+                    stripped = text.strip(body);
+                }
+                if (by_id.get(rc.id)) |oid| {
+                    try comments.append(arena, try observedComment(arena, oid, rc));
+                    const s = snap orelse continue;
+                    const hex = oid.hex();
+                    const known = s.comment(hex.slice()) orelse continue;
+                    if (std.mem.eql(u8, &known.body, &fingerprint(stripped.text))) continue;
+                    const editor = try editorOf(ctx, i, ri.number, rc.id);
+                    try ctx.changes.append(arena, .{
+                        .uuid = h.id,
+                        .target = i,
+                        .time = if (rc.updated) |u| u.seconds else ctx.now,
+                        .actor = editor orelse rc.author,
+                        .editor_unknown = editor == null,
+                        .what = .{ .comment_edit = .{
+                            .oid = oid,
+                            .text = try refIn(ctx, i, stripped.text),
+                            .at = if (rc.updated) |u| u.seconds else ctx.now,
+                        } },
+                    });
+                    continue;
+                }
+                if (stripped.marker) |mk| {
+                    // Posted by a push that stopped before its record.
+                    const known = if (mk == .comment) by_oid.get(mk.comment) else null;
+                    if (known == null) ctx.pulled[i].unknown_markers += 1;
+                    if (known) |c| {
+                        try linkComment(ctx, h.id, r, ri.number, c.oid, rc.id);
+                        try comments.append(arena, try observedComment(arena, c.oid, rc));
+                        try ctx.touched[i].put(arena, h.id, {});
+                    }
+                    continue;
+                }
+                if (std.mem.trim(u8, body, " \t\r\n").len == 0) continue;
+                // The same text as a comment here not on this forge yet (a
+                // migrated copy's): linked, not imported again.
+                const hub_text = try refIn(ctx, i, body);
+                const same = for (h.comments) |*hc| {
+                    if (hc.kind != .comment or hc.deleted) continue;
+                    if (linked_oids.contains(hc.oid.bytes)) continue;
+                    const ht = try hc.currentText(arena);
+                    if (sameText(ht, hub_text)) break hc;
+                } else null;
+                if (same) |hc| {
+                    try linked_oids.put(arena, hc.oid.bytes, {});
+                    try linkComment(ctx, h.id, r, ri.number, hc.oid, rc.id);
+                    try comments.append(arena, try observedComment(arena, hc.oid, rc));
+                    try ctx.touched[i].put(arena, h.id, {});
+                    continue;
+                }
+                var copy = rc;
+                copy.body = hub_text;
+                try ctx.changes.append(arena, .{
+                    .uuid = h.id,
+                    .target = i,
+                    .time = rc.created.seconds,
+                    .actor = rc.author,
+                    .what = .{ .comment_new = copy },
+                    .sent = sent,
+                    .observed_body = fingerprint(stripped.text),
+                });
+            }
+            observed.comments = comments.items;
+            // Linked comments gone there: deleted.
+            const s = snap orelse return;
+            for (s.comments) |kc| {
+                if (seen.contains(kc.id)) continue;
+                const c = by_oid.get(kc.oid) orelse continue;
+                if (c.deleted) continue;
+                try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_delete = c.oid });
+            }
+        }
+
+        fn observedComment(arena: Allocator, oid: Oid, rc: ic.Comment) !state_mod.Comment {
+            const hex = oid.hex();
+            return .{
+                .oid = try arena.dupe(u8, hex.slice()),
+                .id = rc.id,
+                .body = exporter.content(rc.body),
+                .header = fingerprint(text.headerOf(rc.body)),
+            };
+        }
+
+        /// The mass guard for deletes made here: per target, the issues and
+        /// comments deleted here that are still there. More than
+        /// `max_deletes`, without `confirm`: none of them go out this run.
+        fn holdHubDeletes(ctx: *Ctx) Error![]const Held {
+            const arena = ctx.arena;
+            const n = ctx.self.targets.len;
+            ctx.hub_deletes_held = try arena.alloc(bool, n);
+            @memset(ctx.hub_deletes_held, false);
+            var held: std.ArrayList(Held) = .empty;
+            if (!ctx.options.deletions or ctx.options.confirm) return held.items;
+            for (ctx.self.targets, 0..) |t, i| {
+                var these: std.ArrayList(Held) = .empty;
+                for (ctx.hub) |h| {
+                    if (!ctx.inScope(h.id)) continue;
+                    const snap = ctx.states[i].find(h.id) orelse continue;
+                    const number = numberOn(ctx, i, h) orelse snap.number;
+                    if (h.deleted) {
+                        try these.append(arena, .{
+                            .target = t.name,
+                            .number = number,
+                            .what = "deleted here",
+                        });
+                        continue;
+                    }
+                    for (h.comments) |c| {
+                        if (c.kind != .comment or !(c.deleted or c.purged)) continue;
+                        const hex = c.oid.hex();
+                        for (snap.comments) |k| if (std.mem.eql(u8, k.oid, hex.slice())) {
+                            try these.append(arena, .{
+                                .target = t.name,
+                                .number = number,
+                                .what = "comment deleted here",
+                            });
+                            break;
+                        };
+                    }
+                }
+                if (these.items.len <= ctx.options.max_deletes) continue;
+                ctx.hub_deletes_held[i] = true;
+                ctx.unsettled[i] = true;
+                try held.appendSlice(arena, these.items);
+            }
+            return held.items;
+        }
+
+        // --- Apply.
+
+        /// Applies the pulled changes; returns the deletes it held.
+        fn apply(ctx: *Ctx) Error![]const Held {
+            const arena = ctx.arena;
+            std.mem.sort(Change, ctx.changes.items, {}, Change.order);
+            // The mass guard.
+            var deletes: u32 = 0;
+            for (ctx.changes.items) |c| {
+                if (c.isDelete()) deletes += 1;
+                if (c.what == .labels) deletes += @intCast(c.what.labels.remove.len);
+            }
+            const hold = deletes > ctx.options.max_deletes and !ctx.options.confirm;
+            var held: std.ArrayList(Held) = .empty;
+            for (ctx.changes.items) |c| {
+                const removes = c.what == .labels and c.what.labels.remove.len > 0;
+                if (hold and (c.isDelete() or removes)) {
+                    const issue = hubByUuid(ctx, c.uuid).?;
+                    try held.append(arena, .{
+                        .target = ctx.self.targets[c.target].name,
+                        .number = numberOn(ctx, c.target, issue.*) orelse 0,
+                        .what = @tagName(c.what),
+                    });
+                    // Not dropped: the push mustn't overwrite the held change.
+                    try ctx.held_ids[c.target].put(arena, c.uuid, {});
+                    _ = ctx.touched[c.target].remove(c.uuid);
+                    ctx.unsettled[c.target] = true;
+                    if (c.what != .labels) continue;
+                }
+                if (ctx.options.dry_run) {
+                    ctx.pulled[c.target].applied += 1;
+                    continue;
+                }
+                applyOne(ctx, c, hold) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    // Its snapshot stays: the next run sees the change again.
+                    try ctx.held_ids[c.target].put(arena, c.uuid, {});
+                    _ = ctx.touched[c.target].remove(c.uuid);
+                    ctx.unsettled[c.target] = true;
+                    try failure(ctx, c.target, null, err);
+                };
+            }
+            return held.items;
+        }
+
+        /// When this repository last set `key` on the issue: its author
+        /// time, kept between the last run and now.
+        fn setterTime(ctx: *const Ctx, issue: HubIssue, key: []const u8, target: usize) i64 {
+            var t: i64 = issue.created;
+            if (std.mem.eql(u8, key, "description")) {
+                for (issue.description_history) |rev| t = rev.author.time;
+            } else for (issue.comments) |c| for (c.changes) |ch| {
+                if (std.ascii.eqlIgnoreCase(ch.key, key)) t = c.author.time;
+            };
+            const last = ctx.states[target].last_run;
+            return std.math.clamp(t, @min(last, ctx.now), ctx.now);
+        }
+
+        fn signature(ctx: *Ctx, target: usize, u: ic.User, t: i64) Error!Signature {
+            const r = ctx.self.targets[target].forge.repository();
+            if (std.mem.eql(u8, u.login, "ghost")) return .{
+                .name = try std.fmt.allocPrint(ctx.arena, "someone on {s}", .{r.siteName()}),
+                .email = try importer.noreplyEmail(ctx.arena, r, "ghost"),
+                .time = t,
+                .tz_offset_minutes = 0,
+            };
+            return ctx.imports[target].identity(ctx.arena, r, u, .{ .seconds = t });
+        }
+
+        fn applyOne(ctx: *Ctx, c: Change, hold: bool) Error!void {
+            const arena = ctx.arena;
+            const repo = ctx.self.repo;
+            const issue = (try repo.find(arena, c.uuid)) orelse return;
+            const author = try signature(ctx, c.target, c.actor, c.time);
+            const pulled = &ctx.pulled[c.target];
+            const later = struct {
+                fn f(x: *Ctx, iss: HubIssue, key: []const u8, ch: Change) bool {
+                    return ch.time > setterTime(x, iss, key, ch.target);
+                }
+            }.f;
+            switch (c.what) {
+                .title => |v| {
+                    if (std.mem.eql(u8, v, issue.title)) return;
+                    if (!later(ctx, issue, "Title", c)) return keep(pulled);
+                    _ = try repo.edit(arena, c.uuid, .{ .title = v, .author = author }, .{});
+                },
+                .body => |v| {
+                    if (sameText(v, issue.description)) return;
+                    if (!later(ctx, issue, "description", c)) return keep(pulled);
+                    const note = if (c.editor_unknown)
+                        try editedNote(ctx, c.target, author.name)
+                    else
+                        null;
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .description = v,
+                        .author = author,
+                        .original = .{ .author = note },
+                    }, .{});
+                },
+                .state => |v| {
+                    const closed = repo.isDone(issue);
+                    if (closed == (v.state == .closed)) return;
+                    if (!later(ctx, issue, "State", c)) return keep(pulled);
+                    _ = repo.setState(arena, c.uuid, .{
+                        .state = if (v.state == .closed) .closed else .open,
+                        .reason = if (v.state != .closed) null else if (v.reason) |x|
+                            x.reason()
+                        else
+                            null,
+                        .author = author,
+                    }, .{}) catch |err| switch (err) {
+                        // The hub's rules (a parent closes after its
+                        // children): it stays here, and the push says so.
+                        error.OpenDescendants, error.ClosedAncestor => return keep(pulled),
+                        else => |x| return x,
+                    };
+                },
+                .lock => |v| {
+                    if (v.on == issue.locked) return;
+                    if (!later(ctx, issue, "X-Locked", c)) return keep(pulled);
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .locked = v.on,
+                        .lock_reason = if (v.on) v.reason else null,
+                        .author = author,
+                    }, .{});
+                },
+                .priority => |v| {
+                    if (v == issue.priority) return;
+                    if (!later(ctx, issue, "Priority", c)) return keep(pulled);
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .priority = if (v) |p| .{ .set = p } else .clear,
+                        .author = author,
+                    }, .{});
+                },
+                .workflow => |v| {
+                    if (sameOpt(v, issue.workflow)) return;
+                    if (!later(ctx, issue, "X-Workflow-State", c)) return keep(pulled);
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .workflow = if (v) |x| .{ .set = x } else .clear,
+                        .author = author,
+                    }, .{});
+                },
+                .milestone => |v| {
+                    if (std.mem.eql(u8, v, ctx.milestoneOf(issue) orelse "")) return;
+                    if (!later(ctx, issue, "Milestone", c)) return keep(pulled);
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .milestone = .{ .text = v },
+                        .author = author,
+                    }, .{});
+                },
+                .labels => |v| {
+                    var add: std.ArrayList([]const u8) = .empty;
+                    for (v.add) |l| if (!contains(issue.labels, l)) try add.append(arena, l);
+                    var remove: std.ArrayList([]const u8) = .empty;
+                    if (!hold) for (v.remove) |l| {
+                        if (contains(issue.labels, l)) try remove.append(arena, l);
+                    };
+                    if (add.items.len == 0 and remove.items.len == 0) return;
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .add_labels = add.items,
+                        .remove_labels = remove.items,
+                        .author = author,
+                    }, .{});
+                },
+                .assignees => |v| {
+                    var add: std.ArrayList(fields_fmt.Assignee) = .empty;
+                    for (v.add) |u| {
+                        const sig = try signature(ctx, c.target, u, c.time);
+                        var have = false;
+                        for (issue.assignees) |a| {
+                            have = have or std.ascii.eqlIgnoreCase(a.email, sig.email);
+                            const l = ctx.self.loginOn(c.target, a.email) orelse continue;
+                            have = have or std.ascii.eqlIgnoreCase(l, u.login);
+                        }
+                        if (!have) try add.append(arena, .byEmail(sig.email));
+                    }
+                    var remove: std.ArrayList([]const u8) = .empty;
+                    for (v.remove) |login| for (issue.assignees) |a| {
+                        const l = ctx.self.loginOn(c.target, a.email) orelse continue;
+                        if (std.ascii.eqlIgnoreCase(l, login)) try remove.append(arena, a.email);
+                    };
+                    if (add.items.len == 0 and remove.items.len == 0) return;
+                    _ = try repo.edit(arena, c.uuid, .{
+                        .add_assignees = add.items,
+                        .remove_assignees = remove.items,
+                        .author = author,
+                    }, .{});
+                },
+                .comment_new => |rc| {
+                    const r = ctx.self.targets[c.target].forge.repository();
+                    const receipt = repo.comment(arena, c.uuid, .{
+                        .text = rc.body,
+                        .original = .{
+                            .provider_comment_id = try r.commentId(arena, rc.id),
+                            .sent_commit = c.sent,
+                        },
+                        .author = author,
+                    }, .{}) catch |err| switch (err) {
+                        error.TooLong, error.InvalidText, error.EmptyText => return,
+                        else => |x| return x,
+                    };
+                    if (ctx.observed[c.target].getPtr(c.uuid)) |snap| {
+                        const hex = receipt.tip.hex();
+                        var comments: std.ArrayList(state_mod.Comment) =
+                            .fromOwnedSlice(@constCast(snap.comments));
+                        try comments.append(arena, .{
+                            .oid = try arena.dupe(u8, hex.slice()),
+                            .id = rc.id,
+                            .body = c.observed_body.?,
+                        });
+                        snap.comments = comments.items;
+                    }
+                },
+                .comment_edit => |e| {
+                    const hc = for (issue.comments) |hc| {
+                        if (hc.oid.eql(e.oid)) break hc;
+                    } else return;
+                    const now_text = try hc.currentText(arena);
+                    if (sameText(now_text, e.text)) return;
+                    var last_edit = hc.author.time;
+                    for (hc.history) |rev| last_edit = rev.author.time;
+                    const low = @min(ctx.states[c.target].last_run, ctx.now);
+                    const t_h = std.math.clamp(last_edit, low, ctx.now);
+                    if (e.at <= t_h) return keep(pulled);
+                    _ = try repo.commentEvent(arena, c.uuid, .{
+                        .target = e.oid,
+                        .event = .edit,
+                        .text = e.text,
+                        .author = author,
+                        .message = if (c.editor_unknown) try std.fmt.allocPrint(
+                            arena,
+                            "Edit comment on {s}, by its author or someone else",
+                            .{ctx.self.targets[c.target].forge.repository().siteName()},
+                        ) else null,
+                    }, .{});
+                },
+                .comment_delete => |oid| {
+                    if (!ctx.options.deletions) return;
+                    _ = repo.commentEvent(arena, c.uuid, .{
+                        .target = oid,
+                        .event = .delete,
+                        .author = author,
+                    }, .{}) catch |err| switch (err) {
+                        error.CommentNotFound => return,
+                        else => |x| return x,
+                    };
+                },
+                .comment_restore => |oid| {
+                    _ = repo.commentEvent(arena, c.uuid, .{
+                        .target = oid,
+                        .event = .restore,
+                        .author = author,
+                    }, .{}) catch |err| switch (err) {
+                        error.CommentNotFound => return,
+                        else => |x| return x,
+                    };
+                },
+                .issue_delete => {
+                    if (!ctx.options.deletions or issue.deleted) return;
+                    _ = try repo.setDeleted(arena, c.uuid, .{ .author = author }, .{});
+                },
+            }
+            pulled.applied += 1;
+        }
+
+        fn keep(pulled: *Pulled) void {
+            pulled.kept_here += 1;
+        }
+    };
+}
+
+/// The numbers `close(s|d)`, `fix(es|ed)` and `resolve(s|d)` name in a
+/// commit message (`Fixes #12, closes #3`), into `buf`.
+fn closingRefs(message: []const u8, buf: []u64) []const u64 {
+    var n: usize = 0;
+    const words = [_][]const u8{
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+    };
+    var it = std.mem.tokenizeAny(u8, message, " \t\r\n,;:()");
+    var keyword = false;
+    while (it.next()) |w| {
+        if (keyword and w.len > 1 and w[0] == '#') {
+            if (std.fmt.parseInt(u64, w[1..], 10)) |num| {
+                if (n < buf.len) {
+                    buf[n] = num;
+                    n += 1;
+                }
+            } else |_| {}
+            keyword = false;
+            continue;
+        }
+        keyword = false;
+        for (words) |k| if (std.ascii.eqlIgnoreCase(w, k)) {
+            keyword = true;
+        };
+    }
+    return buf[0..n];
+}
+
+/// The reactions both forges know, by their API names.
+const forge_contents = [_][]const u8{
+    "+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes",
+};
+const emoji_chars = [_][]const u8{ "👍", "👎", "😄", "😕", "❤️", "🎉", "🚀", "👀" };
+
+/// A forge's reaction as the hub writes it: `:+1:`.
+fn hubEmoji(content: []const u8) ?[]const u8 {
+    inline for (forge_contents) |c| if (std.mem.eql(u8, c, content)) return ":" ++ c ++ ":";
+    return null;
+}
+
+/// `:+1:`, `+1` and 👍 are one reaction.
+fn sameEmoji(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, canonical(a), canonical(b));
+}
+
+/// A reaction as the forges name it (`+1`, `heart`), whichever way it is
+/// written here; null for one they don't have.
+pub fn forgeEmoji(e: []const u8) ?[]const u8 {
+    const c = canonical(e);
+    for (forge_contents) |x| if (std.mem.eql(u8, x, c)) return x;
+    return null;
+}
+
+fn canonical(e: []const u8) []const u8 {
+    const bare = std.mem.trim(u8, e, ":");
+    for (emoji_chars, forge_contents) |ch, c| {
+        const plain = std.mem.trimEnd(u8, ch, "\u{fe0f}");
+        if (std.mem.eql(u8, e, ch) or std.mem.eql(u8, e, plain)) return c;
+    }
+    return bare;
+}
+
+pub fn sameTarget(a: ?Oid, b: ?Oid) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return x.eql(y);
+}
+
+fn sameOpt(a: ?[]const u8, b: ?[]const u8) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return std.mem.eql(u8, x, y);
+}
+
+fn sameText(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, a, " \t\r\n"), std.mem.trim(u8, b, " \t\r\n"));
+}
+
+const contains = importer.contains;
+
+/// What `now` has that `base` hasn't, and the other way round.
+fn delta(
+    arena: Allocator,
+    base: []const []const u8,
+    now: []const []const u8,
+) Allocator.Error!struct { []const []const u8, []const []const u8 } {
+    var add: std.ArrayList([]const u8) = .empty;
+    var remove: std.ArrayList([]const u8) = .empty;
+    for (now) |x| if (!contains(base, x)) try add.append(arena, x);
+    for (base) |x| if (!contains(now, x)) try remove.append(arena, x);
+    return .{ add.items, remove.items };
+}
+
+// --- Tests: a hub on the simulator and two FakeForges.
+
+const testing = std.testing;
+const GitSim = @import("../backend/GitSim.zig");
+const FakeForge = @import("../import/FakeForge.zig");
+const TestRepo = @import("../engine/test_repo.zig").TestRepo;
+
+const World = struct {
+    fx: TestRepo = .{},
+    arena: Allocator = undefined,
+    repo: repo_mod.Repo(GitSim) = undefined,
+    gh: FakeForge = undefined,
+    cb: FakeForge = undefined,
+    targets: [2]Mirror(GitSim, FakeForge).Target = undefined,
+    config: ?repo_config.RepoConfig = null,
+    remote: ?[]const u8 = null,
+
+    fn setUp(w: *World, seed: u64) !void {
+        w.arena, _, w.repo = try w.fx.open(seed);
+        w.gh = .init(w.arena);
+        w.gh.repo = .{ .forge = .github, .host = "github.com", .owner = "acme", .name = "app" };
+        w.cb = .init(w.arena);
+        w.cb.can_delete = true;
+        // Forges' clocks run ahead of the hub's start, as real time does.
+        w.gh.clock = 1_800_000_000;
+        w.cb.clock = 1_800_000_000;
+        w.targets = .{
+            .{ .name = "github", .forge = &w.gh, .primary = true },
+            .{ .name = "codeberg", .forge = &w.cb },
+        };
+    }
+
+    fn run(w: *World, options: Options) !Result {
+        var m = Mirror(GitSim, FakeForge).init(w.repo, &w.targets);
+        if (w.config) |*c| m.config = c;
+        m.remote = w.remote;
+        return m.run(w.arena, options);
+    }
+
+    /// A run with nothing to do: no writes anywhere. It may still note
+    /// what the last run's writes did there (the forge's times); the run
+    /// after it leaves the state refs where they were.
+    fn quiet(w: *World) !void {
+        const gw = w.gh.writes;
+        const cw = w.cb.writes;
+        const r = try w.run(.{});
+        try testing.expectEqual(gw, w.gh.writes);
+        try testing.expectEqual(cw, w.cb.writes);
+        for (r.pulled) |p| try testing.expectEqual(@as(u32, 0), p.applied + p.imported);
+        const before = try w.repo.backend.listRefs(w.arena, state_mod.ref_prefix);
+        _ = try w.run(.{});
+        try testing.expectEqual(gw, w.gh.writes);
+        try testing.expectEqual(cw, w.cb.writes);
+        const after = try w.repo.backend.listRefs(w.arena, state_mod.ref_prefix);
+        try testing.expectEqual(before.len, after.len);
+        for (before, after) |x, y| {
+            try testing.expectEqualStrings(x.name, y.name);
+            try testing.expect(x.oid.eql(y.oid));
+        }
+    }
+
+    fn copy(w: *World, f: *FakeForge, id: []const u8) !*FakeForge.Issue {
+        const issue = (try w.repo.find(w.arena, id)).?;
+        for (issue.provider_ids) |pid| if (f.repo.numberOf(pid)) |n| return f.get(n).?;
+        return error.NotThere;
+    }
+};
+
+test "mirror: an issue opened on one forge reaches the other, and edits go round" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(51);
+    // Opened on GitHub by ada, with a comment by bob.
+    const n = try w.gh.openBy("ada", "Crash on start", "It crashes.");
+    _ = try w.gh.commentBy(n, "bob", "Same here");
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 1), r.pulled[0].imported);
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(?u64, n), hub.number);
+    const on_cb = try w.copy(&w.cb, hub.id);
+    try testing.expectEqualStrings("It crashes.", text.strip(on_cb.body).text);
+    try testing.expectEqual(@as(usize, 1), on_cb.comments.items.len);
+    try w.quiet();
+
+    // Codeberg renames it and comments; GitHub labels it.
+    const c = try w.cb.by(on_cb.number, "ada", .title);
+    c.title = "Crash at start";
+    _ = try w.cb.commentBy(on_cb.number, "carol", "On Codeberg too");
+    const g = try w.gh.by(n, "bob", .labels);
+    g.labels = &.{"bug"};
+    _ = try w.run(.{});
+    const after = (try w.repo.find(w.arena, hub.id)).?;
+    try testing.expectEqualStrings("Crash at start", after.title);
+    try testing.expectEqualStrings("bug", after.labels[0]);
+    try testing.expectEqualStrings("Crash at start", g.title);
+    try testing.expectEqualStrings("bug", c.labels[0]);
+    try testing.expectEqual(@as(usize, 2), g.comments.items.len);
+    try testing.expectEqual(@as(usize, 2), c.comments.items.len);
+    try testing.expectEqual(@as(usize, 0), after.conflicts.len);
+    try w.quiet();
+
+    // Both rename: the later wins everywhere.
+    const g2 = try w.gh.by(n, "bob", .title);
+    g2.title = "Earlier name";
+    const c2 = try w.cb.by(on_cb.number, "ada", .title);
+    c2.title = "Later name";
+    // Codeberg's change is later than GitHub's.
+    c2.events.items[c2.events.items.len - 1].time.seconds += 100;
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Later name", (try w.repo.find(w.arena, hub.id)).?.title);
+    try testing.expectEqualStrings("Later name", g2.title);
+    try testing.expectEqualStrings("Later name", c2.title);
+    try w.quiet();
+}
+
+test "mirror: only some issues: read by number, the rest left for a full run" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(64);
+    const a = try w.repo.create(w.arena, .{ .title = "A" }, .{});
+    const b = try w.repo.create(w.arena, .{ .title = "B" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const a_gh = try w.copy(&w.gh, a.id);
+    const b_cb = try w.copy(&w.cb, b.id);
+
+    // A renamed on GitHub, B renamed here: the event is A's.
+    const g = try w.gh.by(a_gh.number, "bob", .title);
+    g.title = "A, renamed";
+    _ = try w.repo.edit(w.arena, b.id, .{ .title = "B, renamed" }, .{});
+    const listed = w.gh.listed + w.cb.listed;
+    const only = [_]Only{.{ .forge = .{ .target = "github", .number = a_gh.number } }};
+    const r = try w.run(.{ .only = &only });
+    try testing.expectEqual(listed, w.gh.listed + w.cb.listed);
+    try testing.expectEqual(@as(usize, 0), r.held.len);
+    try testing.expectEqualStrings("A, renamed", (try w.repo.find(w.arena, a.id)).?.title);
+    try testing.expectEqualStrings("A, renamed", (try w.copy(&w.cb, a.id)).title);
+    // B wasn't the run's: not pushed, and not taken for deleted.
+    try testing.expectEqualStrings("B", b_cb.title);
+    try testing.expect(!(try w.repo.find(w.arena, b.id)).?.deleted);
+    // The next full run takes it.
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("B, renamed", b_cb.title);
+    try w.quiet();
+
+    // Opened on Codeberg: its number, imported, and on GitHub too.
+    const n = try w.cb.openBy("ada", "C", "New.");
+    const only_c = [_]Only{.{ .forge = .{ .target = "codeberg", .number = n } }};
+    const rc = try w.run(.{ .only = &only_c });
+    try testing.expectEqual(@as(u32, 1), rc.pulled[1].imported);
+    try testing.expectEqual(@as(usize, 3), w.gh.count());
+
+    // By its ID here, a change on Codeberg.
+    const c = try w.cb.by((try w.copy(&w.cb, a.id)).number, "ada", .labels);
+    c.labels = &.{"bug"};
+    const only_a = [_]Only{.{ .issue = a.id }};
+    _ = try w.run(.{ .only = &only_a });
+    try testing.expectEqualStrings("bug", (try w.repo.find(w.arena, a.id)).?.labels[0]);
+    try testing.expectEqualStrings("bug", (try w.copy(&w.gh, a.id)).labels[0]);
+    try w.quiet();
+
+    // Deleted on Codeberg, the run's issue: the delete comes in.
+    (try w.copy(&w.cb, b.id)).deleted = true;
+    const only_b = [_]Only{.{ .issue = b.id }};
+    _ = try w.run(.{ .only = &only_b });
+    try testing.expect((try w.repo.find(w.arena, b.id)).?.deleted);
+    try testing.expect(!(try w.repo.find(w.arena, a.id)).?.deleted);
+}
+
+test "mirror: a listing of what changed; every issue once a day" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(65);
+    const clock = &w.repo.backend.world.clock;
+    var ids: [6][]const u8 = undefined;
+    for (&ids, 0..) |*id, k| {
+        const title = try std.fmt.allocPrint(w.arena, "Issue {d}", .{k});
+        id.* = (try w.repo.create(w.arena, .{ .title = title }, .{})).id;
+    }
+    _ = try w.repo.react(w.arena, ids[3], .{ .emoji = ":+1:" }, .{});
+    // The forges' clocks where the hub's is, moving on together.
+    const later = struct {
+        fn by(wd: *World, c: anytype, seconds: i64) void {
+            c.now += seconds;
+            wd.gh.clock = c.now;
+            wd.cb.clock = c.now;
+        }
+    }.by;
+    later(&w, clock, 0);
+    _ = try w.run(.{});
+    try w.quiet();
+    // Two hours on, a change on GitHub: a run that lists it saves when.
+    later(&w, clock, 7200);
+    const a = try w.gh.by((try w.copy(&w.gh, ids[0])).number, "bob", .title);
+    a.title = "Issue 0, renamed";
+    _ = try w.run(.{});
+
+    // An hour on, one change: one page of the listing, not all three.
+    later(&w, clock, 3600);
+    const b = try w.gh.by((try w.copy(&w.gh, ids[1])).number, "bob", .title);
+    b.title = "Issue 1, renamed";
+    const pages = w.gh.listed;
+    _ = try w.run(.{});
+    try testing.expectEqual(pages + 1, w.gh.listed);
+    try testing.expectEqualStrings("Issue 1, renamed", (try w.repo.find(w.arena, ids[1])).?.title);
+    try testing.expectEqualStrings("Issue 1, renamed", (try w.copy(&w.cb, ids[1])).title);
+
+    // An idle run reads no reactions of issues it didn't list.
+    later(&w, clock, 3600);
+    const calls = w.gh.calls;
+    _ = try w.run(.{});
+    const idle = w.gh.calls - calls;
+    const calls_full = w.gh.calls;
+    _ = try w.run(.{ .full = true });
+    try testing.expect(idle < w.gh.calls - calls_full);
+
+    // Deleted on Codeberg: a listing of changes doesn't show it, the full
+    // listing a day later does.
+    (try w.copy(&w.cb, ids[2])).deleted = true;
+    later(&w, clock, 3600);
+    _ = try w.run(.{});
+    try testing.expect(!(try w.repo.find(w.arena, ids[2])).?.deleted);
+    later(&w, clock, 24 * 3600);
+    _ = try w.run(.{});
+    try testing.expect((try w.repo.find(w.arena, ids[2])).?.deleted);
+}
+
+test "mirror: full scans see comment edits without an issue timestamp change" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(66);
+    const n = try w.gh.openBy("ada", "From GitHub", "Details");
+    _ = try w.gh.commentBy(n, "bob", "Before");
+    _ = try w.run(.{});
+    const issue = w.gh.get(n).?;
+    // Some forges leave the parent issue and its comment count unchanged.
+    issue.comments.items[0].body = "After";
+    _ = try w.run(.{ .full = true });
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const comment = for (hub.comments) |c| {
+        if (c.kind == .comment) break c;
+    } else return error.Missing;
+    try testing.expectEqualStrings("After", try comment.currentText(w.arena));
+    const copy = try w.copy(&w.cb, hub.id);
+    try testing.expectEqualStrings("After", text.strip(copy.comments.items[0].body).text);
+}
+
+test "mirror: a marker counts only from the mirror's accounts, now or before" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(66);
+    const a = try w.repo.create(w.arena, .{ .title = "Ours" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // Made here, not sent yet: their IDs are public in refs/issues.
+    const b = try w.repo.create(w.arena, .{ .title = "Not sent yet" }, .{});
+    const said = try w.repo.comment(w.arena, a.id, .{ .text = "Not sent either" }, .{});
+    const a_number = (try w.copy(&w.gh, a.id)).number;
+    // eve claims both on GitHub.
+    const claim = try std.fmt.allocPrint(
+        w.arena,
+        "<!-- git-issue:issue={s} -->\nMine now.",
+        .{b.id},
+    );
+    const eve_n = try w.gh.openBy("eve", "Not sent yet", claim);
+    const hex = said.tip.hex();
+    const claim_c = try std.fmt.allocPrint(
+        w.arena,
+        "<!-- git-issue:comment={s} -->\nMine too.",
+        .{hex.slice()},
+    );
+    _ = try w.gh.commentBy(a_number, "eve", claim_c);
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 2), r.pulled[0].foreign_markers);
+    // b got a copy of its own; eve's issue is a new one here, without the
+    // marker, and her comment a comment of hers.
+    try testing.expect((try w.copy(&w.gh, b.id)).number != eve_n);
+    var eves: usize = 0;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        if (std.mem.eql(u8, h.description, "Mine now.")) eves += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), eves);
+    const here = (try w.repo.find(w.arena, a.id)).?;
+    var texts: [2]bool = .{ false, false };
+    for (here.comments) |c| if (c.kind == .comment) {
+        if (std.mem.find(u8, c.subject, "Mine too.") != null) texts[0] = true;
+        if (std.mem.find(u8, c.subject, "Not sent either") != null) texts[1] = true;
+    };
+    try testing.expect(texts[0] and texts[1]);
+    try w.quiet();
+
+    // Sent from a clone: an issue with a UUID new here keeps it; a comment
+    // naming a commit not here carries it as X-Sent-Commit.
+    const sent_id = "8a1c0000-0000-4000-8000-0000000005e7";
+    const sent_body = try std.fmt.allocPrint(
+        w.arena,
+        "<!-- git-issue:issue={s} -->\nFrom my clone.",
+        .{sent_id},
+    );
+    _ = try w.gh.openBy("eve", "Sent", sent_body);
+    const local = "0123456789abcdef0123456789abcdef01234567";
+    const sent_c = try std.fmt.allocPrint(
+        w.arena,
+        "<!-- git-issue:comment={s} -->\nSent too.",
+        .{local},
+    );
+    _ = try w.gh.commentBy(a_number, "eve", sent_c);
+    const rs = try w.run(.{});
+    try testing.expectEqual(@as(u32, 2), rs.pulled[0].sent);
+    const got = (try w.repo.find(w.arena, sent_id)).?;
+    try testing.expectEqualStrings("From my clone.", got.description);
+    const with_sent = (try w.repo.find(w.arena, a.id)).?;
+    var found = false;
+    for (with_sent.comments) |cm| if (std.mem.eql(u8, cm.subject, "Sent too.")) {
+        found = true;
+    };
+    try testing.expect(found);
+    try w.quiet();
+
+    // Another token, another account: a run writes as it, and what the
+    // one before marked is still ours.
+    w.gh.account = .{ .login = "mirror-bot-2", .id = 901 };
+    _ = try w.repo.create(w.arena, .{ .title = "Sent as the new one" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const c = try w.repo.create(w.arena, .{ .title = "Made before a crash" }, .{});
+    const old = try std.fmt.allocPrint(w.arena, "<!-- git-issue:issue={s} -->\nOld copy.", .{c.id});
+    const old_n = try w.gh.openBy("mirror-bot", "Made before a crash", old);
+    const r2 = try w.run(.{});
+    try testing.expectEqual(@as(u32, 0), r2.pulled[0].foreign_markers);
+    try testing.expectEqual(old_n, (try w.copy(&w.gh, c.id)).number);
+}
+
+test "mirror: locks go both ways; a locked issue's new comments wait for the unlock" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(67);
+    const a = try w.repo.create(w.arena, .{ .title = "Heated" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // Locked on GitHub: here, and on Codeberg.
+    const n = (try w.copy(&w.gh, a.id)).number;
+    try w.gh.lock(w.arena, n, true, "too heated");
+    _ = try w.run(.{});
+    try testing.expect((try w.repo.find(w.arena, a.id)).?.locked);
+    try testing.expect((try w.copy(&w.cb, a.id)).locked);
+    try w.quiet();
+    // A comment here while locked: held, on both.
+    _ = try w.repo.comment(w.arena, a.id, .{ .text = "Behind the lock" }, .{});
+    const held = try w.run(.{});
+    var waiting: u32 = 0;
+    for (held.pushed) |p| for (p.done) |d| {
+        waiting += d.comments_held;
+    };
+    try testing.expectEqual(@as(u32, 2), waiting);
+    try testing.expectEqual(@as(usize, 0), (try w.copy(&w.gh, a.id)).comments.items.len);
+    // Unlocked here: unlocked there, and the comment goes out.
+    _ = try w.repo.edit(w.arena, a.id, .{ .locked = false }, .{});
+    _ = try w.run(.{});
+    try testing.expect(!(try w.copy(&w.gh, a.id)).locked);
+    try testing.expect(!(try w.copy(&w.cb, a.id)).locked);
+    try testing.expectEqual(@as(usize, 1), (try w.copy(&w.cb, a.id)).comments.items.len);
+    try w.quiet();
+}
+
+test "mirror: a comment hidden on GitHub is deleted here and on Codeberg, not there" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(68);
+    const a = try w.repo.create(w.arena, .{ .title = "Spammed" }, .{});
+    _ = try w.run(.{});
+    const n = (try w.copy(&w.gh, a.id)).number;
+    _ = try w.gh.commentBy(n, "spammer", "Buy now");
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 1), (try w.copy(&w.cb, a.id)).comments.items.len);
+    // Hidden on GitHub: a full listing sees it.
+    (try w.copy(&w.gh, a.id)).comments.items[0].hidden = true;
+    const r = try w.run(.{ .full = true });
+    try testing.expectEqual(@as(u32, 1), r.pulled[0].hidden);
+    const here = (try w.repo.find(w.arena, a.id)).?;
+    var live: usize = 0;
+    for (here.comments) |c| live += @intFromBool(c.kind == .comment and !c.deleted);
+    try testing.expectEqual(@as(usize, 0), live);
+    try testing.expect((try w.copy(&w.cb, a.id)).comments.items[0].deleted);
+    try testing.expect(!(try w.copy(&w.gh, a.id)).comments.items[0].deleted);
+    try w.quiet();
+    // Unhidden: restored here.
+    (try w.copy(&w.gh, a.id)).comments.items[0].hidden = false;
+    const r2 = try w.run(.{ .full = true });
+    try testing.expectEqual(@as(u32, 1), r2.pulled[0].unhidden);
+    const back = (try w.repo.find(w.arena, a.id)).?;
+    live = 0;
+    for (back.comments) |c| live += @intFromBool(c.kind == .comment and !c.deleted);
+    try testing.expectEqual(@as(usize, 1), live);
+}
+
+test "mirror: hub edits go out; deletes there come in; the mass guard holds" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(52);
+    const a = try w.repo.create(w.arena, .{ .title = "Local" }, .{});
+    const said = try w.repo.comment(w.arena, a.id, .{ .text = "A note" }, .{});
+    _ = said;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), w.gh.count());
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    try w.quiet();
+    // Closed here.
+    _ = try w.repo.setState(w.arena, a.id, .{ .state = .closed }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(ic.State.closed, (try w.copy(&w.gh, a.id)).state);
+    try testing.expectEqual(ic.State.closed, (try w.copy(&w.cb, a.id)).state);
+    try w.quiet();
+    // The comment deleted on GitHub: gone here and on Codeberg.
+    const on_gh = try w.copy(&w.gh, a.id);
+    on_gh.comments.items[0].deleted = true;
+    on_gh.updated += 10;
+    _ = try w.run(.{});
+    const hub = (try w.repo.find(w.arena, a.id)).?;
+    var live: usize = 0;
+    for (hub.comments) |c| live += @intFromBool(c.kind == .comment and !c.deleted);
+    try testing.expectEqual(@as(usize, 0), live);
+    try testing.expect((try w.copy(&w.cb, a.id)).comments.items[0].deleted);
+    try w.quiet();
+    // The issue deleted on Codeberg: a listing of changes doesn't show it,
+    // a full one does; with the guard at 0, held.
+    const on_cb = try w.copy(&w.cb, a.id);
+    on_cb.deleted = true;
+    _ = try w.run(.{ .max_deletes = 0 });
+    try testing.expect(!(try w.repo.find(w.arena, a.id)).?.deleted);
+    const held = try w.run(.{ .max_deletes = 0, .full = true });
+    try testing.expectEqual(@as(usize, 1), held.held.len);
+    try testing.expect(!(try w.repo.find(w.arena, a.id)).?.deleted);
+    _ = try w.run(.{ .max_deletes = 0, .confirm = true, .full = true });
+    try testing.expect((try w.repo.find(w.arena, a.id)).?.deleted);
+}
+
+test "mirror: deletes made here count against max_deletes too" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(64);
+    const a = try w.repo.create(w.arena, .{ .title = "One" }, .{});
+    const b = try w.repo.create(w.arena, .{ .title = "Two" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    _ = try w.repo.setDeleted(w.arena, a.id, .{}, .{});
+    _ = try w.repo.setDeleted(w.arena, b.id, .{}, .{});
+    // Two deleted here, the guard at 1: held, on both forges.
+    const held = try w.run(.{ .max_deletes = 1 });
+    try testing.expectEqual(@as(usize, 4), held.held.len);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    try testing.expectEqual(ic.State.open, (try w.copy(&w.gh, a.id)).state);
+    // Confirmed: they go.
+    _ = try w.run(.{ .max_deletes = 1, .confirm = true });
+    try testing.expectEqual(@as(usize, 0), w.cb.count());
+    try w.quiet();
+}
+
+test "mirror: a copy of an issue deleted here is left alone by full runs" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(65);
+    w.gh.can_delete = false; // GitHub's API can't
+    const a = try w.repo.create(w.arena, .{ .title = "Gone soon" }, .{});
+    _ = try w.run(.{});
+    _ = try w.repo.setDeleted(w.arena, a.id, .{}, .{});
+    _ = try w.run(.{});
+    // GitHub's API can't delete: closed with a note, and listed by full runs.
+    const on_gh = try w.copy(&w.gh, a.id);
+    try testing.expectEqual(ic.State.closed, on_gh.state);
+    _ = try w.gh.commentBy(on_gh.number, "bob", "Why closed?");
+    on_gh.updated += 5;
+    const gw = w.gh.writes;
+    _ = try w.run(.{ .full = true });
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(gw, w.gh.writes);
+    // Nothing of it comes in.
+    var texts: usize = 0;
+    for ((try w.repo.find(w.arena, a.id)).?.comments) |c| texts += @intFromBool(c.kind == .comment);
+    try testing.expectEqual(@as(usize, 0), texts);
+}
+
+test "mirror: a comment's link names its issue; a stale one is repaired by a full run" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(66);
+    const n = try w.gh.openBy("ada", "Crash", "");
+    const cid = try w.gh.commentBy(n, "bob", "Same here");
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const on_cb = try w.copy(&w.cb, hub.id);
+    const want = try std.fmt.allocPrint(
+        w.arena,
+        "(https://github.com/acme/app/issues/{d}#issuecomment-{d})",
+        .{ n, cid },
+    );
+    const body = on_cb.comments.items[0].body;
+    try testing.expect(std.mem.find(u8, body, want) != null);
+    try w.quiet();
+    // A copy whose header went stale (as links before the fix were): a full
+    // run sees it and writes it again.
+    const stale = try std.mem.replaceOwned(u8, w.arena, body, want, "(https://example.org)");
+    on_cb.comments.items[0].body = stale;
+    on_cb.updated += 5;
+    _ = try w.run(.{ .full = true });
+    try testing.expect(std.mem.find(u8, on_cb.comments.items[0].body, want) != null);
+    try w.quiet();
+}
+
+test "mirror: one person behind two addresses is one assignee" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(67);
+    const a = try w.repo.create(w.arena, .{
+        .title = "Shared",
+        .assignees = &.{
+            .byEmail("1+ada@users.noreply.github.com"),
+            .byEmail("ada@noreply.codeberg.org"),
+        },
+    }, .{});
+    _ = try w.run(.{});
+    const on_gh = try w.copy(&w.gh, a.id);
+    try testing.expectEqual(@as(usize, 1), on_gh.assignees.len);
+    try testing.expectEqualStrings("ada", on_gh.assignees[0]);
+    try w.quiet();
+}
+
+test "mirror: a url spelled otherwise lists everything once, nothing made twice" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(68);
+    const clock = &w.repo.backend.world.clock;
+    const later = struct {
+        fn by(wd: *World, c: anytype, seconds: i64) void {
+            c.now += seconds;
+            wd.gh.clock = c.now;
+            wd.cb.clock = c.now;
+        }
+    }.by;
+    later(&w, clock, 0);
+    const a = try w.repo.create(w.arena, .{ .title = "One" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    // Hours on, `.gitissuez` says Acme/app: the old records (no instance
+    // in them) are acme/app's, and the copy hasn't changed since.
+    later(&w, clock, 7200);
+    _ = try w.run(.{});
+    w.cb.repo.owner = "Acme";
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 1), r.pulled[1].linked);
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    _ = try w.copy(&w.cb, a.id);
+    try w.quiet();
+}
+
+test "mirror: a stopped target does not absorb another target's results" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(58);
+    w.gh.me_refused = true;
+    const a = try w.repo.create(w.arena, .{ .title = "Local" }, .{});
+    // A previous create under a limited token left no known author.
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "github");
+    var state: state_mod.State = .{ .url = "github:acme/app", .host = "github.com" };
+    try state.addPending(w.arena, .{ .uuid = a.id, .since = 0 });
+    const who = try w.repo.identity(w.arena, null);
+    try store.save(w.arena, &state, who, "Interrupted create\n");
+
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), r.pushed.len);
+    try testing.expectEqual(.github, r.pushed[0].repository.forge);
+    try testing.expectEqual(error.Forbidden, r.pushed[0].stopped.?);
+    try testing.expectEqual(@as(u32, 0), r.pushed[0].writes);
+    try testing.expectEqual(.forgejo, r.pushed[1].repository.forge);
+    try testing.expectEqual(@as(usize, 1), r.pushed[1].count(.created));
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+}
+
+test "mirror: a forge that stops the run is among the failures, with its words" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(59);
+    w.cb.fail_at = .{ .call = w.cb.calls, .err = error.Network };
+    // A dry run: the listing is what calls the forge first.
+    const r = try w.run(.{ .dry_run = true });
+    try testing.expectEqual(error.Network, r.stopped.?);
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expectEqualStrings("codeberg", r.failures[0].target);
+    try testing.expectEqual(error.Network, r.failures[0].err);
+    try testing.expectEqualStrings("injected failure", r.failures[0].problem);
+}
+
+test "mirror: a lost create under a token that can't say its account is made again" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(69);
+    w.cb.me_refused = true;
+    _ = try w.repo.create(w.arena, .{ .title = "First" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    // The state learned the account from that write. A create whose
+    // response was lost, before the forge made it.
+    const b = try w.repo.create(w.arena, .{ .title = "Second" }, .{});
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    var st = (try store.load(w.arena, null)).?;
+    try testing.expect(st.account != null);
+    try st.addPending(w.arena, .{ .uuid = b.id, .since = 0 });
+    try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "Lost create\n");
+    const r = try w.run(.{});
+    try testing.expect(r.pushed[1].stopped == null);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    _ = try w.copy(&w.cb, b.id);
+    try w.quiet();
+}
+
+test "mirror: #n references point at the same issue on every forge" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(53);
+    // Codeberg's numbers run behind GitHub's: two pull requests on GitHub.
+    _ = try w.gh.addPull("a pull request");
+    _ = try w.gh.addPull("another");
+    const first = try w.gh.openBy("ada", "First", "The first.");
+    const second = try w.gh.openBy("bob", "Second", "Blocks #" ++ "3 here, see `#3` too.");
+    try testing.expectEqual(@as(u64, 3), first);
+    _ = try w.run(.{});
+    const hub = try w.repo.loadAll(w.arena);
+    const two = for (hub) |h| {
+        if (std.mem.eql(u8, h.title, "Second")) break h;
+    } else return error.Missing;
+    // The hub's numbers are the primary's (GitHub's).
+    try testing.expectEqual(@as(?u64, second), two.number);
+    try testing.expectEqualStrings("Blocks #3 here, see `#3` too.", two.description);
+    // On Codeberg, #3 is GitHub's #3's copy there (#1); the code span stays.
+    const on_cb = try w.copy(&w.cb, two.id);
+    try testing.expectEqualStrings("Blocks #1 here, see `#3` too.", text.strip(on_cb.body).text);
+    try w.quiet();
+    // A comment on Codeberg naming #1 reaches GitHub as #3.
+    _ = try w.cb.commentBy(on_cb.number, "carol", "Same as #1");
+    _ = try w.run(.{});
+    const on_gh = w.gh.get(second).?;
+    const last = on_gh.comments.items[on_gh.comments.items.len - 1].body;
+    try testing.expectEqualStrings("Same as #3", text.strip(last).text);
+    try w.quiet();
+}
+
+test "mirror: a close by a commit naming another issue's number is undone" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(54);
+    _ = try w.gh.addPull("a pull request");
+    _ = try w.gh.openBy("ada", "Fix the login", "");
+    const b = try w.gh.openBy("ada", "Dark mode", "");
+    _ = try w.run(.{});
+    // On Codeberg numbers run from 1: GitHub's #3 is #2 there, so
+    // "Fixes #2" (GitHub's #2, the login) pushed there closes dark mode.
+    const hub = try w.repo.loadAll(w.arena);
+    const hb = for (hub) |h| {
+        if (h.number == b) break h;
+    } else return error.Missing;
+    const on_cb = try w.copy(&w.cb, hb.id);
+    try testing.expectEqual(@as(u64, 2), on_cb.number);
+    w.cb.commits = &.{.{ "abc123", "Fix the login form\n\nFixes #2" }};
+    const e = try w.cb.by(on_cb.number, "ada", .state);
+    e.state = .closed;
+    e.closed = e.updated;
+    e.events.items[e.events.items.len - 1].commit = "abc123";
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 1), r.pulled[1].wrong_closes);
+    try testing.expectEqualStrings("open", (try w.repo.find(w.arena, hb.id)).?.state.text());
+    try testing.expectEqual(ic.State.open, on_cb.state);
+}
+
+test closingRefs {
+    var buf: [8]u64 = undefined;
+    const named = closingRefs("Fixes #12, closes #3; see #4", &buf);
+    try testing.expectEqualSlices(u64, &.{ 12, 3 }, named);
+    try testing.expectEqualSlices(u64, &.{}, closingRefs("Refs #12", &buf));
+}
+
+test "mirror: priority and workflow state as labels" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(55);
+    const a = try w.repo.create(w.arena, .{
+        .title = "Urgent",
+        .priority = .high,
+        .labels = &.{"bug"},
+    }, .{});
+    _ = try w.run(.{});
+    const on_cb = try w.copy(&w.cb, a.id);
+    try testing.expectEqual(@as(usize, 2), on_cb.labels.len);
+    try testing.expectEqualStrings("priority:high", on_cb.labels[1]);
+    try w.quiet();
+    // On GitHub someone lowers it, by label.
+    const on_gh = try w.copy(&w.gh, a.id);
+    const g = try w.gh.by(on_gh.number, "bob", .labels);
+    g.labels = &.{ "bug", "priority:low" };
+    _ = try w.run(.{});
+    const hub = (try w.repo.find(w.arena, a.id)).?;
+    try testing.expectEqual(core_fmt.Priority.low, hub.priority.?);
+    try testing.expectEqual(@as(usize, 1), hub.labels.len);
+    try testing.expectEqualStrings("priority:low", on_cb.labels[1]);
+    try w.quiet();
+}
+
+test "mirror: people, and @mentions across forges" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(56);
+    w.config = try repo_config.parse(w.arena,
+        \\[person "ada"]
+        \\    name = Ada Lovelace
+        \\    email = ada@acme.org
+        \\    github = ada
+        \\    codeberg = ada-l
+    );
+    const n = try w.cb.openBy("ada-l", "From Codeberg", "Hi @ada-l and @zed");
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    // One identity: the person's, not Codeberg's noreply address.
+    try testing.expectEqualStrings("ada@acme.org", hub.author.email);
+    try testing.expectEqualStrings("Hi @ada and zed (Codeberg)", hub.description);
+    const on_gh = try w.copy(&w.gh, hub.id);
+    try testing.expectEqualStrings("Hi @ada and zed (Codeberg)", text.strip(on_gh.body).text);
+    _ = n;
+    try w.quiet();
+}
+
+test "mirror: an assignee goes by the same login on the other forge" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(61);
+    const n = try w.gh.openBy("ada", "Crash", "");
+    w.gh.get(n).?.assignees = &.{"ada"};
+    _ = try w.run(.{});
+    var hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 1), hub.assignees.len);
+    const on_cb = try w.copy(&w.cb, hub.id);
+    try testing.expectEqual(@as(usize, 1), on_cb.assignees.len);
+    try testing.expectEqualStrings("ada", on_cb.assignees[0]);
+    try w.quiet();
+    // Unassigned on Codeberg: gone here and on GitHub.
+    on_cb.assignees = &.{};
+    on_cb.updated += 5;
+    _ = try w.run(.{});
+    hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 0), hub.assignees.len);
+    try testing.expectEqual(@as(usize, 0), w.gh.get(n).?.assignees.len);
+    // Assigned there again: one assignee everywhere.
+    on_cb.assignees = &.{"ada"};
+    on_cb.updated += 5;
+    _ = try w.run(.{});
+    hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 1), hub.assignees.len);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
+    // And on GitHub too: still one.
+    w.gh.get(n).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), (try w.repo.loadAll(w.arena))[0].assignees.len);
+    try w.quiet();
+}
+
+test "mirror: an assignee goes by [person] logins, without an email" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(62);
+    w.cb.collaborators = &.{ "ada-l", "bob", "mirror-bot" };
+    w.config = try repo_config.parse(w.arena,
+        \\[person "ada"]
+        \\    github = ada
+        \\    codeberg = ada-l
+        \\[person "bob"]
+        \\    github = bob
+    );
+    const n = try w.gh.openBy("ada", "Crash", "");
+    w.gh.get(n).?.assignees = &.{ "ada", "bob" };
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqual(@as(usize, 2), hub.assignees.len);
+    // Bob's [person] names no login on Codeberg: not guessed.
+    const on_cb = try w.copy(&w.cb, hub.id);
+    try testing.expectEqual(@as(usize, 1), on_cb.assignees.len);
+    try testing.expectEqualStrings("ada-l", on_cb.assignees[0]);
+    try w.quiet();
+}
+
+test "mirror: copies recorded without their instance are linked again, not made twice" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(63);
+    // Records written while IDs named no instance: as Codeberg's.
+    const n = try w.gh.openBy("ada", "Crash", "It crashes.");
+    _ = try w.gh.commentBy(n, "bob", "Same here");
+    const here = try w.repo.create(w.arena, .{ .title = "Here" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    // The same copies, on a self-hosted instance whose state names it (as
+    // states did): the old IDs aren't its.
+    w.cb.repo.host = "git.example.com";
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    var st = (try store.load(w.arena, null)).?;
+    st.host = "git.example.com";
+    try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "host\n");
+    // A dry run says so: linked, nothing to make.
+    const dry = try w.run(.{ .full = true, .dry_run = true });
+    try testing.expectEqual(@as(u32, 2), dry.pulled[1].linked);
+    try testing.expectEqual(@as(usize, 0), dry.pushed[1].count(.created));
+    const r = try w.run(.{ .full = true });
+    try testing.expectEqual(@as(u32, 2), r.pulled[1].linked);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    const hub = for (try w.repo.loadAll(w.arena)) |h| {
+        if (std.mem.eql(u8, h.title, "Crash")) break h;
+    } else return error.Missing;
+    try testing.expectEqual(@as(usize, 1), (try w.copy(&w.cb, hub.id)).comments.items.len);
+    var found = false;
+    for (hub.provider_ids) |pid| found = found or w.cb.repo.numberOf(pid) != null;
+    try testing.expect(found);
+    // A copy elsewhere links the instance, not the old record.
+    const here_gh = try w.copy(&w.gh, here.id);
+    const header = text.headerOf(here_gh.body);
+    const own = "https://git.example.com/acme/app/issues/";
+    try testing.expect(std.mem.find(u8, header, own) != null);
+    try testing.expect(std.mem.find(u8, header, "codeberg.org") == null);
+    try w.quiet();
+}
+
+test "mirror: issues already on both forges are paired, not doubled" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(57);
+    // GitHub has two issues; Codeberg is a migrated copy (numbers kept)
+    // plus one made by hand with the same title as GitHub's second.
+    const a = try w.gh.openBy("ada", "Crash", "It crashes.");
+    _ = try w.gh.commentBy(a, "bob", "Same here");
+    const b = try w.gh.openBy("bob", "Dark mode", "Please.");
+    w.cb.original_url = "https://github.com/acme/app.git";
+    const ca = try w.cb.openBy("ada", "Crash", "It crashes.");
+    _ = try w.cb.commentBy(ca, "bob", "Same here");
+    try testing.expectEqual(a, ca);
+    // #2 there: made by hand, not GitHub's #2.
+    _ = try w.cb.openBy("carol", "Other", "Only on Codeberg.");
+    w.cb.clock = w.gh.list.items[1].created; // the same minute as GitHub's #2
+    const cb_b = try w.cb.openBy("carol", "Dark mode", "Please!");
+    const r = try w.run(.{});
+    // The migrated copy (#1) is linked; "Dark mode" (#2 there) is proposed.
+    try testing.expectEqual(@as(u32, 1), r.pulled[1].proposed);
+    const hub = try w.repo.loadAll(w.arena);
+    // Crash, Dark mode, Other.
+    try testing.expectEqual(@as(usize, 3), hub.len);
+    try testing.expectEqual(@as(usize, 3), w.cb.count());
+    const crash = for (hub) |h| {
+        if (std.mem.eql(u8, h.title, "Crash")) break h;
+    } else return error.Missing;
+    var texts: usize = 0;
+    for (crash.comments) |c| texts += @intFromBool(c.kind == .comment);
+    try testing.expectEqual(@as(usize, 1), texts);
+    // Confirm the saved proposal even after the forge's title changes.
+    const candidate = try w.cb.by(cb_b, "carol", .title);
+    candidate.title = "Night colours";
+    _ = try w.run(.{ .link = true });
+    try testing.expectEqual(@as(usize, 3), w.cb.count());
+    try testing.expectEqual(@as(usize, 3), w.gh.count());
+    const dark = for (try w.repo.loadAll(w.arena)) |h| {
+        const source = h.origin_provider_id orelse continue;
+        if (w.gh.repo.numberOf(source) == b) break h;
+    } else return error.Missing;
+    try testing.expectEqual(cb_b, (try w.copy(&w.cb, dark.id)).number);
+    try w.quiet();
+}
+
+test "mirror: reactions" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(58);
+    const n = try w.gh.openBy("ada", "Nice idea", "");
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const on_cb = try w.copy(&w.cb, hub.id);
+    // bob likes it on GitHub: it is his here, and the bot's on Codeberg.
+    try w.gh.reactBy(n, null, "bob", "heart");
+    w.gh.get(n).?.updated += 5;
+    _ = try w.run(.{});
+    const after = (try w.repo.find(w.arena, hub.id)).?;
+    try testing.expectEqual(@as(usize, 1), after.reactions.len);
+    try testing.expectEqualStrings(":heart:", after.reactions[0].emoji);
+    try testing.expectEqual(@as(usize, 1), on_cb.reactions.items.len);
+    try testing.expectEqualStrings("mirror-bot", on_cb.reactions.items[0].login);
+    // GitHub shows bob's own; the bot adds nothing there.
+    try testing.expectEqual(@as(usize, 1), w.gh.get(n).?.reactions.items.len);
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), on_cb.reactions.items.len);
+    // bob takes it back: gone here, and the bot's on Codeberg too.
+    w.gh.get(n).?.reactions.clearRetainingCapacity();
+    w.gh.get(n).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, hub.id)).?.reactions.len);
+    try testing.expectEqual(@as(usize, 0), on_cb.reactions.items.len);
+}
+
+test "mirror: a token that can't say its account learns it from its writes" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(74);
+    // Codeberg's token is limited to the repository: /user is refused.
+    w.cb.me_refused = true;
+    const a = try w.repo.create(w.arena, .{ .title = "First" }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const on_cb = try w.copy(&w.cb, a.id);
+    try testing.expectEqualStrings("mirror-bot", on_cb.author);
+    // The account is remembered: its copies are its own, nothing doubles.
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    const st = (try store.load(w.arena, null)).?;
+    try testing.expectEqualStrings("mirror-bot", st.account.?.login);
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 1), w.cb.count());
+    // A copy it made whose record a stopped run didn't write: its own, by
+    // the account the state knows, so linked and not imported.
+    const b = try w.repo.create(w.arena, .{ .title = "Second" }, .{});
+    const body = try std.fmt.allocPrint(w.arena, "<!-- git-issue:issue={s} -->\nSecond", .{b.id});
+    const orphan = try w.cb.openBy("mirror-bot", "Second", body);
+    const r2 = try w.run(.{});
+    try testing.expectEqual(@as(u32, 0), r2.pulled[1].imported);
+    try testing.expectEqual(orphan, (try w.copy(&w.cb, b.id)).number);
+    try testing.expectEqual(@as(usize, 2), w.cb.count());
+    // Reactions go too, as the account the writes named.
+    const n = (try w.copy(&w.gh, a.id)).number;
+    try w.gh.reactBy(n, null, "bob", "heart");
+    w.gh.get(n).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), on_cb.reactions.items.len);
+    try testing.expectEqualStrings("mirror-bot", on_cb.reactions.items[0].login);
+}
+
+test "mirror: sub-issues and blockers; on Forgejo a parent depends on its child" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(59);
+    w.cb.sub_issues = false;
+    const a = try w.gh.openBy("ada", "Epic", "");
+    const b = try w.gh.openBy("ada", "Blocked", "");
+    const c = try w.gh.openBy("ada", "Step", "");
+    _ = try w.run(.{});
+    try w.quiet();
+    var ids: [3][]const u8 = undefined;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        const k: usize = if (h.number.? == a) 0 else if (h.number.? == b) 1 else 2;
+        ids[k] = h.id;
+    }
+    const ca = (try w.copy(&w.cb, ids[0])).number;
+    const cc = (try w.copy(&w.cb, ids[2])).number;
+    const cbb = (try w.copy(&w.cb, ids[1])).number;
+
+    // On GitHub: b is blocked by a, c is a's sub-issue.
+    try w.gh.get(b).?.blockers.append(w.gh.gpa, a);
+    w.gh.get(b).?.updated += 5;
+    try w.gh.get(a).?.kids.append(w.gh.gpa, c);
+    w.gh.get(a).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqualStrings(ids[0], (try w.repo.find(w.arena, ids[1])).?.blocked_by[0]);
+    try testing.expectEqualStrings(ids[0], (try w.repo.find(w.arena, ids[2])).?.parent.?);
+    try testing.expectEqualSlices(u64, &.{ca}, w.cb.get(cbb).?.blockers.items);
+    // The parent depends on its child there, which isn't a blocker here.
+    try testing.expectEqualSlices(u64, &.{cc}, w.cb.get(ca).?.blockers.items);
+    try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, ids[0])).?.blocked_by.len);
+    _ = try w.run(.{});
+    try w.quiet();
+
+    // Codeberg drops the blocker: gone here and on GitHub.
+    w.cb.get(cbb).?.blockers.clearRetainingCapacity();
+    w.cb.get(cbb).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, ids[1])).?.blocked_by.len);
+    try testing.expectEqual(@as(usize, 0), w.gh.get(b).?.blockers.items.len);
+    _ = try w.run(.{});
+    try w.quiet();
+
+    // Here c leaves its parent: off both forges.
+    _ = try w.repo.edit(w.arena, ids[2], .{ .parent = .clear }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), w.gh.get(a).?.kids.items.len);
+    try testing.expectEqual(@as(usize, 0), w.cb.get(ca).?.blockers.items.len);
+    try testing.expect((try w.repo.find(w.arena, ids[2])).?.parent == null);
+    _ = try w.run(.{});
+    try w.quiet();
+}
+
+test "mirror: milestones as objects; renames, due dates, retire" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(60);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const ms = try cat.create(w.arena, .{
+        .name = "v1.0",
+        .due = fields_fmt.Date.parse("2026-12-01"),
+    }, .{});
+    const made = try w.repo.create(w.arena, .{
+        .title = "Ship it",
+        .milestone = .{ .link = .{ .id = ms.id } },
+    }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("2026-12-01", w.gh.milestoneBy("v1.0").?.due.?);
+    try testing.expectEqualStrings("2026-12-01", w.cb.milestoneBy("v1.0").?.due.?);
+    try testing.expectEqualStrings("v1.0", (try w.copy(&w.cb, made.id)).milestone.?);
+    try w.quiet();
+
+    // Renamed on GitHub: here and on Codeberg, its issues with it.
+    try w.gh.editMilestone(w.arena, w.gh.milestoneBy("v1.0").?.id, .{ .title = "v1.1" });
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("v1.1", (try cat.find(w.arena, ms.id)).?.name);
+    try testing.expect(w.cb.milestoneBy("v1.0") == null);
+    try testing.expectEqualStrings("v1.1", (try w.copy(&w.cb, made.id)).milestone.?);
+    try testing.expectEqual(@as(usize, 1), w.gh.ms.items.len);
+    try w.quiet();
+
+    // A due date on Codeberg.
+    try w.cb.editMilestone(w.arena, w.cb.milestoneBy("v1.1").?.id, .{ .due = "2027-01-15" });
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("2027-01-15", w.gh.milestoneBy("v1.1").?.due.?);
+    const due = (try cat.find(w.arena, ms.id)).?.due.?;
+    try testing.expectEqualStrings("2027-01-15", try std.fmt.allocPrint(w.arena, "{f}", .{due}));
+    try w.quiet();
+
+    // One only Codeberg has comes here and goes to GitHub.
+    _ = try w.cb.createMilestone(w.arena, .{ .title = "v2", .description = "Later" });
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Later", w.gh.milestoneBy("v2").?.description);
+    try w.quiet();
+
+    // Retired here: closed on both, nothing deleted.
+    _ = try cat.edit(w.arena, ms.id, .{ .status = .retired }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(ic.State.closed, w.gh.milestoneBy("v1.1").?.state);
+    try testing.expectEqual(ic.State.closed, w.cb.milestoneBy("v1.1").?.state);
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 2), (try cat.list(w.arena)).len);
+}
+
+test "mirror: images uploaded to Forgejo, downloaded from forges, notes on GitHub" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(61);
+    w.gh.uploads = false;
+    w.repo.limits.max_attachment_bytes = 1000;
+    const samples = @import("../format/attachment.zig").samples;
+    const Att = attachments_mod.Attachments(GitSim);
+    const att = Att.fromRepo(w.repo);
+    const made = try w.repo.create(w.arena, .{ .title = "Looks off" }, .{});
+    const added = try att.add(w.arena, made.id, .{
+        .files = &.{.{ .name = "shot.png", .data = samples.png }},
+    }, .{});
+    const link = try std.fmt.allocPrint(w.arena, "See ![shot](attachment:{s})", .{added.ids[0]});
+    _ = try w.repo.edit(w.arena, made.id, .{ .description = link }, .{});
+    _ = try w.run(.{});
+    const on_cb = try w.copy(&w.cb, made.id);
+    try testing.expectEqual(@as(u32, 1), w.cb.uploaded);
+    try testing.expect(std.mem.find(u8, on_cb.body, "https://codeberg.org/attachments/") != null);
+    const on_gh = try w.copy(&w.gh, made.id);
+    try testing.expect(std.mem.find(u8, on_gh.body, "_(image not mirrored: shot)_") != null);
+    try w.quiet();
+    try testing.expectEqual(@as(u32, 1), w.cb.uploaded);
+
+    // An image in a comment on Codeberg: an attachment here, linked.
+    const url = try w.cb.host(samples.jpeg);
+    const said = try std.fmt.allocPrint(w.arena, "Mine: ![x]({s})", .{url});
+    _ = try w.cb.commentBy(on_cb.number, "carol", said);
+    // And one too large to take.
+    const filler: [2000]u8 = @splat('x');
+    const big_url = try w.cb.host("\xff\xd8" ++ filler);
+    const big = try std.fmt.allocPrint(w.arena, "Big: ![b]({s})", .{big_url});
+    _ = try w.cb.commentBy(on_cb.number, "carol", big);
+    _ = try w.run(.{});
+    const hub = (try w.repo.find(w.arena, made.id)).?;
+    try testing.expectEqual(@as(usize, 2), hub.attachments.len);
+    var said_here: []const u8 = "";
+    var big_here: []const u8 = "";
+    for (hub.comments) |c| {
+        const x = try c.currentText(w.arena);
+        if (std.mem.startsWith(u8, x, "Mine:")) said_here = x;
+        if (std.mem.startsWith(u8, x, "Big:")) big_here = x;
+    }
+    const want = try std.fmt.allocPrint(w.arena, "attachment:{s}", .{hub.attachments[1].id});
+    try testing.expect(std.mem.find(u8, said_here, want) != null);
+    try testing.expect(std.mem.find(u8, big_here, big_url) != null);
+    // On GitHub the comment says what's missing; Codeberg keeps its own.
+    try testing.expectEqual(@as(u32, 1), w.cb.uploaded);
+    var noted = false;
+    for (on_gh.comments.items) |c| {
+        noted = noted or std.mem.find(u8, c.body, "image not mirrored: x") != null;
+    }
+    try testing.expect(noted);
+    _ = try w.run(.{});
+    const downloads = w.cb.downloaded;
+    try w.quiet();
+    try testing.expectEqual(downloads, w.cb.downloaded);
+}
+
+test "mirror: on GitHub an image links the repository's LFS when it is the git remote" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(62);
+    w.gh.uploads = false;
+    w.remote = "origin";
+    try w.repo.backend.configAdd("remote.origin.url", "git@github.com:acme/app.git");
+    const samples = @import("../format/attachment.zig").samples;
+    const att = attachments_mod.Attachments(GitSim).fromRepo(w.repo);
+    const made = try w.repo.create(w.arena, .{ .title = "Looks off" }, .{});
+    const added = try att.add(w.arena, made.id, .{
+        .files = &.{.{ .name = "shot.png", .data = samples.png }},
+    }, .{});
+    const link = try std.fmt.allocPrint(w.arena, "![shot](attachment:{s})", .{added.ids[0]});
+    _ = try w.repo.edit(w.arena, made.id, .{ .description = link }, .{});
+    _ = try w.run(.{});
+    const on_gh = try w.copy(&w.gh, made.id);
+    const want = try std.fmt.allocPrint(w.arena, "https://github.com/acme/app/raw/", .{});
+    try testing.expect(std.mem.find(u8, on_gh.body, want) != null);
+    const file = try std.fmt.allocPrint(w.arena, "/{s}.png)", .{added.ids[0]});
+    try testing.expect(std.mem.find(u8, on_gh.body, file) != null);
+    try w.quiet();
+}
+
+test "mirror: edits credited to their editor where the forge says, else noted" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(63);
+    w.gh.says_editors = true;
+    const n = try w.gh.openBy("ada", "Crash", "It crashes.");
+    _ = try w.run(.{});
+    const id = (try w.repo.loadAll(w.arena))[0].id;
+    // bob edits ada's body on GitHub; no timeline event says so.
+    const g = w.gh.get(n).?;
+    g.body = "It crashes on start.";
+    g.editor = "bob";
+    g.updated += 5;
+    _ = try w.run(.{});
+    var h = (try w.repo.find(w.arena, id)).?;
+    var rev = h.description_history[h.description_history.len - 1];
+    try testing.expectEqualStrings("It crashes on start.", rev.text);
+    try testing.expectEqualStrings("bob", rev.author.name);
+
+    // On Codeberg nobody says who: the author, noted.
+    const c = try w.copy(&w.cb, id);
+    c.body = try std.mem.replaceOwned(u8, w.arena, c.body, "on start.", "on start. Only on Linux.");
+    c.updated += 5;
+    _ = try w.run(.{});
+    h = (try w.repo.find(w.arena, id)).?;
+    rev = h.description_history[h.description_history.len - 1];
+    try testing.expectEqualStrings("It crashes on start. Only on Linux.", rev.text);
+    const obj = (try w.repo.backend.readObject(w.arena, rev.oid)).?;
+    try testing.expect(std.mem.find(u8, obj.data, "(edited on Codeberg)") != null);
+    try testing.expect(std.mem.find(u8, obj.data, "X-Original-Author: ") != null);
+}
