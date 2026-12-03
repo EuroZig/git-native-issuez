@@ -501,3 +501,32 @@ test "repository names work without .git" {
     try expectSuccess(try carol.ssh("repo delete new --yes"));
     try testing.expectEqualStrings("p.git\n", (try carol.ssh("repo list")).stdout);
 }
+
+test "banning an email bans the person; unbanning is one entry at a time" {
+    var s = try Server.init();
+    defer s.deinit();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    _ = try alice.create("Crash");
+    try expectSuccess(try alice.push());
+    try expectSuccess(try alice.ssh("emails add alice@home.example"));
+
+    var carol = try s.user("carol", carol_email, carol_fp);
+    const banned = try carol.ssh("admin ban alice@example.org");
+    try expectSuccess(banned);
+    try testing.expectEqualStrings(
+        "Banned ID 2: ssh:SHA256:alice, mail:alice@example.org, " ++
+            "mail:alice@home.example.\n",
+        banned.stdout,
+    );
+    // The key is out, and so is the other email.
+    try expectRefused(try alice.ssh("whoami"), "this key is banned");
+    var other = try s.user("other", "alice@home.example", "SHA256:aliceNew");
+    _ = try other.create("Back again");
+    try expectRefused(try other.push(), "alice@home.example is banned");
+
+    // The key comes back alone, with no ID; the emails stay banned.
+    try expectSuccess(try carol.ssh("admin unban SHA256:alice"));
+    try expectContains((try alice.ssh("whoami")).stdout, "has no ID yet");
+    _ = try alice.create("Still me");
+    try expectRefused(try alice.push(), "alice@example.org is banned");
+}

@@ -150,7 +150,8 @@ These rules apply:
 - Anybody can claim an email that no ID has.
 - Only registry admins add wildcards. A wildcard wins over the exact emails
   that it covers. Those emails stay in the registry, dormant. If the
-  wildcard goes, they become active again.
+  wildcard goes, they become active again. A banned email wins over a
+  wildcard.
 - A removed email goes back to the pool at once, so that a person can move it
   to another ID.
 - When an ID loses its last key, the ID goes, and all its emails go back to
@@ -318,7 +319,7 @@ Registry admins also have these commands:
 ```
 admin show <ID | email | fingerprint>
 admin ban <email | *@domain>
-admin unban <email | *@domain>
+admin unban <email | *@domain | fingerprint>
 admin wildcard add <ID> <domain>
 admin wildcard remove <domain>
 admin give <email> <ID>
@@ -326,9 +327,12 @@ repo list
 repo delete <name> [--yes]
 ```
 
-`admin ban` of an email takes it from its ID. `admin unban` frees it. `admin
-give` moves an exact email to an ID, or to `banned`. Each change is a registry
-commit that names the admin.
+`admin ban` of an email that an ID holds bans the person: every key, email
+and wildcard of the ID goes to `banned`, and the reply lists them. An email
+that an ID has only through its wildcard is banned alone. `admin unban` frees
+one entry at a time: an email, a domain or a key. A freed key has no ID.
+`admin give` moves an exact email to an ID, or to `banned`. Each change is a
+registry commit that names the admin.
 
 ## Repositories
 

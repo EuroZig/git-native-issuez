@@ -4,15 +4,18 @@
 //!
 //!     admin show <ID | email | fingerprint>
 //!     admin ban <email | *@domain>
-//!     admin unban <email | *@domain>
+//!     admin unban <email | *@domain | fingerprint>
 //!     admin wildcard add <ID> <domain>
 //!     admin wildcard remove <domain>
 //!     admin give <email> <ID>
 //!
 //! A wildcard wins over the exact emails it covers; they stay, dormant, and
-//! come back when it goes. Banning an exact email takes it from its ID;
-//! unbanning frees it. `give` moves an exact email to an ID (`banned`
-//! included) from whoever had it.
+//! come back when it goes. Banning an email that an ID holds bans the
+//! person: every key, email and wildcard of the ID. Banning an email that
+//! is only covered by an ID's wildcard bans that email alone, and a banned
+//! email wins over a wildcard. Unbanning frees one entry at a time, keys
+//! included. `give` moves an exact email to an ID (`banned` included) from
+//! whoever had it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,7 +29,7 @@ const Outcome = manage.Outcome;
 pub const usage =
     \\admin show <ID | email | fingerprint>
     \\admin ban <email | *@domain>
-    \\admin unban <email | *@domain>
+    \\admin unban <email | *@domain | fingerprint>
     \\admin wildcard add <ID> <domain>
     \\admin wildcard remove <domain>
     \\admin give <email> <ID>
@@ -116,22 +119,35 @@ fn ban(arena: Allocator, registry: *Registry, me: Id, what: []const u8) Allocato
     }
     const before = registry.ownerOfEmail(what);
     if (before != null and before.?.id == .banned) return refuse("that email is banned already");
+    // The email is an ID's own: ban the person, all of them.
+    if (before) |b| if (b.id == .number and !b.wildcard) {
+        if (b.id.eql(me)) return refuse("that is one of your own emails");
+        const moved = registry.banId(arena, b.id) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => refuse("can't ban that ID"),
+        };
+        var list: std.ArrayList(u8) = .empty;
+        for (moved, 0..) |e, i| try list.print(arena, "{s}{s}:{s}", .{
+            if (i > 0) ", " else "",
+            e.type,
+            e.value,
+        });
+        return done(arena, me, "Banned ID {f}: {s}", "ban ID {f}: {s}", .{ b.id, list.items });
+    };
     registry.giveEmail(.banned, what) catch |e| return switch (e) {
         error.InvalidEmail => refuse("not an email"),
         error.OutOfMemory => error.OutOfMemory,
         else => refuse("can't ban that email"),
     };
-    if (before) |b| if (b.id == .number and !b.wildcard) return done(
-        arena,
-        me,
-        "Banned {s}, which was ID {f}'s",
-        "ban {s} (ID {f}'s)",
-        .{ what, b.id },
-    );
     return done(arena, me, "Banned {s}", "ban {s}", .{what});
 }
 
 fn unban(arena: Allocator, registry: *Registry, me: Id, what: []const u8) Allocator.Error!Outcome {
+    if (std.mem.startsWith(u8, what, "SHA256:")) {
+        if (registry.idOfKey(what) != .banned) return refuse("that key isn't banned");
+        _ = registry.removeKey(.banned, what) catch return refuse("that key isn't banned");
+        return done(arena, me, "Unbanned the key {s}: it has no ID now", "unban {s}", .{what});
+    }
     if (std.mem.startsWith(u8, what, "*@")) {
         const domain = what[2..];
         const owner = registry.ownerOfEmail(try std.fmt.allocPrint(arena, "x@{s}", .{domain}));
@@ -289,17 +305,38 @@ test "ban and unban exact emails" {
     defer fx.arena_state.deinit();
     try testing.expectEqualStrings("Banned spam@x.org.\n", try fx.ok("ban spam@x.org"));
     try fx.refused("ban spam@x.org", "that email is banned already");
+    // An ID's own email: the whole person goes.
     try testing.expectEqualStrings(
-        "Banned bob@corp.example, which was ID 2's.\n",
+        "Banned ID 2: ssh:SHA256:bob, mail:bob@corp.example.\n",
         try fx.ok("ban bob@corp.example"),
     );
-    try testing.expect(!fx.reg.emailBelongsTo("bob@corp.example", .{ .number = 2 }));
+    try testing.expectEqual(Id.banned, fx.reg.idOfKey("SHA256:bob"));
+    try fx.refused("ban admin@x.org", "that is one of your own emails");
+
+    // Back one entry at a time.
     try testing.expectEqualStrings(
         "Unbanned bob@corp.example: anyone may claim it now.\n",
         try fx.ok("unban bob@corp.example"),
     );
     try testing.expectEqual(null, fx.reg.ownerOfEmail("bob@corp.example"));
     try fx.refused("unban bob@corp.example", "that email isn't banned");
+    try testing.expectEqual(Id.banned, fx.reg.idOfKey("SHA256:bob"));
+    try testing.expectEqualStrings(
+        "Unbanned the key SHA256:bob: it has no ID now.\n",
+        try fx.ok("unban SHA256:bob"),
+    );
+    try testing.expectEqual(Id.anonymous, fx.reg.idOfKey("SHA256:bob"));
+    try fx.refused("unban SHA256:bob", "that key isn't banned");
+}
+
+test "an email under someone's wildcard is banned alone" {
+    var fx: Fx = undefined;
+    try fx.init();
+    defer fx.arena_state.deinit();
+    _ = try fx.ok("wildcard add 2 corp.example");
+    try testing.expectEqualStrings("Banned eve@corp.example.\n", try fx.ok("ban eve@corp.example"));
+    try testing.expectEqual(Id.banned, fx.reg.ownerOfEmail("eve@corp.example").?.id);
+    try testing.expect(fx.reg.emailBelongsTo("bob@corp.example", .{ .number = 2 }));
 }
 
 test "domain bans and wildcards" {
