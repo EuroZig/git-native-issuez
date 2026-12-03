@@ -19,7 +19,8 @@
 //! - every key and every email is in one ID; a numbered ID has a key;
 //! - emails compare ignoring ASCII case;
 //! - a wildcard wins over the exact emails it matches, which stay in the
-//!   file as dormant entries until the wildcard goes;
+//!   file as dormant entries until the wildcard goes; a banned exact email
+//!   wins over a wildcard: a ban is meant;
 //! - an ID has at most one primary email;
 //! - `anonymous` has no entries: it is every key that isn't listed. Keys
 //!   under `banned` are refused.
@@ -262,10 +263,13 @@ pub const Registry = struct {
         return .anonymous;
     }
 
-    /// Who an email belongs to: a wildcard over its domain first, then its
-    /// own entry. Null: anyone can claim it.
+    /// Who an email belongs to: `banned` when it is banned by its own
+    /// entry, else a wildcard over its domain, else its own entry. Null:
+    /// anyone can claim it.
     pub fn ownerOfEmail(r: *const Registry, email: []const u8) ?Owner {
         const domain = domainOf(email) orelse return null;
+        if (r.exactMail(email)) |i| if (r.entries.items[i].id == .banned)
+            return .{ .id = .banned, .wildcard = false };
         for (r.entries.items) |e| if (e.isWildcard() and
             std.ascii.eqlIgnoreCase(e.wildcardDomain(), domain))
             return .{ .id = e.id, .wildcard = true };
@@ -423,6 +427,21 @@ pub const Registry = struct {
             _ = r.entries.orderedRemove(i);
         }
         try r.append(id, "mail", email, false);
+    }
+
+    /// Bans a person: every entry of the numbered ID `id` (keys, emails,
+    /// wildcards, other types) goes to `banned`, and the ID is gone. Returns
+    /// what it moved. Unbanning is one entry at a time.
+    pub fn banId(r: *Registry, arena: Allocator, id: Id) Error![]const Entry {
+        if (!r.exists(id)) return error.UnknownId;
+        var moved: std.ArrayList(Entry) = .empty;
+        var kept: std.ArrayList(Entry) = .empty;
+        for (r.entries.items) |e| {
+            if (e.id.eql(id)) try moved.append(arena, e) else try kept.append(r.arena, e);
+        }
+        r.entries = kept;
+        for (moved.items) |e| try r.append(.banned, e.type, e.value, false);
+        return moved.items;
     }
 
     /// Every email of `domain` to `id` (a numbered ID or `banned`). The
@@ -767,6 +786,46 @@ test "bans: wildcards and exact emails under banned" {
 
     // Banned never authors, even an email it holds.
     try t.expect(!r.emailBelongsTo("a@spam.example", .banned));
+}
+
+test "banning an ID moves all of it; a banned email wins over a wildcard" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r = try parseOk(arena,
+        \\1 ssh:SHA256:aaaa
+        \\1 mail:a@corp.example primary
+        \\2 ssh:SHA256:bbbb
+        \\2 ssh:SHA256:cccc
+        \\2 mail:b@x.org primary
+        \\2 mail:*@b.example
+        \\2 github:bee
+        \\
+    );
+    const two: Id = .{ .number = 2 };
+    const moved = try r.banId(arena, two);
+    try t.expectEqual(5, moved.len);
+    try t.expectEqual(Id.banned, r.idOfKey("SHA256:bbbb"));
+    try t.expectEqual(Id.banned, r.ownerOfEmail("b@x.org").?.id);
+    try t.expectEqual(Id.banned, r.ownerOfEmail("anyone@b.example").?.id);
+    try t.expectEqual(0, (try r.keysOf(arena, two)).len);
+    try t.expectError(error.UnknownId, r.banId(arena, two));
+    // The file stays valid: no primary under banned.
+    const again = try parseOk(arena, try r.writeAlloc(arena));
+    try t.expectEqual(r.entries.items.len, again.entries.items.len);
+
+    // ID 1's company wildcard covers a@corp.example; a ban of one address
+    // under it holds.
+    try r.addWildcard(.{ .number = 1 }, "corp.example");
+    try r.giveEmail(.banned, "c@corp.example");
+    try t.expectEqual(Id.banned, r.ownerOfEmail("C@corp.example").?.id);
+    try t.expect(r.emailBelongsTo("d@corp.example", .{ .number = 1 }));
+    try t.expect(!r.isDormant(r.entries.items[r.exactMail("c@corp.example").?]));
+
+    // Unbanning one entry at a time.
+    _ = try r.removeKey(.banned, "SHA256:bbbb");
+    try t.expectEqual(Id.anonymous, r.idOfKey("SHA256:bbbb"));
+    try t.expectEqual(Id.banned, r.idOfKey("SHA256:cccc"));
 }
 
 test "unknown entry types are kept and don't count as keys or emails" {
