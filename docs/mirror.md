@@ -463,10 +463,213 @@ and fetches the mirror states first, also in a dry run, so it compares
 the forges with the hub. The mirror writes as a bot there: GitHub's run
 token, and on other forges a dedicated account with a token limited to
 the repository ([auth.md](auth.md#the-tokens-to-make)). `CI` being set,
-nothing is posted as a person. This repository's own
-[.github/workflows/issuez.yml](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml) is the
-reference: every input set, every output read, the action and
-git-native-issuez pinned to their latest releases.
+nothing is posted as a person. This repository's own setup is the
+reference ([below](#the-reference-setup)).
+
+### The reference setup
+
+This project mirrors its own issues to GitHub with issuez-sync, and its
+setup is the reference: one step per kind of run, every input of the
+action set in the run by hand, every output read, the action and
+git-native-issuez pinned to their latest releases (`@v1` and
+`version: latest` follow them instead). `.gitissuez` names the forge:
+
+```ini
+# The forges this repository's issues are mirrored to (docs/config.md).
+# .github/workflows/issuez.yml keeps them the same with issuez-sync.
+[mirrors]
+	primary = github
+
+[mirror "github"]
+	url = github:EuroZig/git-native-issuez
+```
+
+[`.github/workflows/issuez.yml`](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml):
+
+```yaml
+name: issuez
+
+# This repository's issues live in its git (refs/issues/*). This workflow
+# keeps them and the GitHub issues the same, both ways, with the issuez-sync
+# action (https://github.com/marketplace/actions/issuez-sync); the forges
+# are named in .gitissuez. It is also the reference for using the action:
+# every input is set in the "By hand" step, every output read in the last.
+#
+# Both versions are pinned to the latest releases: the action's tag
+# (EuroZig/issuez-sync@v1.1.1) and git-native-issuez's (version). A release
+# updates them (CONTRIBUTING.md, Releasing). @v1 would follow every 1.x
+# release of the action, and version: latest every release of
+# git-native-issuez.
+
+on:
+  issues:                          # what the mirror carries, not pins or types
+    types: [opened, edited, deleted, transferred, closed, reopened, labeled, unlabeled,
+            assigned, unassigned, milestoned, demilestoned, locked, unlocked]
+  issue_comment:
+  repository_dispatch:             # another forge's issue events, by its own workflow
+    types: [issuez-sync]
+  schedule:
+    - cron: "17 * * * *"           # hourly: what changed
+    - cron: "41 3 * * *"           # daily: every issue
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [incremental, full, issue]
+        default: incremental
+      issue:
+        description: "Mode issue: its URL, <mirror>#<n> or #n"
+      dry-run:
+        type: boolean
+        description: "Show what would change, change nothing"
+      confirm:
+        type: boolean
+        description: "Let through deletes mirrors.maxDeletes held"
+      args:
+        description: "More options for git issue sync, e.g. --max-writes 100"
+      fail-on-retry:
+        type: boolean
+        description: "Fail on exit 75 (try again later) instead of a warning"
+
+permissions:
+  contents: write                  # push refs/issues/* and the mirror states
+  issues: write                    # the GitHub mirror, with the job's token
+
+concurrency:
+  group: issuez-sync               # one run at a time: each pulls and pushes
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # An issue's event mirrors that issue within a minute. A comment on a
+      # pull request mirrors nothing.
+      - name: The event's issue
+        id: event
+        if: >-
+          github.event_name == 'issues' ||
+          (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
+        uses: EuroZig/issuez-sync@v1.1.1
+        with:
+          version: '0.7.0'
+          mode: issue
+          issue: ${{ github.event.issue.html_url }}
+
+      # Codeberg, another Forgejo or Gitea: a workflow there posts a
+      # repository_dispatch with the issue's URL (the action's README,
+      # "Fully event driven").
+      - name: Another forge's issue
+        id: dispatch
+        if: github.event_name == 'repository_dispatch'
+        uses: EuroZig/issuez-sync@v1.1.1
+        with:
+          version: '0.7.0'
+          mode: issue
+          issue: ${{ github.event.client_payload.issue }}
+
+      - name: Hourly, what changed
+        id: hourly
+        if: github.event.schedule == '17 * * * *'
+        uses: EuroZig/issuez-sync@v1.1.1
+        with:
+          version: '0.7.0'
+          mode: incremental
+
+      # Deletes, transfers and reactions don't move an issue's update time.
+      - name: Daily, every issue
+        id: daily
+        if: github.event.schedule == '41 3 * * *'
+        uses: EuroZig/issuez-sync@v1.1.1
+        with:
+          version: '0.7.0'
+          mode: full
+
+      # Every input, with what it does; the values left as they are are
+      # the defaults.
+      - name: By hand
+        id: by-hand
+        if: github.event_name == 'workflow_dispatch'
+        uses: EuroZig/issuez-sync@v1.1.1
+        with:
+          # git-native-issuez to run: latest, a release, or HEAD (main,
+          # built with Zig and cached by commit).
+          version: '0.7.0'
+          # With version HEAD: the branch to build, e.g. a pull request's.
+          ref: main
+          # incremental, full or issue; no default, each step says.
+          mode: ${{ inputs.mode }}
+          # Mode issue: URLs on a mirror's forge, <mirror>#<n>, or issues
+          # here (ID prefix, #n), space or line separated.
+          issue: ${{ inputs.issue }}
+          # One "<mirror>: <token>" per line, by the mirror's name in
+          # .gitissuez, for the forges other than this one: a Codeberg
+          # mirror would take "codeberg: ${{ secrets.CODEBERG_TOKEN }}".
+          tokens: ''
+          # For the mirrors on this forge that tokens leaves out.
+          token: ${{ github.token }}
+          dry-run: ${{ inputs.dry-run }}
+          confirm: ${{ inputs.confirm }}
+          # sync runs git issue sync; none only installs git-issue on PATH.
+          command: sync
+          args: ${{ inputs.args }}
+          # A dedicated mirror account's login, whose writes start runs that
+          # end at once; the job's token starts none.
+          skip-actor: ''
+          fail-on-retry: ${{ inputs.fail-on-retry }}
+          working-directory: .
+          # Who issues are written as, when the repository has no identity.
+          git-user-name: github-actions[bot]
+          git-user-email: 41898282+github-actions[bot]@users.noreply.github.com
+
+      # Every output, of whichever step ran. The job summary already shows
+      # what came in from and went out to each forge.
+      - name: Outputs
+        if: always()
+        env:
+          VERSION: ${{ steps.event.outputs.version || steps.dispatch.outputs.version || steps.hourly.outputs.version || steps.daily.outputs.version || steps.by-hand.outputs.version }}
+          MODE: ${{ steps.event.outputs.mode || steps.dispatch.outputs.mode || steps.hourly.outputs.mode || steps.daily.outputs.mode || steps.by-hand.outputs.mode }}
+          EXIT_CODE: ${{ steps.event.outputs.exit-code || steps.dispatch.outputs.exit-code || steps.hourly.outputs.exit-code || steps.daily.outputs.exit-code || steps.by-hand.outputs.exit-code }}
+          CHANGED: ${{ steps.event.outputs.changed || steps.dispatch.outputs.changed || steps.hourly.outputs.changed || steps.daily.outputs.changed || steps.by-hand.outputs.changed }}
+          RESULT: ${{ steps.event.outputs.result || steps.dispatch.outputs.result || steps.hourly.outputs.result || steps.daily.outputs.result || steps.by-hand.outputs.result }}
+        run: |
+          echo "git-issue $VERSION, mode $MODE, exit $EXIT_CODE, changed: $CHANGED"
+          printf '%s\n' "$RESULT" | jq -c '{failures}' 2>/dev/null || true
+```
+
+Start a new setup with a run by hand and `dry-run` on, which shows in
+the job summary what would come in and go out. For another forge, add it
+to `.gitissuez` and its token to `tokens`, by the mirror's name
+(`codeberg: ${{ secrets.CODEBERG_TOKEN }}`): the job's own token only
+covers the forge the workflow runs on.
+
+| Input | Default | What |
+| --- | --- | --- |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.7.0`), or `HEAD` (main, built and cached by commit) |
+| `ref` | `main` | with `version: HEAD`, the branch to build |
+| `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
+| `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |
+| `tokens` | | one `<mirror>: <token>` per line, for the forges other than the one the workflow runs on |
+| `token` | the job's token | for the mirrors on the workflow's own forge that `tokens` leaves out |
+| `dry-run` | `false` | show what would change, change nothing |
+| `confirm` | `false` | let through deletes `mirrors.maxDeletes` held |
+| `command` | `sync` | `none` only installs `git-issue` on `PATH` |
+| `args` | | more options for `git issue sync` (`--max-writes 100`) |
+| `skip-actor` | | a dedicated mirror account's login: runs its writes start end at once |
+| `fail-on-retry` | `false` | fail on exit 75 (try again later) instead of a warning |
+| `working-directory` | `.` | the checked-out repository |
+| `git-user-name`, `git-user-email` | github-actions[bot] | who issues are written as, when the repository has no identity |
+
+| Output | What |
+| --- | --- |
+| `version` | the installed `git-issue` version |
+| `mode` | what the run did: `incremental`, `full`, `issue` or `none` |
+| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 75 try again later |
+| `changed` | `true` when the run changed something here or on a forge |
+| `result` | `git issue sync --json`'s result |
 
 ### One issue, from an event
 

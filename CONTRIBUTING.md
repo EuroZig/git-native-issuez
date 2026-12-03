@@ -109,7 +109,10 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    `bindings/go/README.md` and `install.sh` at it, and `version` in
    `.github/workflows/issuez.yml` (this repository's own issues, mirrored
    by issuez-sync); when issuez-sync has a newer release, its tag there
-   too (`EuroZig/issuez-sync@vX.Y.Z`).
+   too (`EuroZig/issuez-sync@vX.Y.Z`). `docs/mirror.md` and the site's
+   mirroring guide show that workflow and `.gitissuez` word for word:
+   copy them there too (`sh tools/check-reference-setup.sh`, run by CI,
+   says where they differ).
 2. Merge to `main`, then tag the merge commit and push the tag:
 
    ```sh

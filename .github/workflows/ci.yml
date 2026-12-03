@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The docs' copies of the issuez-sync reference setup are still the files.
+      - run: sh tools/check-reference-setup.sh
       - uses: EuroZig/setup-zig@v3
         with:
           version: 0.17.1
