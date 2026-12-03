@@ -1612,6 +1612,32 @@ fn isToolKey(key: []const u8) bool {
     return false;
 }
 
+/// The subjects `Attachments` and `Repo.edit` write for a commit that only
+/// changes attachments. The same text as a comment is marked
+/// `X-Message: comment`.
+pub const attachment_subjects = [_][]const u8{
+    "Add attachment",     "Add attachments",   "Remove attachment",
+    "Remove attachments", "Rename attachment", "Update attachments",
+};
+
+pub fn isAttachmentSubject(subject: []const u8) bool {
+    for (attachment_subjects) |s| if (std.mem.eql(u8, s, subject)) return true;
+    return false;
+}
+
+/// Attachment trailers, and per-commit ones, only.
+fn attachmentsOnly(block: trailers.Block) bool {
+    var any = false;
+    for (block.trailers) |t| {
+        if (std.ascii.eqlIgnoreCase(t.key, attachment_fmt.add_key) or
+            std.ascii.eqlIgnoreCase(t.key, attachment_fmt.remove_key))
+        {
+            any = true;
+        } else if (!isPerCommitKey(t.key)) return false;
+    }
+    return any;
+}
+
 fn cloneState(arena: Allocator, s: FoldState) Allocator.Error!FoldState {
     var sets: std.array_hash_map.String(SetState) = .empty;
     for (s.sets.keys(), s.sets.values()) |k, v| try sets.put(arena, k, try cloneSet(arena, v));
@@ -1904,7 +1930,11 @@ fn comments(
             std.ascii.eqlIgnoreCase(v, "comment")
         else
             false;
-        if (c.body.len == 0 and (tool_trailer or c.is_merge) and !marked) c.kind = .update;
+        // `attach` without a comment: the subject is the tool's, no one's
+        // text ("Add attachment").
+        const attach_only = attachmentsOnly(node.block) and isAttachmentSubject(c.subject);
+        if (c.body.len == 0 and (tool_trailer or c.is_merge or attach_only) and !marked)
+            c.kind = .update;
         if (edited) |e| {
             // The edit replaces the whole comment: its first paragraph is
             // the head, the rest the body.

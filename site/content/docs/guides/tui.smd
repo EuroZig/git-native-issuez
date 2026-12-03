@@ -44,6 +44,15 @@ edited in place. Descriptions and comments are rendered as Markdown:
 headings, emphasis, code, lists, quotes, tables and links. `r` shows them
 as written.
 
+Images an issue's text links among its attachments (`![shot](attachment:<id>)`,
+the `<img>` tags GitHub writes for pasted images, or a GitHub, Codeberg,
+Forgejo or Gitea image URL a mirror downloaded) are drawn in
+place in terminals with the kitty graphics protocol (Ghostty, kitty,
+WezTerm): PNGs, scaled down to the width, at most 24 rows tall. Bytes not
+in the clone yet are fetched in the background, as `git issue attach
+fetch` would. Elsewhere, and for JPEG and WebP, a caption names the
+attachment.
+
 [An issue with its description rendered as Markdown](<$image.siteAsset('screens/markdown.png').size(1600, 965).alt('An issue with its description rendered as Markdown')>)
 
 # [Copying]($heading.id('copying'))

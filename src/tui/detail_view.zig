@@ -469,7 +469,7 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 "No description. Click or press e to write one.",
                 .{ .fg = palette.faint, .italic = true },
             );
-        } else try markdown(c, issue.description, 2);
+        } else try markdown(c, issue.description, &issue, 2);
         try c.end(span);
     }
     c.skip(1);
@@ -553,7 +553,7 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 }
             }
             // The subject is the text's first paragraph.
-            try markdown(c, try copy_mod.commentText(f.arena, cm), 4);
+            try markdown(c, try copy_mod.commentText(f.arena, cm), &issue, 4);
             const rx = try reactionsText(f, issue, cm.oid);
             if (rx.len > 0) c.text(4, rx, .{ .fg = palette.muted });
         }
@@ -630,11 +630,25 @@ fn paragraph(c: *Canvas, body: []const u8, indent: u16, style: ui.Style) Allocat
 
 /// `body` rendered as Markdown, `indent` columns in; as written with r, or
 /// when it doesn't parse.
-fn markdown(c: *Canvas, body: []const u8, indent: u16) Allocator.Error!void {
+/// `body` as Markdown, with the images it links among the issue's
+/// attachments.
+fn markdown(
+    c: *Canvas,
+    body: []const u8,
+    issue: *const issuez.engine.Issue,
+    indent: u16,
+) Allocator.Error!void {
     const width = c.win.width -| indent -| 1;
     if (width == 0 or c.s.detail.raw) return paragraph(c, body, indent, .{});
     const measure = md_view.measureOf(&c.win);
-    const doc = try md_view.layout(c.f.arena, body, width, measure) orelse
+    const pictures = md_view.Pictures.of(
+        c.f.images,
+        issue.id,
+        issue.attachments,
+        c.s.snap.image_urls,
+        &c.win,
+    );
+    const doc = try md_view.layout(c.f.arena, body, width, measure, pictures) orelse
         return paragraph(c, body, indent, .{});
     const top = c.y;
     c.y += @intCast(doc.height);

@@ -18,9 +18,17 @@ only ever grows.
 
 # [v0.7.1]($section.id('v0.7.1').data('date','2026-12-03'))
 
+- **Images in the terminal UI:** image attachments a description or
+  comment links, also as GitHub's `<img>` tags or a forge's image URL a
+  mirror downloaded, are drawn in place in Ghostty, kitty and WezTerm
+  (PNGs). Missing bytes are fetched in the background.
 - **Comments keep their Markdown:** a first paragraph over several lines,
   such as a list, stays as written. Sync joined its lines when it relinked
   a comment's image and wrote that back to the forge.
+- **No "Add attachment" comments:** a mirror that downloads a forge's
+  image no longer posts "Add attachment" back as a comment.
+- **CI on GitHub and Codeberg:** the mirroring guide shows the reference
+  issuez-sync setup for both, with Codeberg's dispatch workflow.
 - **mise:** the `git-issue-<command>` entry points and the man pages come
   with it too, on Linux and macOS.
 

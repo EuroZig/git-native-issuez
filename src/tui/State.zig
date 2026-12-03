@@ -231,6 +231,8 @@ modal_tip: ?ModalTip = null,
 /// Strings of the open modal and its action.
 modal_arena: std.heap.ArenaAllocator,
 hits: ui.Hits = .{},
+/// Set by the terminal loop where the terminal draws images.
+images: ?ui.Images = null,
 /// One frame's strings, rows and columns. Input reads the rows and
 /// columns of the frame last drawn: what the user sees.
 frame_arena: std.heap.ArenaAllocator,
@@ -691,6 +693,7 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
         .arena = s.frame_arena.allocator(),
         .hits = &s.hits,
         .now = now_s,
+        .images = s.images,
     };
     s.today = .fromUnixLocal(now_s, s.utc_offset_s);
     s.now_s = now_s;

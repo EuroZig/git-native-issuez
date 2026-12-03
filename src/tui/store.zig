@@ -47,6 +47,10 @@ pub const Snapshot = struct {
     milestones: []const Milestone = &.{},
     /// Against the remote syncs go to, from local refs.
     remote: RemoteState = .{},
+    /// The forges' image URLs the mirrors downloaded, and the attachment
+    /// each is (their states, `refs/issuez-mirror/*`): images in text that
+    /// still links a forge show from here.
+    image_urls: []const issuez.mirror.images.Known = &.{},
 
     pub fn find(s: *const Snapshot, id: []const u8) ?u32 {
         return s.proj.find(id);
@@ -271,6 +275,7 @@ pub fn Store(comptime B: type) type {
         ) void {
             var arena = next;
             const remote = self.readRemote(arena.allocator());
+            const image_urls = self.readImageUrls(arena.allocator());
             self.snap_arena.deinit();
             self.snap_arena = arena;
             const l = &self.live.snap;
@@ -280,9 +285,27 @@ pub fn Store(comptime B: type) type {
                 .settings = l.settings,
                 .milestones = l.milestones,
                 .remote = remote,
+                .image_urls = image_urls,
             };
             self.sync_refs = sync_refs;
             self.generation +%= 1;
+        }
+
+        /// Every mirror's downloaded images. A state that can't be read
+        /// adds none: its images show as captions.
+        fn readImageUrls(self: *Self, a: Allocator) []const issuez.mirror.images.Known {
+            const state = issuez.mirror.state;
+            var out: std.ArrayList(issuez.mirror.images.Known) = .empty;
+            const refs = self.backend.listRefs(a, state.ref_prefix) catch return &.{};
+            for (refs) |r| {
+                const name = r.name[state.ref_prefix.len..];
+                var store = state.Store(B).init(self.backend, name) catch continue;
+                const s = (store.load(a, null) catch continue) orelse continue;
+                for (s.images.items) |m| {
+                    out.append(a, .{ .uuid = m.uuid, .url = m.url }) catch return out.items;
+                }
+            }
+            return out.items;
         }
 
         /// What is unpushed and quarantined, for the remote syncs go to.

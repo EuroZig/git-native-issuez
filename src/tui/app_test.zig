@@ -448,6 +448,70 @@ test "detail: descriptions and comments as Markdown, r as written" {
     try testing.expect(!h.shows("**"));
 }
 
+const FakeImages = struct {
+    issue: []const u8 = "",
+    loads: u32 = 0,
+
+    fn load(
+        context: *anyopaque,
+        issue_id: []const u8,
+        a: issuez.model.issue.Attachment,
+    ) ?vaxis.Image {
+        const self: *FakeImages = @ptrCast(@alignCast(context));
+        self.issue = issue_id;
+        self.loads += 1;
+        _ = a;
+        // 200×100 pixels: 20 columns by 5 rows of 10×20 cells.
+        return .init(3, 200, 100);
+    }
+};
+
+fn imageCells(h: *Harness) u32 {
+    var n: u32 = 0;
+    for (h.screen.buf) |cell| if (cell.image != null) {
+        n += 1;
+    };
+    return n;
+}
+
+test "detail: an image attachment GitHub linked with <img> is drawn, or named" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{ .title = "Shots" });
+    const a = h.arena_state.allocator();
+    const repo = h.app.store.repo();
+    const ref = try std.fmt.allocPrint(a, "refs/issues/{s}", .{id.slice()});
+    const added = try issuez.Attachments(GitSim).fromRepo(repo).add(a, ref, .{ .files = &.{.{
+        .name = "shot.png",
+        .data = issuez.format.attachment.samples.png,
+    }} }, .{});
+    try h.app.store.reload();
+    const text = try std.fmt.allocPrint(
+        a,
+        "Look:\n\n> <img width=\"452\" alt=\"image\" src=\"attachment:{s}\" />\n\nafter",
+        .{added.ids[0]},
+    );
+    try h.app.store.comment(id.slice(), text);
+    h.app.state.openIssue(id.slice());
+
+    // A terminal without images: the caption names it.
+    try h.draw();
+    try testing.expect(h.shows("Image: image  shot.png"));
+    try testing.expectEqual(@as(u32, 0), imageCells(h));
+
+    // With images and the cell size: drawn, in the quote, no caption.
+    var fake: FakeImages = .{};
+    h.app.state.images = .{ .context = &fake, .loadFn = FakeImages.load };
+    h.screen.width_pix = Harness.cols * 10;
+    h.screen.height_pix = Harness.rows * 20;
+    try h.draw();
+    try testing.expectEqual(@as(u32, 1), imageCells(h));
+    try testing.expectEqualStrings(id.slice(), fake.issue);
+    try testing.expect(!h.shows("Image: image"));
+    try testing.expect(h.shows("Look:"));
+    try testing.expect(h.shows("after"));
+}
+
 test "copy: the detail view's buttons, the ID and the status message" {
     const h = try Harness.create();
     defer h.destroy();

@@ -20,7 +20,8 @@ $ git issue attach rm a7f3 fc7b
 
 An attachment is named by a unique prefix of its ID, at least 4
 characters. `show` lists the attachments, and each comment names the
-images it added.
+images it added. The TUI draws the PNGs a text links in terminals with
+the kitty graphics protocol ([the TUI guide]($link.page('docs/guides/tui').ref('an-issue'))).
 
 # [git-lfs]($heading.id('git-lfs'))
 

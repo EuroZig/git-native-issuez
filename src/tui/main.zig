@@ -22,6 +22,138 @@ const local_time = issuez.local_time;
 
 const GitProcess = issuez.backend.GitProcess;
 const App = app_mod.App(GitProcess);
+const Attachment = issuez.model.issue.Attachment;
+
+/// Attachments sent to the terminal as images, once each: by UUID, so
+/// they hold for the session (an attachment never changes). Bytes not in
+/// this clone are fetched in the background, once per issue.
+const Images = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    vx: *vaxis.Vaxis,
+    writer: *std.Io.Writer,
+    app: *App,
+    loop: *vaxis.Loop(Event),
+    environ_map: *const std.process.Environ.Map,
+    /// Null: it can't be shown, don't try again.
+    sent: std.StringHashMapUnmanaged(?vaxis.Image) = .empty,
+    /// Issues whose missing bytes were asked for: not again.
+    asked: std.StringHashMapUnmanaged(void) = .empty,
+    /// Waiting for the fetch, which takes one issue at a time.
+    queue: std.ArrayList([]const u8) = .empty,
+    task: ?std.Io.Future(void) = null,
+    fetching: [64]u8 = undefined,
+    fetching_len: usize = 0,
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    fn interface(self: *Images) ui.Images {
+        return .{ .context = self, .loadFn = load };
+    }
+
+    fn deinit(self: *Images) void {
+        self.stopping.store(true, .release);
+        if (self.task) |*t| t.cancel(self.io);
+        self.task = null;
+        var it = self.sent.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.*) |image| self.vx.freeImage(self.writer, image.id);
+            self.gpa.free(e.key_ptr.*);
+        }
+        self.sent.deinit(self.gpa);
+        var asked = self.asked.keyIterator();
+        while (asked.next()) |k| self.gpa.free(k.*);
+        self.asked.deinit(self.gpa);
+        self.queue.deinit(self.gpa);
+    }
+
+    fn load(context: *anyopaque, issue_id: []const u8, a: Attachment) ?vaxis.Image {
+        const self: *Images = @ptrCast(@alignCast(context));
+        if (self.sent.get(a.id)) |known| return known;
+        if (a.media != .png) return self.remember(a, null);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const files = issuez.Attachments(GitProcess).fromRepo(self.app.store.repo());
+        const content = files.read(arena.allocator(), a) catch return self.remember(a, null);
+        const bytes = switch (content) {
+            .bytes => |b| b,
+            // Not remembered: shown once fetched.
+            .missing => return self.ask(issue_id),
+            .corrupt => return self.remember(a, null),
+        };
+        // The terminal decodes PNGs itself.
+        const sent = self.vx.loadImage(arena.allocator(), self.writer, .{ .mem = bytes });
+        const image = sent catch null;
+        return self.remember(a, image);
+    }
+
+    fn remember(self: *Images, a: Attachment, image: ?vaxis.Image) ?vaxis.Image {
+        const key = self.gpa.dupe(u8, a.id) catch return image;
+        self.sent.put(self.gpa, key, image) catch self.gpa.free(key);
+        return image;
+    }
+
+    /// Fetches the issue's missing bytes, once a session.
+    fn ask(self: *Images, issue_id: []const u8) ?vaxis.Image {
+        if (issue_id.len > self.fetching.len or self.asked.contains(issue_id)) return null;
+        const key = self.gpa.dupe(u8, issue_id) catch return null;
+        self.asked.put(self.gpa, key, {}) catch {
+            self.gpa.free(key);
+            return null;
+        };
+        self.queue.append(self.gpa, key) catch return null;
+        self.next();
+        return null;
+    }
+
+    fn next(self: *Images) void {
+        if (self.task != null or self.queue.items.len == 0) return;
+        const id = self.queue.orderedRemove(0);
+        @memcpy(self.fetching[0..id.len], id);
+        self.fetching_len = id.len;
+        self.task = self.io.concurrent(work, .{self}) catch {
+            self.task = null;
+            return;
+        };
+    }
+
+    /// After `images_fetched`: what wasn't here may be now.
+    fn fetched(self: *Images) void {
+        if (self.task) |*t| t.await(self.io);
+        self.task = null;
+        self.next();
+    }
+
+    fn work(self: *Images) void {
+        defer if (!self.stopping.load(.acquire)) {
+            self.loop.postEvent(.images_fetched) catch |e| {
+                if (e == error.Canceled) self.io.recancel();
+            };
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        // No terminal to ask in: ssh and git don't.
+        var env = self.environ_map.clone(a) catch return;
+        env.put("SSH_ASKPASS_REQUIRE", "never") catch return;
+        env.put("GIT_TERMINAL_PROMPT", "0") catch return;
+        var git = GitProcess.open(self.io, self.gpa, .{
+            .path = ".",
+            .environ_map = &env,
+            .no_terminal = true,
+        }) catch return;
+        defer git.close();
+        const repo = issuez.Repo(GitProcess).open(a, &git) catch return;
+        const id = self.fetching[0..self.fetching_len];
+        const issue = (repo.find(a, id) catch return) orelse return;
+        const files = issuez.Attachments(GitProcess).fromRepo(repo);
+        const remotes = git.remoteNames(a) catch return;
+        for (remotes) |r| {
+            if (!issuez.backend.contract.isValidRemoteName(r)) continue;
+            const report = files.fetch(a, r, &.{issue}) catch continue;
+            if (report.missing.len == 0) return;
+        }
+    }
+};
 
 /// completion.zig keeps a copy for builds without the TUI.
 pub const help =
@@ -74,6 +206,8 @@ const Event = union(enum) {
     signed_in,
     /// The user's editor is done: `EditorWorker.finish`, with the edit.
     editor_done: u32,
+    /// An issue's missing image bytes were fetched, or couldn't be.
+    images_fetched,
 };
 
 /// Syncs as a task of their own with a git of their own, so the UI
@@ -1327,6 +1461,21 @@ fn run(
 
     // Without it, what others write shows when the terminal gets the
     // focus back, or on `r`.
+    // Image attachments, where the terminal draws images (kitty's
+    // protocol: Ghostty, kitty, WezTerm).
+    var images: Images = .{
+        .io = io,
+        .gpa = gpa,
+        .vx = &vx,
+        .writer = writer,
+        .app = app,
+        .loop = &loop,
+        .environ_map = environ_map,
+    };
+    defer images.deinit();
+    if (vx.caps.kitty_graphics) app.state.images = images.interface();
+    defer app.state.images = null;
+
     var live: Live = .{ .loop = &loop };
     var watcher: RepoWatcher = undefined;
     var watching = true;
@@ -1534,6 +1683,10 @@ fn run(
             .star_checked => blk: {
                 star_worker.finish();
                 app.starChecked(star_worker.checked, nowS(io));
+                break :blk null;
+            },
+            .images_fetched => blk: {
+                images.fetched();
                 break :blk null;
             },
             .star_done => blk: {

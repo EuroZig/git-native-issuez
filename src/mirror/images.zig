@@ -169,6 +169,77 @@ pub fn ofForge(r: ic.Repository, url: []const u8) bool {
     };
 }
 
+/// The attachment among `here` a URL shows, for a reader without
+/// the mirror's state (which `known` is, url to UUID): a URL in it; a link
+/// to the bytes in the repository's LFS (its last part `<uuid>.<ext>`, as
+/// `rewriteOut` writes them); or an image a forge hosts that a mirror
+/// downloaded, named by the URL's last part (`nameOf`). Null: none.
+pub fn attachmentFor(
+    url: []const u8,
+    known: []const Known,
+    here: []const Named,
+) ?[]const u8 {
+    for (known) |k| if (std.mem.eql(u8, k.url, url)) {
+        for (here) |a| if (std.mem.eql(u8, a.id, k.uuid)) return a.id;
+    };
+    if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://"))
+        return null;
+    const name = nameOf(url);
+    if (name.len > uuid_len and name[uuid_len] == '.') {
+        if (uuidAt(name, 0)) |id| for (here) |a| {
+            if (std.ascii.eqlIgnoreCase(a.id, id)) return a.id;
+        };
+    }
+    if (!hostedImage(url)) return null;
+    for (here) |a| if (std.mem.eql(u8, a.name, name)) return a.id;
+    return null;
+}
+
+/// A mirror's record: the attachment a forge's URL is.
+pub const Known = struct { uuid: []const u8, url: []const u8 };
+pub const Named = struct { id: []const u8, name: []const u8 };
+
+/// An image some forge hosts for issues, whichever forge: GitHub's
+/// attachments (on github.com or an Enterprise host) and its image hosts,
+/// Gitea's and Forgejo's `/attachments/` (Codeberg's too).
+pub fn hostedImage(url: []const u8) bool {
+    var rest = url;
+    if (std.mem.find(u8, rest, "://")) |p| rest = rest[p + 3 ..] else return false;
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    const host = rest[0..slash];
+    const path = rest[slash..];
+    return std.mem.startsWith(u8, path, "/user-attachments/assets/") or
+        std.mem.find(u8, path, "/attachments/") != null or
+        std.ascii.eqlIgnoreCase(host, "user-images.githubusercontent.com") or
+        std.ascii.eqlIgnoreCase(host, "private-user-images.githubusercontent.com");
+}
+
+test attachmentFor {
+    const named = [_]Named{
+        .{ .id = id_a, .name = "ea5d8783-c491-48a4-a733-92957174c24d" },
+        .{ .id = id_b, .name = "image.png" },
+    };
+    const gh = "https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d";
+    try testing.expectEqualStrings(id_a, attachmentFor(gh, &.{}, &named).?);
+    // Codeberg, Forgejo, Gitea.
+    try testing.expectEqualStrings(
+        id_b,
+        attachmentFor("https://codeberg.org/o/r/attachments/image.png", &.{}, &named).?,
+    );
+    // A link to the LFS bytes, any host.
+    const raw = "https://github.com/o/r/raw/0123abcd/" ++ id_b ++ ".png";
+    try testing.expectEqualStrings(id_b, attachmentFor(raw, &.{}, &named).?);
+    // Not a forge's image: no guess by name.
+    try testing.expectEqual(null, attachmentFor("https://example.com/image.png", &.{}, &named));
+    // The mirror's record wins, for any URL.
+    const known = [_]Known{.{ .uuid = id_b, .url = "https://example.com/x" }};
+    try testing.expectEqualStrings(id_b, attachmentFor("https://example.com/x", &known, &named).?);
+    // A record of an attachment the issue hasn't: none.
+    const other = [_]Known{.{ .uuid = id_b, .url = gh }};
+    try testing.expectEqualStrings(id_a, attachmentFor(gh, &other, named[0..1]).?);
+    try testing.expectEqual(null, attachmentFor("attachment:x", &.{}, &named));
+}
+
 /// The name a download gets: the URL's last part, or "image".
 pub fn nameOf(url: []const u8) []const u8 {
     var u = url;

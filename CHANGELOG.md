@@ -10,6 +10,20 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [0.7.1] - 2026-12-03
 
+### Added
+
+- The TUI draws image attachments that a description or comment links
+  (`![alt](attachment:<id>)`, the `<img>` tags GitHub writes for pasted
+  images, or a GitHub, Codeberg, Forgejo or Gitea image URL whose bytes a
+  mirror downloaded) in place, in terminals with the kitty
+  graphics protocol (Ghostty, kitty, WezTerm): PNGs, scaled down to the
+  width, at most 24 rows tall, clipped when scrolled. Bytes not in the clone
+  are fetched in the background. Elsewhere, and for JPEG and WebP, the
+  caption names the attachment.
+- docs/mirror.md, the site and the README: setting up issuez-sync for
+  GitHub and Codeberg from this repository's reference setup, with
+  Codeberg's dispatch workflow and a Codeberg-only workflow.
+
 ### Fixed
 
 - A comment whose first paragraph spans several lines (a Markdown list,
@@ -23,6 +37,12 @@ versions may change the library API; the on-disk format only ever grows (see
   `MANPATH` too, on Linux and macOS: the release's packslip bundle lists
   them. Installed with 0.7.0, mise found `git-issue` and its completions
   only.
+- A commit that only adds or removes attachments, with the subject the tool
+  writes for it ("Add attachment"), is an update, not a comment: a mirror
+  downloading a forge's image no longer posts "Add attachment" back to the
+  forge as a comment, and `git issue attach add` without `-m` adds no
+  comment. A comment with images that reads like that subject is marked
+  `X-Message: comment` and stays one.
 
 ## [0.7.0] - 2026-12-03
 

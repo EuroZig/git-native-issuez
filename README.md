@@ -47,6 +47,7 @@ It reads and writes the format of
   - [Coding agents (MCP)](#coding-agents-mcp)
   - [Scripts and other tools](#scripts-and-other-tools)
   - [GitHub, Gitea and Forgejo](#github-gitea-and-forgejo)
+  - [Mirroring in CI: GitHub and Codeberg](#mirroring-in-ci-github-and-codeberg)
 - [Using the library](#using-the-library)
 - [Docs](#docs)
 - [Installing in detail](#installing-in-detail)
@@ -157,7 +158,9 @@ the same on a terminal, and prints the text as written into a pipe or a
 file, or with `--raw`; `--color never` or `NO_COLOR` leaves the styling
 out, `--color always` renders into a pipe too. The Markdown is
 [markdownz](https://github.com/StaffinityAI/markdownz)'s: no raw HTML,
-entities or bare URLs.
+entities or bare URLs. In the TUI, image attachments the text links
+(also as GitHub's `<img>` tags) are drawn in place where the terminal has
+the kitty graphics protocol (Ghostty, kitty, WezTerm), PNGs for now.
 
 The board (`2`) is in your order: drag a card to a place in its column or
 in another one, where a line shows where it lands, or move it with `J` and
@@ -325,6 +328,27 @@ installed after this one into the same prefix overwrites ours (run
 `update-git-native-issuez` again to fix it). Upstream's
 [Platform Bridges](https://github.com/remenoscodes/git-native-issue#platform-bridges)
 cover providers, tokens and options.
+
+### Mirroring in CI: GitHub and Codeberg
+
+The [issuez-sync](https://github.com/marketplace/actions/issuez-sync)
+action runs `git issue sync` in GitHub Actions or Forgejo Actions: an
+issue's event mirrors that issue within a minute, an hourly and a daily
+run catch the rest. This repository's own setup is the reference to copy:
+[`.gitissuez`](.gitissuez) names the forges,
+[`.github/workflows/issuez.yml`](.github/workflows/issuez.yml) sets every
+input of the action and reads every output.
+
+- **GitHub:** copy both files and change the mirror's `url`; the job's own
+  token is enough. Start with **Run workflow** and `dry-run` on.
+- **Codeberg too:** add it to `.gitissuez`, a mirror account's token to
+  `tokens` (`codeberg: ${{ secrets.CODEBERG_TOKEN }}`), and on Codeberg a
+  small workflow that hands its issue events to GitHub's run.
+- **Codeberg only:** the same action in Forgejo Actions,
+  `uses: https://codeberg.org/EuroZig/issuez-sync@v1`.
+
+The steps, both workflows and the action's inputs and outputs:
+[docs/mirror.md, The reference setup](docs/mirror.md#the-reference-setup).
 
 ## Using the library
 
