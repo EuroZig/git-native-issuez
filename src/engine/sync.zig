@@ -284,6 +284,9 @@ pub const PushReport = struct {
     /// The issues and milestones it sent, in order; `tip` null for a
     /// purged issue's delete.
     refs: []const Pushed = &.{},
+    /// What the remote said while it took the push (its `remote:` lines,
+    /// a server's hook's notices), in order.
+    messages: []const []const u8 = &.{},
 
     pub const Pushed = struct { namespace: Namespace, id: []const u8, tip: ?Oid };
 };
@@ -1566,6 +1569,7 @@ pub fn Sync(comptime B: type) type {
             }
 
             var sent: std.ArrayList(PushReport.Pushed) = .empty;
+            var said: std.ArrayList([]const u8) = .empty;
             var round: usize = 0;
             while (round < push_rounds) : (round += 1) {
                 skipped.clearRetainingCapacity();
@@ -1579,6 +1583,7 @@ pub fn Sync(comptime B: type) type {
                     report.merges = merges.items;
                     report.refs = sent.items;
                     report.skipped = skipped.items;
+                    report.messages = said.items;
                     return report;
                 }
                 // All bytes before any ref, so a failed upload pushes
@@ -1594,6 +1599,7 @@ pub fn Sync(comptime B: type) type {
                     const chunk = todo[start..end];
                     start = end;
                     const result = try self.pushChunk(arena, remote, chunk, &view);
+                    try said.appendSlice(arena, result.messages);
                     var batch: Batch = .{};
                     for (result.refs) |p| {
                         if (p.status == .rejected) {
@@ -1634,6 +1640,7 @@ pub fn Sync(comptime B: type) type {
                     report.merges = merges.items;
                     report.refs = sent.items;
                     report.skipped = skipped.items;
+                    report.messages = said.items;
                     return report;
                 }
                 // The remote has changes we don't. Merge, then retry.
@@ -1816,6 +1823,7 @@ pub fn Sync(comptime B: type) type {
                 try std.fmt.allocPrint(arena, "{s}:{s}", .{ p.name, p.name }),
             );
             var refs: std.ArrayList(contract.PushedRef) = .empty;
+            var messages: std.ArrayList([]const u8) = .empty;
             if (specs.items.len > 0) {
                 const r = try self.b().push(
                     arena,
@@ -1824,13 +1832,15 @@ pub fn Sync(comptime B: type) type {
                     .{ .atomic = true },
                 );
                 try refs.appendSlice(arena, r.refs);
+                try messages.appendSlice(arena, r.messages);
             }
             if (updates.items.len > 0) {
                 if (comptime !contract.hasLeasedPush(B)) return error.LeasedPushUnsupported;
                 const r = try self.b().pushLeased(arena, self.where(remote), updates.items);
                 try refs.appendSlice(arena, r.refs);
+                try messages.appendSlice(arena, r.messages);
             }
-            return .{ .refs = refs.items };
+            return .{ .refs = refs.items, .messages = messages.items };
         }
 
         /// Uploads the objects the pending derived refs list and the

@@ -442,6 +442,9 @@ test "git issue sync works through the server" {
     const first = try alice.issue(&.{ "sync", "origin" });
     try expectSuccess(first);
     try expectContains(try s.registryText(), "2 mail:alice@example.org primary\n");
+    // The server's notice comes through, as git push shows it.
+    const notice = "remote: Registered your key as ID 2, with alice@example.org.";
+    try expectContains(first.stderr, notice);
 
     var bob = try s.user("bob", "bob@example.org", "SHA256:bob");
     try expectSuccess(try bob.issue(&.{ "sync", "origin" }));

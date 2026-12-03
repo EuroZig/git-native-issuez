@@ -10,6 +10,9 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
+- `git issue sync` and `git issue push` show what the server says while it
+  takes a push, its `remote:` lines, as `git push` does. A hook's notice,
+  such as issuez-host's "Registered your key", was lost before.
 - `issuez-host` serves repositories over SSH, from a container (`zig build
   container`). Anyone can read. A key's first push registers it with the one
   email of its commits, and the pre-receive hook applies each repository's

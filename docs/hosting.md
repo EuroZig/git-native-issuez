@@ -74,9 +74,9 @@ People need an SSH key, and git with `git issue`. They do not register first.
    ```
 
 The first push registers the key, with the one email that the push's commits
-use. `git push` shows the server's answer,
-`Registered your key as ID 7, with you@example.org.` `git issue sync` shows
-the server's messages only when it refuses a push. `whoami` shows the ID.
+use. `git push` and `git issue sync` show the server's answer,
+`Registered your key as ID 7, with you@example.org.` Later, `whoami` shows
+the ID.
 
 The email in `git config user.email` is the account. The name is only for
 display. To commit with another email, add it first:
