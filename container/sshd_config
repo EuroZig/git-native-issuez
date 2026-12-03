@@ -3,6 +3,8 @@
 # and nothing else; issuez-host decides what the key may do.
 
 Port 22
+# The entry point's settings, such as the size limit of attachments.
+Include /etc/ssh/sshd_config.d/*.conf
 # Made by `issuez-host setup` and kept in the volume.
 HostKey /data/ssh/ssh_host_ed25519_key
 HostKey /data/ssh/ssh_host_ecdsa_key

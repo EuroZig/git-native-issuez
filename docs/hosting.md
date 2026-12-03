@@ -29,7 +29,9 @@ The server is a container: OpenSSH with one login, `git`, and
    ```
 
    On the first start, the volume has no registry, and setup reads the admin
-   variables. Later starts ignore them.
+   variables. Later starts ignore them. To change the size limit of
+   attachments, also give `-e ISSUEZ_HOST_MAX_OBJECT_BYTES=<bytes>` (see
+   Attachments).
 3. Create a repository: push to a name that does not exist yet. The URL is
    `ssh://git@<host>:2222/<name>.git`. Put everything you want to import in
    this first push, the issues included:
@@ -244,14 +246,13 @@ defaults:
 
 ```
 anonymous allow register
-user allow create comment react
+user allow create comment react attachments
 user allow own:description own:field:Title own:field:State
 admin allow all
 ```
 
 The first rule for a role replaces all its defaults. To close sign-ups,
-write `anonymous deny register`. Attachments are off for users until the
-server stores LFS objects.
+write `anonymous deny register`.
 
 ## What a push must pass
 
@@ -269,7 +270,9 @@ The hook takes these steps for each push:
    enforced (format.md §11). The policy decides whether the pusher can give
    numbers and push tombstones.
 7. It applies the policy to each new commit.
-8. If the push passes, it saves a new ID to the registry.
+8. Each attachment that a new commit adds must have its bytes on the server
+   already (see Attachments).
+9. If the push passes, it saves a new ID to the registry.
 
 The hook prints each problem, so the pusher sees why a push was refused:
 
@@ -362,13 +365,41 @@ push is an import again.
 start. A repository without a policy gets one that names the registry admins.
 Then setup bans the emails of its history that no ID has.
 
+## Attachments
+
+Images on issues (docs/attachments.md) need git-lfs 3.0 or later on the
+client. git-lfs then transfers the bytes over the same SSH connection: it
+runs `git-lfs-transfer`, which `issuez-host` serves. The server needs no
+git-lfs and no HTTP. `git issue sync` uploads the bytes before it pushes
+the refs, and `git issue attach cat` downloads them when it needs them.
+
+- Anyone can download bytes, as anyone can read.
+- An upload needs a key with an ID. The repository's policy must also give
+  the key's role the `attachments` action. The default policy gives it to
+  users, on any issue.
+- One object can have at most 15 MiB. To change the limit, start the
+  container with `-e ISSUEZ_HOST_MAX_OBJECT_BYTES=<bytes>`. The format allows
+  at most 64 MiB. `git issue` itself refuses more than 5 MiB, until a user
+  raises its limit.
+- The server makes sure that the SHA-256 and the size of each object match.
+  It does not check that the bytes are an image.
+- A push that adds an attachment is refused if the server does not have its
+  bytes. Then readers can always fetch them.
+- A registry admin's upload to a name that does not exist creates the
+  repository, as a push does. Thus a first sync of a project with
+  attachments imports it.
+
+The bytes are stored as git-lfs stores them, in
+`/data/repos/<name>.git/lfs/objects/`. The server does not support LFS
+locks.
+
 ## The data directory
 
 All of the server's data is in one directory, `/data` in the container. To use
 another directory, set `ISSUEZ_HOST_DATA` or give `issuez-host --data <dir>`.
 
 ```
-/data/repos/<name>.git    the repositories (bare)
+/data/repos/<name>.git    the repositories (bare), with their lfs/objects/
 /data/registry.git        the registry and the registry policy
 /data/registry.lock       the registry lock
 /data/hooks/pre-receive   a link to issuez-host, for core.hooksPath
@@ -412,13 +443,18 @@ These risks remain:
   `alice@` as one email.
 - A key that someone steals acts as its ID until somebody removes it with
   `keys remove`, or bans it.
+- The server does not delete attachment bytes that nothing references any
+  more. Until it does, a purge does not remove the bytes of a purged
+  comment's attachments from the server.
+- The size limit of one object and the upload rule are the only limits on
+  disk use. There is no quota per repository or per user.
 
 ## Not built yet
 
 - A terminal UI over SSH: sign-up and key management, then the issuez TUI,
   read-only for anonymous keys.
 - Issue numbers that the server gives (`X-Number`).
-- Attachments: for these, the server must store LFS objects over SSH.
+- Deleting attachment bytes that nothing references any more.
 - Reads and pushes over HTTP.
 - Rate limits, IP bans, and links to GitHub accounts by their published keys.
 - Sync between several servers.

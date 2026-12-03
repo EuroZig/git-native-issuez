@@ -49,4 +49,6 @@ test {
     _ = @import("manage.zig");
     _ = @import("admin.zig");
     _ = @import("repos.zig");
+    _ = @import("pktline.zig");
+    _ = @import("lfs_transfer.zig");
 }

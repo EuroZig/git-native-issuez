@@ -530,3 +530,141 @@ test "banning an email bans the person; unbanning is one entry at a time" {
     _ = try alice.create("Still me");
     try expectRefused(try alice.push(), "alice@example.org is banned");
 }
+
+// ── Attachments: git-lfs's SSH transfer ───────────────────────────────────
+//
+// Without git-lfs: a fixed conversation of pkt-lines goes to the fake ssh's
+// stdin, and the replies come back on stdout.
+
+/// A pkt-line with `text` and an LF; `data` is sent as is.
+fn pkt(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const line = try std.fmt.allocPrint(a, fmt ++ "\n", args);
+    try out.print(a, "{x:0>4}{s}", .{ line.len + 4, line });
+}
+
+fn pktData(out: *std.ArrayList(u8), a: std.mem.Allocator, data: []const u8) !void {
+    try out.print(a, "{x:0>4}{s}", .{ data.len + 4, data });
+}
+
+/// `git-lfs-transfer <repo> <op>` as `u`, with `requests` on stdin.
+fn lfsTransfer(u: *User, repo: []const u8, op: []const u8, requests: []const u8) !Sandbox.Output {
+    const a = u.server.sb.arena();
+    const input = try std.fmt.allocPrint(a, "{s}-lfs-input", .{u.dir});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = input, .data = requests });
+    const line = u.env.get("GIT_SSH_COMMAND").?;
+    const command = try std.fmt.allocPrint(
+        a,
+        "exec {s} git@host 'git-lfs-transfer {s} {s}' < '{s}'",
+        .{ line, repo, op, input },
+    );
+    return u.run(&.{ "sh", "-c", command });
+}
+
+fn sha256Hex(data: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// version, batch, put-object, verify-object and quit for `data`.
+fn uploadRequests(a: std.mem.Allocator, data: []const u8) ![]const u8 {
+    const oid = sha256Hex(data);
+    var q: std.ArrayList(u8) = .empty;
+    try pkt(&q, a, "version 1", .{});
+    try q.appendSlice(a, "0000");
+    try pkt(&q, a, "batch", .{});
+    try pkt(&q, a, "transfer=ssh", .{});
+    try pkt(&q, a, "hash-algo=sha256", .{});
+    try q.appendSlice(a, "0001");
+    try pkt(&q, a, "{s} {d}", .{ &oid, data.len });
+    try q.appendSlice(a, "0000");
+    try pkt(&q, a, "put-object {s}", .{&oid});
+    try pkt(&q, a, "size={d}", .{data.len});
+    try q.appendSlice(a, "0001");
+    try pktData(&q, a, data);
+    try q.appendSlice(a, "0000");
+    try pkt(&q, a, "verify-object {s}", .{&oid});
+    try pkt(&q, a, "size={d}", .{data.len});
+    try q.appendSlice(a, "0000");
+    try pkt(&q, a, "quit", .{});
+    try q.appendSlice(a, "0000");
+    return q.items;
+}
+
+test "attachments: upload with an ID, download for anyone, pushes need the bytes" {
+    var s = try Server.init();
+    defer s.deinit();
+    const a = s.sb.arena();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    const id = try alice.create("Crash");
+    try expectSuccess(try alice.push());
+
+    const image = "not really a png, and nobody checks";
+    const oid = sha256Hex(image);
+
+    // A key without an ID can't upload.
+    var eve = try s.user("eve", "eve@example.org", "SHA256:eve");
+    const refused = try lfsTransfer(&eve, "p.git", "upload", try uploadRequests(a, image));
+    try expectRefused(refused, "a key without an ID can't upload");
+    try expectContains(refused.stderr, "hint: this key has no ID");
+
+    // A push whose attachment has no bytes on the server is refused.
+    const tip = std.mem.trimEnd(u8, (try alice.run(&.{
+        "git", "rev-parse", try std.fmt.allocPrint(a, "refs/issues/{s}", .{try fullId(&alice, id)}),
+    })).stdout, "\n");
+    const msg = try std.fmt.allocPrint(a,
+        "Screenshot\n\nX-Attachment: 5b0c4e0e-2b8a-4f5e-9d39-6c1c1f0f2a77 " ++
+            "image/png {d} sha256:{s} shot.png\n",
+        .{ image.len, &oid },
+    );
+    const empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const commit = std.mem.trimEnd(u8, (try alice.run(&.{
+        "git", "commit-tree", empty_tree, "-p", tip, "-m", msg,
+    })).stdout, "\n");
+    const ref = try std.fmt.allocPrint(a, "refs/issues/{s}", .{try fullId(&alice, id)});
+    try expectSuccess(try alice.run(&.{ "git", "update-ref", ref, commit }));
+    try expectRefused(try alice.push(), "the bytes of attachment shot.png");
+
+    // Alice uploads them; then the push goes through.
+    const up = try lfsTransfer(&alice, "p.git", "upload", try uploadRequests(a, image));
+    try expectSuccess(up);
+    const action = try std.fmt.allocPrint(a, "{s} {d} upload\n", .{ &oid, image.len });
+    try expectContains(up.stdout, action);
+    const stored = try std.fmt.allocPrint(
+        a,
+        "{s}/lfs/objects/{s}/{s}/{s}",
+        .{ s.served, oid[0..2], oid[2..4], &oid },
+    );
+    try testing.expectEqualStrings(
+        image,
+        try std.Io.Dir.cwd().readFileAlloc(testing.io, stored, a, .limited(1024)),
+    );
+    try expectSuccess(try alice.push());
+
+    // Anyone downloads, even without an ID.
+    var q: std.ArrayList(u8) = .empty;
+    try pkt(&q, a, "get-object {s}", .{&oid});
+    try pkt(&q, a, "size={d}", .{image.len});
+    try q.appendSlice(a, "0000");
+    try pkt(&q, a, "quit", .{});
+    try q.appendSlice(a, "0000");
+    const down = try lfsTransfer(&eve, "p", "download", q.items);
+    try expectSuccess(down);
+    try expectContains(down.stdout, image);
+}
+
+/// The full ID of an issue from its short one.
+fn fullId(u: *User, short: []const u8) ![]const u8 {
+    const list = [_][]const u8{
+        "git", "for-each-ref", "--format=%(refname:lstrip=2)", "refs/issues/",
+    };
+    const out = try u.run(&list);
+    var it = std.mem.tokenizeScalar(u8, out.stdout, '\n');
+    while (it.next()) |name| if (std.mem.startsWith(u8, name, short)) return name;
+    return error.TestUnexpectedResult;
+}

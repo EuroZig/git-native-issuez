@@ -6,6 +6,10 @@
 //!   banned;
 //! - `git-receive-pack '<name>.git'` (a push): any key that isn't banned;
 //!   the pre-receive hook decides, from `ISSUEZ_KEY`;
+//! - `git-lfs-transfer '<name>.git' upload|download`, the bytes of
+//!   attachments (`lfs_transfer.zig`): downloads for any key that isn't
+//!   banned, uploads for a key with an ID whose role the repository's
+//!   policy gives `attachments`;
 //! - the management commands (`help`, `whoami`, `keys`, `emails`, `repo`);
 //! - nothing: the TUI.
 //!
@@ -23,6 +27,8 @@ const manage = @import("manage.zig");
 const admin = @import("admin.zig");
 const repos = @import("repos.zig");
 const policy_mod = @import("policy.zig");
+const lfs_transfer = @import("lfs_transfer.zig");
+const issuez = @import("issuez");
 
 /// The environment variable the hook reads the pusher's key from.
 pub const key_env = "ISSUEZ_KEY";
@@ -57,6 +63,8 @@ pub const Request = union(enum) {
     receive_pack: []const u8,
     /// `help`, `whoami`, `keys`, `emails`, `repo`, with their arguments.
     manage: []const []const u8,
+    /// git-lfs's transfer of attachment bytes.
+    lfs: struct { path: []const u8, op: lfs_transfer.Operation },
 };
 
 const management = [_][]const u8{ "help", "whoami", "keys", "emails", "admin", "repo" };
@@ -74,6 +82,15 @@ pub fn parseRequest(arena: Allocator, command: ?[]const u8) ParseError!Request {
     const first = words.items[0];
 
     for (management) |m| if (std.mem.eql(u8, first, m)) return .{ .manage = words.items };
+
+    // `git-lfs-transfer <path> upload|download`, the words quoted or not.
+    if (std.mem.eql(u8, first, "git-lfs-transfer")) {
+        if (words.items.len != 3) return error.NotAllowed;
+        const op_word = std.mem.trim(u8, words.items[2], "'");
+        const op = std.meta.stringToEnum(lfs_transfer.Operation, op_word) orelse
+            return error.NotAllowed;
+        return .{ .lfs = .{ .path = try repoPath(words.items[1]), .op = op } };
+    }
 
     // `git-upload-pack 'x.git'`, or `git upload-pack 'x.git'`.
     var verb = first;
@@ -114,6 +131,9 @@ pub const Plan = union(enum) {
     repo: []const []const u8,
     /// Push-to-create: make the repository, then receive the push.
     create: []const u8,
+    /// Serve git-lfs's transfer. `exists` false: an admin's upload to a
+    /// free name, which creates the repository.
+    lfs: struct { name: []const u8, op: lfs_transfer.Operation, exists: bool },
 };
 
 /// `is_admin`: the key is a registry admin's.
@@ -134,6 +154,13 @@ pub fn plan(
             // parseRequest only makes `manage` of the words in `management`.
             for (manage.commands) |c| if (std.mem.eql(u8, words[0], c)) return .{ .manage = words };
             unreachable;
+        },
+        .lfs => |l| {
+            const name = try layout_mod.fullRepoName(ctx.arena, l.path);
+            const path = try ctx.layout.repo(ctx.arena, name) orelse return notFound(ctx, name);
+            const exists = if (std.Io.Dir.cwd().access(ctx.io, path, .{})) true else |_| false;
+            if (!exists and !(l.op == .upload and is_admin)) return notFound(ctx, name);
+            return .{ .lfs = .{ .name = name, .op = l.op, .exists = exists } };
         },
         .upload_pack, .receive_pack => |typed| {
             const upload = request == .upload_pack;
@@ -250,7 +277,103 @@ pub fn main(ctx: *Context, args: []const []const u8) u8 {
             return execGit(ctx, fingerprint, argv, true);
         },
         .exec => |e| return execGit(ctx, fingerprint, e.argv, e.set_key),
+        .lfs => |l| {
+            const reg = if (registry) |*r| &r.registry else null;
+            return lfs(ctx, fingerprint, key_id, l, reg);
+        },
     }
+}
+
+/// git-lfs's transfer, served here: stdin and stdout carry its pkt-lines.
+fn lfs(
+    ctx: *Context,
+    fingerprint: []const u8,
+    key_id: registry_mod.Id,
+    l: @FieldType(Plan, "lfs"),
+    registry: ?*const registry_mod.Registry,
+) u8 {
+    const arena = ctx.arena;
+    const max_bytes = maxObjectBytes(ctx.environ_map) orelse return ctx.fatal(
+        "{s} is not a number of bytes",
+        .{max_bytes_env},
+    );
+    var path = (ctx.layout.repo(arena, l.name) catch return ctx.oom()).?;
+    if (l.op == .upload) {
+        if (key_id == .anonymous) {
+            const code = ctx.fail(
+                "a key without an ID can't upload: push your commits first, " ++
+                    "or sign up with 'ssh git@<host> emails add <email>'",
+                .{},
+            );
+            ctx.noIdHint();
+            return code;
+        }
+        if (!l.exists) path = repos.create(ctx, l.name, fingerprint, registry.?) catch |e|
+            return switch (e) {
+                error.OutOfMemory => ctx.oom(),
+                error.Reported => context.exit_fatal,
+            };
+        const allowed = uploadAllowed(ctx, path, fingerprint, key_id, registry.?) catch |e|
+            return switch (e) {
+                error.OutOfMemory => ctx.oom(),
+                error.Reported => context.exit_fatal,
+            };
+        if (!allowed) return ctx.fail(
+            "the policy of {s} doesn't let you upload attachments",
+            .{l.name},
+        );
+    }
+    var in_buf: [64 * 1024]u8 = undefined;
+    var stdin = std.Io.File.stdin().readerStreaming(ctx.io, &in_buf);
+    const store: lfs_transfer.Store = .{ .io = ctx.io, .repo = path, .max_bytes = max_bytes };
+    lfs_transfer.serve(ctx.gpa, &stdin.interface, ctx.out, store, l.op) catch |e| switch (e) {
+        error.BadPacket => return ctx.fatal("the client sent a broken pkt-line", .{}),
+        error.OutOfMemory => return ctx.oom(),
+        else => return ctx.fatal("the transfer failed: {t}", .{e}),
+    };
+    ctx.out.flush() catch {};
+    return context.exit_ok;
+}
+
+/// The environment variable for the size limit of one object. sshd passes
+/// it to sessions (`SetEnv`, from the container's entry point).
+pub const max_bytes_env = "ISSUEZ_HOST_MAX_OBJECT_BYTES";
+
+fn maxObjectBytes(environ_map: *const std.process.Environ.Map) ?u64 {
+    const text = environ_map.get(max_bytes_env) orelse return lfs_transfer.default_max_bytes;
+    return std.fmt.parseInt(u64, text, 10) catch null;
+}
+
+/// Does the repository's policy give the key's role `attachments`? Which
+/// issue an object is for isn't known yet: `own:` counts, and the hook
+/// checks it per issue.
+fn uploadAllowed(
+    ctx: *Context,
+    path: []const u8,
+    fingerprint: []const u8,
+    key_id: registry_mod.Id,
+    registry: *const registry_mod.Registry,
+) error{ OutOfMemory, Reported }!bool {
+    const arena = ctx.arena;
+    const env = try registry_store.serverEnviron(arena, ctx.environ_map);
+    const GitProcess = issuez.backend.GitProcess;
+    var git = GitProcess.open(ctx.io, ctx.gpa, .{ .path = path, .environ_map = env }) catch |e| {
+        _ = ctx.fatal("can't open the repository: {t}", .{e});
+        return error.Reported;
+    };
+    defer git.close();
+    var diag: registry_mod.Diagnostic = .{};
+    const policy = policy_mod.load(GitProcess, &git, arena, &diag) catch |e| {
+        _ = ctx.fatal("can't read the repository's policy: {t} (line {d}: {s})", .{
+            e, diag.line, diag.message,
+        });
+        return error.Reported;
+    };
+    var emails: std.ArrayList([]const u8) = .empty;
+    for (try registry.emailsOf(arena, key_id)) |e| if (e.isExactMail() and !registry.isDormant(e))
+        try emails.append(arena, e.value);
+    const role: policy_mod.Role = if (policy.isAdmin(fingerprint, emails.items)) .admin else .user;
+    return policy.allows(role, .attachments, true);
 }
 
 /// Replaces this process with git. For a push, the hook learns the key and
@@ -298,6 +421,15 @@ test parseRequest {
     const m = try parseRequest(arena, "emails add a@x.org");
     try testing.expectEqual(3, m.manage.len);
     try testing.expectEqualStrings("add", m.manage[1]);
+
+    // git-lfs quotes its words, or not.
+    const lfs_up = try parseRequest(arena, "git-lfs-transfer '/p.git' 'upload'");
+    try testing.expectEqualStrings("p.git", lfs_up.lfs.path);
+    try testing.expectEqual(lfs_transfer.Operation.upload, lfs_up.lfs.op);
+    const lfs_down = try parseRequest(arena, "git-lfs-transfer p download");
+    try testing.expectEqual(lfs_transfer.Operation.download, lfs_down.lfs.op);
+    try testing.expectError(error.NotAllowed, parseRequest(arena, "git-lfs-transfer p.git delete"));
+    try testing.expectError(error.NotAllowed, parseRequest(arena, "git-lfs-transfer p.git"));
 
     try testing.expectError(error.NotAllowed, parseRequest(arena, "git-upload-archive 'p.git'"));
     try testing.expectError(error.NotAllowed, parseRequest(arena, "sh -c 'id'"));
@@ -365,6 +497,22 @@ test plan {
     try testing.expect(try plan(&ctx, .{ .receive_pack = "new.git" }, user, false) == .refuse);
     try testing.expect(try plan(&ctx, .{ .upload_pack = "new.git" }, user, true) == .refuse);
     try testing.expect(try plan(&ctx, .{ .receive_pack = "../x.git" }, user, true) == .refuse);
+    // git-lfs: downloads for anyone, an admin's upload to a free name
+    // creates it, the rest of the free names are not found.
+    const read_req: Request = .{ .lfs = .{ .path = "project", .op = .download } };
+    const down = try plan(&ctx, read_req, .anonymous, false);
+    try testing.expect(down.lfs.exists and down.lfs.op == .download);
+    const up_new = try plan(&ctx, .{ .lfs = .{ .path = "new", .op = .upload } }, user, true);
+    try testing.expect(!up_new.lfs.exists);
+    try testing.expectEqualStrings("new.git", up_new.lfs.name);
+    const free = [_]lfs_transfer.Operation{ .download, .upload };
+    for (free) |op| try testing.expectEqualStrings(
+        "repository 'new.git' not found",
+        (try plan(&ctx, .{ .lfs = .{ .path = "new", .op = op } }, user, false)).refuse,
+    );
+    const banned_lfs = try plan(&ctx, read_req, .banned, false);
+    try testing.expect(banned_lfs == .refuse);
+
     const whoami = [_][]const u8{"whoami"};
     try testing.expect(try plan(&ctx, .{ .manage = &whoami }, .anonymous, false) == .manage);
     const repo = [_][]const u8{ "repo", "list" };

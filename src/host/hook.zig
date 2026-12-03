@@ -35,6 +35,8 @@ const shell = @import("shell.zig");
 const admin = @import("admin.zig");
 const repos = @import("repos.zig");
 const tree_file = @import("tree_file.zig");
+const lfs_transfer = @import("lfs_transfer.zig");
+const attachment_fmt = issuez.format.attachment;
 
 pub const help =
     \\usage: issuez-host pre-receive
@@ -211,6 +213,7 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
         }) catch {};
         refused = true;
     }
+    if (missingBytes(ctx, verdicts)) refused = true;
     if (refused) return ctx.fail("push refused", .{});
     // Who may push the policy came first; now what it says must parse, or
     // it would refuse every later push.
@@ -242,7 +245,8 @@ fn importPush(
     const is_admin = admin.isRegistryAdmin(arena, &snap.registry, reg_policy, fingerprint) catch
         return ctx.oom();
     if (!is_admin) return ctx.fail("only a registry admin may import into a new repository", .{});
-    if (printProblems(ctx, verdicts)) return ctx.fail("push refused", .{});
+    if (printProblems(ctx, verdicts) or missingBytes(ctx, verdicts))
+        return ctx.fail("push refused", .{});
     if (checkPushedPolicy(ctx, served, updates)) |code| return code;
 
     var banned: std.ArrayList([]const u8) = .empty;
@@ -269,6 +273,32 @@ fn importPush(
         return ctx.fatal("can't clear the import mark: {t}", .{e});
     ctx.err.writeAll("Imported. From now on, pushes here are checked as usual.\n") catch {};
     return context.exit_ok;
+}
+
+/// Prints each attachment that a new commit adds and whose bytes the
+/// server doesn't store; true when there is one. git issue sync uploads
+/// the bytes before the refs, so readers can always fetch them.
+fn missingBytes(ctx: *Context, verdicts: []const push_check.Verdict) bool {
+    // The hook runs in the repository's git directory.
+    const store: lfs_transfer.Store = .{ .io = ctx.io, .repo = "." };
+    var missing = false;
+    for (verdicts) |v| for (v.new_commits) |c| {
+        if (c.parents.len > 1) continue;
+        const block = issuez.format.trailers.parse(ctx.arena, c.message, .{}) catch continue;
+        for (block.trailers) |t| {
+            if (!std.ascii.eqlIgnoreCase(t.key, attachment_fmt.add_key)) continue;
+            const spec = attachment_fmt.parseSpec(t.value) orelse continue;
+            const sha = spec.sha256.slice();
+            if (store.size(sha) == spec.size) continue;
+            ctx.err.print(
+                "error: {s}: the bytes of attachment {s} ({s}) are not on the server. " ++
+                    "git issue sync uploads them before it pushes.\n",
+                .{ v.update.ref, spec.name, sha },
+            ) catch {};
+            missing = true;
+        }
+    };
+    return missing;
 }
 
 /// Prints the format check's problems; true when any refuses the push.

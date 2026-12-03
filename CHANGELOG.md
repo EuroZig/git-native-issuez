@@ -17,8 +17,9 @@ versions may change the library API; the on-disk format only ever grows (see
   container`). Anyone can read. A key's first push registers it with the one
   email of its commits, and the pre-receive hook applies each repository's
   policy to every push: who may create, comment, change which fields, and so
-  on. People manage their keys and emails over ssh, and admins ban emails and
-  domains. See [docs/hosting.md](docs/hosting.md).
+  on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
+  the client. People manage their keys and emails over ssh, and admins ban
+  emails and domains. See [docs/hosting.md](docs/hosting.md).
 
 ### Fixed
 
