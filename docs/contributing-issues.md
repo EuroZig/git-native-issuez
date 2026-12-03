@@ -31,7 +31,8 @@ yourself to change your mind). Sending takes your own token: sign in
 with `git issue auth login` first ([auth.md](auth.md)). The forge is
 `.gitissuez`'s primary mirror, else the one the remote's URL names.
 
-From then on `git issue sync` sends instead of pushing:
+From then on `git issue sync` sends instead of pushing (`--no-send`
+pushes instead, once; `--dry-run` says what would go):
 
 - issues you opened: their title and description;
 - on your own issues: title, description, close (with a reason), reopen;
@@ -95,7 +96,7 @@ push is refused, and sends the same way.
    People with push access who trusted the primary mirror and saved a
    token for its forge post their own new issues and comments there as
    themselves, before each push; the mirror links them instead of posting
-   copies (`git config issue.sendAsMe false` turns it off;
+   copies (`git config issue.<remote>.send false` turns sending off;
    [mirror.md](mirror.md#as-yourself-with-push-access)).
 4. Moderate on the forge: a conversation you lock there is locked here and
    on the other forges, and comments from here wait until it is unlocked;

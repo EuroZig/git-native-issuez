@@ -28,7 +28,8 @@ too, which is all a cron host or a container needs. Without a token,
 $ git issue import                           # the forge of the remote's URL
 $ git issue import github:owner/repo --state all
 $ git issue import forgejo:owner/repo        # codeberg.org
-$ git issue import forgejo:owner/repo --url https://git.example.com
+$ git issue import forgejo:git.example.com/owner/repo
+$ git issue import https://codeberg.org/owner/repo
 $ git issue import gitea:owner/repo --dry-run
 ```
 

@@ -32,6 +32,7 @@ pub const help =
     \\   --name <name>         Display name instead of the file name (add, one file)
     \\   --remote <remote>     Fetch from this remote (default: every remote)
     \\   --json                JSON array of attachments (ls; docs/json.md)
+    \\   --local               Here only, though this clone sends through a forge
     \\   -h, --help            Show this help
     \\
 ;
@@ -56,6 +57,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var as_json = false;
     if (common.parseArgs(ctx, argv[1..], .{
         .command = "attach",
+        .writes = true,
         .help = help,
         .positionals = .{ .words = &words },
         .flags = &.{

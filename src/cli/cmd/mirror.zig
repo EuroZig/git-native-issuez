@@ -17,96 +17,127 @@ const repo_config = issuez.repo_config;
 const AnyForge = imp.connect.AnyForge;
 
 pub const help =
-    \\usage: git issue mirror status
-    \\       git issue mirror trust [<name>...]
-    \\       git issue mirror people
-    \\       git issue mirror link [--reject] [--list]
+    \\usage: git issue mirror <subcommand> [options]
     \\
-    \\Set up the forges `.gitissuez` names ([mirror "<name>"]), whose issues
-    \\`git issue sync` keeps the same as this repository's, both ways (see
-    \\docs/mirror.md). Running them is git issue sync's: --mirror <name>
-    \\picks some, --no-remote leaves the git remote out.
+    \\Set up the forges whose issues `git issue sync` keeps the same as this
+    \\repository's, both ways: the [mirror "<name>"] sections of `.gitissuez`,
+    \\committed with the code (docs/mirror.md). A clone runs a forge only once
+    \\it trusts its URL, and a sync runs them by default only in CI; elsewhere
+    \\with --mirror <name>, or --no-remote for the forges only.
     \\
-    \\status  each mirror: trusted here, its last change, what it holds
-    \\trust   trust the URLs `.gitissuez` names, in this clone's git config;
-    \\        a mirror runs only once trusted
-    \\link    issues on a forge that look like one here (same title, opened
-    \\        within a minute) wait, neither imported nor sent; --list shows
-    \\        them, link pairs them, --reject keeps them apart for good
-    \\people  logins seen on the mirrors that no [person] names, as sections
-    \\        to paste into .gitissuez (one identity per person across forges)
+    \\Subcommands:
+    \\   add <address>         Add a forge to .gitissuez and trust it here
+    \\   remove <mirror>       Remove a forge from .gitissuez; this clone stops trusting it
+    \\   status [<mirror>...]  Each forge: trusted here, its last change, what it holds
+    \\   trust [<mirror>...]   Trust the forges' URLs in this clone (--off: stop trusting)
+    \\   link                  Pair issues on a forge with look-alikes here
+    \\   people                Logins seen on the forges that no [person] names
+    \\
+    \\An address is a repository's web or git URL (https://codeberg.org/acme/app)
+    \\or forge:owner/repo, forge:host/owner/repo (github, gitea, forgejo).
+    \\Without names, trust asks about each forge on a terminal and takes --all
+    \\elsewhere. link: issues on a forge that look like one here (same title,
+    \\opened within a minute) wait, neither imported nor sent; --list shows
+    \\them, link pairs them, --reject keeps them apart for good. people prints
+    \\sections to paste into .gitissuez (one identity per person across forges).
     \\
     \\Options:
-    \\   -h, --help          Show this help
+    \\   --name <name>     add: the mirror's name (default: from the host, like codeberg)
+    \\   --primary         add: the primary, whose numbers this repository's #n follow
+    \\   --forge <forge>   add: github, gitea or forgejo, for a host git issue can't tell
+    \\   --off             trust: stop trusting them
+    \\   --all             trust: every forge .gitissuez names, without asking
+    \\   --list            link: list the pairs only
+    \\   --reject          link: keep them apart for good
+    \\   -h, --help        Show this help
     \\
 ;
 
 pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "status")) return status(B, ctx, argv[1..]);
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "trust")) return trust(B, ctx, argv[1..]);
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "people")) return people(B, ctx, argv[1..]);
-    if (argv.len > 0 and std.mem.eql(u8, argv[0], "link")) return link(B, ctx, argv[1..]);
-    if (argv.len > 0 and common.isHelp(argv[0])) {
+    const sub = if (argv.len > 0) argv[0] else {
+        ctx.out.writeAll(help) catch {};
+        return common.exit_error;
+    };
+    if (common.isHelp(sub)) {
         ctx.out.writeAll(help) catch {};
         return common.exit_ok;
     }
-    ctx.err.writeAll(
-        "error: the mirrors run with git issue sync now:\n" ++
-            "       git issue sync                    the remote and every mirror trusted here\n" ++
-            "       git issue sync --mirror <name>    only that one (repeatable)\n" ++
-            "       git issue sync --no-remote        the forges only\n" ++
-            "       with --issue, --full, --dry-run, --confirm, --max-writes, --json\n",
-    ) catch {};
-    return exit_setup;
+    const Sub = enum { add, remove, status, trust, link, people };
+    const which = std.meta.stringToEnum(Sub, sub) orelse {
+        ctx.err.print(
+            "error: unknown mirror command '{s}': add, remove, status, trust, link or people\n",
+            .{sub},
+        ) catch {};
+        return common.exit_error;
+    };
+    return switch (which) {
+        .add => add(B, ctx, argv[1..]),
+        .remove => remove(B, ctx, argv[1..]),
+        .status => status(B, ctx, argv[1..]),
+        .trust => trust(B, ctx, argv[1..]),
+        .link => link(B, ctx, argv[1..]),
+        .people => people(B, ctx, argv[1..]),
+    };
 }
 
-/// The mirrors a sync runs: those `names` names, which must be trusted,
-/// or with none named every one this clone trusts (the others are
-/// skipped with the hint). Null after printing why (exit 2); empty when
-/// there is none.
+/// The mirror `.gitissuez` names `name`; null after saying which it names.
+pub fn named(ctx: anytype, cfg: repo_config.RepoConfig, name: []const u8) ?repo_config.Mirror {
+    if (cfg.mirror(name)) |m| return m;
+    ctx.err.print("error: .gitissuez names no mirror '{s}'; ", .{name}) catch {};
+    if (cfg.mirrors.len == 0) ctx.err.writeAll("it names none") catch {};
+    for (cfg.mirrors, 0..) |m, i| {
+        ctx.err.print("{s}{s}", .{ if (i == 0) "mirrors: " else ", ", m.name }) catch {};
+    }
+    ctx.err.writeAll("\n") catch {};
+    return null;
+}
+
+pub const Selection = struct {
+    /// Trusted here: these run.
+    run: []const repo_config.Mirror = &.{},
+    /// Named, or with none named in `.gitissuez`, but not trusted here.
+    untrusted: []const repo_config.Mirror = &.{},
+};
+
+/// The mirrors a sync takes: those `names` names, or with none named
+/// every one `.gitissuez` names. Null after printing why (exit 2).
 pub fn select(
     comptime B: type,
     ctx: *context.Context(B),
     repo: issuez.engine.Repo(B),
     names: []const []const u8,
-) ?[]const repo_config.Mirror {
+) ?Selection {
     const cfg = ctx.repo_config orelse {
-        if (names.len == 0) return &.{};
+        if (names.len == 0) return .{};
         _ = configOrFail(B, ctx);
         return null;
     };
-    if (names.len == 0 and cfg.mirrors.len == 0) return &.{};
+    if (names.len == 0 and cfg.mirrors.len == 0) return .{};
     for (cfg.problems) |p| ctx.err.print(".gitissuez:{d}: {s}\n", .{ p.line, p.message }) catch {};
-    for (names) |n| if (cfg.mirror(n) == null) {
-        ctx.err.print("error: .gitissuez names no mirror '{s}'\n", .{n}) catch {};
-        return null;
-    };
-    var chosen: std.ArrayList(repo_config.Mirror) = .empty;
-    for (cfg.mirrors) |m| {
-        if (names.len > 0) {
-            for (names) |n| {
-                if (std.mem.eql(u8, n, m.name)) break;
-            } else continue;
-        }
-        if (repo_config.trusted(B, ctx.arena, repo.backend, m) catch false) {
-            chosen.append(ctx.arena, m) catch {
-                _ = common.oom(ctx.err);
-                return null;
-            };
-        } else if (names.len > 0) {
-            ctx.err.print(
-                "error: mirror '{s}' ({s}) isn't trusted in this clone; check the URL, then " ++
-                    "run `git issue mirror trust {s}`\n",
-                .{ m.name, m.url, m.name },
-            ) catch {};
+    const wanted = pick(ctx, cfg, names) orelse return null;
+    var run_list: std.ArrayList(repo_config.Mirror) = .empty;
+    var untrusted: std.ArrayList(repo_config.Mirror) = .empty;
+    for (wanted) |m| {
+        const ok = repo_config.trusted(B, ctx.arena, repo.backend, m) catch false;
+        (if (ok) &run_list else &untrusted).append(ctx.arena, m) catch {
+            _ = common.oom(ctx.err);
             return null;
-        } else ctx.err.print(
-            "note: mirror '{s}' isn't trusted in this clone, skipped: " ++
-                "check {s}, then git issue mirror trust {s}\n",
-            .{ m.name, m.url, m.name },
-        ) catch {};
+        };
     }
-    return chosen.items;
+    return .{ .run = run_list.items, .untrusted = untrusted.items };
+}
+
+/// One line on mirrors not trusted here: an error when they were to run,
+/// else a note that they were skipped.
+pub fn untrustedLine(ctx: anytype, mirrors: []const repo_config.Mirror, skipped: bool) void {
+    const w = ctx.err;
+    const head = if (skipped) "note: skipped, not" else "error: not";
+    w.print("{s} trusted in this clone: ", .{head}) catch {};
+    for (mirrors, 0..) |m, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", m.name }) catch {};
+    w.writeAll("; check their URLs (git issue mirror status), " ++
+        "then git issue mirror trust") catch {};
+    for (mirrors) |m| w.print(" {s}", .{m.name}) catch {};
+    w.writeAll("\n") catch {};
 }
 
 /// `--issue`s, for `mirrors`. Null after printing why (exit 2).
@@ -265,7 +296,8 @@ pub fn run(
     var opened: usize = 0;
     defer for (conns[0..opened]) |*c| c.deinit();
     for (mirrors, 0..) |m, i| {
-        conns[i] = forgeOf(B, ctx, m, flags.transport) orelse return exit_setup;
+        conns[i] = forgeOf(B, ctx, m, flags.transport) orelse
+            return setupFailed(ctx, flags, m.name, error.InvalidProvider, "");
         opened += 1;
         forges[i] = conns[i].forge;
         targets.append(arena, .{ .name = m.name, .forge = &forges[i], .primary = m.primary }) catch
@@ -293,7 +325,8 @@ pub fn run(
         };
     if (!flags.dry_run) {
         const hub = remoteUnchecked(B, ctx, local_repo.backend, remote, mirrors);
-        if (!visibilityOk(B, ctx, cfg, mirrors, forges, hub)) return exit_setup;
+        if (visibilityRefuses(B, ctx, cfg, mirrors, forges, hub)) |no|
+            return setupFailed(ctx, flags, no.mirror, no.err, no.problem);
     }
     var repo = local_repo;
     var preview: if (B == issuez.GitProcess) ?B.Import else ?void = null;
@@ -355,6 +388,25 @@ pub fn run(
     return exitOf(result);
 }
 
+/// A mirror that couldn't run, in `flags.result`'s failures (exit 2).
+fn setupFailed(
+    ctx: anytype,
+    flags: RunFlags,
+    name: []const u8,
+    err: anyerror,
+    problem: []const u8,
+) u8 {
+    const p = flags.result orelse return exit_setup;
+    const failures = ctx.arena.dupe(issuez.mirror.run.Failure, &.{.{
+        .target = name,
+        .number = null,
+        .err = err,
+        .problem = problem,
+    }}) catch return common.oom(ctx.err);
+    p.* = .{ .pulled = &.{}, .pushed = &.{}, .failures = failures };
+    return exit_setup;
+}
+
 pub fn publishStates(
     comptime B: type,
     ctx: *context.Context(B),
@@ -399,7 +451,7 @@ pub fn canPublish(comptime B: type, ctx: *context.Context(B), forge: *AnyForge) 
         .url = r.canonical(ctx.arena) catch return false,
     };
     const one: *[1]AnyForge = @ptrCast(forge);
-    return visibilityOk(B, ctx, cfg, &.{mirror}, one, false);
+    return visibilityRefuses(B, ctx, cfg, &.{mirror}, one, false) == null;
 }
 
 /// The git remote holds this repository's issues too: one that isn't
@@ -413,9 +465,7 @@ fn remoteUnchecked(
     mirrors: []const repo_config.Mirror,
 ) bool {
     const name = remote orelse return false;
-    const key = std.fmt.allocPrint(ctx.arena, "remote.{s}.url", .{name}) catch return true;
-    const url = (backend.configGet(ctx.arena, key) catch return true) orelse return true;
-    const parsed = (issuez.import.cli.parseRemoteUrl(ctx.arena, url) catch return true) orelse
+    const parsed = (issuez.import.cli.remoteRepo(ctx.arena, backend, name) catch return true) orelse
         return true;
     for (mirrors) |m| {
         const r = m.repository() catch continue;
@@ -426,9 +476,12 @@ fn remoteUnchecked(
     return true;
 }
 
+const Refusal = struct { mirror: []const u8, err: anyerror, problem: []const u8 = "" };
+
 /// Decision 10: no push to a forge more public than the most private
-/// one in the set, unless this clone allows it.
-fn visibilityOk(
+/// one in the set, unless this clone allows it. Null when fine; else
+/// the mirror refused, printed.
+fn visibilityRefuses(
     comptime B: type,
     ctx: *context.Context(B),
     cfg: ?*const repo_config.RepoConfig,
@@ -436,10 +489,11 @@ fn visibilityOk(
     forges: []AnyForge,
     /// The git remote isn't among `mirrors`: it may be private.
     hub_unchecked: bool,
-) bool {
+) ?Refusal {
     const configured = if (cfg) |c| c.mirrors else &.{};
-    if (mirrors.len < 2 and configured.len == 0 and !hub_unchecked) return true;
-    const private = ctx.arena.alloc(bool, mirrors.len) catch return false;
+    if (mirrors.len < 2 and configured.len == 0 and !hub_unchecked) return null;
+    const oom: Refusal = .{ .mirror = mirrors[0].name, .err = error.OutOfMemory };
+    const private = ctx.arena.alloc(bool, mirrors.len) catch return oom;
     // Uninspected sources are not proof that the hub has only public data.
     var any_private = hub_unchecked;
     for (configured) |source| {
@@ -449,22 +503,24 @@ fn visibilityOk(
             if (from.eql(to)) break;
         } else any_private = true;
     }
-    if (mirrors.len == 1 and !any_private) return true;
+    if (mirrors.len == 1 and !any_private) return null;
     for (forges, private, mirrors) |*f, *p, m| {
         p.* = f.isPrivate(ctx.arena) catch |e| {
+            // The connection's, which goes before the arena.
+            const problem = ctx.arena.dupe(u8, f.problem()) catch "";
             ctx.err.print("error: mirror '{s}': {s}\n", .{
-                m.name, if (f.problem().len > 0) f.problem() else @errorName(e),
+                m.name, if (problem.len > 0) problem else @errorName(e),
             }) catch {};
-            return false;
+            return .{ .mirror = m.name, .err = e, .problem = problem };
         };
         any_private = any_private or p.*;
     }
-    if (!any_private) return true;
-    const backend = ctx.backend catch return false;
+    if (!any_private) return null;
+    const backend = ctx.backend catch |e| return .{ .mirror = mirrors[0].name, .err = e };
     for (mirrors, private) |m, p| {
         if (p) continue;
         const key = std.fmt.allocPrint(ctx.arena, "issue.mirror.{s}.allowpublic", .{m.name}) catch
-            return false;
+            return oom;
         const allowed = backend.configGet(ctx.arena, key) catch null;
         if (allowed) |v| if (std.ascii.eqlIgnoreCase(v, "true")) continue;
         ctx.err.print(
@@ -474,9 +530,9 @@ fn visibilityOk(
                 "git config issue.mirror.{s}.allowPublic true\n",
             .{ m.name, m.url, m.name },
         ) catch {};
-        return false;
+        return .{ .mirror = m.name, .err = error.Public };
     }
-    return true;
+    return null;
 }
 
 pub fn exitOf(result: issuez.mirror.run.Result) u8 {
@@ -549,6 +605,8 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         .{ h.target, h.number, h.what },
     ) catch {};
     for (result.failures) |f| {
+        // The forge that stopped the run: said below.
+        if (result.stopped) |e| if (f.err == e and f.number == null) continue;
         // A problem is " (resets at ...)" to follow the error, or its own words.
         const sep: []const u8 = if (f.problem.len == 0 or f.problem[0] == ' ') "" else ": ";
         ctx.err.print("error: {s}: {s}{s}{s}\n", .{
@@ -562,13 +620,17 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
 
 fn resultJson(s: *json.Stringify, result: issuez.mirror.run.Result) json.Error!void {
     try s.beginObject();
-    try resultFields(s, result);
+    try resultFields(s, result, null);
     try s.endObject();
 }
 
 /// A run's fields, in an object the caller opened; with no run (no
-/// mirrors), empty ones.
-pub fn resultFields(s: *json.Stringify, run_result: ?issuez.mirror.run.Result) json.Error!void {
+/// mirrors), empty ones. `problem`: what failed, when the run doesn't say.
+pub fn resultFields(
+    s: *json.Stringify,
+    run_result: ?issuez.mirror.run.Result,
+    problem: ?[]const u8,
+) json.Error!void {
     const result = run_result orelse {
         for ([_][]const u8{ "pulled", "pushed", "held", "failures" }) |f| {
             try s.objectField(f);
@@ -578,7 +640,7 @@ pub fn resultFields(s: *json.Stringify, run_result: ?issuez.mirror.run.Result) j
         try s.objectField("stopped");
         try s.write(null);
         try s.objectField("problem");
-        try s.write(null);
+        try s.write(problem);
         return;
     };
     try s.objectField("pulled");
@@ -619,7 +681,7 @@ pub fn resultFields(s: *json.Stringify, run_result: ?issuez.mirror.run.Result) j
     try s.objectField("stopped");
     try s.write(if (result.stopped) |e| @errorName(e) else null);
     try s.objectField("problem");
-    try s.write(if (result.problem.len > 0) result.problem else null);
+    try s.write(if (result.problem.len > 0) result.problem else problem);
 }
 
 /// What failed: an issue (`id`) or a forge (`target`), with the forge's
@@ -645,18 +707,20 @@ pub fn failureJson(
 }
 
 fn status(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
+    var names: std.ArrayList([]const u8) = .empty;
     if (common.parseArgs(ctx, argv, .{
         .command = "mirror status",
         .help = help,
-        .positionals = .none,
+        .positionals = .{ .words = &names },
     })) |exit| return exit;
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const cfg = configOrFail(B, ctx) orelse return exit_setup;
+    const mirrors = pick(ctx, cfg, names.items) orelse return exit_setup;
     const issues = repo.loadAll(ctx.arena) catch |e| return common.repoFailed(B, ctx, e);
     const w = ctx.out;
     var zone = issuez.local_time.load(ctx.io, ctx.gpa, ctx.environ_map);
     defer zone.deinit(ctx.gpa);
-    for (cfg.mirrors) |m| {
+    for (mirrors) |m| {
         const trusted = repo_config.trusted(B, ctx.arena, repo.backend, m) catch false;
         w.print("{s}: {s}{s}\n", .{
             m.name, m.url, if (m.primary) " (primary)" else "",
@@ -677,13 +741,7 @@ fn status(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) 
             continue;
         };
         const r = m.repository() catch continue;
-        var linked: usize = 0;
-        for (issues) |i| for (i.provider_ids) |pid| {
-            if (r.numberOf(pid) != null) {
-                linked += 1;
-                break;
-            }
-        };
+        const linked = issuez.mirror.exporter.linkedCount(r, issues);
         const changed: common.IsoDate = .{
             .time = st.last_run,
             .tz = @intCast(@divFloor(zone.offsetAt(st.last_run), 60)),
@@ -701,35 +759,237 @@ fn status(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) 
     return common.exit_ok;
 }
 
+/// The mirrors `names` names, in `.gitissuez`'s order; every one when
+/// none. Null after saying a name is unknown.
+fn pick(
+    ctx: anytype,
+    cfg: repo_config.RepoConfig,
+    names: []const []const u8,
+) ?[]const repo_config.Mirror {
+    if (names.len == 0) return cfg.mirrors;
+    for (names) |n| _ = named(ctx, cfg, n) orelse return null;
+    var out: std.ArrayList(repo_config.Mirror) = .empty;
+    for (cfg.mirrors) |m| for (names) |n| {
+        if (!std.mem.eql(u8, n, m.name)) continue;
+        out.append(ctx.arena, m) catch {
+            _ = common.oom(ctx.err);
+            return null;
+        };
+        break;
+    };
+    return out.items;
+}
+
 fn trust(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
     var names: std.ArrayList([]const u8) = .empty;
+    var off = false;
+    var all = false;
     if (common.parseArgs(ctx, argv, .{
         .command = "mirror trust",
         .help = help,
         .positionals = .{ .words = &names },
+        .flags = &.{
+            .{ "--off", .{ .on = &off } },
+            .{ "--all", .{ .on = &all } },
+        },
     })) |exit| return exit;
+    if (all and names.items.len > 0)
+        return common.fail(ctx.err, "error: --all or names, not both\n");
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const cfg = configOrFail(B, ctx) orelse return exit_setup;
-    const backend = repo.backend;
-    for (names.items) |name| {
-        for (cfg.mirrors) |m| {
-            if (std.mem.eql(u8, name, m.name)) break;
-        } else {
-            ctx.err.print("error: unknown mirror '{s}'\n", .{name}) catch {};
-            return exit_setup;
-        }
+    const mirrors = pick(ctx, cfg, names.items) orelse return exit_setup;
+    if (names.items.len == 0 and !all) {
+        // Every forge, unnamed: only with a look at their URLs.
+        if (!(std.Io.File.stdin().isTty(ctx.io) catch false)) return common.fail(
+            ctx.err,
+            "error: name the mirrors, or --all for every one .gitissuez names\n",
+        );
+        for (mirrors) |m| ctx.err.print("  {s}: {s}\n", .{ m.name, m.url }) catch {};
+        const question = if (off) "Stop trusting these here?" else "Trust these in this clone?";
+        if (!yes(ctx, question)) return common.exit_ok;
     }
-    for (cfg.mirrors) |m| {
-        if (names.items.len > 0) {
-            for (names.items) |n| {
-                if (std.mem.eql(u8, n, m.name)) break;
-            } else continue;
+    for (mirrors) |m| {
+        if (off) {
+            repo_config.untrust(B, ctx.arena, repo.backend, m.name) catch |e|
+                return common.repoFailed(B, ctx, e);
+            ctx.out.print("Not trusted here now: {s}\n", .{m.name}) catch {};
+            continue;
         }
-        const value = repo_config.trust(B, ctx.arena, backend, m) catch |e|
+        const value = repo_config.trust(B, ctx.arena, repo.backend, m) catch |e|
             return common.repoFailed(B, ctx, e);
         ctx.out.print("Trusted {s}: {s}\n", .{ m.name, value }) catch {};
     }
     return common.exit_ok;
+}
+
+/// `question [y/N]` on stderr, answered on stdin (a terminal).
+fn yes(ctx: anytype, question: []const u8) bool {
+    ctx.err.print("{s} [y/N] ", .{question}) catch {};
+    ctx.err.flush() catch {};
+    var buf: [256]u8 = undefined;
+    var rd = std.Io.File.stdin().readerStreaming(ctx.io, &buf);
+    const line = rd.interface.takeDelimiter('\n') catch null;
+    const answer = std.mem.trim(u8, line orelse return false, " \t\r\n");
+    return answer.len > 0 and (answer[0] == 'y' or answer[0] == 'Y');
+}
+
+/// `mirror add`: a forge into `.gitissuez`, as `proposeMirror` makes it
+/// of the address, trusted here; then what to do next.
+fn add(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
+    var address: ?[]const u8 = null;
+    var name_flag: ?[]const u8 = null;
+    var forge_text: ?[]const u8 = null;
+    var primary = false;
+    if (common.parseArgs(ctx, argv, .{
+        .command = "mirror add",
+        .help = help,
+        .positionals = .{ .only = .{ &address, "one address only" } },
+        .flags = &.{
+            .{ "--name", .{ .text = &name_flag } },
+            .{ "--forge", .{ .text = &forge_text } },
+            .{ "--primary", .{ .on = &primary } },
+        },
+    })) |exit| return exit;
+    const text = address orelse
+        return common.missing(ctx.err, "mirror", "the forge's address is required");
+    const given: ?contract.Forge = if (forge_text) |f| contract.Forge.parse(f) orelse
+        return common.fail(ctx.err, "error: --forge must be github, gitea or forgejo\n") else null;
+    const arena = ctx.arena;
+    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const cfg = ctx.repo_config orelse repo_config.RepoConfig{};
+    const proposal = repo_config.proposeMirror(arena, cfg, text, given) catch |e| switch (e) {
+        error.OutOfMemory => return common.oom(ctx.err),
+        error.InvalidUrl => {
+            ctx.err.print(
+                "error: not a repository's address: {s}\n" ++
+                    "       like https://codeberg.org/acme/app or forgejo:host/acme/app\n",
+                .{text},
+            ) catch {};
+            return common.exit_error;
+        },
+    };
+    const proposed = switch (proposal) {
+        .mirror => |m| m,
+        .already => |n| {
+            ctx.err.print("error: .gitissuez names that repository already: '{s}'\n", .{
+                n,
+            }) catch {};
+            return exit_setup;
+        },
+        .which_forge => |host| {
+            ctx.err.print("error: which forge runs {s}? --forge github, gitea or forgejo\n", .{
+                host,
+            }) catch {};
+            return common.exit_error;
+        },
+    };
+    const m: repo_config.Mirror = .{
+        .name = name_flag orelse proposed.name,
+        .url = proposed.url,
+        .primary = primary,
+    };
+    if (!repo_config.validMirrorName(m.name)) return common.fail(
+        ctx.err,
+        "error: --name: a letter, then letters, digits and -, at most 64\n",
+    );
+    if (cfg.mirror(m.name) != null) {
+        ctx.err.print("error: .gitissuez names a mirror '{s}' already; --name another\n", .{
+            m.name,
+        }) catch {};
+        return exit_setup;
+    }
+    // The primary first: a new file then starts with [mirrors].
+    var edits: std.ArrayList(repo_config.Edit) = .empty;
+    if (primary) edits.append(arena, .{ .set = .{
+        .section = "mirrors",
+        .key = repo_config.Setting.primary.key(),
+        .value = m.name,
+    } }) catch return common.oom(ctx.err);
+    edits.append(arena, repo_config.addMirror(m.name, m.url)) catch return common.oom(ctx.err);
+    if (!editConfig(B, ctx, repo, edits.items)) return common.exit_error;
+    // Added here by you: trusted here.
+    _ = repo_config.trust(B, arena, repo.backend, m) catch |e| return common.repoFailed(B, ctx, e);
+    const w = ctx.out;
+    w.print("Added {s} ({s}) to .gitissuez{s}, trusted in this clone. Next:\n", .{
+        m.name, m.url, if (primary) " as the primary" else "",
+    }) catch {};
+    const r = m.repository() catch unreachable;
+    const step = "  {s: <46} {s}\n";
+    if (!hasToken(B, ctx, r, m.name)) w.print(step, .{
+        std.fmt.allocPrint(arena, "git issue auth login --host {s}", .{r.host}) catch "",
+        std.fmt.allocPrint(arena, "a token for {s}", .{r.forge.displayName()}) catch "",
+    }) catch {};
+    w.print(step, .{
+        std.fmt.allocPrint(arena, "git issue sync --mirror {s} --dry-run", .{m.name}) catch "",
+        "what a sync would do",
+    }) catch {};
+    w.print(step, .{ "git add .gitissuez && git commit", "share it with every clone" }) catch {};
+    return common.exit_ok;
+}
+
+/// A token for `r` in the environment or saved by `auth login`; the
+/// helpers (git credential, gh, gt) aren't asked.
+fn hasToken(
+    comptime B: type,
+    ctx: *context.Context(B),
+    r: contract.Repository,
+    name: []const u8,
+) bool {
+    var o = forge_mod.tokenOptions(B, ctx, .{ .mirror = name });
+    o.git_credential = false;
+    o.upstream_files = false;
+    o.tools = false;
+    const token_mod = issuez.auth.token;
+    const found = token_mod.resolve(ctx.io, ctx.arena, ctx.environ_map, r.forge, r.host, o) catch
+        return false;
+    return found != null;
+}
+
+fn remove(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
+    var name: ?[]const u8 = null;
+    if (common.parseArgs(ctx, argv, .{
+        .command = "mirror remove",
+        .help = help,
+        .positionals = .{ .only = .{ &name, "one mirror at a time" } },
+    })) |exit| return exit;
+    const n = name orelse return common.missing(ctx.err, "mirror", "the mirror's name is required");
+    const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
+    const cfg = configOrFail(B, ctx) orelse return exit_setup;
+    const m = named(ctx, cfg, n) orelse return exit_setup;
+    const edits = repo_config.removeMirror(ctx.arena, cfg, m.name) catch return common.oom(ctx.err);
+    if (!editConfig(B, ctx, repo, edits)) return common.exit_error;
+    repo_config.untrust(B, ctx.arena, repo.backend, m.name) catch |e|
+        return common.repoFailed(B, ctx, e);
+    ctx.out.print(
+        "Removed {s} from .gitissuez; this clone doesn't trust it now. Its issues stay, " ++
+            "here and there.\nCommit .gitissuez to share that.\n",
+        .{m.name},
+    ) catch {};
+    return common.exit_ok;
+}
+
+/// `.gitissuez` with `edits`; false after saying why not.
+fn editConfig(
+    comptime B: type,
+    ctx: *context.Context(B),
+    repo: issuez.engine.Repo(B),
+    edits: []const repo_config.Edit,
+) bool {
+    repo_config.editFile(B, ctx.arena, repo.backend, edits) catch |e| {
+        switch (e) {
+            error.NoWorkTree => _ = common.fail(
+                ctx.err,
+                "error: a bare clone has no .gitissuez to change\n",
+            ),
+            error.InvalidName, error.InvalidValue => _ = common.fail(
+                ctx.err,
+                "error: that can't go into .gitissuez\n",
+            ),
+            else => _ = common.repoFailed(B, ctx, e),
+        }
+        return false;
+    };
+    return true;
 }
 
 fn link(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
@@ -830,7 +1090,7 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
         r.canonical(ctx.arena)) catch return common.oom(ctx.err);
     const m: repo_config.Mirror = .{ .name = name, .url = url, .primary = true };
     // Upstream's provider sync: the forge only, no git remote.
-    return run(B, ctx, repo, if (ctx.repo_config) |*c| c else null, &.{m}, .{
+    return run(B, ctx, repo, ctx.repoConfig(), &.{m}, .{
         .dry_run = dry_run,
         .import_state = state,
         .full = true,

@@ -550,6 +550,13 @@ test "theme: P's menu marks the choice and hands the new one over once" {
     try h.press(K.escape, .{});
     try testing.expectEqual(null, st.takeTheme());
     try testing.expectEqual(.light, st.theme);
+    // In an issue, P is its parent.
+    _ = try h.app.store.create(.{ .title = "Child" });
+    try h.press('1', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.detail, st.view);
+    try h.press('P', .{});
+    try testing.expect(st.modal != null and !h.shows("Colors"));
 }
 
 test "board: move cards with keys and by dragging" {
@@ -3889,6 +3896,96 @@ test "sync: a push the forge says you can't make asks whether to send through it
     try testing.expect(h.app.store.live.policy != null);
 }
 
+test "sync: what wants a token asks for it, then runs again; as you, once a session" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const Fake = struct {
+        var kinds: [4]sync_job.Kind = undefined;
+        var calls: u32 = 0;
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            kind: sync_job.Kind,
+            _: bool,
+            _: bool,
+        ) anyerror!void {
+            kinds[calls] = kind;
+            calls += 1;
+        }
+    };
+    Fake.calls = 0;
+    var context: u8 = 0;
+    h.app.runner = .{ .context = &context, .start = Fake.start };
+    var sign_in: FakeSignIn = .{ .h = h };
+    sign_in.install();
+
+    // Sending takes a token: the prompt, then the push again.
+    try h.press('Y', .{});
+    try h.press('p', .{});
+    var refused: sync_job.Summary = .{ .kind = .push };
+    refused.setRemote("origin");
+    refused.fail("sending to GitHub takes your token", .{});
+    refused.setSignIn(.github, "github.com", .send);
+    h.app.syncDone(refused, 1_700_000_000);
+    try h.draw();
+    try testing.expect(h.app.state.modal.?.prompt.secret);
+    try testing.expect(h.shows("Sign in to github.com"));
+    try testing.expect(h.shows("sending to GitHub takes your token: paste a token"));
+    const before = Fake.calls;
+    try h.typeText("ghp_secret");
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("github.com", sign_in.host);
+    try testing.expectEqual(before + 1, Fake.calls);
+    try testing.expectEqual(sync_job.Kind.push, Fake.kinds[Fake.calls - 1]);
+
+    // Not over a dialog with what the user typed: the message only.
+    h.app.state.sync.running = null;
+    try h.press('n', .{});
+    h.app.syncDone(refused, 1_700_000_010);
+    try testing.expect(h.app.state.modal.? != .prompt or !h.app.state.modal.?.prompt.secret);
+    try h.press(K.escape, .{});
+
+    // Not posted as you: said, and asked once a session.
+    var as_you: sync_job.Summary = .{ .kind = .sync };
+    as_you.setRemote("origin");
+    as_you.setSignIn(.github, "github.com", .as_you);
+    h.app.syncDone(as_you, 1_700_000_020);
+    try h.draw();
+    try testing.expect(h.app.state.modal.?.prompt.secret);
+    try h.press(K.escape, .{});
+    h.app.syncDone(as_you, 1_700_000_030);
+    try h.draw();
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(h.shows("not posted as you: no token for github.com"));
+}
+
+test "mirror: a forge that refuses the login asks for a token, then mirrors again" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    var fake: FakeMirror = .{};
+    h.app.mirror_runner = .{ .context = &fake, .start = FakeMirror.start };
+    var sign_in: FakeSignIn = .{ .h = h };
+    sign_in.install();
+    try h.press('Y', .{});
+    h.app.state.modal.?.sync_panel.mirrors = true;
+    try h.press('m', .{});
+    try testing.expectEqual(@as(u32, 1), fake.started);
+    var done: sync_job.Summary = .{};
+    done.setSignIn(.forgejo, "codeberg.org", .mirror);
+    h.app.mirrorDone(false, "mirrored, with failures: codeberg 0 in, 0 out", &done);
+    try h.draw();
+    try testing.expect(h.shows("Sign in to codeberg.org"));
+    try testing.expect(h.shows("codeberg.org refused the mirror's login"));
+    try h.typeText("tok");
+    try h.press(K.enter, .{});
+    // Refused: asked again; then taken, and the mirrors run again.
+    try testing.expect(h.shows("codeberg.org refused the token"));
+    try h.typeText("ghp_secret");
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(u32, 2), fake.started);
+    try testing.expect(fake.remote == null);
+}
+
 test "sync: an automatic one that fails turns the badge red, and the panel says why" {
     const h = try Harness.createWorld(.{ .clones = &.{
         .{ .name = "local", .config = &.{.{ .key = "remote.origin.url", .value = "sim:nowhere" }} },
@@ -4499,33 +4596,15 @@ const InlineImport = struct {
     source: FakeSource,
     job: ?Job = null,
     plans: u32 = 0,
-    /// The token `signIn` was given; it "saves" it and plans again.
-    token: ?[]const u8 = null,
     last_source: []const u8 = "",
 
     fn install(self: *InlineImport) void {
         self.h.app.import_runner = .{ .context = self, .plan = plan, .apply = apply };
     }
 
-    fn installWithSignIn(self: *InlineImport) void {
-        self.h.app.import_runner = .{
-            .context = self,
-            .plan = plan,
-            .apply = apply,
-            .sign_in = signIn,
-        };
-    }
-
-    fn signIn(context: *anyopaque, token: []const u8) anyerror!void {
-        const self: *InlineImport = @ptrCast(@alignCast(context));
-        self.token = try self.h.arena_state.allocator().dupe(u8, token);
-        self.source.check_error = null;
-        return plan(context, self.last_source);
-    }
-
     fn plan(context: *anyopaque, text: []const u8) anyerror!void {
         const self: *InlineImport = @ptrCast(@alignCast(context));
-        _ = try import_job.parseSource(text);
+        _ = try import_job.parseSource(self.h.arena_state.allocator(), text);
         self.last_source = try self.h.arena_state.allocator().dupe(u8, text);
         self.plans += 1;
         const a = self.h.arena_state.allocator();
@@ -4613,7 +4692,7 @@ test "import: a source that fails says why" {
     try testing.expectEqualStrings("", h.app.state.modal.?.prompt.input.text());
     try h.typeText("gitlab:a/b");
     try h.press(K.enter, .{});
-    try testing.expect(h.shows("github:owner/repo, or forgejo:owner/repo"));
+    try testing.expect(h.shows("the repository's URL, or github:owner/repo"));
     try testing.expect(h.app.state.modal != null);
     for (0..10) |_| try h.press(K.backspace, .{});
     try h.typeText("github:a/b");
@@ -4622,6 +4701,40 @@ test "import: a source that fails says why" {
     try testing.expect(h.shows("import from github:octo/demo failed: fake: sign in"));
 }
 
+/// Signs in inline: takes the token if it is `good`, else the forge
+/// refuses it; and stops `clears`'s error, as a saved token would.
+const FakeSignIn = struct {
+    h: *Harness,
+    good: []const u8 = "ghp_secret",
+    clears: ?*@FieldType(issuez.import.FakeSource, "check_error") = null,
+    tokens: u32 = 0,
+    host: []const u8 = "",
+
+    fn install(self: *FakeSignIn) void {
+        self.h.app.sign_in_runner = .{ .context = self, .start = start };
+    }
+
+    fn start(
+        context: *anyopaque,
+        forge: issuez.import.contract.Forge,
+        host: []const u8,
+        token: []const u8,
+    ) anyerror!void {
+        const self: *FakeSignIn = @ptrCast(@alignCast(context));
+        self.tokens += 1;
+        self.host = try self.h.arena_state.allocator().dupe(u8, host);
+        const good = std.mem.eql(u8, token, self.good);
+        if (good) if (self.clears) |c| {
+            c.* = null;
+        };
+        self.h.app.signedIn(.{
+            .forge = forge,
+            .host = self.host,
+            .outcome = if (good) .{ .saved = "ada" } else .refused,
+        });
+    }
+};
+
 test "import: refused, a token prompt signs in and reads again" {
     const h = try Harness.create();
     defer h.destroy();
@@ -4629,7 +4742,9 @@ test "import: refused, a token prompt signs in and reads again" {
         .h = h,
         .source = .{ .check_error = error.NotSignedIn, .issue_list = &import_issues },
     };
-    runner.installWithSignIn();
+    runner.install();
+    var sign_in: FakeSignIn = .{ .h = h, .clears = &runner.source.check_error };
+    sign_in.install();
     try h.press('I', .{});
     try h.typeText("github:a/b");
     try h.press(K.enter, .{});
@@ -4637,11 +4752,17 @@ test "import: refused, a token prompt signs in and reads again" {
     try testing.expect(m.* == .prompt and m.prompt.secret);
     try testing.expect(h.shows("Sign in to github.com"));
     try testing.expect(h.shows("settings/tokens/new"));
+    // Refused: asked again.
+    try h.typeText("wrong");
+    try h.press(K.enter, .{});
+    try testing.expect(h.app.state.modal.?.prompt.secret);
+    try testing.expect(h.shows("github.com refused the token"));
     try h.typeText("ghp_secret");
     try testing.expect(!h.shows("ghp_secret"));
     try testing.expect(h.shows("••••"));
     try h.press(K.enter, .{});
-    try testing.expectEqualStrings("ghp_secret", runner.token.?);
+    try testing.expectEqual(@as(u32, 2), sign_in.tokens);
+    try testing.expectEqualStrings("github.com", sign_in.host);
     try testing.expectEqual(@as(u32, 2), runner.plans);
     try testing.expect(h.shows("#1 Crash on start"));
 }
@@ -4690,7 +4811,7 @@ test "sync panel: the mirrors of .gitissuez, and m runs them" {
     try h.press('m', .{});
     try testing.expectEqual(@as(u32, 1), fake.started);
     try testing.expect(h.shows("mirroring…"));
-    h.app.mirrorDone(true, "mirrored: github 1 in, 0 out · codeberg 0 in, 1 out");
+    h.app.mirrorDone(true, "mirrored: github 1 in, 0 out · codeberg 0 in, 1 out", &.{});
     try h.draw();
     try testing.expect(h.shows("mirrored: github 1 in"));
     try testing.expect(h.app.state.modal.? == .sync_panel);
@@ -4796,6 +4917,33 @@ test "forges: F sets up the mirrors; added from a git remote, trusted, primary, 
     try h.press(K.enter, .{});
     try testing.expect(h.shows("removed example"));
     try testing.expect(std.mem.indexOf(u8, h.sim.readFile(".gitissuez").?, "example") == null);
+}
+
+test "forges: this clone's sending as you, auto, on or off" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const a = h.arena_state.allocator();
+    try h.press('F', .{});
+    try testing.expect(h.shows("This clone  git config issue.origin.send"));
+    h.app.state.modal.?.mirror_setup.select(.send);
+    try h.draw();
+    try testing.expect(h.shows("Send as you"));
+    try testing.expect(h.shows("auto  (default)"));
+    // Off: never, and nothing asked.
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Send to the forge as you (origin)"));
+    h.app.state.modal.?.menu.selected = 2;
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("false", (try h.sim.configGet(a, "issue.origin.send")).?);
+    try testing.expect(h.app.state.modal.? == .mirror_setup);
+    try testing.expect(h.shows("for origin: off"));
+    // Auto again: unset.
+    try h.press(K.enter, .{});
+    try testing.expectEqual(2, h.app.state.modal.?.menu.selected);
+    h.app.state.modal.?.menu.selected = 0;
+    try h.press(K.enter, .{});
+    try testing.expect(try h.sim.configGet(a, "issue.origin.send") == null);
+    try testing.expect(h.shows("auto  (default)"));
 }
 
 test "forges: people from the logins the forges saw, a person by hand, [issue] settings" {

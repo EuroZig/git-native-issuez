@@ -37,6 +37,7 @@ const milestone_mod = @import("../engine/milestone.zig");
 const images = @import("images.zig");
 const attachments_mod = @import("../engine/attachments.zig");
 const importer = @import("../import/Importer.zig");
+const import_cli = @import("../import/cli.zig");
 const object = @import("../backend/object.zig");
 const fields_fmt = @import("../format/fields.zig");
 const uuid_fmt = @import("../format/uuid.zig");
@@ -367,8 +368,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// attachments' LFS objects are there after the run's sync.
         fn lfsThere(self: *const Self, arena: Allocator, r: ic.Repository) bool {
             const remote = self.remote orelse return false;
-            const key = std.fmt.allocPrint(arena, "remote.{s}.url", .{remote}) catch return false;
-            const url = (self.repo.backend.configGet(arena, key) catch null) orelse return false;
+            const url = (import_cli.remoteUrl(arena, self.repo.backend, remote) catch null) orelse
+                return false;
             const want = std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{
                 r.host, r.owner, r.name,
             }) catch return false;
@@ -625,11 +626,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
             // List every forge, then pull them (a migration's source before
             // its copy), then apply them all in time order.
-            for (self.targets, 0..) |t, i| {
+            for (0..n) |i| {
                 listTarget(&ctx, i) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    result.stopped = err;
-                    result.problem = try arena.dupe(u8, t.forge.problem());
+                    try stopBy(&ctx, &result, i, err);
                     break;
                 };
             }
@@ -639,29 +639,23 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     result.stopped = err;
                 };
             }
-            if (result.stopped == null) for (0..2) |round| for (self.targets, 0..) |t, i| {
+            if (result.stopped == null) for (0..2) |round| for (0..n) |i| {
                 const copy = migratedFromTarget(&ctx, i) != null;
                 if ((round == 0) == copy or ctx.done[i]) continue;
                 pullTarget(&ctx, i) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    result.stopped = err;
-                    result.problem = try arena.dupe(u8, t.forge.problem());
+                    try stopBy(&ctx, &result, i, err);
                     break;
                 };
                 ctx.done[i] = true;
             };
             // Hidden comments: a full listing looks at them (hiding one
             // moves no issue's update time).
-            if (result.stopped == null and ctx.scope == null) for (self.targets, 0..) |t, i| {
+            if (result.stopped == null and ctx.scope == null) for (0..n) |i| {
                 if (ctx.since[i] != null) continue;
                 pullHidden(&ctx, i) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try ctx.failures.append(arena, .{
-                        .target = t.name,
-                        .number = null,
-                        .err = err,
-                        .problem = try arena.dupe(u8, t.forge.problem()),
-                    });
+                    try failure(&ctx, i, null, err);
                 };
             };
             // What the pull imported or linked is the run's too.
@@ -723,15 +717,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 const again = (created > 0 and n > 1) or uploaded > 0;
                 if (!again or pass == 2) break;
             }
-            if (result.stopped == null and !options.dry_run) for (self.targets, 0..) |t, i| {
+            if (result.stopped == null and !options.dry_run) for (0..n) |i| {
                 syncReactions(&ctx, i) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try ctx.failures.append(arena, .{
-                        .target = t.name,
-                        .number = null,
-                        .err = err,
-                        .problem = try arena.dupe(u8, t.forge.problem()),
-                    });
+                    try failure(&ctx, i, null, err);
                 };
             };
             if (result.stopped == null and !options.dry_run) try syncRelations(&ctx);
@@ -883,12 +872,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .data = data,
                         }) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
-                            try ctx.failures.append(arena, .{
-                                .target = t.name,
-                                .number = number,
-                                .err = err,
-                                .problem = try arena.dupe(u8, t.forge.problem()),
-                            });
+                            try failure(ctx, i, number, err);
                             break :each;
                         } orelse break :each; // It can't: links or notes.
                         const entry: state_mod.Image = .{ .uuid = id, .url = url };
@@ -922,15 +906,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 };
             }
             const out = try S.run(arena, ctx.self.repo, ts);
-            for (out.failures) |f| {
-                const t = ctx.self.targets[f.target];
-                try ctx.failures.append(arena, .{
-                    .target = t.name,
-                    .number = null,
-                    .err = f.err,
-                    .problem = try arena.dupe(u8, t.forge.problem()),
-                });
-            }
+            for (out.failures) |f| try failure(ctx, f.target, null, f.err);
             for (ctx.self.targets, out.changed, 0..) |t, changed, i| {
                 if (!changed) continue;
                 const st = &ctx.states[i];
@@ -1026,7 +1002,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     };
                     const s = readRelations(ctx, i, number, snap) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
-                        try relationFailure(ctx, i, number, err);
+                        try failure(ctx, i, number, err);
                         break;
                     };
                     try seen[i].put(arena, number, s);
@@ -1049,7 +1025,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
         }
 
-        fn relationFailure(ctx: *Ctx, i: usize, number: u64, err: anyerror) Error!void {
+        /// What target `i` failed at, in `failures` with its words.
+        fn failure(ctx: *Ctx, i: usize, number: ?u64, err: anyerror) Allocator.Error!void {
             const t = ctx.self.targets[i];
             try ctx.failures.append(ctx.arena, .{
                 .target = t.name,
@@ -1091,11 +1068,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var remove: std.ArrayList([]const u8) = .empty;
             for (now.blocked) |b| if (!has(base.blocked, b)) {
                 const o = map.by_number.get(b) orelse continue;
-                if (!hasUuid(h.blocked_by, o.id)) try add.append(arena, o.id);
+                if (!contains(h.blocked_by, o.id)) try add.append(arena, o.id);
             };
             for (base.blocked) |b| if (!has(now.blocked, b)) {
                 const o = map.by_number.get(b) orelse continue;
-                if (hasUuid(h.blocked_by, o.id)) try remove.append(arena, o.id);
+                if (contains(h.blocked_by, o.id)) try remove.append(arena, o.id);
             };
             if (add.items.len + remove.items.len > 0) {
                 const spec: repo_mod.EditSpec = .{
@@ -1114,11 +1091,6 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 const same = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
                 if (same) try hubEdit(ctx, i, o.id, .{ .parent = .clear });
             };
-        }
-
-        fn hasUuid(set: []const []const u8, uuid: []const u8) bool {
-            for (set) |x| if (std.mem.eql(u8, x, uuid)) return true;
-            return false;
         }
 
         /// A change from a forge the hub may refuse (a cycle, say): then
@@ -1163,7 +1135,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     if (want.blocked.len == 0 and want.children.len == 0) continue;
                     const read = readRelations(ctx, i, number, null) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
-                        try relationFailure(ctx, i, number, err);
+                        try failure(ctx, i, number, err);
                         continue;
                     };
                     try seen.put(arena, number, read);
@@ -1194,7 +1166,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for ([_][]const Write{ removes.items, adds.items }, 0..) |list, pass| for (list) |w| {
                 const add = pass == 1;
                 ic.WriteBudget.before(F, &ctx.budgets[i]) catch |err| {
-                    try relationFailure(ctx, i, w.number, err);
+                    try failure(ctx, i, w.number, err);
                     break;
                 };
                 forge.link(arena, .{
@@ -1204,7 +1176,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .other_id = forgeId(ctx, i, st, w.other),
                 }, add) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try relationFailure(ctx, i, w.number, err);
+                    try failure(ctx, i, w.number, err);
                     continue;
                 };
                 wrote = true;
@@ -1341,18 +1313,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
             const r = forge.repository();
-            // The hub's comments by their ID there.
-            var oid_of: std.AutoHashMapUnmanaged(u64, Oid) = .empty;
-            for (h.comments) |c| {
-                if (c.exported_commit) |target| {
-                    const cid = c.provider_comment_id orelse continue;
-                    const id = exporter.commentNumber(r, cid) orelse continue;
-                    const oid = Oid.parseHex(c.oid.object_format, target) catch continue;
-                    try oid_of.put(arena, id, oid);
-                } else if (c.provider_comment_id) |cid| {
-                    if (exporter.commentNumber(r, cid)) |id| try oid_of.put(arena, id, c.oid);
-                }
-            }
+            const oid_of = try commentOids(arena, r, h.comments);
             // Which targets: the issue, comments with reactions here, seen
             // before, or flagged by the pull.
             var targets: std.ArrayList(u64) = .empty;
@@ -1581,6 +1542,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return null;
         }
 
+        /// The forge `target` stopped the run: in `failures` too, with
+        /// its words.
+        /// A change there whose author the forge doesn't say.
+        fn ghostChange(ctx: *Ctx, uuid: []const u8, i: usize, time: i64, what: Change.What) !void {
+            try ctx.changes.append(ctx.arena, .{
+                .uuid = uuid,
+                .target = i,
+                .time = time,
+                .actor = .{ .login = "ghost" },
+                .what = what,
+            });
+        }
+
+        fn stopBy(ctx: *Ctx, result: *Result, i: usize, err: anyerror) Allocator.Error!void {
+            try failure(ctx, i, null, err);
+            result.stopped = err;
+            result.problem = ctx.failures.getLast().problem;
+        }
+
         fn listTarget(ctx: *Ctx, i: usize) Error!void {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
@@ -1650,25 +1630,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         if (!was) try st.hidden.append(arena, id);
                         if (c.deleted) continue;
                         ctx.pulled[i].hidden += 1;
-                        try ctx.changes.append(arena, .{
-                            .uuid = h.id,
-                            .target = i,
-                            .time = ctx.now,
-                            .actor = .{ .login = "ghost" },
-                            .what = .{ .comment_delete = target },
-                        });
+                        try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_delete = target });
                     } else if (was) {
                         const k = std.mem.findScalar(u64, st.hidden.items, id).?;
                         _ = st.hidden.swapRemove(k);
                         if (!c.deleted) continue;
                         ctx.pulled[i].unhidden += 1;
-                        try ctx.changes.append(arena, .{
-                            .uuid = h.id,
-                            .target = i,
-                            .time = ctx.now,
-                            .actor = .{ .login = "ghost" },
-                            .what = .{ .comment_restore = target },
-                        });
+                        try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_restore = target });
                     }
                 }
             }
@@ -1804,13 +1772,42 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         fn linkHere(ctx: *Ctx, i: usize, uuid: []const u8, number: u64) Error!void {
             const r = ctx.self.targets[i].forge.repository();
-            if (!ctx.options.dry_run) _ = try ctx.self.repo.recordExport(ctx.arena, uuid, .{
-                .forge = r.forge.displayName(),
-                .number = number,
-                .what = .{ .issue = try r.providerId(ctx.arena, number) },
-            }, .{});
+            if (!ctx.options.dry_run)
+                try exporter.recordIssueLink(ctx.self.repo, ctx.arena, uuid, r, number);
             ctx.pulled[i].linked += 1;
             try ctx.touched[i].put(ctx.arena, uuid, {});
+        }
+
+        /// The hub's comments by their ID on `r`: an export record's
+        /// comment, or one that came from there.
+        fn commentOids(
+            arena: Allocator,
+            r: ic.Repository,
+            comments: []const issue_model.Comment,
+        ) Allocator.Error!std.AutoHashMapUnmanaged(u64, Oid) {
+            var out: std.AutoHashMapUnmanaged(u64, Oid) = .empty;
+            for (comments) |c| {
+                const cid = c.provider_comment_id orelse continue;
+                const id = exporter.commentNumber(r, cid) orelse continue;
+                const oid = if (c.exported_commit) |target|
+                    Oid.parseHex(c.oid.object_format, target) catch continue
+                else
+                    c.oid;
+                try out.put(arena, id, oid);
+            }
+            return out;
+        }
+
+        fn linkComment(
+            ctx: *Ctx,
+            uuid: []const u8,
+            r: ic.Repository,
+            number: u64,
+            oid: Oid,
+            id: u64,
+        ) Error!void {
+            if (ctx.options.dry_run) return;
+            try exporter.recordCommentLink(ctx.self.repo, ctx.arena, uuid, r, number, oid, id);
         }
 
         fn pullTarget(ctx: *Ctx, i: usize) Error!void {
@@ -1858,15 +1855,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     if (mk == .issue) if (hubByUuid(ctx, mk.issue)) |h| {
                         if (numberOn(ctx, i, h.*) == null) {
                             // A dry run counts it, and its push sees it there.
-                            if (ctx.options.dry_run) {
+                            if (ctx.options.dry_run)
                                 try ctx.would_link[i].put(arena, h.id, ri.number);
-                            } else _ = try ctx.self.repo.recordExport(arena, h.id, .{
-                                .forge = r.forge.displayName(),
-                                .number = ri.number,
-                                .what = .{ .issue = try r.providerId(arena, ri.number) },
-                            }, .{});
-                            ctx.pulled[i].linked += 1;
-                            try ctx.touched[i].put(arena, h.id, {});
+                            try linkHere(ctx, i, h.id, ri.number);
                         }
                         continue;
                     };
@@ -1941,13 +1932,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (h.deleted) continue;
                 const got = forge.issue(arena, number) catch |err| switch (err) {
                     error.NotFound => {
-                        try ctx.changes.append(arena, .{
-                            .uuid = h.id,
-                            .target = i,
-                            .time = ctx.now,
-                            .actor = .{ .login = "ghost" },
-                            .what = .issue_delete,
-                        });
+                        try ghostChange(ctx, h.id, i, ctx.now, .issue_delete);
                         continue;
                     },
                     else => |x| return x,
@@ -1971,26 +1956,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (ctx.since[i] != null) if (snap) |s| {
                 if (s.updated == seen_at and s.remote_comments == count) return;
             };
-            const logins = try arena.alloc([]const u8, ri.assignees.len);
-            for (ri.assignees, logins) |u, *l| l.* = u.login;
             var seen: state_mod.Issue = if (snap) |s| s.* else .{
                 .uuid = h.id,
                 .number = ri.number,
                 .title = undefined,
                 .body = undefined,
             };
-            seen.id = ri.id;
-            seen.title = fingerprint(ri.title);
-            seen.body = fingerprint(text.strip(ri.body).text);
-            seen.header = fingerprint(text.headerOf(ri.body));
-            seen.state = ri.state;
-            seen.reason = ri.state_reason;
-            seen.labels = ri.labels;
-            seen.assignees = logins;
-            seen.milestone = ri.milestone;
-            seen.locked = ri.locked orelse seen.locked;
-            seen.updated = seen_at;
-            seen.remote_comments = count;
+            try exporter.observe(arena, &seen, ri);
             const before = ctx.changes.items.len;
             try ctx.examined[i].put(arena, h.id, {});
             try pullComments(ctx, i, h, ri, snap, &seen);
@@ -2037,13 +2009,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (!std.mem.eql(u8, base.milestone orelse "", ms))
                 try add.change(.milestone, ri.author, at, .{ .milestone = ms });
             // Locked or unlocked there; who did it the forge doesn't say.
-            if (ri.locked) |on| if (on != base.locked) try ctx.changes.append(arena, .{
-                .uuid = h.id,
-                .target = i,
-                .time = if (at) |x| x.seconds else ctx.now,
-                .actor = .{ .login = "ghost" },
-                .what = .{ .lock = .{ .on = on, .reason = ri.lock_reason } },
-            });
+            if (ri.locked) |on| if (on != base.locked) {
+                const time = if (at) |x| x.seconds else ctx.now;
+                const lock: Change.What = .{ .lock = .{ .on = on, .reason = ri.lock_reason } };
+                try ghostChange(ctx, h.id, i, time, lock);
+            };
             const was = try labels_mod.split(arena, base.labels, ctx.label_map);
             const now = try labels_mod.split(arena, ri.labels, ctx.label_map);
             if (was.priority != now.priority)
@@ -2054,7 +2024,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (ladd.len > 0 or lremove.len > 0) try add.change(.labels, ri.author, at, .{
                 .labels = .{ .add = ladd, .remove = lremove },
             });
-            const aadd, const aremove = try delta(arena, base.assignees, logins);
+            const aadd, const aremove = try delta(arena, base.assignees, seen.assignees);
             if (aadd.len > 0 or aremove.len > 0) {
                 var users: std.ArrayList(ic.User) = .empty;
                 for (ri.assignees) |u| for (aadd) |x| if (std.mem.eql(u8, u.login, x)) {
@@ -2138,21 +2108,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const forge = ctx.self.targets[i].forge;
             const r = forge.repository();
             const remote = try forge.comments(arena, ri.number);
-            // The hub's comments by their ID there.
-            var by_id: std.AutoHashMapUnmanaged(u64, Oid) = .empty;
+            const by_id = try commentOids(arena, r, h.comments);
             var by_oid: std.StringHashMapUnmanaged(*const issue_model.Comment) = .empty;
             for (h.comments) |*c| {
                 const hex = c.oid.hex();
                 try by_oid.put(arena, try arena.dupe(u8, hex.slice()), c);
-                if (c.exported_commit) |target| {
-                    const cid = c.provider_comment_id orelse continue;
-                    const id = exporter.commentNumber(r, cid) orelse continue;
-                    const oid = Oid.parseHex(c.oid.object_format, target) catch continue;
-                    try by_id.put(arena, id, oid);
-                } else if (c.provider_comment_id) |cid| {
-                    const id = exporter.commentNumber(r, cid) orelse continue;
-                    try by_id.put(arena, id, c.oid);
-                }
             }
             var linked_oids: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
             var bi = by_id.valueIterator();
@@ -2211,14 +2171,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const known = if (mk == .comment) by_oid.get(mk.comment) else null;
                     if (known == null) ctx.pulled[i].unknown_markers += 1;
                     if (known) |c| {
-                        if (!ctx.options.dry_run) _ = try ctx.self.repo.recordExport(arena, h.id, .{
-                            .forge = r.forge.displayName(),
-                            .number = ri.number,
-                            .what = .{ .comment = .{
-                                .oid = c.oid,
-                                .provider_comment_id = try r.commentId(arena, rc.id),
-                            } },
-                        }, .{});
+                        try linkComment(ctx, h.id, r, ri.number, c.oid, rc.id);
                         try comments.append(arena, try observedComment(arena, c.oid, rc));
                         try ctx.touched[i].put(arena, h.id, {});
                     }
@@ -2236,14 +2189,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 } else null;
                 if (same) |hc| {
                     try linked_oids.put(arena, hc.oid.bytes, {});
-                    if (!ctx.options.dry_run) _ = try ctx.self.repo.recordExport(arena, h.id, .{
-                        .forge = r.forge.displayName(),
-                        .number = ri.number,
-                        .what = .{ .comment = .{
-                            .oid = hc.oid,
-                            .provider_comment_id = try r.commentId(arena, rc.id),
-                        } },
-                    }, .{});
+                    try linkComment(ctx, h.id, r, ri.number, hc.oid, rc.id);
                     try comments.append(arena, try observedComment(arena, hc.oid, rc));
                     try ctx.touched[i].put(arena, h.id, {});
                     continue;
@@ -2267,13 +2213,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (seen.contains(kc.id)) continue;
                 const c = by_oid.get(kc.oid) orelse continue;
                 if (c.deleted) continue;
-                try ctx.changes.append(arena, .{
-                    .uuid = h.id,
-                    .target = i,
-                    .time = ctx.now,
-                    .actor = .{ .login = "ghost" },
-                    .what = .{ .comment_delete = c.oid },
-                });
+                try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_delete = c.oid });
             }
         }
 
@@ -2282,7 +2222,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return .{
                 .oid = try arena.dupe(u8, hex.slice()),
                 .id = rc.id,
-                .body = fingerprint(text.strip(rc.body).text),
+                .body = exporter.content(rc.body),
                 .header = fingerprint(text.headerOf(rc.body)),
             };
         }
@@ -2371,13 +2311,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     try ctx.held_ids[c.target].put(arena, c.uuid, {});
                     _ = ctx.touched[c.target].remove(c.uuid);
                     ctx.unsettled[c.target] = true;
-                    const t = ctx.self.targets[c.target];
-                    try ctx.failures.append(arena, .{
-                        .target = t.name,
-                        .number = null,
-                        .err = err,
-                        .problem = try arena.dupe(u8, t.forge.problem()),
-                    });
+                    try failure(ctx, c.target, null, err);
                 };
             }
             return held.items;
@@ -2671,7 +2605,7 @@ fn canonical(e: []const u8) []const u8 {
     return bare;
 }
 
-fn sameTarget(a: ?Oid, b: ?Oid) bool {
+pub fn sameTarget(a: ?Oid, b: ?Oid) bool {
     const x = a orelse return b == null;
     const y = b orelse return false;
     return x.eql(y);
@@ -2687,10 +2621,7 @@ fn sameText(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, std.mem.trim(u8, a, " \t\r\n"), std.mem.trim(u8, b, " \t\r\n"));
 }
 
-fn contains(list: []const []const u8, s: []const u8) bool {
-    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
-    return false;
-}
+const contains = importer.contains;
 
 /// What `now` has that `base` hasn't, and the other way round.
 fn delta(
@@ -3283,6 +3214,20 @@ test "mirror: a stopped target does not absorb another target's results" {
     try testing.expectEqual(.forgejo, r.pushed[1].repository.forge);
     try testing.expectEqual(@as(usize, 1), r.pushed[1].count(.created));
     try testing.expectEqual(@as(usize, 1), w.cb.count());
+}
+
+test "mirror: a forge that stops the run is among the failures, with its words" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(59);
+    w.cb.fail_at = .{ .call = w.cb.calls, .err = error.Network };
+    // A dry run: the listing is what calls the forge first.
+    const r = try w.run(.{ .dry_run = true });
+    try testing.expectEqual(error.Network, r.stopped.?);
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expectEqualStrings("codeberg", r.failures[0].target);
+    try testing.expectEqual(error.Network, r.failures[0].err);
+    try testing.expectEqualStrings("injected failure", r.failures[0].problem);
 }
 
 test "mirror: a lost create under a token that can't say its account is made again" {

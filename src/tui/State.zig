@@ -122,9 +122,9 @@ pub const Action = union(enum) {
     import_plan: []const u8,
     /// Write these items of the plan (indices into it), in the background.
     import_apply: []const u32,
-    /// Check and save this token for the refused import's forge, then
-    /// read its issues again; in the modal arena.
-    import_sign_in: []const u8,
+    /// Check and save this token for the token prompt's forge, then
+    /// run again what wanted it; in the modal arena.
+    sign_in: []const u8,
 };
 
 /// An import running in the background.
@@ -1118,7 +1118,9 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         copy_mod.openMenu(s, i);
         return .none;
     }
-    if (k.matches('P', .{}) and !(s.view == .timeline and s.timeline.editing)) {
+    // In an issue, P is its parent.
+    const colors = s.view != .detail and !(s.view == .timeline and s.timeline.editing);
+    if (k.matches('P', .{}) and colors) {
         modal_mod.openTheme(s);
         return .none;
     }

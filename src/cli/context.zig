@@ -31,10 +31,19 @@ pub fn Context(comptime B: type) type {
         /// What relative dates (`+3d`, `fri`) count from. Null: the local
         /// date now, read when first needed.
         today: ?@import("issuez").format.fields.Date = null,
+        /// `--json`: what went to `err` (dispatch keeps it), for the
+        /// object's `problem` when the command fails.
+        err_kept: ?*std.Io.Writer.Allocating = null,
         sync_progress: ?@import("issuez").sync.Progress = null,
         sync_offer: bool = false,
+        /// A forge a token would have done more with; the first one.
+        sign_in: ?@import("issuez").auth.login.Wanted = null,
 
         const Self = @This();
+
+        pub fn repoConfig(ctx: *const Self) ?*const @import("issuez").repo_config.RepoConfig {
+            return if (ctx.repo_config) |*c| c else null;
+        }
 
         /// A date as typed (`2026-12-01`, `today`, `+3d`, `fri`, `eom`).
         /// Null when it isn't one.

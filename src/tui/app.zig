@@ -20,6 +20,7 @@ const user_state = @import("user_state.zig");
 const import_job = @import("import_job.zig");
 const mirror_setup = @import("mirror_setup.zig");
 const rc = issuez.repo_config;
+const Forge = issuez.import.contract.Forge;
 
 const core = issuez.format.core;
 const shortId = issuez.format.uuid.shortId;
@@ -53,6 +54,46 @@ pub fn App(comptime B: type) type {
         /// Edits descriptions and comments in the user's editor, in the
         /// background; null edits them in the dialog, as in the tests.
         editor_runner: ?EditorRunner = null,
+        /// Checks a token with its forge and saves it, in the background;
+        /// posts back to `signedIn`. Null: no signing in here.
+        sign_in_runner: ?SignInRunner = null,
+        /// The token prompt's forge, and what runs again once signed in.
+        sign_in: SignIn = .{},
+        /// Asked this session for the token that posts as you.
+        asked_as_you: bool = false,
+
+        pub const SignInRunner = struct {
+            context: *anyopaque,
+            /// `issuez.auth.login`; error.SignInRunning when one runs.
+            start: *const fn (
+                context: *anyopaque,
+                forge: Forge,
+                host: []const u8,
+                token: []const u8,
+            ) anyerror!void,
+        };
+
+        /// A token prompt's forge and host, and what to do again with
+        /// the token: an import of `text`, a sync with the remote `text`,
+        /// the mirrors.
+        pub const SignIn = struct {
+            forge: Forge = .github,
+            host_buf: [128]u8 = undefined,
+            host_len: u8 = 0,
+            retry: Retry = .none,
+            text_buf: [256]u8 = undefined,
+            text_len: u16 = 0,
+
+            pub const Retry = union(enum) { none, import, sync: sync_job.Kind, mirror };
+
+            pub fn host(p: *const SignIn) []const u8 {
+                return p.host_buf[0..p.host_len];
+            }
+
+            pub fn text(p: *const SignIn) []const u8 {
+                return p.text_buf[0..p.text_len];
+            }
+        };
 
         pub const MirrorRunner = struct {
             context: *anyopaque,
@@ -69,10 +110,6 @@ pub fn App(comptime B: type) type {
             plan: *const fn (context: *anyopaque, source: []const u8) anyerror!void,
             /// One flag per item of the plan.
             apply: *const fn (context: *anyopaque, selected: []const bool) anyerror!void,
-            /// Checks a token for the forge the last plan was refused by,
-            /// saves it as `git issue auth login` does, and plans again;
-            /// posts back like `plan`. Null: no signing in here.
-            sign_in: ?*const fn (context: *anyopaque, token: []const u8) anyerror!void = null,
         };
 
         /// The result comes back to `editorDone`.
@@ -136,6 +173,9 @@ pub fn App(comptime B: type) type {
             self.import_runner = null;
             self.mirror_runner = null;
             self.editor_runner = null;
+            self.sign_in_runner = null;
+            self.sign_in = .{};
+            self.asked_as_you = false;
             self.inline_arena = .init(gpa);
         }
 
@@ -397,7 +437,7 @@ pub fn App(comptime B: type) type {
                 .mirror_setup => |op| self.mirrorSetup(op),
                 .import_plan => |text| self.startImportPlan(text),
                 .import_apply => |indices| self.startImportApply(indices),
-                .import_sign_in => |t| self.startImportSignIn(t),
+                .sign_in => |t| self.startSignIn(t),
                 .quick_create => |input| {
                     const id = st.create(input) catch |e| return self.failed(e);
                     s.info(
@@ -422,16 +462,16 @@ pub fn App(comptime B: type) type {
                 if (ph == .planning) "reading issues" else "running",
             });
             const a = s.input_arena.allocator();
-            const url: ?[]const u8 = if (self.store.snap.remote.name) |name| blk: {
-                const key = std.fmt.allocPrint(a, "remote.{s}.url", .{name}) catch break :blk null;
-                break :blk self.store.backend.configGet(a, key) catch null;
-            } else null;
+            const url: ?[]const u8 = if (self.store.snap.remote.name) |name|
+                self.store.remoteUrl(a, name)
+            else
+                null;
             const value = import_job.prefill(a, url) catch "";
             modal.openPrompt(
                 s,
                 "Import issues",
-                "github:owner/repo, forgejo:owner/repo or gitea:owner/repo, and the " ++
-                    "instance if not the default; signed in with git issue auth, or gh/gt",
+                "the repository's URL, or github:owner/repo, forgejo:owner/repo, " ++
+                    "gitea:host/owner/repo; signed in with git issue auth, or gh/gt",
                 value,
                 .import_source,
                 true,
@@ -500,49 +540,90 @@ pub fn App(comptime B: type) type {
             } });
         }
 
-        fn startImportSignIn(self: *Self, token: []const u8) void {
+        /// Whether a token prompt may open now: no runner, or a dialog
+        /// with what the user typed, and it waits.
+        fn mayAskToken(self: *Self) bool {
+            const m = self.state.modal orelse return self.sign_in_runner != null;
+            return self.sign_in_runner != null and m == .sync_panel;
+        }
+
+        /// The token prompt for `forge` at `host`, saying `why`; once the
+        /// token is saved, `retry` runs again with `text`.
+        fn askToken(
+            self: *Self,
+            forge: Forge,
+            host: []const u8,
+            retry: SignIn.Retry,
+            text: []const u8,
+            comptime why: []const u8,
+            args: anytype,
+        ) void {
             const s = &self.state;
-            const r = self.import_runner orelse return;
-            const sign_in = r.sign_in orelse return;
+            // `host` and `text` may be the old prompt's.
+            var next: SignIn = .{ .forge = forge, .retry = retry };
+            next.host_len = @intCast(@min(host.len, next.host_buf.len));
+            @memcpy(next.host_buf[0..next.host_len], host[0..next.host_len]);
+            next.text_len = @intCast(@min(text.len, next.text_buf.len));
+            @memcpy(next.text_buf[0..next.text_len], text[0..next.text_len]);
+            self.sign_in = next;
+            const p = &self.sign_in;
+            const a = s.input_arena.allocator();
+            const token = issuez.auth.token;
+            const page = token.tokenPage(a, forge, p.host()) catch "";
+            // Short enough for the dialog: no scheme, no query.
+            var shown = page;
+            if (std.mem.find(u8, shown, "://")) |i| shown = shown[i + 3 ..];
+            if (std.mem.findScalar(u8, shown, '?')) |q| shown = shown[0..q];
+            const title = std.fmt.allocPrint(a, "Sign in to {s}", .{p.host()}) catch "Sign in";
+            const hint = std.fmt.allocPrint(a, "a token from {s}, saved like auth login", .{
+                shown,
+            }) catch "";
+            s.closeModal();
+            modal.openPrompt(s, title, hint, "", .token, true);
+            if (s.modal) |*m| if (m.* == .prompt) {
+                m.prompt.secret = true;
+            };
+            s.fail(why ++ ": paste a token with {s}, or esc", args ++ .{token.neededScopes(forge)});
+        }
+
+        fn startSignIn(self: *Self, token: []const u8) void {
+            const s = &self.state;
+            const r = self.sign_in_runner orelse return;
             // Out of the modal's memory before it closes; the worker
-            // copies it before `sign_in` returns.
+            // copies it before `start` returns.
             var buf: [512]u8 = undefined;
             if (token.len > buf.len) return s.fail("that token is too long", .{});
             @memcpy(buf[0..token.len], token);
-            const copy = buf[0..token.len];
             defer @memset(&buf, 0);
             s.closeModal();
-            s.import.phase = .planning;
-            s.info("checking the token…", .{});
-            sign_in(r.context, copy) catch |e| {
-                s.import.phase = null;
+            const p = &self.sign_in;
+            s.info("checking the token with {s}…", .{p.host()});
+            r.start(r.context, p.forge, p.host(), buf[0..token.len]) catch |e| {
                 var why: [400]u8 = undefined;
                 return s.fail("couldn't check the token: {s}", .{self.store.describe(e, &why)});
             };
         }
 
-        /// A token prompt for the forge an import was refused by.
-        fn askToken(self: *Self, summary: *const import_job.Summary) void {
+        /// The token is checked: saved, and what wanted it runs again;
+        /// refused, the prompt again.
+        pub fn signedIn(self: *Self, r: issuez.auth.login.Result) void {
             const s = &self.state;
-            const a = s.input_arena.allocator();
-            const token = issuez.auth.token;
-            const page = token.tokenPage(a, summary.forge, summary.host()) catch "";
-            // Short enough for the dialog: no scheme, no query.
-            var shown = page;
-            if (std.mem.find(u8, shown, "://")) |i| shown = shown[i + 3 ..];
-            if (std.mem.findScalar(u8, shown, '?')) |q| shown = shown[0..q];
-            const title = std.fmt.allocPrint(a, "Sign in to {s}", .{summary.host()}) catch
-                "Sign in";
-            const hint = std.fmt.allocPrint(a, "a token from {s}, saved like auth login", .{
-                shown,
-            }) catch "";
-            modal.openPrompt(s, title, hint, "", .import_token, true);
-            if (s.modal) |*m| if (m.* == .prompt) {
-                m.prompt.secret = true;
+            const p = &self.sign_in;
+            const login = switch (r.outcome) {
+                .saved => |l| l,
+                .refused => return self.askToken(p.forge, p.host(), p.retry, p.text(), "{s} " ++
+                    "refused the token", .{r.host}),
+                else => return s.fail("{f}", .{r}),
             };
-            s.fail("{s} refused the login: paste a token with {s}, or esc", .{
-                summary.host(), token.neededScopes(summary.forge),
-            });
+            s.info("signed in to {s} as @{s}", .{ r.host, login });
+            const retry = p.retry;
+            p.retry = .none;
+            switch (retry) {
+                .none => {},
+                .import => self.startImportPlan(p.text()),
+                .sync => |kind| self.startSyncWith(p.text(), kind, false),
+                .mirror => self.startMirror(),
+            }
         }
 
         fn startImportApply(self: *Self, indices: []const u32) void {
@@ -585,8 +666,14 @@ pub fn App(comptime B: type) type {
             if (remote) |name| s.info("sync with {s}…", .{name}) else s.info("mirroring…", .{});
         }
 
-        /// A mirror run is over: what it did shows, and what it brought.
-        pub fn mirrorDone(self: *Self, ok: bool, text: []const u8) void {
+        /// A mirror run is over: what it did shows, and what it brought;
+        /// `done` has its remote, offer and forge to sign in to.
+        pub fn mirrorDone(
+            self: *Self,
+            ok: bool,
+            text: []const u8,
+            done: *const sync_job.Summary,
+        ) void {
             const s = &self.state;
             s.sync.running = null;
             s.sync.phase = null;
@@ -595,15 +682,48 @@ pub fn App(comptime B: type) type {
             if (ok) s.info("{s}", .{text}) else s.fail("{s}", .{text});
             self.store.reload() catch |e| return self.failWith(e);
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
+            self.afterSync(done);
+        }
+
+        /// After a sync the user ran: whether to send through the forge,
+        /// or the token that would have done more; the sync runs again
+        /// with it. The token to post as you is asked once a session.
+        fn afterSync(self: *Self, done: *const sync_job.Summary) void {
+            if (done.offer_len > 0) return self.offerSend(done);
+            const x = done.sign_in orelse return;
+            if (!self.mayAskToken()) return;
+            const site = x.forge.displayName();
+            const remote = done.remote();
+            const retry: SignIn.Retry = if (remote.len == 0) .mirror else .{ .sync = done.kind };
+            switch (x.purpose) {
+                .as_you => {
+                    if (self.asked_as_you) return;
+                    self.asked_as_you = true;
+                    self.askToken(x.forge, x.host(), .none, "", "not posted to {s} as you, " ++
+                        "for want of a token", .{site});
+                },
+                .send => self.askToken(x.forge, x.host(), retry, remote, "sending to {s} " ++
+                    "takes your token", .{site}),
+                .push => self.askToken(x.forge, x.host(), retry, remote, "can't push to {s}; " ++
+                    "your issues and comments can go to {s} as you", .{ remote, site }),
+                .mirror => self.askToken(x.forge, x.host(), retry, remote, "{s} refused the " ++
+                    "mirror's login", .{x.host()}),
+            }
         }
 
         /// An import is over, or its plan failed: what it did shows.
         pub fn importDone(self: *Self, summary: import_job.Summary) void {
             const s = &self.state;
             s.import.phase = null;
-            if (summary.planning and summary.signed_out and s.modal == null) {
-                if (self.import_runner) |r| if (r.sign_in != null) return self.askToken(&summary);
-            }
+            const refused = summary.planning and summary.signed_out;
+            if (refused and self.mayAskToken()) return self.askToken(
+                summary.forge,
+                summary.host(),
+                .import,
+                summary.source(),
+                "{s} refused the login",
+                .{summary.host()},
+            );
             var buf: [640]u8 = undefined;
             const text = summary.report(&buf);
             if (summary.ok) s.info("{s}", .{text}) else s.fail("{s}", .{text});
@@ -857,10 +977,7 @@ pub fn App(comptime B: type) type {
             ) catch return s.fail("couldn't write git config issue.{s}.send", .{remote});
             // The local rules check comes with it.
             self.store.reload() catch |e| return self.failWith(e);
-            if (!yes) return s.info(
-                "not sending; git config issue.{s}.send true changes your mind",
-                .{remote},
-            );
+            if (!yes) return s.info("not sending; F, Send as you, changes your mind", .{});
             self.startSyncWith(remote, if (self.mirror_runner == null) .push else kind, false);
         }
 
@@ -921,7 +1038,7 @@ pub fn App(comptime B: type) type {
             // An open panel shows the new state.
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
             // Refused, and the forge says you can't push there: ask.
-            if (summary.offer_len > 0 and !summary.auto) self.offerSend(&s.sync.last.?);
+            if (!summary.auto) self.afterSync(&s.sync.last.?);
         }
 
         pub fn offerSend(self: *Self, offer: *const sync_job.Summary) void {
@@ -932,7 +1049,9 @@ pub fn App(comptime B: type) type {
             modal.openConfirm(s, "You can't push here", &.{
                 s.fmtInput("{s} refused the push.", .{remote}),
                 question,
-                s.fmtInput("Your answer stays in git config issue.{s}.send.", .{remote}),
+                s.fmtInput("Your answer stays in git config issue.{s}.send; F changes it.", .{
+                    remote,
+                }),
             }, &.{
                 .{ .label = "Send", .action = .{ .send_through_forge = .{
                     .yes = true,
@@ -1229,6 +1348,7 @@ pub fn App(comptime B: type) type {
                 .url => |x| self.mirrorUrl(x.name, x.input),
                 .add_people => self.addPeople(false),
                 .add_people_now => self.addPeople(true),
+                .send => |x| self.mirrorSend(x.remote, x.value),
                 .add_person => |name| self.addPerson(name),
                 .person_field => |x| {
                     const field: rc.Edit = rc.personField(
@@ -1264,7 +1384,7 @@ pub fn App(comptime B: type) type {
             const kept: ?SetupFocus = if (focus) |f| switch (f) {
                 .mirror => |n| .{ .mirror = s.fmtInput("{s}", .{n}) },
                 .person => |n| .{ .person = s.fmtInput("{s}", .{n}) },
-                .setting, .issue_setting => f,
+                .setting, .issue_setting, .send => f,
             } else null;
             s.closeModal();
             const a = s.modalArena();
@@ -1349,6 +1469,16 @@ pub fn App(comptime B: type) type {
                         if (!std.mem.eql(u8, g, effective)) g else null
                     else
                         null,
+                } }) catch {};
+            }
+            if (st.snap.remote.name) |remote| {
+                const head = std.fmt.allocPrint(a, "This clone  git config issue.{s}.send", .{
+                    remote,
+                }) catch "";
+                rows.append(a, .{ .heading = head }) catch {};
+                rows.append(a, .{ .send = .{
+                    .remote = a.dupe(u8, remote) catch "",
+                    .value = issuez.mirror.sender.configured(B, st.backend, a, remote),
                 } }) catch {};
             }
             var panel: mirror_setup.MirrorSetup = .{ .rows = rows.items, .notes = notes.items };
@@ -1495,6 +1625,22 @@ pub fn App(comptime B: type) type {
             } else self.openMirrorSetup(.{ .setting = setting });
             const shown = if (value.len > 0) value else "none";
             s.info("{s}: {s}", .{ mirror_setup.label(setting), shown });
+        }
+
+        /// `issue.<remote>.send`, from F: auto (null), on or off.
+        fn mirrorSend(self: *Self, remote_in: []const u8, value: ?bool) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const remote = s.fmtInput("{s}", .{remote_in});
+            issuez.mirror.sender.remember(B, self.store.backend, ia, remote, value) catch
+                return s.fail("couldn't write git config issue.{s}.send", .{remote});
+            // The local rules check comes or goes with it.
+            self.store.reload() catch |e| return self.failWith(e);
+            self.openMirrorSetup(.send);
+            s.info("sending to the forge as you for {s}: {s}", .{ remote, if (value) |v|
+                if (v) "on, in place of the push" else "off"
+            else
+                "auto" });
         }
 
         fn mirrorTrust(self: *Self, name_in: []const u8, on: bool) void {

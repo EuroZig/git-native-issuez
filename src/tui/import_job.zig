@@ -12,40 +12,40 @@ const imp = issuez.import;
 const contract = imp.contract;
 const importer = imp.importer;
 
-/// The prompt's text: `github:owner/repo`, or for Gitea and Forgejo
-/// `forgejo:owner/repo` with the instance after it when it isn't the
-/// default one: `forgejo:owner/repo git.example.com`.
-pub fn parseSource(text: []const u8) error{InvalidProvider}!contract.Repository {
+/// The prompt's text: an address as `.gitissuez` takes one
+/// (`repo_config.parseAddress`: `https://codeberg.org/acme/app`,
+/// `forgejo:git.example.com/acme/app`), or `forgejo:owner/repo` with the
+/// instance after it: `forgejo:owner/repo git.example.com`.
+pub fn parseSource(
+    arena: Allocator,
+    text: []const u8,
+) error{ InvalidProvider, OutOfMemory }!contract.Repository {
     var words = std.mem.tokenizeAny(u8, text, " \t");
     const first = words.next() orelse return error.InvalidProvider;
-    var r = try contract.Repository.parse(first);
+    const address = issuez.repo_config.parseAddress(arena, first, null) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidUrl => return error.InvalidProvider,
+    };
+    var r = switch (address) {
+        .repository => |r| r,
+        .which_forge => return error.InvalidProvider,
+    };
     if (words.next()) |instance| {
         if (r.forge == .github) return error.InvalidProvider;
-        r.host = hostOf(instance) orelse return error.InvalidProvider;
+        r.host = imp.cli.hostOf(instance) orelse return error.InvalidProvider;
     }
     if (words.next() != null) return error.InvalidProvider;
     return r;
 }
 
-fn hostOf(url: []const u8) ?[]const u8 {
-    var rest = url;
-    if (std.mem.find(u8, rest, "://")) |i| rest = rest[i + 3 ..];
-    rest = std.mem.trimEnd(u8, rest, "/");
-    if (rest.len == 0 or std.mem.findAny(u8, rest, "@?#") != null) return null;
-    return rest;
-}
-
-/// What the prompt starts with, from a remote's URL: its provider, a
-/// guess of Forgejo on a host it can't tell. Empty when the URL names no
-/// forge repository.
+/// What the prompt starts with, from a remote's URL: its address
+/// (`forgejo:git.example.com/o/r`), a guess of Forgejo on a host it
+/// can't tell. Empty when the URL names no forge repository.
 pub fn prefill(arena: Allocator, remote_url: ?[]const u8) Allocator.Error![]const u8 {
     const url = remote_url orelse return "";
     const r = (try imp.cli.parseRemoteUrl(arena, url)) orelse return "";
-    const forge = r.forge orelse .forgejo;
-    const repo = r.repository(forge);
-    if (std.mem.eql(u8, repo.host, forge.defaultHost()))
-        return std.fmt.allocPrint(arena, "{f}", .{repo});
-    return std.fmt.allocPrint(arena, "{f} {s}", .{ repo, repo.host });
+    const repo = r.repository(r.forge orelse .forgejo);
+    return std.fmt.allocPrint(arena, "{f}", .{std.fmt.alt(repo, .formatAddress)});
 }
 
 /// A remote issue the picker shows: one with something to import.
@@ -145,7 +145,7 @@ pub const Summary = struct {
 
     pub fn setSource(s: *Summary, r: contract.Repository) void {
         var w: std.Io.Writer = .fixed(&s.source_buf);
-        w.print("{f}", .{r}) catch {};
+        w.print("{f}", .{std.fmt.alt(r, .formatAddress)}) catch {};
         s.source_len = @intCast(w.end);
         const n = @min(r.host.len, s.host_buf.len);
         @memcpy(s.host_buf[0..n], r.host[0..n]);
@@ -209,7 +209,7 @@ pub fn Job(comptime B: type, comptime S: type) type {
             };
             const p = self.importer.plan(arena, self.options()) catch |e| {
                 summary.signed_out = e == error.NotSignedIn;
-                if (isSourceError(e))
+                if (contract.isSourceError(e))
                     summary.fail("{s}", .{problemOf(source, e)})
                 else
                     summary.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
@@ -262,23 +262,26 @@ fn problemOf(source: anytype, e: anyerror) []const u8 {
     return if (p.len > 0) p else @errorName(e);
 }
 
-fn isSourceError(e: anyerror) bool {
-    inline for (@typeInfo(contract.SourceError).error_set.error_names.?) |name| {
-        if (e == @field(anyerror, name) and e != error.OutOfMemory) return true;
-    }
-    return false;
-}
-
 const testing = std.testing;
 
 test parseSource {
-    const a = try parseSource("github:octo/demo");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    const a = try parseSource(ar, "github:octo/demo");
     try testing.expectEqual(contract.Forge.github, a.forge);
-    const b = try parseSource(" forgejo:o/r  https://git.example.com/ ");
+    const b = try parseSource(ar, " forgejo:o/r  https://git.example.com/ ");
     try testing.expectEqualStrings("git.example.com", b.host);
-    try testing.expectError(error.InvalidProvider, parseSource("github:o/r host"));
-    try testing.expectError(error.InvalidProvider, parseSource(""));
-    try testing.expectError(error.InvalidProvider, parseSource("forgejo:o/r a b"));
+    const c = try parseSource(ar, "forgejo:git.example.com/o/r");
+    try testing.expectEqualStrings("git.example.com", c.host);
+    const d = try parseSource(ar, "https://codeberg.org/o/r");
+    try testing.expectEqual(contract.Forge.forgejo, d.forge);
+    try testing.expectEqualStrings("r", d.name);
+    try testing.expectError(error.InvalidProvider, parseSource(ar, "github:o/r host"));
+    try testing.expectError(error.InvalidProvider, parseSource(ar, ""));
+    try testing.expectError(error.InvalidProvider, parseSource(ar, "forgejo:o/r a b"));
+    const unknown_host = parseSource(ar, "https://git.example.com/o/r");
+    try testing.expectError(error.InvalidProvider, unknown_host);
 }
 
 test prefill {
@@ -289,7 +292,7 @@ test prefill {
     try testing.expectEqualStrings("github:octo/demo", gh);
     try testing.expectEqualStrings("forgejo:o/r", try prefill(a, "https://codeberg.org/o/r"));
     try testing.expectEqualStrings(
-        "forgejo:o/r git.example.com",
+        "forgejo:git.example.com/o/r",
         try prefill(a, "https://git.example.com/o/r.git"),
     );
     try testing.expectEqualStrings("", try prefill(a, "sim:hub"));

@@ -72,6 +72,12 @@ pub const Options = struct {
     gt: []const u8 = "gt",
     /// Of each helper run.
     timeout: Io.Duration = .fromSeconds(20),
+
+    /// `gh` and `gt` as git config names them (`issue.gh`, `issue.gt`).
+    pub fn toolsFromConfig(o: *Options, arena: Allocator, backend: anytype) void {
+        if (backend.configGet(arena, "issue.gh") catch null) |v| o.gh = v;
+        if (backend.configGet(arena, "issue.gt") catch null) |v| o.gt = v;
+    }
 };
 
 /// The usual variables for a host, in order.

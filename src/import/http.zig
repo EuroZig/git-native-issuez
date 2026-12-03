@@ -746,14 +746,6 @@ pub const TestServer = struct {
     }
 };
 
-test "the REST forges over HTTP type-check" {
-    const rest = @import("rest.zig");
-    inline for (.{ rest.GitHub(Http), rest.Gitea(Http) }) |F| {
-        contract.assertForge(F);
-        testing.refAllDecls(F);
-    }
-}
-
 test "GitHub over HTTP: pages, headers, the token's hosts" {
     const rest = @import("rest.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -786,7 +778,7 @@ test "GitHub over HTTP: pages, headers, the token's hosts" {
         .api = try server.origin(arena),
     });
     defer t.deinit();
-    var src = rest.GitHub(Http).init(&t, try contract.Repository.parse("github:octo/demo"));
+    var src = rest.Rest(Http).init(&t, try contract.Repository.parse("github:octo/demo"));
     const page = try src.issues(arena, .{ .state = .all });
     try testing.expectEqual(@as(u64, 1), page.issues[0].number);
     try testing.expectEqualStrings("octocat", page.issues[0].author.login);
@@ -861,7 +853,7 @@ test "HTTP: retries, limits, timeouts, redirects, downloads, writes" {
     try testing.expectError(error.Canceled, t.get(arena, "flaky"));
     cancel.store(false, .release);
 
-    var src = rest.Gitea(Http).init(&t, try contract.Repository.parse("forgejo:o/r"));
+    var src = rest.Rest(Http).init(&t, try contract.Repository.parse("forgejo:o/r"));
     try testing.expectError(error.RateLimited, src.check(arena));
     try testing.expectError(error.RateLimited, src.issue(arena, 1));
     try testing.expect(std.mem.find(u8, src.problem(), "try again in 120 s") != null);

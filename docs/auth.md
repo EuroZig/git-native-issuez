@@ -16,7 +16,7 @@ git issue sync
 Or save a token once, for every repository on this machine:
 
 ```
-git issue auth login                     # github.com, or the remote's forge
+git issue auth login                     # the primary mirror's forge, the remote's, or github.com
 git issue auth login --host codeberg.org
 git issue auth status                    # who each token is, and its scopes
 ```
@@ -82,7 +82,10 @@ GitHub, in GitHub Actions, the run's own token is the bot
 other forges, make a dedicated account (`acme-mirror`) and give it a
 token limited to the repository. A person's own token is for trying it
 out. People post as themselves from their own clones, not from CI
-([mirror.md](mirror.md#as-yourself-with-push-access)).
+([mirror.md](mirror.md#as-yourself-with-push-access)). So that a person's
+token doesn't run a mirror by accident, a plain `git issue sync` runs the
+mirrors only in CI, unless `git config issue.mirrorOnSync true` says
+otherwise ([mirror.md](mirror.md#in-a-clone)).
 
 ### Tokens limited to one repository
 
@@ -102,8 +105,9 @@ token is github-actions[bot].
   says where to make a token and which scopes it needs, reads it (hidden;
   with `--with-token` from stdin, for scripts), asks the forge who it is
   (`GET /user`), and saves it. A GitHub classic token without `repo` or
-  `public_repo` is refused. Without `--host`, the forge of the remote that
-  sync uses, else github.com; `--forge` names the kind of a host git issue
+  `public_repo` is refused. Without `--host` (here and for `logout` and
+  `token`), the primary mirror's forge when this clone trusts it, else the
+  forge of the remote that sync uses, else github.com; `--forge` names the kind of a host git issue
   can't tell (it asks `/api/v1/version`, else takes GitHub Enterprise).
 - `git issue auth status [--host <host>]`: every host with a saved token,
   github.com when `GH_TOKEN` or `GITHUB_TOKEN` is set, and the forges
@@ -114,8 +118,12 @@ token is github-actions[bot].
 - `git issue auth token [--host <host>]`: prints the token a host gets,
   for scripts.
 
-In the terminal UI, an import the forge refuses asks for a token, checks
-it and saves it the same way.
+In the terminal UI, whatever wanted a token asks for one: an import the
+forge refuses, sending in place of a push, a refused push (to find out
+whether you may push), a mirror whose forge refuses the login, and, once
+a session, posting as you before the push. The token is checked and
+saved as `auth login` does, then the import or sync runs again. Library:
+`issuez.auth.login`.
 
 ## Where tokens are saved
 

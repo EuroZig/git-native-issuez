@@ -16,10 +16,12 @@ and pushes the result. The remote is a remote's name, or a URL or a path;
 without it, the one `git config issue.remote` names, else `origin`.
 `git issue push <remote>` only pushes.
 
-When `.gitissuez` names forges this clone trusts, `sync` also keeps their
-issues the same, between its merge and its push: see
+When `.gitissuez` names forges this clone trusts, `sync` can also keep
+their issues the same, between its merge and its push: in CI by default,
+elsewhere with `--mirror` or `git config issue.mirrorOnSync true`. See
 [Mirroring forges]($link.page('docs/guides/mirror')). `--no-mirror` leaves
-them out, `--no-remote` the git remote.
+them out, `--no-remote` the git remote, `--no-send` sending your own to
+the forge as you.
 
 >[]($block.attrs('note'))
 >Without push access, `sync` offers to send your own issues and comments

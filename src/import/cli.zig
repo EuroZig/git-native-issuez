@@ -405,6 +405,19 @@ pub const RemoteRepo = struct {
     }
 };
 
+/// Remote `name`'s URL (`remote.<name>.url`); null when it has none.
+pub fn remoteUrl(arena: Allocator, backend: anytype, name: []const u8) !?[]const u8 {
+    const key = try std.fmt.allocPrint(arena, "remote.{s}.url", .{name});
+    return backend.configGet(arena, key);
+}
+
+/// The repository remote `name`'s URL names (`parseRemoteUrl`); null
+/// when the remote has no URL or it names none.
+pub fn remoteRepo(arena: Allocator, backend: anytype, name: []const u8) !?RemoteRepo {
+    const url = try remoteUrl(arena, backend, name) orelse return null;
+    return parseRemoteUrl(arena, url);
+}
+
 pub fn parseRemoteUrl(arena: Allocator, url_in: []const u8) Allocator.Error!?RemoteRepo {
     const url = std.mem.trim(u8, url_in, " \t\r\n");
     var host: []const u8 = undefined;
@@ -443,7 +456,7 @@ pub fn parseRemoteUrl(arena: Allocator, url_in: []const u8) Allocator.Error!?Rem
         host, "/", owner_path[0 .. owner_start - 1],
     });
     const r: RemoteRepo = .{
-        .forge = forgeOfHost(host),
+        .forge = contract.Forge.ofHost(host),
         .host = host,
         .owner = owner_path[owner_start..],
         .name = path[slash + 1 ..],
@@ -467,11 +480,20 @@ pub fn probeGitea(transport: anytype, arena: Allocator) contract.SourceError!?co
         std.ascii.findIgnoreCase(version.string, "forgejo") != null) .forgejo else .gitea;
 }
 
-pub fn forgeOfHost(host: []const u8) ?contract.Forge {
-    if (std.ascii.eqlIgnoreCase(host, "github.com")) return .github;
-    if (std.ascii.eqlIgnoreCase(host, "codeberg.org")) return .forgejo;
-    if (std.ascii.eqlIgnoreCase(host, "gitea.com")) return .gitea;
-    return null;
+/// `https://git.example.com/` → `git.example.com`; a base path stays.
+pub fn hostOf(text: []const u8) ?[]const u8 {
+    var rest = text;
+    if (std.mem.find(u8, rest, "://")) |i| rest = rest[i + 3 ..];
+    rest = std.mem.trimEnd(u8, rest, "/");
+    if (rest.len == 0 or std.mem.findAny(u8, rest, " \t\r\n@?#") != null) return null;
+    return rest;
+}
+
+test hostOf {
+    const t = std.testing;
+    try t.expectEqualStrings("codeberg.org", hostOf("https://codeberg.org/").?);
+    try t.expectEqualStrings("git.example.com:3000/sub", hostOf("git.example.com:3000/sub").?);
+    try t.expect(hostOf("a b") == null);
 }
 
 const testing = std.testing;
@@ -566,35 +588,4 @@ test "a missing tool" {
     defer gh.deinit();
     try testing.expectError(error.ToolMissing, gh.get(arena_state.allocator(), "repos/o/r"));
     try testing.expect(std.mem.find(u8, gh.problem(), "cli.github.com") != null);
-}
-
-test "the REST forges over the CLIs type-check" {
-    const rest = @import("rest.zig");
-    inline for (.{ rest.GitHub(Cli), rest.Gitea(Cli) }) |F| {
-        contract.assertForge(F);
-        _ = &F.me;
-        _ = &F.createIssue;
-        _ = &F.editIssue;
-        _ = &F.deleteIssue;
-        _ = &F.createComment;
-        _ = &F.editComment;
-        _ = &F.deleteComment;
-        _ = &F.createdBy;
-        _ = &F.timeline;
-        _ = &F.isPrivate;
-        _ = &F.commitMessage;
-        _ = &F.originalUrl;
-        _ = &F.reactions;
-        _ = &F.react;
-        _ = &F.unreact;
-        _ = &F.blockedBy;
-        _ = &F.children;
-        _ = &F.link;
-        _ = &F.milestones;
-        _ = &F.createMilestone;
-        _ = &F.editMilestone;
-        _ = &F.uploadImage;
-        _ = &F.download;
-        _ = &F.editors;
-    }
 }

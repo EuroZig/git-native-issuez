@@ -37,8 +37,61 @@ const fingerprint = state_mod.fingerprint;
 /// A body's or a comment's fingerprint without the marker and the
 /// header a mirror puts around it: a copy upstream exported without them
 /// is the same text, and a new forge's link in the header is no change to it.
-fn content(t: []const u8) state_mod.Fingerprint {
+pub fn content(t: []const u8) state_mod.Fingerprint {
     return fingerprint(text.strip(t).text);
+}
+
+/// What the forge shows of issue `m`, into its snapshot `s`.
+pub fn observe(arena: Allocator, s: *state_mod.Issue, m: ic.Issue) Allocator.Error!void {
+    const assignees = try arena.alloc([]const u8, m.assignees.len);
+    for (m.assignees, assignees) |a, *o| o.* = a.login;
+    s.id = m.id;
+    s.title = fingerprint(m.title);
+    s.body = content(m.body);
+    s.header = fingerprint(text.headerOf(m.body));
+    s.state = m.state;
+    s.reason = m.state_reason;
+    s.labels = m.labels;
+    s.assignees = assignees;
+    s.milestone = m.milestone;
+    s.locked = m.locked orelse s.locked;
+    s.updated = if (m.updated) |u| u.seconds else 0;
+    s.remote_comments = m.comments orelse 0;
+}
+
+/// The state a hub issue has on `forge`: GitHub's takes a reason, from
+/// the Reason field, else a done state's name (`duplicate`, `wontfix`).
+pub fn desiredState(
+    repo: anytype,
+    forge: ic.Forge,
+    issue: HubIssue,
+) struct { ic.State, ?ic.StateReason } {
+    if (!repo.isDone(issue)) return .{ .open, null };
+    if (forge != .github) return .{ .closed, null };
+    const named = switch (issue.state) {
+        .other => |o| o,
+        else => null,
+    };
+    const rs = issue.field("Reason") orelse named orelse return .{ .closed, null };
+    const reason: ?ic.StateReason = if (std.mem.eql(u8, rs, "completed"))
+        .completed
+    else if (std.mem.eql(u8, rs, "duplicate"))
+        .duplicate
+    else if (std.mem.eql(u8, rs, "wontfix") or std.mem.eql(u8, rs, "invalid"))
+        .not_planned
+    else
+        null;
+    return .{ .closed, reason };
+}
+
+/// A state as a record keeps it: `open`, `closed`, `closed duplicate`.
+pub fn stateLabel(st: ic.State, reason: ?ic.StateReason) []const u8 {
+    if (st == .open) return "open";
+    return if (reason) |r| switch (r) {
+        .completed => "closed completed",
+        .duplicate => "closed duplicate",
+        .not_planned => "closed not_planned",
+    } else "closed";
 }
 
 pub const Options = struct {
@@ -109,6 +162,10 @@ pub const Done = struct {
     repaired: u32 = 0,
     /// Assignees with no login there.
     unassigned: []const []const u8 = &.{},
+
+    fn of(issue: HubIssue, number: ?u64, action: Action) Done {
+        return .{ .id = issue.id, .title = issue.title, .number = number, .action = action };
+    }
 };
 
 pub const Failure = struct { id: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
@@ -193,10 +250,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             fn milestoneOf(ctx: *const Run, issue: HubIssue) ?[]const u8 {
                 if (issue.milestone_id) |id| if (ctx.milestone_names.get(id)) |n| return n;
                 return issue.milestone;
-            }
-
-            fn forgeName(ctx: *const Run) []const u8 {
-                return ctx.r.forge.displayName();
             }
 
             /// The issue's number on this forge.
@@ -288,20 +341,11 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         if (!ours and !ctx.state.trusts(author)) return error.Forbidden;
                     }
                     // Maybe already there: waits for `mirror link`.
-                    if (ctx.state.proposed(issue.id)) return .{
-                        .id = issue.id,
-                        .title = issue.title,
-                        .number = null,
-                        .action = .skipped,
-                    };
+                    if (ctx.state.proposed(issue.id)) return Done.of(issue, null, .skipped);
                     // Upstream's rule: skip what was imported from another
                     // provider. Exported to one isn't imported from it.
-                    if (!ctx.options.cross_platform and issue.origin_provider_id != null) return .{
-                        .id = issue.id,
-                        .title = issue.title,
-                        .number = null,
-                        .action = .skipped,
-                    };
+                    if (!ctx.options.cross_platform and issue.origin_provider_id != null)
+                        return Done.of(issue, null, .skipped);
                     return try ctx.create(issue);
                 };
                 ctx.state.dropPending(issue.id);
@@ -390,29 +434,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{ .forge = o.siteName(), .number = n, .url = url };
             }
 
-            fn desiredState(ctx: *const Run, issue: HubIssue) struct { ic.State, ?ic.StateReason } {
-                if (!ctx.self.repo.isDone(issue)) return .{ .open, null };
-                if (ctx.r.forge != .github) return .{ .closed, null };
-                // The Reason field, else a done state's name (`duplicate`,
-                // `wontfix`).
-                const named = switch (issue.state) {
-                    .other => |o| o,
-                    else => null,
-                };
-                const reason: ?ic.StateReason = if (issue.field("Reason") orelse named) |rs|
-                    if (std.mem.eql(u8, rs, "completed"))
-                        .completed
-                    else if (std.mem.eql(u8, rs, "duplicate"))
-                        .duplicate
-                    else if (std.mem.eql(u8, rs, "wontfix") or std.mem.eql(u8, rs, "invalid"))
-                        .not_planned
-                    else
-                        null
-                else
-                    null;
-                return .{ .closed, reason };
-            }
-
             /// Logins for the assignees, and the emails without one.
             fn desiredAssignees(ctx: *Run, issue: HubIssue) Allocator.Error!struct {
                 []const []const u8,
@@ -491,13 +512,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             fn create(ctx: *Run, issue: HubIssue) Error!Done {
                 const assignees, const missing = try ctx.desiredAssignees(issue);
                 const body = try ctx.desiredBody(issue, false);
-                var d: Done = .{
-                    .id = issue.id,
-                    .title = issue.title,
-                    .number = null,
-                    .action = .created,
-                    .unassigned = missing,
-                };
+                var d = Done.of(issue, null, .created);
+                d.unassigned = missing;
                 if (ctx.options.dry_run) {
                     for (issue.comments) |c| if (isText(c) and !c.deleted and !c.purged) {
                         d.comments_posted += 1;
@@ -558,7 +574,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     snap.refused = refused;
                 }
                 try ctx.checkpoint(snap);
-                const st, const reason = ctx.desiredState(issue);
+                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
                 if (st == .closed) {
                     try ctx.write();
                     const e = try ctx.self.forge.editIssue(ctx.arena, made.number, .{
@@ -592,11 +608,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             }
 
             fn recordIssue(ctx: *Run, issue: HubIssue, number: u64) Error!void {
-                _ = try ctx.self.repo.recordExport(ctx.arena, issue.id, .{
-                    .forge = ctx.forgeName(),
-                    .number = number,
-                    .what = .{ .issue = try ctx.r.providerId(ctx.arena, number) },
-                }, .{});
+                try recordIssueLink(ctx.self.repo, ctx.arena, issue.id, ctx.r, number);
             }
 
             /// What the forge shows, as a snapshot: for a mirror without one.
@@ -605,36 +617,21 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 uuid: []const u8,
                 m: ic.Issue,
             ) Allocator.Error!state_mod.Issue {
-                const assignees = try ctx.arena.alloc([]const u8, m.assignees.len);
-                for (m.assignees, assignees) |a, *o| o.* = a.login;
-                return .{
+                var s: state_mod.Issue = .{
                     .uuid = uuid,
                     .number = m.number,
-                    .id = m.id,
-                    .title = fingerprint(m.title),
-                    .body = content(m.body),
-                    .header = fingerprint(text.headerOf(m.body)),
-                    .state = m.state,
-                    .reason = m.state_reason,
-                    .labels = m.labels,
-                    .assignees = assignees,
-                    .milestone = m.milestone,
-                    .locked = m.locked orelse false,
-                    .updated = if (m.updated) |u| u.seconds else 0,
-                    .remote_comments = m.comments orelse 0,
+                    .title = undefined,
+                    .body = undefined,
                 };
+                try observe(ctx.arena, &s, m);
+                return s;
             }
 
             fn update(ctx: *Run, issue: HubIssue, number: u64) Error!Done {
                 var snap: state_mod.Issue = if (ctx.state.find(issue.id)) |s| s.* else blk: {
                     // No snapshot: what the forge shows now.
                     const m = ctx.self.forge.issue(ctx.arena, number) catch |err| switch (err) {
-                        error.NotFound => return .{
-                            .id = issue.id,
-                            .title = issue.title,
-                            .number = number,
-                            .action = .skipped,
-                        },
+                        error.NotFound => return Done.of(issue, number, .skipped),
                         else => return err,
                     };
                     var s = try ctx.snapshotOf(issue.id, m);
@@ -658,7 +655,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // Seen without a header: posted by its author, not copied.
                 const own = if (snap.header) |h| std.mem.eql(u8, &h, &fingerprint("")) else false;
                 const body = try ctx.desiredBody(issue, own);
-                const st, const reason = ctx.desiredState(issue);
+                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
                 var patch: ic.IssuePatch = .{};
                 var fields: std.ArrayList([]const u8) = .empty;
                 if (!std.mem.eql(u8, &snap.title, &fingerprint(issue.title))) {
@@ -693,14 +690,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     patch.milestone = ms;
                     try fields.append(ctx.arena, "milestone");
                 }
-                var d: Done = .{
-                    .id = issue.id,
-                    .title = issue.title,
-                    .number = number,
-                    .action = .updated,
-                    .fields = fields.items,
-                    .unassigned = missing,
-                };
+                var d = Done.of(issue, number, .updated);
+                d.fields = fields.items;
+                d.unassigned = missing;
                 if (!patch.isEmpty() and !ctx.options.dry_run) {
                     try ctx.write();
                     const forge = ctx.self.forge;
@@ -715,37 +707,30 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         } else return err,
                         else => return err,
                     };
-                    if (patch.title != null) snap.title = fingerprint(issue.title);
+                    // What the forge says it shows now, else what was sent.
+                    const actual: ?state_mod.Issue = if (edited.observed) |observed|
+                        try ctx.snapshotOf(issue.id, observed)
+                    else
+                        null;
+                    if (patch.title != null)
+                        snap.title = if (actual) |a| a.title else fingerprint(issue.title);
                     if (patch.body != null) {
-                        snap.body = content(body);
-                        snap.header = header;
+                        snap.body = if (actual) |a| a.body else content(body);
+                        snap.header = if (actual) |a| a.header else header;
                     }
                     if (patch.state != null) {
-                        snap.state = st;
-                        snap.reason = reason;
+                        snap.state = if (actual) |a| a.state else st;
+                        snap.reason = if (actual) |a| a.reason else reason;
                     }
-                    if (patch.labels) |l| snap.labels = l;
+                    if (patch.labels) |l| snap.labels = if (actual) |a| a.labels else l;
                     if (patch.assignees != null) {
                         const refused = d.unassigned.len > missing.len;
-                        snap.assignees = if (refused) snap.assignees else assignees;
+                        const sent = if (refused) snap.assignees else assignees;
+                        snap.assignees = if (actual) |a| a.assignees else sent;
                         snap.refused = if (refused) assignees else &.{};
                     }
-                    if (patch.milestone != null) snap.milestone = ctx.milestoneOf(issue);
-                    if (edited.observed) |observed| {
-                        const actual = try ctx.snapshotOf(issue.id, observed);
-                        if (patch.title != null) snap.title = actual.title;
-                        if (patch.body != null) {
-                            snap.body = actual.body;
-                            snap.header = actual.header;
-                        }
-                        if (patch.state != null) {
-                            snap.state = actual.state;
-                            snap.reason = actual.reason;
-                        }
-                        if (patch.labels != null) snap.labels = actual.labels;
-                        if (patch.assignees != null) snap.assignees = actual.assignees;
-                        if (patch.milestone != null) snap.milestone = actual.milestone;
-                    }
+                    if (patch.milestone != null)
+                        snap.milestone = if (actual) |a| a.milestone else ctx.milestoneOf(issue);
                     ctx.saw(edited.updated);
                     try ctx.checkpoint(snap);
                 }
@@ -906,14 +891,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 oid: Oid,
                 id: u64,
             ) Error!void {
-                _ = try ctx.self.repo.recordExport(ctx.arena, issue.id, .{
-                    .forge = ctx.forgeName(),
-                    .number = number,
-                    .what = .{ .comment = .{
-                        .oid = oid,
-                        .provider_comment_id = try ctx.r.commentId(ctx.arena, id),
-                    } },
-                }, .{});
+                try recordCommentLink(ctx.self.repo, ctx.arena, issue.id, ctx.r, number, oid, id);
             }
 
             fn remove(ctx: *Run, issue: HubIssue, number: u64) Error!?Done {
@@ -921,12 +899,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const snap = ctx.state.find(issue.id);
                 // Gone there already, or deleted before this mirror knew it.
                 if (snap == null) return null;
-                var d: Done = .{
-                    .id = issue.id,
-                    .title = issue.title,
-                    .number = number,
-                    .action = .deleted,
-                };
+                var d = Done.of(issue, number, .deleted);
                 if (ctx.options.dry_run) return d;
                 try ctx.write();
                 const forge = ctx.self.forge;
@@ -1048,11 +1021,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             return result;
         }
 
-        fn byCreated(_: void, a: HubIssue, b: HubIssue) bool {
-            if (a.created != b.created) return a.created < b.created;
-            return std.mem.lessThan(u8, a.id, b.id);
-        }
-
         /// What ends the run: the forge or the budget, not one issue.
         fn stops(err: anyerror) bool {
             return switch (err) {
@@ -1122,6 +1090,58 @@ fn sameSet(a: []const []const u8, b: []const []const u8) bool {
         } else return false;
     }
     return true;
+}
+
+/// Upstream's record (`recordExport`) that issue `uuid` is #`number` on `r`.
+pub fn recordIssueLink(
+    repo: anytype,
+    arena: Allocator,
+    uuid: []const u8,
+    r: ic.Repository,
+    number: u64,
+) !void {
+    _ = try repo.recordExport(arena, uuid, .{
+        .forge = r.forge.displayName(),
+        .number = number,
+        .what = .{ .issue = try r.providerId(arena, number) },
+    }, .{});
+}
+
+/// Upstream's record that comment `oid` of issue `uuid` is comment `id`
+/// of #`number` on `r`.
+pub fn recordCommentLink(
+    repo: anytype,
+    arena: Allocator,
+    uuid: []const u8,
+    r: ic.Repository,
+    number: u64,
+    oid: Oid,
+    id: u64,
+) !void {
+    _ = try repo.recordExport(arena, uuid, .{
+        .forge = r.forge.displayName(),
+        .number = number,
+        .what = .{ .comment = .{ .oid = oid, .provider_comment_id = try r.commentId(arena, id) } },
+    }, .{});
+}
+
+/// Whether the issue is on `r`: one of its `Provider-ID`s is there.
+pub fn linkedTo(r: ic.Repository, issue: HubIssue) bool {
+    for (issue.provider_ids) |pid| if (r.numberOf(pid) != null) return true;
+    return false;
+}
+
+/// How many of `issues` are on `r`.
+pub fn linkedCount(r: ic.Repository, issues: []const HubIssue) usize {
+    var n: usize = 0;
+    for (issues) |issue| n += @intFromBool(linkedTo(r, issue));
+    return n;
+}
+
+/// Oldest first; by UUID for the same time.
+pub fn byCreated(_: void, a: HubIssue, b: HubIssue) bool {
+    if (a.created != b.created) return a.created < b.created;
+    return std.mem.lessThan(u8, a.id, b.id);
 }
 
 /// `github:o/r#12` or `github:o/r#comment-3`: its repository.

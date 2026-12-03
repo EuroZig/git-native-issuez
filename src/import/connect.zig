@@ -18,7 +18,6 @@ const contract = @import("contract.zig");
 const rest = @import("rest.zig");
 const cli_mod = @import("cli.zig");
 const http_mod = @import("http.zig");
-const either = @import("../mirror/either.zig");
 const token_mod = @import("../auth/token.zig");
 
 const Cli = cli_mod.Cli;
@@ -74,10 +73,8 @@ pub const Transport = union(enum) {
     }
 };
 
-pub const GitHubForge = rest.GitHub(Transport);
-pub const GiteaForge = rest.Gitea(Transport);
 /// Any forge over any transport: a source and a forge (contract.zig).
-pub const AnyForge = either.Either(GitHubForge, GiteaForge);
+pub const AnyForge = rest.Rest(Transport);
 
 pub const Preference = enum {
     auto,
@@ -94,7 +91,8 @@ pub const Options = struct {
     /// Where tokens come from (`--token`, `tokenEnv`, the store, the
     /// helpers), and `gh` / `gt` as programs.
     tokens: token_mod.Options = .{},
-    /// The API's root instead of the forge's (http.Options.api).
+    /// The API's root instead of the forge's (http.Options.api); null:
+    /// `apiOverride`'s.
     api: ?[]const u8 = null,
     /// Of one request.
     timeout: Io.Duration = .fromSeconds(120),
@@ -111,6 +109,11 @@ pub const Connection = struct {
     /// In the arena: the forge points at it.
     transport: *Transport,
     forge: AnyForge,
+
+    /// HTTP without a token: public reads only.
+    pub fn anonymous(c: *const Connection) bool {
+        return c.credential == null and c.kind == .http;
+    }
 
     /// Which way, and with which token: `HTTP, token from GH_TOKEN`.
     pub fn describe(c: *const Connection, arena: Allocator) Allocator.Error![]const u8 {
@@ -187,7 +190,7 @@ pub fn open(
                 .forge = r.forge,
                 .host = r.host,
                 .token = if (c.credential) |cred| cred.token else null,
-                .api = o.api,
+                .api = o.api orelse apiOverride(environ),
                 .timeout = o.timeout,
                 .cancel = o.cancel,
             });
@@ -208,19 +211,14 @@ pub fn open(
             c.transport.* = .{ .cli = t };
         },
     }
-    switch (r.forge) {
-        .github => {
-            const f = try arena.create(GitHubForge);
-            f.* = .init(c.transport, r);
-            c.forge = .{ .a = f };
-        },
-        .gitea, .forgejo => {
-            const f = try arena.create(GiteaForge);
-            f.* = .init(c.transport, r);
-            c.forge = .{ .b = f };
-        },
-    }
+    c.forge = .init(c.transport, r);
     return c;
+}
+
+/// `GIT_ISSUE_API_URL`: every API's root, for tests and plain HTTP.
+pub fn apiOverride(environ: *const Environ.Map) ?[]const u8 {
+    const v = environ.get("GIT_ISSUE_API_URL") orelse return null;
+    return if (v.len > 0) v else null;
 }
 
 /// A program by path, or found on `PATH`.
@@ -299,8 +297,8 @@ test "open: auto, http, cli" {
     c.deinit();
 }
 
-test "the forges over either transport type-check" {
-    inline for (.{ GitHubForge, GiteaForge, AnyForge }) |F| {
+test "the forges over any transport type-check" {
+    inline for (.{ AnyForge, rest.Rest(Cli), rest.Rest(Http) }) |F| {
         contract.assertForge(F);
         testing.refAllDecls(F);
     }

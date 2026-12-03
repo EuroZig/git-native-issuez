@@ -1,7 +1,8 @@
 //! F: the forges this repository's issues are mirrored to, and how
 //! (`.gitissuez`: its `[mirror]`s and `[mirrors]` settings), the people
 //! behind the forges' logins (`[person]`) and the `[issue]` settings
-//! everyone shares. Adding a
+//! everyone shares; then this clone's own: whether it sends to the forge
+//! as you (`issue.<remote>.send`). Adding a
 //! forge takes a URL as it is pasted, proposes a name and trusts it in
 //! this clone; the rest is one key each. Everything is written with
 //! `repo_config.editFile`, which keeps the file's comments and order, and
@@ -44,6 +45,8 @@ pub const Op = union(enum) {
     person_logins: struct { person: []const u8, mirror: []const u8, logins: []const u8 },
     person_remove: []const u8,
     issue_set: struct { setting: rc.IssueSetting, value: []const u8 },
+    /// `issue.<remote>.send`: true, false, or unset (null).
+    send: struct { remote: []const u8, value: ?bool },
 };
 
 /// A dialog's question for this screen (`modal.Purpose.mirror`).
@@ -70,6 +73,8 @@ pub const Purpose = union(enum) {
     /// The person's logins on the mirror.
     person_logins: struct { person: []const u8, mirror: []const u8 },
     issue_setting: rc.IssueSetting,
+    /// Sending as you, for the remote of this name.
+    send: []const u8,
 };
 
 pub const MirrorSetup = struct {
@@ -89,7 +94,11 @@ pub const MirrorSetup = struct {
         add_people,
         add_person,
         issue_setting: IssueSetting,
+        send: Send,
     };
+
+    /// `issue.<remote>.send` of the remote syncs go to.
+    pub const Send = struct { remote: []const u8, value: ?bool };
 
     pub const Person = struct {
         key: []const u8,
@@ -151,6 +160,7 @@ pub const MirrorSetup = struct {
         setting: rc.Setting,
         person: []const u8,
         issue_setting: rc.IssueSetting,
+        send,
     };
 
     pub fn select(p: *MirrorSetup, what: Focus) void {
@@ -165,6 +175,9 @@ pub const MirrorSetup = struct {
                 p.selected = @intCast(n);
             },
             .issue_setting => |x| if (what == .issue_setting and x.setting == what.issue_setting) {
+                p.selected = @intCast(n);
+            },
+            .send => if (what == .send) {
                 p.selected = @intCast(n);
             },
             else => {},
@@ -281,6 +294,7 @@ pub fn open(s: *AppState, p: *MirrorSetup) Action {
             true,
         ),
         .person => |x| openPersonActions(s, p, x),
+        .send => |x| openSend(s, x),
         .issue_setting => |x| {
             const hint = s.fmtInput("{s}; empty: the default, {s}", .{
                 issueExplain(x.setting), issueDefault(x.setting),
@@ -292,6 +306,37 @@ pub fn open(s: *AppState, p: *MirrorSetup) Action {
         .heading, .empty => {},
     }
     return .none;
+}
+
+const send_ways = [_]struct { ?bool, []const u8, []const u8 }{
+    .{ null, "auto", "as you before the push, with a token you saved; asked when refused" },
+    .{ true, "on", "as you in place of the push: for a clone that can't push" },
+    .{ false, "off", "never as you: the mirror posts everything, and nothing is asked" },
+};
+
+fn sendWay(value: ?bool) usize {
+    return if (value) |v| @as(usize, if (v) 1 else 2) else 0;
+}
+
+/// auto, on, off: how this clone sends to the forge as you.
+fn openSend(s: *AppState, x: MirrorSetup.Send) void {
+    const remote = s.fmtInput("{s}", .{x.remote});
+    s.closeModal();
+    const a = s.modalArena();
+    const options = a.alloc(modal.Menu.Option, send_ways.len) catch
+        return s.fail("out of memory", .{});
+    for (send_ways, options) |way, *o| o.* = .{
+        .label = std.fmt.allocPrint(a, "{s}: {s}", .{ way[1], way[2] }) catch "",
+        .value = way[1],
+    };
+    const now = sendWay(x.value);
+    options[now].current = true;
+    s.openModal(.{ .menu = .{
+        .title = std.fmt.allocPrint(a, "Send to the forge as you ({s})", .{remote}) catch "",
+        .options = options,
+        .selected = @intCast(now),
+        .purpose = .{ .mirror = .{ .send = a.dupe(u8, remote) catch "" } },
+    } });
 }
 
 /// A click on the bar: add, primary, trust, remove.
@@ -403,11 +448,7 @@ fn openSetting(s: *AppState, p: *const MirrorSetup, st: MirrorSetup.Setting) voi
     switch (st.setting) {
         .primary, .commit_numbers, .deletions => {
             // The choices: the forges, or the two ways.
-            var names: std.ArrayList([]const u8) = .empty;
-            const ia = s.input_arena.allocator();
-            for (p.rows) |r| if (r == .mirror) {
-                names.append(ia, ia.dupe(u8, r.mirror.name) catch "") catch {};
-            };
+            const names = p.mirrorNames(s.input_arena.allocator());
             const value = s.fmtInput("{s}", .{st.value});
             s.closeModal();
             const a = s.modalArena();
@@ -421,7 +462,7 @@ fn openSetting(s: *AppState, p: *const MirrorSetup, st: MirrorSetup.Setting) voi
             } else {
                 const none = if (st.setting == .primary) "none: no #n numbers" else "the primary's";
                 options.append(a, .{ .label = none, .value = "" }) catch {};
-                for (names.items) |n| {
+                for (names) |n| {
                     const kept = a.dupe(u8, n) catch "";
                     options.append(a, .{ .label = kept, .value = kept }) catch {};
                 }
@@ -539,7 +580,7 @@ pub fn promptSubmit(s: *AppState, purpose: Purpose, t: []const u8) Action {
         .issue_setting => |st| return .{ .mirror_setup = .{
             .issue_set = .{ .setting = st, .value = t },
         } },
-        .pick, .forge, .actions, .person_actions => return .none,
+        .pick, .forge, .actions, .person_actions, .send => return .none,
     }
 }
 
@@ -635,6 +676,12 @@ pub fn menuSubmit(s: *AppState, purpose: Purpose, o: modal.Menu.Option) Action {
                     .{ .mirror = .{ .person_name = forModal(s, kept) } };
             };
             return .none;
+        },
+        .send => |remote| {
+            const value: ?bool = for (send_ways) |way| {
+                if (std.mem.eql(u8, way[1], o.value)) break way[0];
+            } else null;
+            return .{ .mirror_setup = .{ .send = .{ .remote = remote, .value = value } } };
         },
         .input, .name, .url, .person_new, .person_name, .person_email => return .none,
         .person_logins, .issue_setting => return .none,
@@ -737,6 +784,21 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
                 } else if (sel) {
                     cells.x += 3;
                     cells.text(issueExplain(x.setting), .{ .fg = palette.muted, .bg = rbg });
+                }
+            },
+            .send => |x| {
+                _ = ui.text(row, 3, 0, "Send as you", .{ .bg = rbg, .bold = sel });
+                var cells: ui.Line = .{ .f = f, .win = row, .x = 21 };
+                const way = send_ways[sendWay(x.value)];
+                const fg: vaxis.Color = if (x.value == null) palette.medium else .default;
+                cells.text(way[1], .{ .fg = fg, .bg = rbg, .bold = x.value != null });
+                if (x.value == null) {
+                    cells.x += 2;
+                    cells.text("(default)", .{ .fg = palette.faint, .bg = rbg });
+                }
+                if (sel) {
+                    cells.x += 3;
+                    cells.text(way[2], .{ .fg = palette.muted, .bg = rbg });
                 }
             },
             .setting => |st| {

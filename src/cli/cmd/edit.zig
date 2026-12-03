@@ -42,6 +42,7 @@ pub const help =
     \\   --after <issue-id>        Right after it
     \\
 ++ ext_flags.help_edit ++
+    \\   --local                   Here only, though this clone sends through a forge
     \\   -h, --help                Show this help
     \\
 ;
@@ -79,6 +80,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     } ++ ext.table();
     var parser = common.argParser(ctx, argv, .{
         .command = "edit",
+        .writes = true,
         .help = help,
         .positionals = .{ .first = &issue_prefix },
         .flags = &flags,

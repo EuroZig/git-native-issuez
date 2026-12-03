@@ -70,6 +70,8 @@ const Event = union(enum) {
     import_done,
     /// The mirror run is over: `MirrorWorker.text`.
     mirror_done,
+    /// The token is checked: `SignInWorker.result`.
+    signed_in,
     /// The user's editor is done: `EditorWorker.finish`, with the edit.
     editor_done: u32,
 };
@@ -179,7 +181,7 @@ const SyncWorker = struct {
         return sync_job.run(GitProcess, &git, a, remote, w.kind, w.auto, w.fetched, .{
             .context = w,
             .phase = onPhase,
-        }, .{ .context = w, .run = send, .author = asAuthor, .offer = offer });
+        }, .{ .context = w, .run = send, .author = sendAsMe, .offer = offer });
     }
 
     const connect = issuez.import.connect;
@@ -198,7 +200,10 @@ const SyncWorker = struct {
         const cfg = issuez.repo_config.load(GitProcess, a, git) catch null;
         const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
         const r = sender.targetOf(GitProcess, git, a, remote, cfg_ptr) orelse {
-            if (!quiet) out.fail("can't tell which forge to send to for {s}", .{remote});
+            if (!quiet) out.fail(
+                "can't tell which forge to send to for {s}: trust the primary mirror (F)",
+                .{remote},
+            );
             return null;
         };
         const conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
@@ -210,10 +215,9 @@ const SyncWorker = struct {
         return .{ conn, r };
     }
 
-    /// Before the push, where `sender.asMe` says (not by default in CI):
-    /// your new issues and comments go to the forge as you, and are
-    /// linked here.
-    fn asAuthor(
+    /// Before the push, where `sender.asMe` says: your new issues and
+    /// comments go to the forge as you, and are linked here.
+    fn sendAsMe(
         context: *anyopaque,
         a: std.mem.Allocator,
         remote: []const u8,
@@ -231,17 +235,13 @@ const SyncWorker = struct {
             .tokens = tokenOptionsOf(w.io, a, w.environ_map, git),
         }) catch return;
         defer conn.deinit();
-        if (as_me.explicit) {
-            if (conn.credential == null and conn.kind == .http) return;
-        } else {
-            const cred = conn.credential orelse return;
-            if (!sender.AsMe.takes(cred.source)) return;
-        }
+        const saved = if (conn.credential) |c| sender.AsMe.takes(c.source) else false;
+        if (!saved) return out.setSignIn(r.forge, r.host, .as_you);
         const repo = issuez.Repo(GitProcess).open(a, git) catch return;
         var s = issuez.mirror.Sender(GitProcess, connect.AnyForge).init(repo, &conn.forge);
         const key = sender.remoteKeyOf(a, remote) catch remote;
         const res = s.run(a, .{ .remote = key, .mode = .author }) catch return;
-        for (res.sent) |x| out.as_me += @intFromBool(!x.repaired);
+        out.as_me += res.posted();
         _ = sender.link(GitProcess, repo, a, key, r) catch {};
     }
 
@@ -261,11 +261,11 @@ const SyncWorker = struct {
         const forge = &conn.forge;
         const can = forge.canPush(a) catch null;
         if (can == null) {
-            if (conn.credential == null and conn.kind == .http) out.fail(
-                "can't push to {s}. Without push access, your issues and comments can go " ++
-                    "to {s} as you: git issue auth login --host {s}, then y again",
-                .{ remote, site, r.host },
-            );
+            if (conn.anonymous()) {
+                out.setSignIn(r.forge, r.host, .push);
+                out.fail("can't push to {s}. Without push access, your issues and comments " ++
+                    "can go to {s} as you, with your token", .{ remote, site });
+            }
             return;
         }
         if (can.?) return;
@@ -275,8 +275,8 @@ const SyncWorker = struct {
         });
     }
 
-    /// In place of a refused push, with `issue.<remote>.send` true: your
-    /// writes go to the forge as you.
+    /// In place of a push, with `issue.<remote>.send`: your writes go to
+    /// the forge as you.
     fn send(
         context: *anyopaque,
         a: std.mem.Allocator,
@@ -288,19 +288,17 @@ const SyncWorker = struct {
         const sender = issuez.mirror.sender;
         var conn, const r = w.forgeFor(a, git, remote, out, false) orelse return;
         defer conn.deinit();
-        if (conn.credential == null and conn.kind == .http) return out.fail(
-            "sending to {s} takes your token: git issue auth login --host {s}",
-            .{ r.forge.displayName(), r.host },
-        );
+        if (conn.anonymous()) {
+            out.setSignIn(r.forge, r.host, .send);
+            return out.fail("sending to {s} takes your token", .{r.forge.displayName()});
+        }
         const repo = issuez.Repo(GitProcess).open(a, git) catch |e|
             return out.fail("{f}", .{issuez.errors.Description{ .err = e, .limits = .{} }});
         var s = issuez.mirror.Sender(GitProcess, connect.AnyForge).init(repo, &conn.forge);
         const key = sender.remoteKeyOf(a, remote) catch remote;
         const res = s.run(a, .{ .remote = key }) catch |e|
             return out.fail("sending to {s}: {s}", .{ r.forge.displayName(), @errorName(e) });
-        var n: u32 = 0;
-        for (res.sent) |x| n += @intFromBool(!x.repaired);
-        out.outgoing = n;
+        out.outgoing = res.posted();
         if (res.failures.len > 0) {
             const f = res.failures[0];
             out.fail("{d} not sent to {s}: {s} {s}", .{
@@ -602,11 +600,8 @@ const ImportWorker = struct {
     conn: ?connect.Connection = null,
     forge: connect.AnyForge = undefined,
     job: ?import_job.Job(GitProcess, connect.AnyForge) = null,
-    what: enum { plan, apply, sign_in } = .plan,
+    what: enum { plan, apply } = .plan,
     source_text: []const u8 = "",
-    /// For `sign_in`: the token to check, in the worker's own memory.
-    token_buf: [512]u8 = undefined,
-    token_len: usize = 0,
     selected: []const bool = &.{},
     /// Written by the task before it posts.
     rows: []const import_job.Row = &.{},
@@ -622,21 +617,6 @@ const ImportWorker = struct {
         w.reset();
         w.source_text = try w.arena.allocator().dupe(u8, text);
         w.what = .plan;
-        w.task = try w.io.concurrent(work, .{w});
-    }
-
-    /// Again the last plan's source, with `token` checked and saved.
-    fn signIn(context: *anyopaque, token: []const u8) anyerror!void {
-        const w: *ImportWorker = @ptrCast(@alignCast(context));
-        if (w.task != null) return error.ImportRunning;
-        if (token.len > w.token_buf.len) return error.TokenTooLong;
-        const source = try w.gpa.dupe(u8, w.source_text);
-        defer w.gpa.free(source);
-        w.reset();
-        w.source_text = try w.arena.allocator().dupe(u8, source);
-        @memcpy(w.token_buf[0..token.len], token);
-        w.token_len = token.len;
-        w.what = .sign_in;
         w.task = try w.io.concurrent(work, .{w});
     }
 
@@ -664,12 +644,6 @@ const ImportWorker = struct {
     fn work(w: *ImportWorker) void {
         switch (w.what) {
             .plan => if (w.planned()) w.post(.import_planned) else w.post(.import_done),
-            .sign_in => {
-                const token = w.token_buf[0..w.token_len];
-                defer @memset(&w.token_buf, 0);
-                if (!w.saveToken(token)) return w.post(.import_done);
-                if (w.planned()) w.post(.import_planned) else w.post(.import_done);
-            },
             .apply => {
                 var scratch: std.heap.ArenaAllocator = .init(w.gpa);
                 defer scratch.deinit();
@@ -687,7 +661,7 @@ const ImportWorker = struct {
     fn planned(w: *ImportWorker) bool {
         const a = w.arena.allocator();
         w.summary = .{ .planning = true };
-        const r = import_job.parseSource(w.source_text) catch {
+        const r = import_job.parseSource(a, w.source_text) catch {
             w.summary.fail("not a provider: {s}", .{w.source_text});
             return false;
         };
@@ -736,66 +710,6 @@ const ImportWorker = struct {
         return tokenOptionsOf(w.io, a, w.environ_map, if (w.git) |*g| g else null);
     }
 
-    /// The token checked with the source's forge and saved; false, with
-    /// why in the summary, when it isn't.
-    fn saveToken(w: *ImportWorker, token: []const u8) bool {
-        const a = w.arena.allocator();
-        w.summary = .{ .planning = true };
-        const r = import_job.parseSource(w.source_text) catch {
-            w.summary.fail("not a provider: {s}", .{w.source_text});
-            return false;
-        };
-        w.summary.setSource(r);
-        var t = issuez.import.Http.init(w.io, w.gpa, w.environ_map, .{
-            .forge = r.forge,
-            .host = r.host,
-            .token = token,
-            .timeout = .fromSeconds(30),
-            .cancel = &w.cancel,
-        }) catch {
-            w.summary.fail("out of memory", .{});
-            return false;
-        };
-        defer t.deinit();
-        const who = auth.token.verify(&t, a, r.forge) catch |e| {
-            if (e == error.NotSignedIn) {
-                w.summary.signed_out = true;
-                w.summary.fail("{s} refused the token", .{r.host});
-            } else w.summary.fail("can't check the token: {s}", .{
-                if (t.problem().len > 0) t.problem() else @errorName(e),
-            });
-            return false;
-        };
-        if (who.missing) |m| {
-            w.summary.fail("the token lacks the scope {s}", .{m});
-            return false;
-        }
-        const path = (auth.store.path(a, w.environ_map) catch null) orelse {
-            w.summary.fail("no config folder to save the token in", .{});
-            return false;
-        };
-        const old = auth.store.load(w.io, a, path) catch |e| {
-            w.summary.fail("can't read {s}: {t}", .{ path, e });
-            return false;
-        };
-        const ns = std.Io.Clock.real.now(w.io).nanoseconds;
-        const file = auth.store.put(a, old, .{
-            .host = r.host,
-            .login = who.login,
-            .token = token,
-            .scopes = who.scopes,
-            .saved = @intCast(@divFloor(ns, std.time.ns_per_s)),
-        }) catch {
-            w.summary.fail("out of memory", .{});
-            return false;
-        };
-        auth.store.save(w.io, a, path, file) catch |e| {
-            w.summary.fail("can't save {s}: {t}", .{ path, e });
-            return false;
-        };
-        return true;
-    }
-
     fn sourceName(w: *const ImportWorker) []const u8 {
         return w.summary.source();
     }
@@ -824,6 +738,70 @@ const ImportWorker = struct {
     }
 };
 
+/// Checks a token with its forge and saves it (`issuez.auth.login`), as
+/// a task of its own: the forge is asked meanwhile.
+const SignInWorker = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    task: ?std.Io.Future(void) = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// The host, the token and the result, until the next start.
+    arena: std.heap.ArenaAllocator,
+    forge: issuez.import.contract.Forge = .github,
+    host: []const u8 = "",
+    token_buf: [512]u8 = undefined,
+    token_len: usize = 0,
+    /// Written by the task before it posts `signed_in`.
+    result: issuez.auth.login.Result = undefined,
+
+    fn start(
+        context: *anyopaque,
+        forge: issuez.import.contract.Forge,
+        host: []const u8,
+        token: []const u8,
+    ) anyerror!void {
+        const w: *SignInWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.SignInRunning;
+        if (token.len > w.token_buf.len) return error.TokenTooLong;
+        _ = w.arena.reset(.retain_capacity);
+        w.forge = forge;
+        w.host = try w.arena.allocator().dupe(u8, host);
+        @memcpy(w.token_buf[0..token.len], token);
+        w.token_len = token.len;
+        w.task = try w.io.concurrent(work, .{w});
+    }
+
+    fn work(w: *SignInWorker) void {
+        defer @memset(&w.token_buf, 0);
+        w.result = issuez.auth.login.login(w.io, w.gpa, w.arena.allocator(), w.environ_map, .{
+            .forge = w.forge,
+            .host = w.host,
+            .token = w.token_buf[0..w.token_len],
+            .cancel = &w.cancel,
+        }) catch .{ .forge = w.forge, .host = w.host, .outcome = .{
+            .unchecked = "out of memory",
+        } };
+        if (w.stopping.load(.acquire)) return;
+        w.loop.postEvent(.signed_in) catch |err| if (err == error.Canceled) w.io.recancel();
+    }
+
+    fn finish(w: *SignInWorker) void {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+    }
+
+    fn stop(w: *SignInWorker) void {
+        w.stopping.store(true, .release);
+        w.cancel.store(true, .release);
+        if (w.task) |*t| t.cancel(w.io);
+        w.task = null;
+        w.arena.deinit();
+    }
+};
+
 /// The CLI's sync pipeline, with the TUI worker's Git process and progress.
 pub const SyncCall = struct {
     io: std.Io,
@@ -832,7 +810,8 @@ pub const SyncCall = struct {
     git: *GitProcess,
     env: *std.process.Environ.Map,
     out: *std.Io.Writer,
-    err: *std.Io.Writer,
+    /// Kept: `--json`'s `problem` is its first `error:` line.
+    err: *std.Io.Writer.Allocating,
     remote: ?[]const u8,
     progress: ?issuez.sync.Progress,
 };
@@ -849,7 +828,9 @@ const MirrorWorker = struct {
     ok: bool = true,
     text_buf: [400]u8 = undefined,
     text_len: usize = 0,
-    offer: sync_job.Summary = .{ .kind = .sync, .auto = false },
+    /// The remote ("" for the mirrors only), the send offer and the forge
+    /// to sign in to, for `App.mirrorDone`.
+    summary: sync_job.Summary = .{},
 
     fn start(context: *anyopaque, remote: ?[]const u8) anyerror!void {
         const w: *MirrorWorker = @ptrCast(@alignCast(context));
@@ -866,8 +847,7 @@ const MirrorWorker = struct {
 
     fn say(w: *MirrorWorker, ok: bool, comptime format: []const u8, args: anytype) void {
         w.ok = ok;
-        const t = std.fmt.bufPrint(&w.text_buf, format, args) catch w.text_buf[0..];
-        w.text_len = t.len;
+        w.text_len = sync_job.printCut(&w.text_buf, format, args).len;
     }
 
     fn work(w: *MirrorWorker, remote: ?[]const u8) void {
@@ -881,7 +861,8 @@ const MirrorWorker = struct {
     }
 
     fn run(w: *MirrorWorker, a: std.mem.Allocator, remote: ?[]const u8) !void {
-        w.offer.offer_len = 0;
+        w.summary = .{};
+        w.summary.setRemote(remote orelse "");
         var env = try w.worker.environment(a);
         var git = try w.worker.openGit(&env);
         defer git.close();
@@ -894,19 +875,28 @@ const MirrorWorker = struct {
             .git = &git,
             .env = &env,
             .out = &out.writer,
-            .err = &err.writer,
+            .err = &err,
             .remote = remote,
             .progress = if (remote != null) .{
                 .context = w.worker,
                 .phase = SyncWorker.onPhase,
             } else null,
         });
-        const details = std.mem.trim(u8, err.written(), " \t\r\n");
-        var lines = std.mem.splitScalar(u8, details, '\n');
-        const first = lines.first();
-        if (out.written().len > 0) return w.summarize(a, out.written(), code == 0, first);
-        if (remote) |name| return w.say(false, "sync with {s} failed: {s}", .{ name, first });
-        w.say(false, "mirror: {s}", .{first});
+        if (out.written().len > 0) return w.summarize(a, out.written(), code == 0);
+        const why = firstError(err.written());
+        if (remote) |name| return w.say(false, "sync with {s} failed: {s}", .{ name, why });
+        w.say(false, "mirror: {s}", .{why});
+    }
+
+    /// The first `error:` line, without it; else the first line: not a
+    /// note or warning before it.
+    fn firstError(stderr: []const u8) []const u8 {
+        var lines = std.mem.splitScalar(u8, stderr, '\n');
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "error: ")) {
+            return std.mem.trim(u8, line["error: ".len..], " \t\r");
+        };
+        lines.reset();
+        return std.mem.trim(u8, lines.first(), " \t\r");
     }
 
     /// "mirrored: github 2 in, 1 out · codeberg 0 in, 3 out".
@@ -915,7 +905,6 @@ const MirrorWorker = struct {
         a: std.mem.Allocator,
         out: []const u8,
         ok: bool,
-        problem: []const u8,
     ) !void {
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{});
         var b: std.Io.Writer.Allocating = .init(a);
@@ -934,8 +923,7 @@ const MirrorWorker = struct {
             });
             if (v.object.get("send_offer")) |offer| if (offer == .object) {
                 const repo = offer.object.get("repository").?.object;
-                w.offer.setRemote(name);
-                w.offer.setOffer("Send your issues and comments to {s}/{s} on {s} as @{s}?", .{
+                w.summary.setOffer("Send your issues and comments to {s}/{s} on {s} as @{s}?", .{
                     repo.get("owner").?.string,
                     repo.get("name").?.string,
                     repo.get("host").?.string,
@@ -943,6 +931,15 @@ const MirrorWorker = struct {
                 });
             };
         }
+        if (v.object.get("sign_in")) |x| if (x == .object) {
+            const forge = issuez.import.contract.Forge.parse(x.object.get("forge").?.string);
+            const purpose = std.meta.stringToEnum(
+                issuez.auth.login.Purpose,
+                x.object.get("for").?.string,
+            );
+            if (forge != null and purpose != null)
+                w.summary.setSignIn(forge.?, x.object.get("host").?.string, purpose.?);
+        };
         if (v.object.get("delivery")) |delivery| if (delivery == .object) {
             var sent: i64 = 0;
             for (delivery.object.get("sent").?.object.values()) |n| sent += n.integer;
@@ -974,13 +971,11 @@ const MirrorWorker = struct {
                 if (failure == .string) try bw.print(" ({s})", .{failure.string});
             }
         }
+        sync_job.noteAsYou(bw, &w.summary);
+        if (!ok) if (v.object.get("failed_phase")) |p| if (p == .string) {
+            try bw.print(" · {s} failed", .{p.string});
+        };
         if (v.object.get("problem")) |pr| if (pr == .string) try bw.print(": {s}", .{pr.string});
-        if (!ok) {
-            if (v.object.get("failed_phase")) |p| if (p == .string) {
-                try bw.print(" · {s} failed", .{p.string});
-            };
-            if (problem.len > 0) try bw.print(": {s}", .{problem});
-        }
         w.say(ok, "{s}", .{b.written()});
     }
 
@@ -995,6 +990,29 @@ const MirrorWorker = struct {
         w.task = null;
     }
 };
+
+test "a mirror run says the JSON's problem and what a token would do" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var w: MirrorWorker = undefined;
+    w.summary = .{};
+    w.summary.setRemote("origin");
+    const json =
+        \\{"exit_code":1,"failed_phase":"send","pulled":[],"pushed":[],
+        \\"problem":"sending to GitHub takes your token","send_offer":null,
+        \\"sign_in":{"forge":"github","host":"github.com","for":"send"},
+        \\"delivery":null,"remote":{"name":"origin","merged":{},"pushed":0}}
+    ;
+    try w.summarize(arena_state.allocator(), json, false);
+    try std.testing.expectEqualStrings("sync with origin: 0 in, 0 out · send failed: " ++
+        "sending to GitHub takes your token", w.text());
+    try std.testing.expect(!w.ok);
+    try std.testing.expectEqual(.send, w.summary.sign_in.?.purpose);
+    try std.testing.expectEqualStrings("github.com", w.summary.sign_in.?.host());
+    const stderr = "warning: .gitissuez:3: unknown key\nerror: no mirror 'x'\n       mirrors: a\n";
+    try std.testing.expectEqualStrings("no mirror 'x'", MirrorWorker.firstError(stderr));
+    try std.testing.expectEqualStrings("just this", MirrorWorker.firstError("just this\nand"));
+}
 
 /// Edits a description or comment in the flow whose terminal this runs
 /// in: `flow FILE` opens the file there and exits once its buffer is
@@ -1392,11 +1410,22 @@ fn run(
         .context = &import_worker,
         .plan = ImportWorker.plan,
         .apply = ImportWorker.apply,
-        .sign_in = ImportWorker.signIn,
     };
     defer {
         app.import_runner = null;
         import_worker.stop();
+    }
+    var sign_in_worker: SignInWorker = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .arena = .init(gpa),
+    };
+    app.sign_in_runner = .{ .context = &sign_in_worker, .start = SignInWorker.start };
+    defer {
+        app.sign_in_runner = null;
+        sign_in_worker.stop();
     }
     var mirror_worker: MirrorWorker = .{
         .io = io,
@@ -1525,8 +1554,12 @@ fn run(
             },
             .mirror_done => blk: {
                 mirror_worker.finish();
-                app.mirrorDone(mirror_worker.ok, mirror_worker.text());
-                if (mirror_worker.offer.offer_len > 0) app.offerSend(&mirror_worker.offer);
+                app.mirrorDone(mirror_worker.ok, mirror_worker.text(), &mirror_worker.summary);
+                break :blk null;
+            },
+            .signed_in => blk: {
+                sign_in_worker.finish();
+                app.signedIn(sign_in_worker.result);
                 break :blk null;
             },
             .editor_done => |edit| blk: {
@@ -1588,10 +1621,7 @@ fn tokenOptionsOf(
 ) issuez.auth.token.Options {
     const auth = issuez.auth;
     var o: auth.token.Options = .{};
-    if (git) |g| {
-        if (g.configGet(a, "issue.gh") catch null) |v| o.gh = v;
-        if (g.configGet(a, "issue.gt") catch null) |v| o.gt = v;
-    }
+    if (git) |g| o.toolsFromConfig(a, g);
     const path = (auth.store.path(a, environ_map) catch null) orelse return o;
     o.store_path = path;
     o.store = auth.store.load(io, a, path) catch null;

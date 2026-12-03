@@ -56,6 +56,14 @@ pub const SourceError = error{
     OutOfMemory,
 };
 
+/// One of `SourceError`'s, but out of memory: the forge's or the transport's.
+pub fn isSourceError(e: anyerror) bool {
+    inline for (@typeInfo(SourceError).error_set.error_names.?) |name| {
+        if (e == @field(anyerror, name) and e != error.OutOfMemory) return true;
+    }
+    return false;
+}
+
 /// Shared by the phases that write to one destination.
 pub const WriteBudget = struct {
     limit: u32,
@@ -97,6 +105,14 @@ pub const Forge = enum {
     }
 
     /// Upstream's defaults when no instance is given.
+    /// The forge of its own public instance's host; null for any other.
+    pub fn ofHost(host: []const u8) ?Forge {
+        for ([_]Forge{ .github, .forgejo, .gitea }) |f| {
+            if (std.ascii.eqlIgnoreCase(host, f.defaultHost())) return f;
+        }
+        return null;
+    }
+
     pub fn defaultHost(f: Forge) []const u8 {
         return switch (f) {
             .github => "github.com",
@@ -202,6 +218,13 @@ pub const Repository = struct {
     /// `github:owner/repo`.
     pub fn format(r: Repository, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{s}:{s}/{s}", .{ r.forge.prefix(), r.owner, r.name });
+    }
+
+    /// As `parseUrl` takes it: the host before the owner when it isn't
+    /// the forge's default. `std.fmt.alt(r, .formatAddress)`.
+    pub fn formatAddress(r: Repository, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.ascii.eqlIgnoreCase(r.host, r.forge.defaultHost())) return r.format(w);
+        try w.print("{s}:{s}/{s}/{s}", .{ r.forge.prefix(), r.host, r.owner, r.name });
     }
 
     pub fn eql(a: Repository, b: Repository) bool {

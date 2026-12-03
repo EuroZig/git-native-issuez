@@ -91,7 +91,6 @@ pub const mirror = struct {
     pub const Exporter = exporter.Exporter;
     pub const run = @import("mirror/Mirror.zig");
     pub const Mirror = run.Mirror;
-    pub const Either = @import("mirror/either.zig").Either;
     /// Sending your own writes through a forge, for a clone that can't
     /// push (`sent` records what went).
     pub const sent = @import("mirror/sent.zig");
@@ -107,8 +106,7 @@ pub const import = struct {
     pub const FakeForge = @import("import/FakeForge.zig");
     pub const assertForge = contract.assertForge;
     pub const rest = @import("import/rest.zig");
-    pub const GitHub = rest.GitHub;
-    pub const Gitea = rest.Gitea;
+    pub const Rest = rest.Rest;
     pub const cli = @import("import/cli.zig");
     pub const http = @import("import/http.zig");
     pub const Http = http.Http;
@@ -127,6 +125,8 @@ pub const import = struct {
 pub const auth = struct {
     pub const store = @import("auth/store.zig");
     pub const token = @import("auth/token.zig");
+    /// `git issue auth login`'s check and save.
+    pub const login = @import("auth/login.zig");
     pub const resolve = token.resolve;
     pub const Credential = token.Credential;
 };
@@ -204,7 +204,6 @@ test {
     _ = mirror.sent;
     _ = mirror.sender;
     _ = mirror.delivery;
-    _ = @import("mirror/either.zig");
     _ = engine;
     _ = sync;
     _ = purge;

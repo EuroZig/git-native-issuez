@@ -10,9 +10,13 @@ page](#mirrors) is about mirrors.
 ```
 git issue export                          # the provider of the remote's URL
 git issue export github:owner/repo
-git issue export forgejo:owner/repo --url https://git.example.com
-git issue export github:owner/repo --dry-run
+git issue export forgejo:git.example.com/owner/repo
+git issue export https://codeberg.org/owner/repo --dry-run
 ```
+
+The forge is named as in [`.gitissuez`](config.md) and for import
+([import.md](import.md)); upstream's `--url https://git.example.com` works
+too.
 
 Sign in first: `git issue auth login`, or a token in `GH_TOKEN` (GitHub),
 `FORGEJO_TOKEN` (Forgejo, Codeberg) or `GITEA_TOKEN` (Gitea)
@@ -94,28 +98,45 @@ mirrors: with an issue on two forges it reads only the newest
 ## Mirrors
 
 ```
-git issue sync                   # the remote and every mirror trusted here
-git issue sync --mirror github   # only some (repeatable)
+git issue sync                   # the remote; the trusted mirrors in CI
+git issue sync --mirror github   # this mirror too (repeatable)
 git issue sync --no-remote       # the forges only, no git remote
-git issue sync --no-mirror       # the git remote only
-git issue sync --dry-run         # what would change on the forges
+git issue sync --no-mirror       # no mirror, also in CI
+git issue sync --no-send         # nothing sent to the forge as you
+git issue sync --dry-run         # what would change on the forges, and be sent
+git issue mirror add https://codeberg.org/acme/app   # into .gitissuez, trusted here
+git issue mirror remove codeberg                     # out of it, untrusted here
 git issue mirror status          # trusted here, last change, what is there
-git issue mirror trust           # trust the URLs .gitissuez names
+git issue mirror trust           # trust the URLs .gitissuez names (asks; --all)
+git issue mirror trust --off cb  # stop trusting one here
 git issue mirror people          # logins no [person] names yet
 git issue mirror link --list     # look-alikes waiting for a decision
 ```
 
-`git issue sync github:owner/repo` (upstream's provider sync, two ways)
-mirrors this repository with that one forge, without `.gitissuez`. GitLab
-and Azure DevOps stay upstream's.
+`git issue sync github:owner/repo` (upstream's provider sync, two ways;
+another instance as `forgejo:git.example.com/owner/repo`) mirrors this
+repository with that one forge, without `.gitissuez`. A URL there names
+a git remote, as for any sync. GitLab and Azure DevOps stay upstream's.
 
 ### Setting it up
 
-In the terminal UI, `F` sets it up: add a forge from one of the git
-remotes or a URL as you'd open it (an unknown host asks which forge runs
-it), pick the primary, change the settings; a forge added there is trusted
-in that clone. Or by hand: the forges go into [`.gitissuez`](config.md),
-committed with the code:
+`git issue mirror add <address>` adds a forge: its web or git URL as
+you'd open it, or `forge:owner/repo`, `forge:host/owner/repo`. It writes
+`.gitissuez`, trusts the forge in this clone and says what's next: the
+`git issue auth login --host` to run when no token is at hand, a dry run,
+and committing `.gitissuez`. `--name` names it (else after its host:
+`github`, `codeberg`), `--primary` makes it the primary, `--forge
+gitea` or `forgejo` says what runs a host it doesn't know.
+
+```
+git issue mirror add https://github.com/acme/app --primary
+git issue mirror add https://git.example.com/acme/app --forge forgejo --name example
+```
+
+In the terminal UI, `F` does the same: add a forge from one of the git
+remotes or a URL (an unknown host asks which forge runs it), pick the
+primary, change the settings. Or by hand: the forges go into
+[`.gitissuez`](config.md), committed with the code:
 
 ```
 [mirrors]
@@ -141,15 +162,19 @@ go by it.
 Then, in the clone that runs it:
 
 ```
-git issue auth login                     # github.com
+git issue auth login                     # the primary's host, else the remote's
 git issue auth login --host codeberg.org
-git issue mirror trust                   # records the URLs in this clone's git config
-git issue sync --dry-run
-git issue sync
+git issue mirror status                  # the URLs, and whether they are trusted here
+git issue mirror trust --all             # records them in this clone's git config
+git issue sync --no-remote --dry-run     # what would change on the forges
+git issue sync --no-remote               # run the trusted mirrors
 ```
 
 A mirror runs only once this clone trusted its URL (a pull request could
-otherwise point one at someone else's repository). If one forge is private
+otherwise point one at someone else's repository). `mirror trust` without
+names lists the URLs and asks on a terminal; elsewhere it takes `--all`. Outside CI a plain
+`git issue sync` runs it only with `git config issue.mirrorOnSync true`,
+for a clone that mirrors with a bot's token ([In a clone](#in-a-clone)). If one forge is private
 and another public, the run refuses until
 `git config issue.mirror.<name>.allowPublic true` says the public one may
 show the private one's issues. Selecting only a public mirror does not
@@ -306,13 +331,20 @@ neither imported nor sent: `git issue mirror link --list` shows them,
 
 ### In a clone
 
-A plain `git issue sync` runs the mirrors this clone trusts between its
-merge and its push, so what the forges changed reaches the remote in the
-same command; `y` in the terminal UI does too. It prints only what changed
-or failed on the forges; a mirror not trusted here is skipped with the
-hint (one named with `--mirror` must be trusted). `--no-mirror` skips them
-once, `git config issue.mirrorOnSync false` always (`--mirror` still runs
-one).
+Trusting a mirror only allows its URL; it doesn't run it. A mirror
+writes with the token it finds, and a mirror's token must be a bot's
+([auth.md](auth.md)), so outside CI a plain `git issue sync` (and `y` in
+the terminal UI) runs none: name one with `--mirror`, run the forges
+only with `--no-remote` (`m` in the terminal UI), or set
+`git config issue.mirrorOnSync true`. In CI (`CI` set) a plain sync runs
+the mirrors this clone trusts, unless `issue.mirrorOnSync` is `false`.
+
+They run between the merge and the push, so what the forges changed
+reaches the remote in the same command. Sync prints only what changed or
+failed on the forges. When it runs mirrors, the ones not trusted here are
+skipped, named in one note (one named with `--mirror` must be trusted,
+and so must one of them for `--no-remote`). `--no-mirror` skips them
+once. It doesn't stop sending your own as you (below): `--no-send` does.
 
 ### Without push access
 
@@ -325,7 +357,10 @@ as them, and the repository's mirror brings them in:
   asks once: "You can't push to acme/app. Send your issues and comments
   to GitHub as @you?" The answer is kept in git config
   `issue.<remote>.send`; without a terminal, sync prints the line to set.
-  Sending takes your token (`git issue auth login`, docs/auth.md).
+  With `true`, sync and push send in place of the push (also with
+  `--no-mirror`); `--no-send` pushes instead, that time. Sending takes
+  your token (`git issue auth login`, docs/auth.md). `--dry-run` says
+  what would go ("Would send 1 issue, 2 comments to acme/app as you").
 - What goes, with `git issue sync` or `push`: issues you opened, with
   their title and description; on your own issues the title,
   description, close (with a reason) and reopen; your comments, their
@@ -348,7 +383,8 @@ as them, and the repository's mirror brings them in:
   ones that went, quarantines the issue (`git issue quarantine`), since
   taking the remote's copy would lose it.
 - The terminal UI asks the same question in a dialog after a refused
-  push (`y`); Send sends at once.
+  push (`y`); Send sends at once. `F` shows the answer under this
+  clone's settings (Send as you: auto, on, off) and changes it.
 
 ### As yourself, with push access
 
@@ -363,11 +399,15 @@ these hold:
 - you saved a token for that forge (`git issue auth login`, or git's
   credential helper), not one from the environment or `--token`, nor
   `gh`'s or `gt`'s login;
-- it isn't CI (`CI` unset).
+- it isn't CI (`CI` unset);
+- git config `issue.<remote>.send` is unset: `false` sends nothing, ever
+  (and asks nothing), `true` sends in place of the push instead.
 
-`git config issue.sendAsMe false` turns it off. `true` sends with any
-token, in CI too, and without a primary mirror to the remote's forge;
-then a missing token is said.
+`--no-send` sends nothing for one run, and `git issue sync --dry-run`
+says what would go. Without a saved token, sync says it didn't post as
+you, and how to (`git issue auth login --host`) or to stop it
+(`issue.<remote>.send false`); the terminal UI asks for the token once a
+session.
 
 `git issue sync` and `push` (and `y` in the terminal UI) send, as you,
 before the push: issues you opened that the remote doesn't have
@@ -392,14 +432,22 @@ remote's copy in place of yours.
 */10 * * * * cd /srv/mirror/app.git && git issue sync --quiet
 ```
 
+Cron isn't CI: that clone runs its mirrors with
+`git config issue.mirrorOnSync true` (or `--mirror <name>` in the line).
 A bare clone reads `.gitissuez` from `HEAD`. Exit status: 0 done; 1
 something failed (what landed stays); 2 the setup (no mirrors, untrusted,
 visibility) or held deletes; 75 try again later (rate limit, write budget,
-another run). `--json` gives the result as JSON: per forge what came in
-(`pulled`) and what went out (`pushed`, with each issue that failed),
-deletes held (`held`), forges that failed (`failures`), why the run
-stopped (`stopped`, `problem`), and the git remote's part (`remote`:
-`name`, `merged` by outcome, `pushed`; null with `--no-remote`).
+another run). `--json` gives the result as one JSON object, also when it
+fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
+`merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came
+in (`pulled`) and what went out (`pushed`, with each issue that failed),
+deletes held (`held`), forges that failed or couldn't run (`failures`:
+`target`, `error` such as `NotTrusted` or `Network`, `problem`), why the
+run stopped or failed (`stopped`, `problem`), the forge a token would
+have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
+`push`, `mirror` or `as_you`; else null), and the git remote's part
+(`remote`: `name`, `merged` by outcome, `pushed`; null with
+`--no-remote`).
 
 Codeberg allows few new issues in a short time (17 in 5 minutes): the
 first run of a big repository stops with 75 and the next ones go on.
@@ -441,10 +489,13 @@ workflow, which only branches and tags do: the scheduled run takes those.
 ### In the terminal UI
 
 The sync panel (`Y`) lists the mirrors with their last change, how many
-issues are there and whether they are trusted here; `m` runs `git issue
-sync` with them, and so does a sync (`y`). `F` opens the forges' setup: the
+issues are there and whether they are trusted here; `m` runs the trusted
+ones (`git issue sync --no-remote`), and a sync (`y`) runs them where a
+plain `git issue sync` would. `F` opens the forges' setup: the
 mirrors with their URL, primary (★) and trust, the `[mirrors]` settings
-with their defaults, the people (`[person]`) and the `[issue]` settings.
+with their defaults, the people (`[person]`), the `[issue]` settings and
+this clone's own: Send as you (`issue.<remote>.send` of the sync remote:
+auto, on, off).
 `a` adds a forge, `p` makes one the primary, `t` trusts it here or stops,
 `d` removes a forge (with its logins in `[person]` sections) or a person,
 `⏎` changes a URL, a setting or a person's name, email and logins. "Add the

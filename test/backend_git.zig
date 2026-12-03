@@ -374,11 +374,19 @@ test "the work tree's own file: written whole, read back; none in a bare clone" 
         "[mirrors]\n\tprimary = github\n",
         (try git.repoFile(a, ".gitissuez")).?,
     );
+    // Committed, then deleted here: gone, not HEAD's.
+    try runGit(gpa, &repo.env, repo.path, &.{ "git", "add", ".gitissuez" });
+    try runGit(gpa, &repo.env, repo.path, &.{ "git", "commit", "-q", "-m", "mirrors" });
+    const file = try std.fs.path.join(a, &.{ repo.path, ".gitissuez" });
+    try std.Io.Dir.cwd().deleteFile(testing.io, file);
+    try testing.expect(try git.repoFile(a, ".gitissuez") == null);
+
     var bare = try Repo.init(gpa, &.{"--bare"});
     defer bare.deinit(gpa);
     var bare_git = try bare.open(gpa);
     defer bare_git.close();
     try testing.expect(!try bare_git.writeRepoFile(a, ".gitissuez", "x"));
+    try testing.expect(try bare_git.repoFile(a, ".gitissuez") == null);
 }
 
 test "GitSim agrees with git" {

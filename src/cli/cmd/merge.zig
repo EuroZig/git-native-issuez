@@ -26,12 +26,17 @@ pub const merge_help =
 ;
 
 pub const push_help =
-    \\usage: git issue push <remote>
+    \\usage: git issue push <remote> [options]
     \\
     \\Push local issue changes to a remote. If the remote has newer changes,
-    \\they are merged first and the push is retried.
+    \\they are merged first and the push is retried. Your new issues and
+    \\comments go to the primary mirror's forge as you first, where this
+    \\clone trusts it and you saved a token for it (not in CI). With git
+    \\config issue.<remote>.send true they go there in place of the push
+    \\(see git issue sync --help).
     \\
     \\Options:
+    \\   --no-send     Send nothing to the forge as you: push
     \\   -h, --help    Show this help
     \\
 ;
@@ -47,7 +52,12 @@ pub const sync_help =
     \\or path (its refs are kept under url-<hash>); without it, the one git
     \\config issue.remote names, else origin. Only what changed or failed
     \\on the forges is printed. A forge's own issues sync both ways with
-    \\<provider>:<owner>/<repo> (github, gitea, forgejo), as upstream's.
+    \\<provider>:<owner>/<repo> (github, gitea, forgejo; another instance
+    \\before the owner, forgejo:<host>/<owner>/<repo>), as upstream's.
+    \\
+    \\Trusting a mirror only allows its URL: a sync runs the mirrors by
+    \\default only in CI (CI set), elsewhere with --mirror, or always with
+    \\git config issue.mirrorOnSync true (false: not in CI either).
     \\
     \\Without push access, your own issues, comments and reactions can go
     \\to the forge as you instead (its primary mirror, else the remote's
@@ -57,14 +67,14 @@ pub const sync_help =
     \\
     \\With push access, your new issues and comments, and edits of what
     \\you posted, go to the primary mirror's forge as you before the push
-    \\when you saved a token for it (not in CI); the repository's mirror
-    \\links them instead of posting copies. git config issue.sendAsMe false
-    \\turns it off, true sends with any token, to the remote's forge too.
+    \\when this clone trusts it and you saved a token for it (not in CI);
+    \\the repository's mirror links them instead of posting copies. git
+    \\config issue.<remote>.send false sends nothing, ever.
     \\
     \\Options:
     \\   --mirror <name>     Only this mirror (repeatable); it must be trusted
-    \\   --no-mirror         Don't run the mirrors (always: git config issue.mirrorOnSync
-    \\                       false; --mirror still runs one)
+    \\   --no-mirror         Don't run the mirrors
+    \\   --no-send           Send nothing to the forge as you: push
     \\   --no-remote         The forges only: no merge from or push to a git remote
     \\   --issue <issue>     Only this issue on the forges (repeatable): its URL on a
     \\                       mirror's forge, <mirror>#<n>, or one here (an ID prefix,
@@ -73,8 +83,9 @@ pub const sync_help =
     \\   --full              List every issue on every forge, not only what changed
     \\                       since the last run (done at least once a day: deletes,
     \\                       transfers and reactions there show only then)
-    \\   --dry-run           Preview the merge and forge changes without changing
-    \\                       this clone's refs or sending anything
+    \\   --dry-run           Preview the merge, the forge changes and what would be
+    \\                       sent as you, without changing this clone's refs or
+    \\                       sending anything
     \\   --confirm           Let through deletes held by mirrors.maxDeletes
     \\   --max-writes <n>    At most n writes per forge (default mirrors.maxWrites, 500)
     \\   --transport <t>     auto, http or cli (default: issue.transport, else auto)
@@ -103,10 +114,12 @@ pub fn main(
     if (mode == .sync) return sync(B, ctx, argv);
     var check = false;
     var fetch = true;
+    var send = true;
     const merge_flags = [_]common.Flag{
         .{ "--check", .{ .on = &check } },
         .{ "--no-fetch", .{ .off = &fetch } },
     };
+    const push_flags = [_]common.Flag{.{ "--no-send", .{ .off = &send } }};
     if (common.parseArgs(ctx, argv, .{
         .command = name,
         .help = switch (mode) {
@@ -117,7 +130,8 @@ pub fn main(
         .positionals = .{ .only = .{ &remote, "unexpected argument" } },
         .flags = switch (mode) {
             .merge => &merge_flags,
-            .sync, .push => &.{},
+            .push => &push_flags,
+            .sync => &.{},
         },
     })) |exit| return exit;
     const r = remote orelse return common.missing(ctx.err, name, "remote name is required");
@@ -131,13 +145,12 @@ pub fn main(
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const s = issuez.Sync(B).init(repo.backend);
     // A clone that can't push sends through the forge instead.
-    const sending = cmd_send.setting(B, ctx, repo.backend, r) == .yes;
+    const sending = issuez.mirror.sender.configured(B, repo.backend, ctx.arena, r) == true;
     // One that can sends its own new issues and comments as you first.
-    const as_me = if (mode != .merge) cmd_send.asMe(B, ctx, repo.backend, r) else null;
+    const as_me = cmd_send.asMe(B, ctx, repo.backend, r);
 
     // What was sent comes back in the remote's copy: that one is taken.
-    const author = !sending and cmd_send.asMe(B, ctx, repo.backend, r) != null;
-    const delivery = if (cmd_send.checker(B, ctx, repo.backend, r, author)) |c|
+    const delivery = if (cmd_send.checker(B, ctx, repo.backend, r, as_me != null)) |c|
         c.delivery()
     else
         null;
@@ -148,75 +161,110 @@ pub fn main(
             .delivery = delivery,
         }) catch |e| return syncError(B, ctx, e, r);
         output.printMerge(ctx.out, ctx.err, r, report, check);
+        return common.exit_ok;
     }
-    if (sending and mode != .merge) return cmd_send.run(B, ctx, repo, r, null);
-    if (as_me) |x| cmd_send.asAuthor(B, ctx, repo, r, x, null);
-    if (mode == .push) {
-        const pushed = s.push(arena, r, .{ .delivery = delivery });
-        const report = pushed catch |e| {
-            const code = syncError(B, ctx, e, r);
-            // Refused: maybe you can't push there; then the forge it is.
-            if (e == error.PushFailed and cmd_send.offer(B, ctx, repo.backend, r))
-                return cmd_send.run(B, ctx, repo, r, null);
-            return code;
-        };
-        output.printPush(ctx.out, ctx.err, r, report);
-        if (as_me != null) cmd_send.forget(B, ctx, repo, r);
-    }
+    if (send and sending) return cmd_send.run(B, ctx, repo, r, null);
+    if (send) if (as_me) |x| cmd_send.asAuthor(B, ctx, repo, r, x, null);
+    const report = s.push(arena, r, .{ .delivery = delivery }) catch |e| {
+        const code = syncError(B, ctx, e, r);
+        // Refused: maybe you can't push there; then the forge it is.
+        if (send and e == error.PushFailed and cmd_send.offer(B, ctx, repo.backend, r))
+            return cmd_send.run(B, ctx, repo, r, null);
+        return code;
+    };
+    output.printPush(ctx.out, ctx.err, r, report);
+    if (as_me != null) cmd_send.forget(B, ctx, repo, r);
     return common.exit_ok;
 }
 
+const SyncFlags = struct {
+    remote: ?[]const u8 = null,
+    no_mirror: bool = false,
+    no_send: bool = false,
+    no_remote: bool = false,
+    mirror_names: std.ArrayList([]const u8) = .empty,
+    issue_texts: std.ArrayList([]const u8) = .empty,
+    full: bool = false,
+    dry_run: bool = false,
+    confirm: bool = false,
+    quiet: bool = false,
+    json: bool = false,
+    max_text: ?[]const u8 = null,
+    transport: ?[]const u8 = null,
+};
+
+/// What a sync did, for `--json`.
+const SyncReport = struct {
+    remote: ?[]const u8 = null,
+    merged: ?issuez.sync.MergeReport = null,
+    pushed: ?issuez.sync.PushReport = null,
+    result: ?issuez.mirror.run.Result = null,
+    sent: ?issuez.mirror.sender.Result = null,
+    send_offer: ?cmd_send.Offer = null,
+    sign_in: ?issuez.auth.login.Wanted = null,
+    /// Where it stopped: setup, merge, send, mirror, push, publish-state.
+    phase: ?[]const u8 = "setup",
+};
+
 /// `git issue sync`: merge from the remote, send what goes to the forge as
 /// you, run the mirrors, push. Each part can be left out: `--no-remote`,
-/// `--no-mirror`.
+/// `--no-send`, `--no-mirror`. With `--json`, one object, failed or not.
 fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
-    const arena = ctx.arena;
-    var remote_arg: ?[]const u8 = null;
-    var no_mirror = false;
-    var no_remote = false;
-    var mirror_names: std.ArrayList([]const u8) = .empty;
-    var issue_texts: std.ArrayList([]const u8) = .empty;
-    var full = false;
-    var dry_run = false;
-    var confirm = false;
-    var quiet = false;
-    var as_json = false;
-    var max_text: ?[]const u8 = null;
-    var transport: ?[]const u8 = null;
+    var f: SyncFlags = .{};
     if (common.parseArgs(ctx, argv, .{
         .command = "sync",
         .help = sync_help,
-        .positionals = .{ .only = .{ &remote_arg, "unexpected argument" } },
+        .positionals = .{ .only = .{ &f.remote, "unexpected argument" } },
         .flags = &.{
-            .{ "--mirror", .{ .list = &mirror_names } },
-            .{ "--no-mirror", .{ .on = &no_mirror } },
-            .{ "--no-remote", .{ .on = &no_remote } },
-            .{ "--issue", .{ .list = &issue_texts } },
-            .{ "--full", .{ .on = &full } },
-            .{ "--dry-run", .{ .on = &dry_run } },
-            .{ "--confirm", .{ .on = &confirm } },
-            .{ "--quiet", .{ .on = &quiet } },
-            .{ "--json", .{ .on = &as_json } },
-            .{ "--max-writes", .{ .text = &max_text } },
-            .{ "--transport", .{ .text = &transport } },
+            .{ "--mirror", .{ .list = &f.mirror_names } },
+            .{ "--no-mirror", .{ .on = &f.no_mirror } },
+            .{ "--no-send", .{ .on = &f.no_send } },
+            .{ "--no-remote", .{ .on = &f.no_remote } },
+            .{ "--issue", .{ .list = &f.issue_texts } },
+            .{ "--full", .{ .on = &f.full } },
+            .{ "--dry-run", .{ .on = &f.dry_run } },
+            .{ "--confirm", .{ .on = &f.confirm } },
+            .{ "--quiet", .{ .on = &f.quiet } },
+            .{ "--json", .{ .on = &f.json } },
+            .{ "--max-writes", .{ .text = &f.max_text } },
+            .{ "--transport", .{ .text = &f.transport } },
         },
     })) |exit| return exit;
-    const forge_only = issue_texts.items.len > 0 or full or confirm or max_text != null or
-        transport != null;
-    if (no_mirror and (mirror_names.items.len > 0 or forge_only))
+    var rep: SyncReport = .{};
+    const code = syncWith(B, ctx, f, &rep);
+    if (f.json) {
+        rep.sign_in = ctx.sign_in;
+        var js = json.begin(ctx.out);
+        const problem = json.problemOf(ctx.err, ctx.err_kept);
+        syncJson(&js, rep, code, problem) catch |e| return json.failed(ctx.err, e);
+        json.end(&js) catch |e| return json.failed(ctx.err, e);
+    }
+    return code;
+}
+
+fn syncWith(
+    comptime B: type,
+    ctx: *context.Context(B),
+    f: SyncFlags,
+    rep: *SyncReport,
+) u8 {
+    const arena = ctx.arena;
+    const forge_only = f.issue_texts.items.len > 0 or f.full or f.confirm or
+        f.max_text != null or f.transport != null;
+    if (f.no_mirror and (f.mirror_names.items.len > 0 or forge_only))
         return common.fail(ctx.err, "error: --no-mirror runs no mirror: --mirror, --issue, " ++
             "--full, --confirm, --max-writes and --transport are for the mirrors\n");
-    if (no_mirror and no_remote)
+    if (f.no_mirror and f.no_remote)
         return common.fail(ctx.err, "error: --no-mirror and --no-remote leave nothing to sync\n");
-    if (no_remote and remote_arg != null)
+    if (f.no_remote and f.remote != null)
         return common.fail(ctx.err, "error: --no-remote syncs no remote: leave out <remote>\n");
     var max_writes: ?u32 = null;
-    if (max_text) |t| max_writes = std.fmt.parseInt(u32, t, 10) catch
+    if (f.max_text) |t| max_writes = std.fmt.parseInt(u32, t, 10) catch
         return common.fail(ctx.err, "error: --max-writes takes a number\n");
 
     var repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     // The remote: the one named, or the default.
-    const r: ?[]const u8 = if (no_remote) null else remote_arg orelse
+    const r: ?[]const u8 = if (f.no_remote) null else f.remote orelse
         (issuez.sync.defaultRemote(B, arena, repo.backend) catch |e| switch (e) {
             error.UnknownIssueRemote => return common.fail(
                 ctx.err,
@@ -239,60 +287,53 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
         remoteHint(ctx.err);
         return common.exit_error;
     };
+    rep.remote = r;
 
     // The mirrors: those named, or every one trusted here.
-    const on = !no_mirror and (no_remote or mirror_names.items.len > 0 or
-        (issuez.repo_config.mirrorOnSync(B, arena, repo.backend) catch true));
-    const mirrors: []const issuez.repo_config.Mirror = if (on)
-        cmd_mirror.select(B, ctx, repo, mirror_names.items) orelse return cmd_mirror.exit_setup
+    const on = !f.no_mirror and (f.no_remote or f.mirror_names.items.len > 0 or
+        (issuez.repo_config.mirrorOnSync(B, arena, repo.backend, cmd_send.inCi(B, ctx)) catch
+            false));
+    const picked: cmd_mirror.Selection = if (on)
+        cmd_mirror.select(B, ctx, repo, f.mirror_names.items) orelse return cmd_mirror.exit_setup
     else
-        &.{};
-    if (mirrors.len == 0 and (forge_only or no_remote)) {
-        ctx.err.writeAll("error: no mirror to run: name them in .gitissuez and trust them " ++
-            "(git issue mirror trust)\n") catch {};
+        .{};
+    const mirrors = picked.run;
+    // Untrusted, and named or the only ones that could run: refused.
+    const needed = f.mirror_names.items.len > 0 or
+        (mirrors.len == 0 and (forge_only or f.no_remote));
+    if (picked.untrusted.len > 0 and needed) {
+        cmd_mirror.untrustedLine(ctx, picked.untrusted, false);
+        rep.result = untrustedResult(arena, picked.untrusted);
         return cmd_mirror.exit_setup;
     }
-    const only = cmd_mirror.onlyAll(B, ctx, repo, mirrors, issue_texts.items) orelse
+    if (mirrors.len == 0 and (forge_only or f.no_remote)) {
+        ctx.err.writeAll("error: no mirror to run: .gitissuez names none; " ++
+            "git issue mirror add <address> adds one\n") catch {};
+        return cmd_mirror.exit_setup;
+    }
+    if (picked.untrusted.len > 0) cmd_mirror.untrustedLine(ctx, picked.untrusted, true);
+    const only = cmd_mirror.onlyAll(B, ctx, repo, mirrors, f.issue_texts.items) orelse
         return cmd_mirror.exit_setup;
 
     // Text goes to stdout unless --json has it; --quiet keeps what didn't
     // change to itself.
     var discard_buf: [256]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
-    const text_out: *std.Io.Writer = if (as_json) &discarding.writer else ctx.out;
-    var merged: ?issuez.sync.MergeReport = null;
-    var pushed_report: ?issuez.sync.PushReport = null;
-    var result: ?issuez.mirror.run.Result = null;
-    var sent: ?issuez.mirror.sender.Result = null;
-    var send_offer: ?cmd_send.Offer = null;
+    const text_out: *std.Io.Writer = if (f.json) &discarding.writer else ctx.out;
     var code: u8 = common.exit_error;
-    var phase: ?[]const u8 = "merge";
-    defer if (as_json) {
-        var js = json.begin(ctx.out);
-        const written = syncJson(
-            &js,
-            r,
-            merged,
-            pushed_report,
-            result,
-            sent,
-            send_offer,
-            code,
-            phase,
-        );
-        if (written) |_| {
-            json.end(&js) catch |e| {
-                _ = json.failed(ctx.err, e);
-            };
-        } else |e| {
-            _ = json.failed(ctx.err, e);
-        }
-    };
+    rep.phase = "merge";
+    // Read before a dry run's preview, whose git has a config of its own.
+    // A clone that can't push sends through the forge instead.
+    const sending = r != null and
+        issuez.mirror.sender.configured(B, repo.backend, ctx.arena, r.?) == true;
+    const to = if (sending) cmd_send.target(B, ctx, repo.backend, r.?) else null;
+    // One that can sends its own new issues and comments as you first.
+    const as_me = if (r) |name| cmd_send.asMe(B, ctx, repo.backend, name) else null;
     var preview: if (B == issuez.GitProcess) ?B.Import else ?void = null;
     defer if (B == issuez.GitProcess) if (preview) |*p| {
         p.deinit();
     };
-    if (B == issuez.GitProcess and dry_run and r != null) {
+    if (B == issuez.GitProcess and f.dry_run and r != null) {
         preview = repo.backend.beginSyncPreview(arena, r.?) catch |e| {
             code = syncError(B, ctx, e, r.?);
             return code;
@@ -306,70 +347,71 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
     else
         r;
     var delivery: ?issuez.sync.DeliveryCheck = null;
-    var as_me: ?issuez.mirror.sender.AsMe = null;
     if (r) |name| {
-        const send_enabled = !no_mirror and !dry_run;
-        const sending = send_enabled and cmd_send.setting(B, ctx, repo.backend, name) == .yes;
-        as_me = if (!send_enabled or sending) null else cmd_send.asMe(B, ctx, repo.backend, name);
-        if (send_enabled) {
+        if (!f.dry_run) {
             if (cmd_send.checker(B, ctx, repo.backend, name, as_me != null)) |c|
                 delivery = c.delivery();
         }
         const report = s.merge(arena, target.?, .{
-            .check = dry_run and B != issuez.GitProcess,
+            .check = f.dry_run and B != issuez.GitProcess,
             .delivery = delivery,
             .progress = ctx.sync_progress,
         }) catch |e| {
             code = syncError(B, ctx, e, name);
             return code;
         };
-        merged = report;
-        if (!quiet or mergeMoved(report))
-            output.printMerge(text_out, ctx.err, name, report, dry_run);
-        phase = "send";
+        rep.merged = report;
+        if (!f.quiet or mergeMoved(report))
+            output.printMerge(text_out, ctx.err, name, report, f.dry_run);
+        rep.phase = "send";
         // A clone that can't push sends through the forge instead.
         const out = ctx.out;
         ctx.out = text_out;
         defer ctx.out = out;
-        if (sending) {
+        if (f.no_send) {} else if (f.dry_run) {
+            if (to) |x| cmd_send.preview(B, ctx, repo, name, x, .outsider);
+            if (as_me) |x| cmd_send.preview(B, ctx, repo, name, x.repository, .author);
+        } else if (sending) {
             issuez.sync.Progress.report(ctx.sync_progress, .sending);
-            code = cmd_send.run(B, ctx, repo, name, &sent);
-            if (code == common.exit_ok) phase = null;
+            code = cmd_send.run(B, ctx, repo, name, &rep.sent);
+            if (code == common.exit_ok) rep.phase = null;
             return code;
-        }
-        if (as_me) |x| {
+        } else if (as_me) |x| {
             issuez.sync.Progress.report(ctx.sync_progress, .sending);
-            cmd_send.asAuthor(B, ctx, repo, name, x, &sent);
+            cmd_send.asAuthor(B, ctx, repo, name, x, &rep.sent);
         }
     }
 
     // The mirrors between: what the forges changed goes out with the push.
-    phase = "mirror";
+    rep.phase = "mirror";
     if (mirrors.len != 0) issuez.sync.Progress.report(ctx.sync_progress, .mirroring);
     const mirrored: u8 = if (mirrors.len == 0) common.exit_ok else cmd_mirror.run(
         B,
         ctx,
         repo,
-        if (ctx.repo_config) |*c| c else null,
+        ctx.repoConfig(),
         mirrors,
         .{
             .only = only,
-            .full = full,
-            .dry_run = dry_run,
-            .confirm = confirm,
-            .quiet = quiet or !dry_run,
+            .full = f.full,
+            .dry_run = f.dry_run,
+            .confirm = f.confirm,
+            .quiet = f.quiet or !f.dry_run,
             .max_writes = max_writes orelse
                 if (ctx.repo_config) |c| c.settings.max_writes else 500,
-            .transport = transport,
+            .transport = f.transport,
             .remote = r != null,
             .caller_syncs = target,
-            .print = !as_json,
-            .result = &result,
+            .print = !f.json,
+            .result = &rep.result,
         },
     );
+    if (signedOut(rep.result)) |name| if (ctx.repo_config) |c| if (c.mirror(name)) |m| {
+        if (m.repository()) |x| cmd_send.wanted(B, ctx, x, .mirror) else |_| {}
+    };
 
-    if (r) |name| if (!dry_run) {
-        phase = "push";
+    if (r) |name| if (!f.dry_run) {
+        rep.phase = "push";
         // The merge just brought `seen/` up to date.
         const report = s.push(arena, name, .{
             .fetch = false,
@@ -377,33 +419,59 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
             .progress = ctx.sync_progress,
         }) catch |e| {
             code = syncError(B, ctx, e, name);
-            if (!no_mirror and ctx.sync_offer and e == error.PushFailed) {
-                send_offer = cmd_send.probe(B, ctx, repo.backend, name);
+            if (!f.no_send and ctx.sync_offer and e == error.PushFailed) {
+                rep.send_offer = cmd_send.probe(B, ctx, repo.backend, name);
             }
             // Machine callers get the failure without an interactive prompt.
-            if (!no_mirror and !as_json and e == error.PushFailed and
+            if (!f.no_send and !f.json and e == error.PushFailed and
                 cmd_send.offer(B, ctx, repo.backend, name))
             {
-                phase = "send";
+                rep.phase = "send";
                 issuez.sync.Progress.report(ctx.sync_progress, .sending);
-                code = cmd_send.run(B, ctx, repo, name, &sent);
-                if (code == common.exit_ok) phase = null;
+                code = cmd_send.run(B, ctx, repo, name, &rep.sent);
+                if (code == common.exit_ok) rep.phase = null;
             }
             return code;
         };
-        pushed_report = report;
-        if (!quiet or pushMoved(report)) output.printPush(text_out, ctx.err, name, report);
+        rep.pushed = report;
+        if (!f.quiet or pushMoved(report)) output.printPush(text_out, ctx.err, name, report);
         if (as_me != null) cmd_send.forget(B, ctx, repo, name);
-        if (mirrors.len > 0 and result != null and report.skipped_quarantined == 0) {
-            phase = "publish-state";
+        if (mirrors.len > 0 and rep.result != null and report.skipped_quarantined == 0) {
+            rep.phase = "publish-state";
             code = cmd_mirror.publishStates(B, ctx, repo, name, mirrors);
             if (code != common.exit_ok) return code;
         }
     };
 
     code = mirrored;
-    phase = if (code == common.exit_ok) null else "mirror";
+    rep.phase = if (code == common.exit_ok) null else "mirror";
     return code;
+}
+
+/// Mirrors that were to run but aren't trusted here, as failures.
+fn untrustedResult(
+    arena: std.mem.Allocator,
+    mirrors: []const issuez.repo_config.Mirror,
+) ?issuez.mirror.run.Result {
+    const failures = arena.alloc(issuez.mirror.run.Failure, mirrors.len) catch return null;
+    for (failures, mirrors) |*x, m| x.* = .{
+        .target = m.name,
+        .number = null,
+        .err = error.NotTrusted,
+        .problem = "",
+    };
+    return .{ .pulled = &.{}, .pushed = &.{}, .failures = failures };
+}
+
+/// The first mirror whose forge refused the login.
+fn signedOut(result: ?issuez.mirror.run.Result) ?[]const u8 {
+    const res = result orelse return null;
+    for (res.failures) |f| if (f.err == error.NotSignedIn) return f.target;
+    for (res.pushed) |p| {
+        if (p.stopped) |e| if (e == error.NotSignedIn) return p.target;
+        for (p.failures) |f| if (f.err == error.NotSignedIn) return p.target;
+    }
+    return null;
 }
 
 fn mergeMoved(report: issuez.sync.MergeReport) bool {
@@ -421,28 +489,34 @@ fn pushMoved(report: issuez.sync.PushReport) bool {
 
 /// The mirrors' result (`cmd_mirror.resultFields`), and the
 /// remote's: `remote: {name, merged: {<outcome>: n}, pushed}`, null with
-/// `--no-remote`.
+/// `--no-remote`. `problem`, when the run has none: why it failed.
 fn syncJson(
     s: *json.Stringify,
-    remote: ?[]const u8,
-    merged: ?issuez.sync.MergeReport,
-    pushed: ?issuez.sync.PushReport,
-    result: ?issuez.mirror.run.Result,
-    sent: ?issuez.mirror.sender.Result,
-    send_offer: ?cmd_send.Offer,
+    rep: SyncReport,
     code: u8,
-    failed_phase: ?[]const u8,
+    problem: ?[]const u8,
 ) json.Error!void {
     try s.beginObject();
     try s.objectField("exit_code");
     try s.write(code);
     try s.objectField("failed_phase");
-    try s.write(failed_phase);
-    try cmd_mirror.resultFields(s, result);
+    try s.write(if (code == common.exit_ok) null else rep.phase);
+    try cmd_mirror.resultFields(s, rep.result, if (code == common.exit_ok) null else problem);
     try s.objectField("send_offer");
-    try s.write(send_offer);
+    try s.write(rep.send_offer);
+    try s.objectField("sign_in");
+    if (rep.sign_in) |w| {
+        try s.beginObject();
+        try s.objectField("forge");
+        try s.write(@tagName(w.repository.forge));
+        try s.objectField("host");
+        try s.write(w.repository.host);
+        try s.objectField("for");
+        try s.write(@tagName(w.purpose));
+        try s.endObject();
+    } else try s.write(null);
     try s.objectField("delivery");
-    if (sent) |d| {
+    if (rep.sent) |d| {
         try s.beginObject();
         try s.objectField("repository");
         try s.write(d.repository);
@@ -472,13 +546,13 @@ fn syncJson(
         try s.endObject();
     } else try s.write(null);
     try s.objectField("remote");
-    if (remote) |name| {
+    if (rep.remote) |name| {
         try s.beginObject();
         try s.objectField("name");
         try s.write(name);
         try s.objectField("merged");
         try s.beginObject();
-        if (merged) |m| {
+        if (rep.merged) |m| {
             const Tag = std.meta.Tag(issuez.sync.Outcome);
             inline for (comptime std.meta.tags(Tag)) |t| {
                 try s.objectField(@tagName(t));
@@ -487,7 +561,7 @@ fn syncJson(
         }
         try s.endObject();
         try s.objectField("pushed");
-        try s.write(if (pushed) |p| p.pushed else 0);
+        try s.write(if (rep.pushed) |p| p.pushed else 0);
         try s.endObject();
     } else try s.write(null);
     try s.endObject();

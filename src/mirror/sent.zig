@@ -77,8 +77,7 @@ pub const Record = struct {
     }
 
     pub fn hasReaction(r: *const Record, x: Reaction) bool {
-        for (r.reactions.items) |y| if (sameReaction(x, y)) return true;
-        return false;
+        return containsReaction(r.reactions.items, x);
     }
 
     pub fn setReaction(r: *Record, arena: Allocator, x: Reaction, on: bool) Allocator.Error!void {
@@ -161,6 +160,11 @@ pub const Record = struct {
         return r;
     }
 };
+
+pub fn containsReaction(list: []const Reaction, x: Reaction) bool {
+    for (list) |y| if (sameReaction(x, y)) return true;
+    return false;
+}
 
 fn sameReaction(a: Reaction, b: Reaction) bool {
     if ((a.target == null) != (b.target == null)) return false;

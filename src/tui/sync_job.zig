@@ -58,6 +58,33 @@ pub const Summary = struct {
     /// what `issue.<remote>.send` then says.
     offer_buf: [200]u8 = undefined,
     offer_len: u8 = 0,
+    /// A forge a token would have done more with, and what for.
+    sign_in: ?SignIn = null,
+
+    pub const SignIn = struct {
+        forge: issuez.import.contract.Forge,
+        host_buf: [128]u8 = undefined,
+        host_len: u8 = 0,
+        purpose: issuez.auth.login.Purpose,
+
+        pub fn host(s: *const SignIn) []const u8 {
+            return s.host_buf[0..s.host_len];
+        }
+    };
+
+    /// The first one stays.
+    pub fn setSignIn(
+        s: *Summary,
+        forge: issuez.import.contract.Forge,
+        host: []const u8,
+        purpose: issuez.auth.login.Purpose,
+    ) void {
+        if (s.sign_in != null) return;
+        var x: SignIn = .{ .forge = forge, .purpose = purpose };
+        x.host_len = @intCast(@min(host.len, x.host_buf.len));
+        @memcpy(x.host_buf[0..x.host_len], host[0..x.host_len]);
+        s.sign_in = x;
+    }
 
     pub fn remote(s: *const Summary) []const u8 {
         return s.remote_buf[0..s.remote_len];
@@ -82,19 +109,9 @@ pub const Summary = struct {
         @memcpy(s.remote_buf[0..s.remote_len], name[0..s.remote_len]);
     }
 
-    /// Too long, it is cut at a character, with an ellipsis.
     pub fn fail(s: *Summary, comptime format: []const u8, args: anytype) void {
         s.ok = false;
-        var w: std.Io.Writer = .fixed(&s.message_buf);
-        w.print(format, args) catch {
-            const ellipsis = "\u{2026}";
-            var end = s.message_buf.len - ellipsis.len;
-            while (end > 0 and s.message_buf[end] & 0xc0 == 0x80) end -= 1;
-            @memcpy(s.message_buf[end..][0..ellipsis.len], ellipsis);
-            s.message_len = @intCast(end + ellipsis.len);
-            return;
-        };
-        s.message_len = @intCast(w.end);
+        s.message_len = @intCast(printCut(&s.message_buf, format, args).len);
     }
 
     fn add(s: *Summary, r: sync.MergeReport) void {
@@ -111,6 +128,26 @@ pub const Summary = struct {
         }
     }
 };
+
+/// Into `buf`; too long, cut at a character, with an ellipsis.
+pub fn printCut(buf: []u8, comptime format: []const u8, args: anytype) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.print(format, args) catch {
+        const ellipsis = "\u{2026}";
+        var end = buf.len - ellipsis.len;
+        while (end > 0 and buf[end] & 0xc0 == 0x80) end -= 1;
+        @memcpy(buf[end..][0..ellipsis.len], ellipsis);
+        return buf[0 .. end + ellipsis.len];
+    };
+    return w.buffered();
+}
+
+/// The note on what wasn't posted as you, with its leading " · ".
+pub fn noteAsYou(w: *std.Io.Writer, s: *const Summary) void {
+    const x = s.sign_in orelse return;
+    if (x.purpose != .as_you) return;
+    w.print(" · not posted as you: no token for {s}", .{x.host()}) catch {};
+}
 
 /// How long one ssh connection is kept for the next sync to reuse.
 pub const ssh_persist_s = 300;
@@ -464,6 +501,7 @@ pub fn report(buf: []u8, s: *const Summary) []const u8 {
         if (s.sent) "sent to the forge" else "out",
     }) catch {};
     if (s.as_me > 0) w.print(" · {d} posted as you", .{s.as_me}) catch {};
+    noteAsYou(&w, s);
     if (s.waiting > 0) w.print(" · {d} waiting to come back", .{s.waiting}) catch {};
     if (s.quarantined > 0) w.print(" · {d} quarantined", .{s.quarantined}) catch {};
     if (s.conflicts > 0) w.print(" · {d} in conflict", .{s.conflicts}) catch {};

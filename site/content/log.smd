@@ -21,8 +21,8 @@ only ever grows.
 - **Forge sync:** one `git issue sync` keeps the repository, its git remote
   and mirrors on GitHub, Gitea and Forgejo the same, both ways: issues,
   comments, labels, milestones, reactions, sub-issues and blockers, images.
-  It runs from a clone, cron or CI. `git issue mirror` and `F` in the TUI
-  set the forges up in a committed `.gitissuez`.
+  It runs from a clone, cron or CI. `git issue mirror add <url>` and `F` in
+  the TUI set the forges up in a committed `.gitissuez`.
 - **No `gh` or `gt` needed:** import, export and sync talk to the forges
   over HTTP. `git issue auth login` saves a token.
 - **Without push access:** sync sends your issues and comments through the

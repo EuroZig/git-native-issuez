@@ -9,9 +9,15 @@ issues. Running it again adds what is new.
 git issue import                         # the provider of the remote's URL
 git issue import github:owner/repo --state all
 git issue import forgejo:owner/repo      # codeberg.org
-git issue import forgejo:owner/repo --url https://git.example.com
+git issue import forgejo:git.example.com/owner/repo
+git issue import https://codeberg.org/owner/repo
 git issue import gitea:owner/repo --dry-run
 ```
+
+A provider is named as in [`.gitissuez`](config.md): `forge:owner/repo`,
+with another instance before the owner (`forgejo:git.example.com/owner/repo`),
+or the repository's web or git URL (another host's API says whether it runs
+Gitea or Forgejo). Upstream's `--url https://git.example.com` works too.
 
 Sign in first: `git issue auth login`, or a token in `GH_TOKEN` (GitHub),
 `FORGEJO_TOKEN` (Forgejo, Codeberg) or `GITEA_TOKEN` (Gitea), or `--token`; upstream's
@@ -61,7 +67,9 @@ The format is the same, so both tools re-import each other's imports
 without duplicates. Upstream's options and output lines work as they did.
 What differs:
 
-- no `jq` or `curl`; the forge's CLI signs in;
+- no `jq` or `curl`: HTTP with a token, else the forge's CLI with its own
+  login ([auth.md](auth.md));
+- the provider as `forge:host/owner/repo` or the repository's URL;
 - the provider can come from the remote's URL (`--remote <name>`);
 - Gitea and Forgejo imports have comments, milestones and close commits on
   the first run too;
@@ -76,7 +84,8 @@ GitLab and Azure DevOps imports, export and provider sync stay upstream's:
 
 ## In the terminal UI
 
-`I` opens a prompt with the remote's provider. The issues are read in the
+`I` opens a prompt with the remote's address (`github:owner/repo`,
+`forgejo:git.example.com/owner/repo`); a URL works too. The issues are read in the
 background; a picker lists those with something to import, with what
 (`new`, `2 new comments`, `closed on GitHub`), open ones and updates
 marked. Type to filter, tab marks, Enter imports the marked ones, in the
@@ -93,12 +102,14 @@ sources of its own.
   `Error` includes `SourceError` (`ToolMissing`, `NotSignedIn`, `NotFound`,
   `Forbidden`, `RateLimited`, `Network`, `BadResponse`, `Canceled`); after
   one, `problem()` says what to do about it. Sources never prompt.
-- **REST sources** (`GitHub(T)`, `Gitea(T)`) build the API requests and
-  decode the answers, over a transport `T` (`assertTransport`): one
-  `get(arena, path or URL)` returning status, body and the `Link` header's
-  next page. Today's transport runs the forge's CLI (`import.cli.Cli`, one
-  `gh api --include` or `gt api --include` per request); an HTTP
-  transport plugs in the same way.
+- **REST sources** (`Rest(T)`, in the dialect of the repository's forge)
+  build the API requests and decode the answers, over a transport `T`
+  (`assertTransport`): one `get(arena, path or URL)` returning status,
+  body and the `Link` header's next page. `import.Http` speaks HTTP with
+  a token, `import.cli.Cli` runs the forge's CLI (one `gh api --include`
+  or `gt api --include` per request); `import.connect` picks one as
+  `issue.transport` says (`auto`: HTTP when a token is found, else the
+  CLI when installed, else HTTP without a token).
 - **`Importer(B, S)`**: `plan` reads every page and says per remote issue
   `create`, `update` (new comments, a state change, a number) or
   `unchanged`; `apply` writes the items a selection marks, with progress

@@ -25,6 +25,7 @@ pub const help =
     \\   --milestone <name>        Set the milestone
     \\
 ++ ext_flags.help_create ++
+    \\   --local                   Here only, though this clone sends through a forge
     \\   -h, --help                Show this help
     \\
 ;
@@ -50,6 +51,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     } ++ ext.table();
     var parser = common.argParser(ctx, argv, .{
         .command = "create",
+        .writes = true,
         .help = help,
         .positionals = .{ .words = &title },
         .flags = &flags,

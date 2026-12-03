@@ -2,10 +2,10 @@
 //! and reactions go to the forge as you (`issuez.mirror.Sender`), and the
 //! hub's mirror brings them in. git config `issue.<remote>.send` says
 //! whether this clone does that: `true`, `false`, or unset (asked once
-//! when a push is refused). A clone that pushes sends its own new issues
-//! and comments as you before the push (`author`): by default where
-//! `.gitissuez` names a primary mirror and you saved a token for it;
-//! `issue.sendAsMe` true or false says otherwise.
+//! when a push is refused). With it unset, a clone that pushes sends its
+//! own new issues and comments as you before the push (`asAuthor`) where
+//! `.gitissuez` names a primary mirror this clone trusts and you saved a
+//! token for it, not in CI.
 
 const std = @import("std");
 const issuez = @import("issuez");
@@ -16,32 +16,7 @@ const forge_mod = @import("forge.zig");
 const imp = issuez.import;
 const contract = imp.contract;
 const AnyForge = forge_mod.AnyForge;
-
-pub const Setting = enum { unset, yes, no };
-
-pub fn setting(
-    comptime B: type,
-    ctx: *context.Context(B),
-    backend: *B,
-    remote: []const u8,
-) Setting {
-    const v = issuez.mirror.sender.configured(B, backend, ctx.arena, remote) orelse return .unset;
-    return if (v) .yes else .no;
-}
-
-fn remember(
-    comptime B: type,
-    ctx: *context.Context(B),
-    backend: *B,
-    remote: []const u8,
-    yes: bool,
-) void {
-    issuez.mirror.sender.remember(B, backend, ctx.arena, remote, yes) catch {
-        ctx.err.print("warning: couldn't remember it in git config issue.{s}.send\n", .{
-            remote,
-        }) catch {};
-    };
-}
+const sender = issuez.mirror.sender;
 
 /// Where a clone that pushes sends as you first, if anywhere
 /// (`issuez.mirror.sender.asMe`).
@@ -50,10 +25,13 @@ pub fn asMe(
     ctx: *context.Context(B),
     backend: *B,
     remote: []const u8,
-) ?issuez.mirror.sender.AsMe {
-    const cfg: ?*const issuez.repo_config.RepoConfig = if (ctx.repo_config) |*c| c else null;
-    const ci = ctx.environ_map.get("CI") != null;
-    return issuez.mirror.sender.asMe(B, backend, ctx.arena, remote, cfg, ci);
+) ?sender.AsMe {
+    return sender.asMe(B, backend, ctx.arena, remote, ctx.repoConfig(), inCi(B, ctx));
+}
+
+/// In CI (`CI` set): the token there is a bot's.
+pub fn inCi(comptime B: type, ctx: *const context.Context(B)) bool {
+    return ctx.environ_map.get("CI") != null;
 }
 
 /// Where sending goes: `.gitissuez`'s primary mirror, else the forge the
@@ -64,12 +42,7 @@ pub fn target(
     backend: *B,
     remote: []const u8,
 ) ?contract.Repository {
-    const cfg: ?*const issuez.repo_config.RepoConfig = if (ctx.repo_config) |*c| c else null;
-    return issuez.mirror.sender.targetOf(B, backend, ctx.arena, remote, cfg);
-}
-
-fn remoteKey(arena: std.mem.Allocator, remote: []const u8) ![]const u8 {
-    return issuez.mirror.sender.remoteKeyOf(arena, remote);
+    return sender.targetOf(B, backend, ctx.arena, remote, ctx.repoConfig());
 }
 
 fn repoName(arena: std.mem.Allocator, r: contract.Repository) []const u8 {
@@ -83,7 +56,7 @@ pub const Offer = struct {
 
 /// Shared eligibility check. An anonymous or ambiguous response is not consent.
 pub fn probe(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []const u8) ?Offer {
-    if (setting(B, ctx, backend, remote) != .unset) return null;
+    if (sender.configured(B, backend, ctx.arena, remote) != null) return null;
     const r = target(B, ctx, backend, remote) orelse return null;
     var conn = forge_mod.open(B, ctx, r, .{}) orelse return null;
     defer conn.deinit();
@@ -91,11 +64,14 @@ pub fn probe(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []
     const can = forge.canPush(ctx.arena) catch null;
     const site = r.forge.displayName();
     if (can == null) {
-        if (conn.credential == null and conn.kind == .http) ctx.err.print(
-            "hint: without push access, your issues and comments can go to {s} as you:\n" ++
-                "      sign in with git issue auth login --host {s}, then sync again\n",
-            .{ site, r.host },
-        ) catch {};
+        if (conn.anonymous()) {
+            ctx.err.print(
+                "hint: without push access, your issues and comments can go to {s} as you:\n" ++
+                    "      sign in with git issue auth login --host {s}, then sync again\n",
+                .{ site, r.host },
+            ) catch {};
+            wanted(B, ctx, r, .push);
+        }
         return null;
     }
     if (can.?) return null;
@@ -127,7 +103,11 @@ pub fn offer(comptime B: type, ctx: *context.Context(B), backend: *B, remote: []
     const line = rd.interface.takeDelimiter('\n') catch null;
     const answer = std.mem.trim(u8, line orelse return false, " \t\r\n");
     const yes = answer.len == 0 or answer[0] == 'y' or answer[0] == 'Y';
-    remember(B, ctx, backend, remote, yes);
+    sender.remember(B, backend, ctx.arena, remote, yes) catch {
+        ctx.err.print("warning: couldn't remember it in git config issue.{s}.send\n", .{
+            remote,
+        }) catch {};
+    };
     if (!yes) ctx.err.print(
         "Not sending; git config issue.{s}.send true changes your mind.\n",
         .{remote},
@@ -150,7 +130,7 @@ pub fn checker(
     } else |_| {}
     const c = arena.create(issuez.mirror.delivery.Checker(B)) catch return null;
     const destination = target(B, ctx, backend, remote) orelse return null;
-    c.* = .init(backend, remoteKey(arena, remote) catch return null, emails.items);
+    c.* = .init(backend, sender.remoteKeyOf(arena, remote) catch return null, emails.items);
     c.repository = destination;
     c.author = author;
     return c;
@@ -162,30 +142,32 @@ pub fn run(
     ctx: *context.Context(B),
     repo: issuez.engine.Repo(B),
     remote: []const u8,
-    report: ?*?issuez.mirror.sender.Result,
+    report: ?*?sender.Result,
 ) u8 {
     var lock = @import("cmd/export.zig").Lock.take(B, ctx) orelse return common.exit_tempfail;
     defer lock.release(ctx);
     const arena = ctx.arena;
     const r = target(B, ctx, repo.backend, remote) orelse return common.fail(
         ctx.err,
-        "error: can't tell which forge to send to: name a primary mirror in .gitissuez,\n" ++
-            "       or sync with a remote on GitHub, Codeberg or another Forgejo or Gitea\n",
+        "error: can't tell which forge to send to: trust .gitissuez's primary mirror\n" ++
+            "       (git issue mirror trust), or sync with a remote on GitHub, Codeberg\n" ++
+            "       or another Forgejo or Gitea\n",
     );
     const site = r.forge.displayName();
     var conn = forge_mod.open(B, ctx, r, .{}) orelse return common.exit_error;
     defer conn.deinit();
-    if (conn.credential == null and conn.kind == .http) {
+    if (conn.anonymous()) {
         ctx.err.print(
             "error: sending to {s} takes your token: git issue auth login --host {s}\n",
             .{ site, r.host },
         ) catch {};
+        wanted(B, ctx, r, .send);
         return common.exit_error;
     }
     if (!@import("cmd/mirror.zig").canPublish(B, ctx, &conn.forge)) return common.exit_error;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{
-        .remote = remoteKey(arena, remote) catch return common.oom(ctx.err),
+        .remote = sender.remoteKeyOf(arena, remote) catch return common.oom(ctx.err),
     }) catch |e| {
         ctx.err.print("error: sending to {s} failed: {s}", .{ site, @errorName(e) }) catch {};
         const p = conn.forge.problem();
@@ -199,6 +181,70 @@ pub fn run(
     return if (result.failures.len > 0) common.exit_error else common.exit_ok;
 }
 
+/// A forge a token would have done more with, for `--json`'s `sign_in`.
+pub fn wanted(
+    comptime B: type,
+    ctx: *context.Context(B),
+    r: contract.Repository,
+    purpose: issuez.auth.login.Purpose,
+) void {
+    if (ctx.sign_in == null) ctx.sign_in = .{ .repository = r, .purpose = purpose };
+}
+
+/// The connection sending as you before the push takes: only with a
+/// token you saved; gh's own login can't say whose it is. Without one,
+/// a note says so.
+fn authorConnection(
+    comptime B: type,
+    ctx: *context.Context(B),
+    remote: []const u8,
+    r: contract.Repository,
+) ?forge_mod.Connection {
+    var conn = forge_mod.open(B, ctx, r, .{}) orelse return null;
+    if (conn.credential) |cred| if (sender.AsMe.takes(cred.source)) return conn;
+    conn.deinit();
+    ctx.err.print(
+        "note: not posting to {s} as you: no token saved for {s}\n" ++
+            "      (git issue auth login --host {s}, or git config issue.{s}.send false)\n",
+        .{ r.forge.displayName(), r.host, r.host, remote },
+    ) catch {};
+    wanted(B, ctx, r, .as_you);
+    return null;
+}
+
+/// `--dry-run`: what would go to the forge `r` as you, counted here
+/// (`issuez.mirror.sender.outgoing`), without asking the forge. Before
+/// the push (`.author`) only with a token you saved.
+pub fn preview(
+    comptime B: type,
+    ctx: *context.Context(B),
+    repo: issuez.engine.Repo(B),
+    remote: []const u8,
+    r: contract.Repository,
+    mode: sender.Mode,
+) void {
+    const arena = ctx.arena;
+    if (mode == .author) {
+        var conn = authorConnection(B, ctx, remote, r) orelse return;
+        conn.deinit();
+    }
+    const key = sender.remoteKeyOf(arena, remote) catch return;
+    const n = sender.outgoing(B, repo, arena, key, r, mode, &.{}) catch |e| {
+        ctx.err.print("warning: couldn't tell what would be sent: {s}\n", .{
+            @errorName(e),
+        }) catch {};
+        return;
+    };
+    if (n.issues == 0 and n.comments == 0) return;
+    ctx.out.print("Would send {d} {s}, {d} {s} to {s} as you\n", .{
+        n.issues,
+        if (n.issues == 1) "issue" else "issues",
+        n.comments,
+        if (n.comments == 1) "comment" else "comments",
+        repoName(arena, r),
+    }) catch {};
+}
+
 /// Before a push (`asMe`): your new issues and comments, and edits of
 /// what you posted, go to the forge as you, and are linked here so the
 /// push tells the hub's mirror. Never stops the push: what didn't go, the
@@ -208,31 +254,18 @@ pub fn asAuthor(
     ctx: *context.Context(B),
     repo: issuez.engine.Repo(B),
     remote: []const u8,
-    as_me: issuez.mirror.sender.AsMe,
-    report: ?*?issuez.mirror.sender.Result,
+    as_me: sender.AsMe,
+    report: ?*?sender.Result,
 ) void {
     var lock = @import("cmd/export.zig").Lock.take(B, ctx) orelse return;
     defer lock.release(ctx);
     const arena = ctx.arena;
     const r = as_me.repository;
     const site = r.forge.displayName();
-    var conn = forge_mod.open(B, ctx, r, .{}) orelse return;
+    var conn = authorConnection(B, ctx, remote, r) orelse return;
     defer conn.deinit();
-    if (!as_me.explicit) {
-        // The default takes only a token you saved; gh's own login can't
-        // say whose it is.
-        const cred = conn.credential orelse return;
-        if (!issuez.mirror.sender.AsMe.takes(cred.source)) return;
-    } else if (conn.credential == null and conn.kind == .http) {
-        ctx.err.print(
-            "note: issue.sendAsMe: no token for {s}, so its mirror posts yours\n" ++
-                "      (git issue auth login --host {s})\n",
-            .{ site, r.host },
-        ) catch {};
-        return;
-    }
     if (!@import("cmd/mirror.zig").canPublish(B, ctx, &conn.forge)) return;
-    const key = remoteKey(arena, remote) catch return;
+    const key = sender.remoteKeyOf(arena, remote) catch return;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{ .remote = key, .mode = .author }) catch |e| {
         ctx.err.print("warning: sending to {s} as you failed: {s}", .{
@@ -245,14 +278,14 @@ pub fn asAuthor(
     };
     if (report) |p| p.* = result;
     printResult(ctx, r, result, true);
-    _ = issuez.mirror.sender.link(B, repo, arena, key, r) catch |e| {
+    _ = sender.link(B, repo, arena, key, r) catch |e| {
         ctx.err.print("warning: couldn't record what went to {s}: {s}\n", .{
             site, @errorName(e),
         }) catch {};
     };
 }
 
-/// After a push with `issue.sendAsMe`: what the remote has now needs no
+/// After a push that sent as you first: what the remote has now needs no
 /// record.
 pub fn forget(
     comptime B: type,
@@ -260,19 +293,19 @@ pub fn forget(
     repo: issuez.engine.Repo(B),
     remote: []const u8,
 ) void {
-    const key = remoteKey(ctx.arena, remote) catch return;
-    issuez.mirror.sender.forget(B, repo, ctx.arena, key) catch {};
+    const key = sender.remoteKeyOf(ctx.arena, remote) catch return;
+    sender.forget(B, repo, ctx.arena, key) catch {};
 }
 
 fn printResult(
     ctx: anytype,
     r: contract.Repository,
-    result: issuez.mirror.sender.Result,
+    result: sender.Result,
     author: bool,
 ) void {
     const out = ctx.out;
     const name = repoName(ctx.arena, r);
-    const W = issuez.mirror.sender.What;
+    const W = sender.What;
     const kinds = [_]struct { W, []const u8, []const u8 }{
         .{ .issue, "issue", "issues" },
         .{ .comment, "comment", "comments" },
@@ -284,9 +317,7 @@ fn printResult(
         .{ .react, "reaction", "reactions" },
         .{ .unreact, "reaction taken back", "reactions taken back" },
     };
-    var total: usize = 0;
-    for (result.sent) |x| total += @intFromBool(!x.repaired);
-    if (total > 0) {
+    if (result.posted() > 0) {
         out.print("Sent to {s} as @{s}:", .{ name, result.account.login }) catch {};
         var first = true;
         for (kinds) |k| {

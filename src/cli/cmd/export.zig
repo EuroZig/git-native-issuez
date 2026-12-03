@@ -30,6 +30,8 @@ pub const help =
     \\   github:<owner>/<repo>     GitHub
     \\   forgejo:<owner>/<repo>    Forgejo (default codeberg.org)
     \\   gitea:<owner>/<repo>      Gitea (default gitea.com)
+    \\   Another instance goes before the owner (forgejo:<host>/<owner>/<repo>);
+    \\   the repository's URL (https://codeberg.org/acme/app) works too.
     \\   Without one, the provider of the remote's URL.
     \\
     \\Options:
@@ -311,13 +313,9 @@ pub const UserCache = struct {
         repo: issuez.engine.Repo(B),
         forge: contract.Forge,
     ) void {
-        if (B != issuez.GitProcess) return;
-        const dir = repo.backend.common_dir orelse return;
-        const file = std.fmt.allocPrint(ctx.arena, "issue-user-cache.{s}", .{forge.prefix()}) catch
-            return;
-        const path = std.fs.path.join(ctx.arena, &.{ dir, file }) catch return;
+        const file = path(B, ctx.arena, repo, forge) orelse return;
         const cwd = std.Io.Dir.cwd();
-        const data = cwd.readFileAlloc(ctx.io, path, ctx.arena, .limited(16 << 20)) catch return;
+        const data = cwd.readFileAlloc(ctx.io, file, ctx.arena, .limited(16 << 20)) catch return;
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
             var parts = std.mem.splitScalar(u8, line, ',');
@@ -326,6 +324,20 @@ pub const UserCache = struct {
             if (email.len == 0 or login.len == 0) continue;
             c.map.put(ctx.arena, email, login) catch return;
         }
+    }
+
+    /// Where it is, in git's common directory; null without one.
+    pub fn path(
+        comptime B: type,
+        arena: std.mem.Allocator,
+        repo: issuez.engine.Repo(B),
+        forge: contract.Forge,
+    ) ?[]const u8 {
+        if (B != issuez.GitProcess) return null;
+        const dir = repo.backend.common_dir orelse return null;
+        const name = std.fmt.allocPrint(arena, "issue-user-cache.{s}", .{forge.prefix()}) catch
+            return null;
+        return std.fs.path.join(arena, &.{ dir, name }) catch null;
     }
 
     pub fn loginOf(context_ptr: ?*anyopaque, email: []const u8) ?[]const u8 {

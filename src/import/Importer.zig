@@ -721,7 +721,8 @@ fn byNumber(_: void, a: Item, b: Item) bool {
     return a.remote.number < b.remote.number;
 }
 
-fn contains(list: []const []const u8, s: []const u8) bool {
+/// Whether `list` has `s`.
+pub fn contains(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, s)) return true;
     return false;
 }

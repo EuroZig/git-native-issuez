@@ -15,6 +15,14 @@ ignored. Text output is unchanged (and upstream-compatible where it was).
 | `git issue attach ls <id> --json` | array of [attachments](#attachment) with `availability` |
 | `git issue milestone ls --json` | array of [milestones](#milestone) |
 | `git issue milestone show <m> --json` | [milestone](#milestone) with `progress` and `issues` |
+| `git issue import --json`, `export --json` | the [plan or result](#import) |
+| `git issue sync --json` | the forges' and the remote's part ([mirror.md](mirror.md#from-cron)) |
+
+A command run with `--json` prints one JSON object or array, also when it
+fails: `sync` its own object, with `exit_code`, `failed_phase` and
+`problem`; any other that fails before it has a result
+`{ "exit_code": 1, "problem": "issue 'x' not found" }`, `problem` being
+what it said on stderr after `error:`.
 
 Conventions:
 - IDs are full UUIDs (`short_id` is the 7-character display form).

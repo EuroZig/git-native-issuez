@@ -81,12 +81,11 @@ refspec, which makes a plain `git fetch` overwrite local issue refs.
 | Key | Meaning |
 | --- | --- |
 | `issue.remote` | The remote `sync` (and the TUI) uses when none is named |
-| `issue.mirrorOnSync` | `false`: `sync` runs no mirror unless `--mirror` names it |
+| `issue.mirrorOnSync` | Whether a plain `sync` runs the trusted mirrors: by default only in CI |
 | `issue.transport` | `auto`, `http` or `cli`: how the forges are reached |
 | `issue.mirror.<name>.tokenEnv` | The environment variable with a mirror's token |
 | `issue.mirror.<name>.allowPublic` | `true`: a public forge may show a private one's issues |
-| `issue.<remote>.send` | Without push access: send your writes to the forge instead (asked once) |
-| `issue.sendAsMe` | `false`: with push access, don't post your own issues as you |
+| `issue.<remote>.send` | `true`: without push access, send your writes to the forge instead (asked once); `false`: never send |
 | `issue.autoSync` | Minutes between the TUI's fetch and merge (never pushes) |
 | `issue.workflowStates` | Your workflow states |
 | `issue.doneStates` | States besides `closed` that count as done (default `wontfix,duplicate`) |

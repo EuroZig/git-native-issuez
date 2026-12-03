@@ -31,6 +31,8 @@ pub const Mirror = struct {
 };
 
 pub const Login = struct {
+    /// Lowercase, as git reads keys; compare it to a mirror's name
+    /// ignoring case.
     mirror: []const u8,
     login: []const u8,
     /// Where `.gitissuez` says it; 0 when made elsewhere.
@@ -46,7 +48,7 @@ pub const Person = struct {
 
     /// The login there: the first, when several are (an old account).
     pub fn loginOn(p: Person, mirror: []const u8) ?[]const u8 {
-        for (p.logins) |l| if (std.mem.eql(u8, l.mirror, mirror)) return l.login;
+        for (p.logins) |l| if (std.ascii.eqlIgnoreCase(l.mirror, mirror)) return l.login;
         return null;
     }
 };
@@ -103,7 +105,7 @@ pub const RepoConfig = struct {
     /// The person with this login on `mirror_name`, any of theirs there.
     pub fn personOn(c: RepoConfig, mirror_name: []const u8, login: []const u8) ?Person {
         for (c.people) |p| for (p.logins) |l| {
-            if (!std.mem.eql(u8, l.mirror, mirror_name)) continue;
+            if (!std.ascii.eqlIgnoreCase(l.mirror, mirror_name)) continue;
             if (std.ascii.eqlIgnoreCase(l.login, login)) return p;
         };
         return null;
@@ -194,12 +196,8 @@ fn mirrorKey(
         try list.append(arena, .{ .name = e.subsection.?, .url = "" });
         break :blk &list.items[list.items.len - 1];
     };
-    const Key = enum { url, instance, primary };
-    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
-        .url => m.url = e.value,
-        .instance => return moved(arena, problems, e, "in url, forgejo:<host>/<owner>/<repo>"),
-        .primary => return moved(arena, problems, e, "[mirrors] primary = <name>"),
-    }
+    if (!std.mem.eql(u8, e.key, "url")) return unknown(arena, problems, e);
+    m.url = e.value;
 }
 
 fn mirrorsKey(
@@ -210,14 +208,12 @@ fn mirrorsKey(
 ) Allocator.Error!void {
     const Key = enum {
         primary,
-        remote,
         deletions,
         maxdeletes,
         maxwrites,
         prioritylabel,
         workflowlabel,
         commitnumbers,
-        transport,
     };
     switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
         .primary => s.primary = e.value,
@@ -230,9 +226,6 @@ fn mirrorsKey(
         .prioritylabel => s.priority_label = e.value,
         .workflowlabel => s.workflow_label = e.value,
         .commitnumbers => s.commit_numbers = e.value,
-        // This clone's, not the repository's.
-        .remote => return moved(arena, problems, e, "git config issue.remote"),
-        .transport => return moved(arena, problems, e, "git config issue.transport"),
     }
 }
 
@@ -331,9 +324,10 @@ fn duplicateLogins(
 ) Allocator.Error!void {
     var owner: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (people) |p| for (p.logins) |l| {
-        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{
-            l.mirror, try std.ascii.allocLowerString(arena, l.login),
-        });
+        const key = try std.ascii.allocLowerString(
+            arena,
+            try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ l.mirror, l.login }),
+        );
         const gop = try owner.getOrPut(arena, key);
         if (!gop.found_existing) {
             gop.value_ptr.* = p.key;
@@ -348,21 +342,6 @@ fn duplicateLogins(
             });
         }
     };
-}
-
-/// A key that was here once and is somewhere else now.
-fn moved(
-    arena: Allocator,
-    problems: *Problems,
-    e: gitconfig.Entry,
-    where: []const u8,
-) Allocator.Error!void {
-    try problems.append(arena, .{
-        .line = e.line,
-        .message = try std.fmt.allocPrint(arena, "{s}.{s}: now {s}", .{
-            e.section, e.key, where,
-        }),
-    });
 }
 
 fn unknown(arena: Allocator, problems: *Problems, e: gitconfig.Entry) Allocator.Error!void {
@@ -437,37 +416,54 @@ pub const Proposal = union(enum) {
     already: []const u8,
 };
 
-/// A mirror from a web or git URL (`https://codeberg.org/acme/app`,
-/// `git@github.com:acme/app.git`, `ssh://git@host:2222/acme/app`) or a
-/// mirror URL (`forgejo:acme/app`), with a name from its host (github,
-/// codeberg, gitea, else the host's own) that no mirror has yet.
+/// A mirror from an address (`parseAddress`), with a name from its host
+/// (github, codeberg, gitea, else the host's own) that no mirror has yet.
 pub fn proposeMirror(
     arena: Allocator,
     cfg: RepoConfig,
     input: []const u8,
     forge_given: ?ic.Forge,
 ) (Allocator.Error || error{InvalidUrl})!Proposal {
-    const text = std.mem.trim(u8, input, " \t\r\n");
-    var url: []const u8 = undefined;
-    if (std.mem.find(u8, text, "://") != null or scpLike(text)) {
-        const web = try webRepository(arena, text);
-        const known = knownForge(web.host);
-        const forge = known orelse forge_given orelse return .{ .which_forge = web.host };
-        const default = std.ascii.eqlIgnoreCase(web.host, forge.defaultHost());
-        url = if (default)
-            try std.fmt.allocPrint(arena, "{s}:{s}/{s}", .{ forge.prefix(), web.owner, web.name })
-        else
-            try std.fmt.allocPrint(arena, "{s}:{s}/{s}/{s}", .{
-                forge.prefix(), web.host, web.owner, web.name,
-            });
-    } else url = text;
-    const r = ic.Repository.parseUrl(url) catch return error.InvalidUrl;
+    const r = switch (try parseAddress(arena, input, forge_given)) {
+        .repository => |r| r,
+        .which_forge => |web| return .{ .which_forge = web.host },
+    };
     const want = try r.canonical(arena);
     for (cfg.mirrors) |m| {
         const there = m.repository() catch continue;
         if (std.mem.eql(u8, try there.canonical(arena), want)) return .{ .already = m.name };
     }
+    const url = try std.fmt.allocPrint(arena, "{f}", .{std.fmt.alt(r, .formatAddress)});
     return .{ .mirror = .{ .name = try freeName(arena, cfg, hostName(r.host)), .url = url } };
+}
+
+/// What an address names (`parseAddress`).
+pub const Address = union(enum) {
+    repository: ic.Repository,
+    /// On a host no forge is known for: which runs it? Then again, with it.
+    which_forge: WebRepository,
+};
+
+/// The repository an address names, as `.gitissuez` and the commands
+/// take one: a web or git URL (`https://codeberg.org/acme/app`,
+/// `git@github.com:acme/app.git`, `ssh://git@host:2222/acme/app`, a link
+/// into it) or `forge:owner/repo`, `forge:host/owner/repo`.
+pub fn parseAddress(
+    arena: Allocator,
+    input: []const u8,
+    forge_given: ?ic.Forge,
+) (Allocator.Error || error{InvalidUrl})!Address {
+    const text = std.mem.trim(u8, input, " \t\r\n");
+    if (std.mem.find(u8, text, "://") == null and !scpLike(text))
+        return .{ .repository = ic.Repository.parseUrl(text) catch return error.InvalidUrl };
+    const web = try webRepository(arena, text);
+    const forge = ic.Forge.ofHost(web.host) orelse forge_given orelse
+        return .{ .which_forge = web };
+    // Checked as a mirror's url is.
+    const url = try std.fmt.allocPrint(arena, "{s}:{s}/{s}/{s}", .{
+        forge.prefix(), web.host, web.owner, web.name,
+    });
+    return .{ .repository = ic.Repository.parseUrl(url) catch return error.InvalidUrl };
 }
 
 /// `git@host:owner/repo`: scp's form, as git takes it.
@@ -477,7 +473,7 @@ fn scpLike(text: []const u8) bool {
     return std.mem.findScalar(u8, text[0..at], '/') == null and colon + 1 < text.len;
 }
 
-const WebRepository = struct { host: []const u8, owner: []const u8, name: []const u8 };
+pub const WebRepository = struct { host: []const u8, owner: []const u8, name: []const u8 };
 
 fn webRepository(
     arena: Allocator,
@@ -523,13 +519,6 @@ fn webRepository(
     const lower_host = try arena.dupe(u8, host);
     for (lower_host) |*c| c.* = std.ascii.toLower(c.*);
     return .{ .host = lower_host, .owner = owner, .name = name };
-}
-
-fn knownForge(host: []const u8) ?ic.Forge {
-    for ([_]ic.Forge{ .github, .forgejo, .gitea }) |f| {
-        if (std.ascii.eqlIgnoreCase(host, f.defaultHost())) return f;
-    }
-    return null;
 }
 
 /// github, codeberg, gitea; else the host's first word that says more
@@ -834,18 +823,25 @@ pub fn trusted(
     return std.mem.eql(u8, v, try trustValue(arena, m));
 }
 
-/// Whether a sync runs the mirrors too: this clone's git config
-/// `issue.mirrorOnSync`, true unless `false` (or `no`, `off`, `0`).
+/// Whether a plain sync runs the mirrors too: this clone's git config
+/// `issue.mirrorOnSync` (`true`, `yes`, `on`, `1`, or `false`, `no`,
+/// `off`, `0`), by default only in CI (`ci`). Trusting a mirror only
+/// allows its URL: outside CI a person's token runs none unasked.
 pub fn mirrorOnSync(
     comptime B: type,
     arena: Allocator,
     backend: *B,
+    ci: bool,
 ) (B.Error || Allocator.Error)!bool {
-    const v = (try backend.configGet(arena, "issue.mirroronsync")) orelse return true;
+    const v = (try backend.configGet(arena, "issue.mirroronsync")) orelse return ci;
+    const t = std.mem.trim(u8, v, " \t");
     for ([_][]const u8{ "false", "no", "off", "0" }) |off| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t"), off)) return false;
+        if (std.ascii.eqlIgnoreCase(t, off)) return false;
     }
-    return true;
+    for ([_][]const u8{ "true", "yes", "on", "1" }) |on| {
+        if (std.ascii.eqlIgnoreCase(t, on)) return true;
+    }
+    return ci;
 }
 
 pub fn trustKey(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
@@ -903,9 +899,9 @@ test parse {
     try testing.expectEqualStrings("issue.workflowstates", c.issue[0].key);
     try testing.expectEqual(@as(?u8, '5'), c.views[0].key);
     try testing.expectEqualStrings("board", c.views[0].view);
-    // mirrors.remote and mirror.primary moved; issue.remote and core.* are refused.
+    // mirrors.remote, mirror.primary, issue.remote and core.* are refused.
     try testing.expectEqual(@as(usize, 4), c.problems.len);
-    const want = "mirrors.remote: now git config issue.remote";
+    const want = "unknown key mirrors.remote";
     try testing.expectEqualStrings(want, c.problems[0].message);
     try testing.expect(!c.mirrors[0].primary);
 }
@@ -926,6 +922,21 @@ test "parse: a login under two people is a problem" {
     const want = "ADA on github is [person \"ada\"]'s already";
     try testing.expectEqualStrings(want, c.problems[0].message);
     try testing.expectEqualStrings("ada", c.personOn("github", "ada-old").?.key);
+}
+
+test "parse: a login on a mirror whose name has capitals" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try parse(a,
+        \\[mirror "GitHub"]
+        \\    url = github:acme/app
+        \\[person "ada"]
+        \\    GitHub = ada-gh
+    );
+    try testing.expectEqual(@as(usize, 0), c.problems.len);
+    try testing.expectEqualStrings("ada", c.personOn("GitHub", "ada-gh").?.key);
+    try testing.expectEqualStrings("ada-gh", c.people[0].loginOn("GitHub").?);
 }
 
 test "parse: [mirrors] primary and commitNumbers name a mirror" {
@@ -976,6 +987,30 @@ test "editFile: the work tree's .gitissuez, edited in place; trust and untrust" 
     try testing.expect(try trusted(GitSim, a, sim, cfg.mirrors[0]));
     try untrust(GitSim, a, sim, "codeberg");
     try testing.expect(!try trusted(GitSim, a, sim, cfg.mirrors[0]));
+}
+
+test "mirrorOnSync: off outside CI, on in CI, unless issue.mirrorOnSync says" {
+    const TestRepo = @import("test_repo.zig").TestRepo;
+    const GitSim = @import("../backend/GitSim.zig");
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const a, const sim, _ = try fx.open(42);
+    try testing.expect(!try mirrorOnSync(GitSim, a, sim, false));
+    try testing.expect(try mirrorOnSync(GitSim, a, sim, true));
+    for ([_][]const u8{ "true", "Yes", "on", "1" }) |v| {
+        try sim.configAdd("issue.mirroronsync", v);
+        try testing.expect(try mirrorOnSync(GitSim, a, sim, false));
+        try sim.configUnsetValue("issue.mirroronsync", v);
+    }
+    for ([_][]const u8{ "false", "NO", "off", "0" }) |v| {
+        try sim.configAdd("issue.mirroronsync", v);
+        try testing.expect(!try mirrorOnSync(GitSim, a, sim, true));
+        try sim.configUnsetValue("issue.mirroronsync", v);
+    }
+    // A value it doesn't know: the default.
+    try sim.configAdd("issue.mirroronsync", "sometimes");
+    try testing.expect(!try mirrorOnSync(GitSim, a, sim, false));
+    try testing.expect(try mirrorOnSync(GitSim, a, sim, true));
 }
 
 test "proposeMirror: URLs of every kind, a free name, which forge for an unknown host" {
@@ -1062,4 +1097,24 @@ test "issueSettingEdit, people: defaults unset, bad values refused, sections nam
     try testing.expectEqualStrings("ada@acme.org", back.people[1].email.?);
     out = try gitconfig.edit(a, out, &.{removePerson("ada-2")});
     try testing.expectEqual(@as(usize, 1), (try parse(a, out)).people.len);
+}
+
+test "parseAddress: a web URL, forge:host/owner/repo, an unknown host" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const web = (try parseAddress(a, " https://codeberg.org/acme/app/issues/3 ", null)).repository;
+    try testing.expectEqual(ic.Forge.forgejo, web.forge);
+    try testing.expectEqualStrings("codeberg.org", web.host);
+    try testing.expectEqualStrings("acme", web.owner);
+    try testing.expectEqualStrings("app", web.name);
+    const hosted = (try parseAddress(a, "gitea:git.example.com/acme/app", null)).repository;
+    try testing.expectEqualStrings("git.example.com", hosted.host);
+    const plain = (try parseAddress(a, "github:acme/app", null)).repository;
+    try testing.expectEqualStrings("github.com", plain.host);
+    const which = try parseAddress(a, "https://git.example.com/acme/app", null);
+    try testing.expectEqualStrings("git.example.com", which.which_forge.host);
+    const given = try parseAddress(a, "https://git.example.com/acme/app", .gitea);
+    try testing.expectEqual(ic.Forge.gitea, given.repository.forge);
+    try testing.expectError(error.InvalidUrl, parseAddress(a, "gitlab:acme/app", null));
 }

@@ -35,10 +35,15 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
     while (lines.next()) |raw_line| {
         number += 1;
         var line = std.mem.trim(u8, raw_line, " \t\r");
+        // A comment ends at its line, even after a backslash, as in git.
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
         // Continuations: a value line ending in an unquoted backslash.
         var joined: std.ArrayList(u8) = .empty;
         const start = number;
-        while (line.len > 0 and line[line.len - 1] == '\\' and !escapedBackslash(line)) {
+        const value_line = line[0] != '[';
+        while (value_line and line.len > 0 and line[line.len - 1] == '\\' and
+            !escapedBackslash(line))
+        {
             try joined.appendSlice(arena, line[0 .. line.len - 1]);
             line = std.mem.trim(u8, lines.next() orelse "", " \t\r");
             number += 1;
@@ -47,7 +52,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
             try joined.appendSlice(arena, line);
             line = joined.items;
         }
-        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+        if (line.len == 0) continue;
         if (line[0] == '[') {
             const close = std.mem.findScalarLast(u8, line, ']') orelse {
                 try problems.append(arena, .{ .line = start, .message = "a section without ]" });
@@ -595,6 +600,23 @@ test parse {
     try testing.expectEqualStrings("backlog,ready", states);
     try testing.expect(get(p.entries, "issue", null, "x") == null);
     try testing.expectEqual(@as(usize, 2), p.problems.len);
+}
+
+test "parse: a comment ending in a backslash doesn't continue" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try parse(a,
+        \\# shared drive: C:\issues\
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+        \\; and this one \
+        \\    primary = true
+    );
+    try testing.expectEqual(@as(usize, 0), p.problems.len);
+    const url = get(p.entries, "mirror", "codeberg", "url").?;
+    try testing.expectEqualStrings("forgejo:acme/app", url);
+    try testing.expectEqualStrings("true", get(p.entries, "mirror", "codeberg", "primary").?);
 }
 
 test edit {

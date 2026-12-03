@@ -356,8 +356,7 @@ pub fn Store(comptime B: type) type {
 
         /// The remote's URL, for showing; empty when unknown.
         pub fn remoteUrl(self: *Self, a: Allocator, name: []const u8) []const u8 {
-            const key = std.fmt.allocPrint(a, "remote.{s}.url", .{name}) catch return "";
-            return (self.backend.configGet(a, key) catch return "") orelse "";
+            return (issuez.import.cli.remoteUrl(a, self.backend, name) catch "") orelse "";
         }
 
         /// Syncs go to `name` from now on, this session.
@@ -391,13 +390,8 @@ pub fn Store(comptime B: type) type {
                     var store_m = store_v;
                     if (store_m.load(a, null) catch null) |st| last = st.last_run;
                 } else |_| {}
-                var linked: usize = 0;
-                if (r) |there| for (self.snap.issues) |issue| {
-                    for (issue.provider_ids) |pid| if (there.numberOf(pid) != null) {
-                        linked += 1;
-                        break;
-                    };
-                };
+                const exporter = issuez.mirror.exporter;
+                const linked = if (r) |there| exporter.linkedCount(there, self.snap.issues) else 0;
                 try out.append(a, .{
                     .name = m.name,
                     .url = m.url,
@@ -407,19 +401,6 @@ pub fn Store(comptime B: type) type {
                 });
             }
             return out.items;
-        }
-
-        /// Whether a sync runs the mirrors after it: `issue.mirrorOnSync`
-        /// isn't off and this clone trusts one `.gitissuez` names.
-        pub fn mirrorsOnSync(self: *Self) bool {
-            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena_state.deinit();
-            const a = arena_state.allocator();
-            const rc = issuez.repo_config;
-            if (!(rc.mirrorOnSync(B, a, self.backend) catch true)) return false;
-            const list = self.mirrors(a) catch return false;
-            for (list) |m| if (m.trusted) return true;
-            return false;
         }
 
         /// What a sync panel shows, read now from local refs.

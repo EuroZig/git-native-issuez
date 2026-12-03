@@ -89,6 +89,8 @@ pub const ArgSpec = struct {
     help: []const u8,
     positionals: Positionals,
     flags: []const Flag = &.{},
+    /// A command that writes what the user typed: it takes `--local`.
+    writes: bool = false,
 };
 
 /// For a command whose flags are all in its table. Null to go on; otherwise
@@ -109,7 +111,7 @@ pub fn argParser(ctx: anytype, argv: []const []const u8, spec: ArgSpec) ArgParse
         .err = ctx.err,
         .arena = ctx.arena,
         .spec = spec,
-        .local = if (@hasField(Ctx, "local_only")) &ctx.local_only else null,
+        .local = if (spec.writes and @hasField(Ctx, "local_only")) &ctx.local_only else null,
     };
 }
 
@@ -119,7 +121,8 @@ pub const ArgParser = struct {
     err: *std.Io.Writer,
     arena: std.mem.Allocator,
     spec: ArgSpec,
-    /// `--local`, which every command takes: the context's `local_only`.
+    /// `--local`, which the commands that write take: the context's
+    /// `local_only`.
     local: ?*bool = null,
     /// Set when parsing stopped early: help was shown or an argument refused.
     exit: ?u8 = null,
@@ -391,8 +394,7 @@ pub fn openRepoForWrite(comptime B: type, ctx: *context.Context(B)) ?engine.Repo
     p.* = .{ .emails = emails };
     repo.policy = p.policy();
     ctx.send_policy = p;
-    const cfg: ?*const issuez.repo_config.RepoConfig = if (ctx.repo_config) |*c| c else null;
-    const site = sender.targetOf(B, repo.backend, arena, remote, cfg);
+    const site = sender.targetOf(B, repo.backend, arena, remote, ctx.repoConfig());
     ctx.send_site = if (site) |r| std.fmt.allocPrint(arena, "{s} ({s}/{s})", .{
         r.forge.displayName(), r.owner, r.name,
     }) catch "the forge" else "the forge";
@@ -420,8 +422,7 @@ pub fn waiting(comptime B: type, ctx: *context.Context(B), repo: engine.Repo(B))
     if (sender.configured(B, repo.backend, arena, remote) != true) return null;
     const key = sender.remoteKeyOf(arena, remote) catch return null;
     const list = sender.waiting(B, repo, arena, key) catch return null;
-    const cfg: ?*const issuez.repo_config.RepoConfig = if (ctx.repo_config) |*c| c else null;
-    const site = if (sender.targetOf(B, repo.backend, arena, remote, cfg)) |r|
+    const site = if (sender.targetOf(B, repo.backend, arena, remote, ctx.repoConfig())) |r|
         std.fmt.allocPrint(arena, "{s}/{s}", .{ r.owner, r.name }) catch remote
     else
         remote;

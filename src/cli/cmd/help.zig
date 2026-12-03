@@ -25,7 +25,7 @@ pub const text =
     \\git-native-issuez commands:
     \\   push        Push issues to a remote
     \\   sync        Merge from and push to a remote, or sync with a provider
-    \\   mirror      Set up the forges .gitissuez names (sync runs them)
+    \\   mirror      Set up the forges issues are mirrored to (.gitissuez)
     \\   auth        Sign in to GitHub, Gitea and Forgejo with a token
     \\   close       Close an issue (state --close)
     \\   reopen      Reopen an issue (state --open)

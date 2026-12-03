@@ -694,10 +694,12 @@ pub fn Sync(comptime B: type) type {
             }
             if (only.items.len == 0) return .not_sent;
             const local = try self.repo.load(arena, .{ .name = local_name, .tip = local_tip });
+            // A check that fails can't say nothing was sent: an ordinary
+            // merge would keep what came back twice. Wait for the next.
             return check.check(check.context, arena, local, remote, only.items) catch |e|
                 switch (e) {
                     error.OutOfMemory => error.OutOfMemory,
-                    else => .not_sent,
+                    else => .waiting,
                 };
         }
 
@@ -1207,7 +1209,7 @@ pub fn Sync(comptime B: type) type {
                 }
             }
             var skipped: std.ArrayList([]const u8) = .empty;
-            const pending = try self.pendingIn(arena, &skipped, &view);
+            const pending = try self.pendingIn(arena, &skipped, &view, &no_waiting);
             var issues: std.ArrayList(repo_mod.IssueRef) = .empty;
             for (pending) |p| {
                 if (p.ns == .issues) if (p.tip) |t| try issues.append(
@@ -1228,7 +1230,7 @@ pub fn Sync(comptime B: type) type {
             if (!contract.isValidRemoteName(remote)) return error.InvalidRemoteName;
             const view = try self.readView(arena, remote);
             var skipped: std.ArrayList([]const u8) = .empty;
-            return unpushedIn(arena, try self.pendingIn(arena, &skipped, &view));
+            return unpushedIn(arena, try self.pendingIn(arena, &skipped, &view, &no_waiting));
         }
 
         fn unpushedIn(arena: Allocator, pending: []const Pending) Error![]const Unpushed {
@@ -1265,7 +1267,10 @@ pub fn Sync(comptime B: type) type {
                 }
             }
             return .{
-                .unpushed = (try unpushedIn(arena, try self.pendingIn(arena, &skipped, &view))).len,
+                .unpushed = (try unpushedIn(
+                    arena,
+                    try self.pendingIn(arena, &skipped, &view, &no_waiting),
+                )).len,
                 .quarantined = quarantined,
             };
         }
@@ -1546,12 +1551,17 @@ pub fn Sync(comptime B: type) type {
             var merges: std.ArrayList(MergeReport) = .empty;
             var skipped: std.ArrayList([]const u8) = .empty;
             var uploaded: std.StringHashMapUnmanaged(void) = .empty;
+            // Issues a merge left waiting for what was sent through the
+            // forge: they can't fast-forward, and one rejected ref would
+            // reject its whole atomic push every round.
+            var waiting: std.StringHashMapUnmanaged(void) = .empty;
             // A lease replaces the remote's history: first merge what it
             // has that we don't, or the replace would drop it.
             if (try self.leaseWouldLose(arena, &view) or try self.tombstonesBehind(&view)) {
                 try merges.append(arena, try self.merge(arena, remote, .{
                     .delivery = options.delivery,
                 }));
+                try noteWaiting(arena, &waiting, merges.items[merges.items.len - 1]);
                 view = try self.readView(arena, remote);
             }
 
@@ -1561,7 +1571,7 @@ pub fn Sync(comptime B: type) type {
                 skipped.clearRetainingCapacity();
                 const todo = try self.purgeQuarantined(
                     arena,
-                    try self.pendingIn(arena, &skipped, &view),
+                    try self.pendingIn(arena, &skipped, &view, &waiting),
                     &view,
                 );
                 report.skipped_quarantined = skipped.items.len;
@@ -1630,6 +1640,7 @@ pub fn Sync(comptime B: type) type {
                 try merges.append(arena, try self.merge(arena, remote, .{
                     .delivery = options.delivery,
                 }));
+                try noteWaiting(arena, &waiting, merges.items[merges.items.len - 1]);
                 view = try self.readView(arena, remote);
             }
             return error.PushRoundsExhausted;
@@ -1917,11 +1928,22 @@ pub fn Sync(comptime B: type) type {
         /// What the remote doesn't have yet, by our records. Each issue
         /// comes with its derived ref and tombstone; the tombstone of a
         /// purged issue with the deletes of its remote copies.
+        const no_waiting: std.StringHashMapUnmanaged(void) = .empty;
+
+        fn noteWaiting(
+            arena: Allocator,
+            waiting: *std.StringHashMapUnmanaged(void),
+            report: MergeReport,
+        ) Allocator.Error!void {
+            for (report.entries) |e| if (e.outcome == .waiting) try waiting.put(arena, e.id, {});
+        }
+
         fn pendingIn(
             self: Self,
             arena: Allocator,
             skipped: *std.ArrayList([]const u8),
             view: *const PushView,
+            waiting: *const std.StringHashMapUnmanaged(void),
         ) Error![]Pending {
             _ = self;
             const Extra = std.array_hash_map.String(Pending);
@@ -1956,6 +1978,7 @@ pub fn Sync(comptime B: type) type {
                         try skipped.append(arena, id);
                         continue;
                     }
+                    if (ns == .issues and waiting.contains(id)) continue;
                     const pushed = records.get(id);
                     if (pushed != null and pushed.?.eql(r.oid)) continue;
                     // A rewrite replaces the remote's history.
@@ -2024,7 +2047,7 @@ pub fn Sync(comptime B: type) type {
         ) Error![]repo_mod.IssueRef {
             const view = try self.readView(arena, remote);
             var out: std.ArrayList(repo_mod.IssueRef) = .empty;
-            for (try self.pendingIn(arena, skipped, &view)) |p| {
+            for (try self.pendingIn(arena, skipped, &view, &no_waiting)) |p| {
                 if (p.ns == .issues) if (p.tip) |t| try out.append(
                     arena,
                     .{ .name = p.name, .tip = t },

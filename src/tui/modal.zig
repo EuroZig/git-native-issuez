@@ -103,8 +103,8 @@ pub const Purpose = union(enum) {
     template_name,
     /// Where to import issues from: `github:owner/repo`, ...
     import_source,
-    /// A token for the forge the import was refused by.
-    import_token,
+    /// A token for the forge something was refused by (`App.askToken`).
+    token,
     /// Which issues of the plan to import.
     import,
     /// The forges' setup (F).
@@ -126,7 +126,7 @@ pub const Purpose = union(enum) {
             .move, .pane_pick, .quick_add, .add_to, .adopt => null,
             .stage_date, .stage_estimate, .stage_ms_due, .stage_milestone, .stage_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
-            .import_source, .import, .import_token, .mirror, .copy, .theme => null,
+            .import_source, .import, .token, .mirror, .copy, .theme => null,
         };
     }
 };
@@ -1378,16 +1378,17 @@ fn promptSubmit(s: *AppState, p: *Prompt) Action {
                 .milestone_id = if (scope == .id) dupe(s, scope.id.slice()) else null,
             } };
         },
-        .import_token => {
+        .token => {
             if (t.len == 0 or std.mem.findAny(u8, t, " \t") != null)
                 return s.failed("a token is one word", .{});
-            return .{ .import_sign_in = t };
+            return .{ .sign_in = t };
         },
         .mirror => |mp| return mirror_setup.promptSubmit(s, mp, t),
         .import_source => {
-            _ = @import("import_job.zig").parseSource(t) catch return s.failed(
-                "github:owner/repo, or forgejo:owner/repo or gitea:owner/repo " ++
-                    "with the instance after it if it isn't codeberg.org or gitea.com",
+            const a = s.input_arena.allocator();
+            _ = @import("import_job.zig").parseSource(a, t) catch return s.failed(
+                "the repository's URL, or github:owner/repo, forgejo:owner/repo, " ++
+                    "gitea:owner/repo, with another instance before the owner",
                 .{},
             );
             return .{ .import_plan = t };
@@ -2390,8 +2391,9 @@ const help_lines = [_][]const u8{
     "  /               filter                s / S    sort by… / reverse",
     "  b / B           then by…: order within the sort's groups / reverse it",
     "  f               open, done, all       ctrl+r   reload",
-    "  M               milestones            P        colors: system, dark, light",
-    "  F               forges: where the issues are mirrored to (.gitissuez)",
+    "  M               milestones            P        colors (not in an issue)",
+    "  F               forges: mirrors, people, settings (.gitissuez), and this",
+    "                  clone's Send as you: auto, on, off",
     "  ?               this help             q        quit (back in an issue)",
     "  C               copy from the selected issue; a click on a message copies it",
     "  !               star git issue on GitHub, while the status bar asks",
@@ -2439,14 +2441,20 @@ const help_lines = [_][]const u8{
     "  D               blocker lines: selected, all, off    v  grouping",
     "  ◀ ▶ in the gutter: what the selected issue waits for / blocks; ⚠ doesn't fit",
     "",
-    "Sync with the remote (the ⇅ badge: ↑ unpushed, ! quarantined, ✕ in conflict)",
-    "  y               sync now: fetch, merge, push, in the background",
-    "  Y               the sync panel: what's unpushed, quarantined (a accept remote,",
-    "                  l keep local) and in conflict (⏎ opens the field); f fetch only,",
-    "                  p push only, m run the mirrors (.gitissuez), ←→ another remote",
-    "  git config issue.remote <name> picks it; issue.autoSync <minutes> fetches",
-    "  and merges on its own (never pushes)",
-    "  I               import issues from GitHub, Gitea or Forgejo (over HTTP, or gh/gt):",
+    "Sync (the ⇅ badge: ↑ unpushed, ! quarantined, ✕ in conflict)",
+    "  y               sync now, in the background: fetch and merge, send your",
+    "                  issues and comments to the forge as you (F), run the",
+    "                  mirrors where they're on (issue.mirrorOnSync, CI), push",
+    "  Y               the sync panel: what's unpushed, quarantined, in conflict",
+    "    in the panel  ⏎ open the field   a accept remote   l keep local",
+    "                  f fetch only   p push only   m run the mirrors",
+    "                  ←→ another remote   F forges",
+    "  a refused push asks whether to send as you instead (Send, Don't send);",
+    "  what wants a token asks for one, saves it as git issue auth login does,",
+    "  and runs again",
+    "  git config issue.remote <name> picks the remote; issue.autoSync <minutes>",
+    "  fetches and merges on its own (never pushes)",
+    "  I               import from GitHub, Gitea or Forgejo (over HTTP, or gh/gt):",
     "                  pick them, tab marks, ⏎ imports; again later adds what's new",
     "",
     "Timeline edit mode (E): nothing is written until applied",

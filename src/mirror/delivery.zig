@@ -335,10 +335,7 @@ fn sameEmoji(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-fn sameTarget(a: ?Oid, b: ?Oid) bool {
-    if (a == null or b == null) return a == null and b == null;
-    return a.?.eql(b.?);
-}
+const sameTarget = @import("Mirror.zig").sameTarget;
 
 const testing = std.testing;
 const GitSim = @import("../backend/GitSim.zig");
@@ -416,7 +413,7 @@ const Two = struct {
         return r;
     }
 
-    /// ada's sync with push access and `issue.sendAsMe`: merge, send as
+    /// ada's sync with push access, sending as her: merge, send as
     /// her, record the links, push, drop the records the hub has.
     fn syncAsAuthor(t: *Two) !@import("Sender.zig").Result {
         _ = try t.merge();
@@ -549,6 +546,66 @@ test "delivery: what a clone sent through the forge comes back and takes the hub
     const kept_here = try t.merge();
     const ek = Two.entry(kept_here, n.id).?;
     try testing.expectEqual(sync_mod.Reason.not_deliverable, ek.outcome.quarantined);
+}
+
+test "delivery: a waiting issue stays out of the push and holds back no other" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: Two = undefined;
+    t.init(arena, 33);
+
+    var hub = try t.open(0);
+    const h = try hub.create(arena, .{ .title = "Hub's", .body = "From the hub." }, .{});
+    try t.done();
+    _ = try t.mirror();
+    _ = try t.merge();
+    var ada = try t.open(1);
+    _ = try ada.comment(arena, h.id, .{ .text = "Me too" }, .{});
+    try t.done();
+    _ = try t.send();
+    hub = try t.open(0);
+    _ = try hub.comment(arena, h.id, .{ .text = "From the hub, meanwhile" }, .{});
+    try t.done();
+
+    // A check that fails waits: an ordinary merge would keep "Me too" twice.
+    _ = try t.open(1);
+    const failing: sync_mod.DeliveryCheck = .{ .context = undefined, .check = struct {
+        fn f(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            _: issue_model.Issue,
+            _: issue_model.Issue,
+            _: []const object.Oid,
+        ) anyerror!sync_mod.Delivery {
+            return error.Unreadable;
+        }
+    }.f };
+    const failed = try sync_mod.Sync(GitSim).init(t.sim).merge(arena, "origin", .{
+        .delivery = failing,
+    });
+    try t.done();
+    try testing.expectEqual(sync_mod.Outcome.waiting, Two.entry(failed, h.id).?.outcome);
+
+    // Not sent, and nothing to wait for: the push takes it.
+    ada = try t.open(1);
+    const other = try ada.create(arena, .{ .title = "Not sent" }, .{});
+    try t.done();
+    _ = try t.open(1);
+    var checker = Checker(GitSim).init(t.sim, "origin", &.{Two.ada_identity.email});
+    const s = sync_mod.Sync(GitSim).init(t.sim);
+    const pushed = try s.push(arena, "origin", .{ .delivery = checker.delivery() });
+    try t.done();
+    try testing.expectEqual(@as(usize, 1), pushed.pushed);
+    var waited = false;
+    for (pushed.merges) |m| if (Two.entry(m, h.id)) |e| {
+        if (e.outcome == .waiting) waited = true;
+    };
+    try testing.expect(waited);
+    hub = try t.open(0);
+    try testing.expect(try hub.find(arena, other.id) != null);
+    const hub_h = (try hub.find(arena, h.id)).?;
+    for (hub_h.comments) |c| try testing.expect(!std.mem.eql(u8, c.subject, "Me too"));
 }
 
 test "delivery: a local change alone, nothing sent, merges as usual" {

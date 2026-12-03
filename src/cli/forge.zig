@@ -13,7 +13,6 @@ const std = @import("std");
 const issuez = @import("issuez");
 const context = @import("context.zig");
 const common = @import("common.zig");
-const cmd_import = @import("cmd/import.zig");
 
 const connect = issuez.import.connect;
 const contract = issuez.import.contract;
@@ -55,11 +54,8 @@ pub fn preference(
 
 /// Where tokens come from, for `forge` hosts: the store, if it reads.
 pub fn tokenOptions(comptime B: type, ctx: *context.Context(B), flags: Flags) token_mod.Options {
-    var o: token_mod.Options = .{
-        .token = flags.token,
-        .gh = cmd_import.toolPath(B, ctx, .github) orelse "gh",
-        .gt = cmd_import.toolPath(B, ctx, .gitea) orelse "gt",
-    };
+    var o: token_mod.Options = .{ .token = flags.token };
+    if (ctx.backend) |backend| o.toolsFromConfig(ctx.arena, backend) else |_| {}
     if (flags.mirror) |name| if (ctx.backend) |backend| {
         const key = std.fmt.allocPrint(ctx.arena, "issue.mirror.{s}.tokenenv", .{name}) catch
             return o;
@@ -84,11 +80,7 @@ pub fn tokenOptions(comptime B: type, ctx: *context.Context(B), flags: Flags) to
     return o;
 }
 
-/// `GIT_ISSUE_API_URL`.
-pub fn apiOverride(environ: *const std.process.Environ.Map) ?[]const u8 {
-    const v = environ.get("GIT_ISSUE_API_URL") orelse return null;
-    return if (v.len > 0) v else null;
-}
+pub const apiOverride = connect.apiOverride;
 
 /// The connection for `r`, in the arena; null when the flags or config
 /// are wrong (printed).
@@ -102,7 +94,6 @@ pub fn open(
     return connect.open(ctx.io, ctx.gpa, ctx.arena, ctx.environ_map, r, .{
         .preference = pref,
         .tokens = tokenOptions(B, ctx, flags),
-        .api = apiOverride(ctx.environ_map),
     }) catch {
         _ = common.oom(ctx.err);
         return null;

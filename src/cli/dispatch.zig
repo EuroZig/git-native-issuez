@@ -34,6 +34,7 @@ const cmd_export = @import("cmd/export.zig");
 const cmd_mirror = @import("cmd/mirror.zig");
 const cmd_auth = @import("cmd/auth.zig");
 const completion = @import("completion.zig");
+const json = @import("json.zig");
 const manpage = @import("manpage.zig");
 const tui = if (build_options.tui) @import("tui") else struct {};
 const mcp = if (build_options.mcp) @import("mcp") else struct {};
@@ -111,7 +112,8 @@ fn tuiSync(call: tui.SyncCall) u8 {
         .gpa = call.gpa,
         .arena = call.arena,
         .out = call.out,
-        .err = call.err,
+        .err = &call.err.writer,
+        .err_kept = call.err,
         .environ_map = call.env,
         .backend = call.git,
         .sync_progress = call.progress,
@@ -170,6 +172,83 @@ pub fn run(
     args: []const []const u8,
 ) u8 {
     const inv = resolve(argv0, args);
+    if (!jsonAsked(inv)) return command(B, ctx, inv);
+    // `--json`: one object on stdout, also from a command that failed
+    // before it printed one.
+    var kept: std.Io.Writer.Allocating = .init(ctx.arena);
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var out: Tee = .init(ctx.out, null, &out_buf);
+    var err: Tee = .init(ctx.err, &kept.writer, &err_buf);
+    const real_out = ctx.out;
+    const real_err = ctx.err;
+    ctx.out = &out.writer;
+    ctx.err = &err.writer;
+    ctx.err_kept = &kept;
+    const code = command(B, ctx, inv);
+    out.writer.flush() catch {};
+    err.writer.flush() catch {};
+    ctx.out = real_out;
+    ctx.err = real_err;
+    ctx.err_kept = null;
+    if (code != common.exit_ok and out.count == 0)
+        json.failure(ctx.out, code, json.problemOf(ctx.err, &kept)) catch {};
+    return code;
+}
+
+/// `--json` given to a command that takes it.
+fn jsonAsked(inv: Invocation) bool {
+    const text = completion.helpOf(inv.sub orelse return false) orelse return false;
+    if (std.mem.find(u8, text, "--json") == null) return false;
+    for (inv.args) |a| {
+        if (std.mem.eql(u8, a, "--")) return false;
+        if (std.mem.eql(u8, a, "--json")) return true;
+    }
+    return false;
+}
+
+/// Writes through to `to`, counting, and keeps a copy in `copy`.
+const Tee = struct {
+    to: *std.Io.Writer,
+    copy: ?*std.Io.Writer,
+    count: usize = 0,
+    writer: std.Io.Writer,
+
+    fn init(to: *std.Io.Writer, copy: ?*std.Io.Writer, buffer: []u8) Tee {
+        return .{ .to = to, .copy = copy, .writer = .{
+            .vtable = &.{ .drain = drain, .flush = flush },
+            .buffer = buffer,
+        } };
+    }
+
+    fn put(t: *Tee, bytes: []const u8) std.Io.Writer.Error!void {
+        try t.to.writeAll(bytes);
+        if (t.copy) |c| try c.writeAll(bytes);
+        t.count += bytes.len;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const t: *Tee = @alignCast(@fieldParentPtr("writer", w));
+        try t.put(w.buffered());
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try t.put(d);
+            n += d.len;
+        }
+        for (0..splat) |_| try t.put(data[data.len - 1]);
+        return n + splat * data[data.len - 1].len;
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const t: *Tee = @alignCast(@fieldParentPtr("writer", w));
+        try t.put(w.buffered());
+        w.end = 0;
+        try t.to.flush();
+    }
+};
+
+fn command(comptime B: type, ctx: *context.Context(B), inv: Invocation) u8 {
     const sub = inv.sub orelse return bare(B, ctx);
     const cmd = std.meta.stringToEnum(Command, sub) orelse return unknown(B, ctx, sub);
     return switch (cmd) {
@@ -211,7 +290,8 @@ pub fn run(
         .sync => if (hasHelp(inv.args))
             cmd_merge.main(B, ctx, inv.args, .sync)
         else if (firstPositional(inv.args)) |target|
-            (if (std.mem.startsWith(u8, target, "gitlab:"))
+            (if (std.mem.startsWith(u8, target, "gitlab:") or
+                std.mem.startsWith(u8, target, "azuredevops:"))
                 unsupportedBridge(B, ctx, sub)
             else if (isProvider(target))
                 cmd_mirror.syncProvider(B, ctx, inv.args)
@@ -269,7 +349,7 @@ fn firstPositional(args: []const []const u8) ?[]const u8 {
 
 fn unsupportedBridge(comptime B: type, ctx: *context.Context(B), sub: []const u8) u8 {
     ctx.err.print(
-        "git-issue: '{s}' with a provider (GitHub, GitLab, ...) is upstream's: run\n" ++
+        "git-issue: '{s}' with GitLab or Azure DevOps is upstream's: run\n" ++
             "git-native-issue's git-issue-{s} in this repository, see\n" ++
             "https://github.com/remenoscodes/git-native-issue#platform-bridges\n",
         .{ sub, sub },

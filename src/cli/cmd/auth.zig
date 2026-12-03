@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const issuez = @import("issuez");
 const context = @import("../context.zig");
 const common = @import("../common.zig");
-const cmd_import = @import("import.zig");
 const forge_mod = @import("../forge.zig");
 
 const imp = issuez.import;
@@ -30,19 +29,21 @@ pub const help =
     \\the one auth login saved; git's credential helper; gh's or gt's login.
     \\See docs/auth.md.
     \\
-    \\login   save a personal access token for a host: it says where to make
-    \\        one and which scopes it needs, reads it (hidden, or from stdin
-    \\        with --with-token), checks it with the forge and saves it in
-    \\        <config>/git-issue/credentials.zon, readable by you only
-    \\status  each host with a token: the account, where the token comes
-    \\        from and its scopes; every token is checked with its forge
-    \\logout  forget the saved token of a host (revoke it on the forge too)
-    \\token   print the token a host gets, for scripts
+    \\Subcommands:
+    \\   login    Save a personal access token for a host, checked with its forge
+    \\   status   Each host with a token: the account, where it's from, its scopes
+    \\   logout   Forget the saved token of a host (revoke it on the forge too)
+    \\   token    Print the token a host gets, for scripts
+    \\
+    \\login says where to make a token and which scopes it needs, reads it
+    \\(hidden, or from stdin with --with-token) and saves it in
+    \\<config>/git-issue/credentials.zon, readable by you only. status checks
+    \\every token with its forge.
     \\
     \\Options:
     \\   --host <host>     The forge: github.com, codeberg.org,
-    \\                     git.example.com:3000 (default: the remote's, else
-    \\                     github.com)
+    \\                     git.example.com:3000 (default: the primary mirror's
+    \\                     when trusted here, else the remote's, else github.com)
     \\   --forge <forge>   github, gitea or forgejo, for a host git issue
     \\                     can't tell by itself
     \\   --with-token      login: read the token from stdin
@@ -87,7 +88,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             return common.fail(ctx.err, "error: --forge must be github, gitea or forgejo\n")
     else
         null;
-    const h = if (host) |x| hostOf(x) orelse {
+    const h = if (host) |x| imp.cli.hostOf(x) orelse {
         ctx.err.print("error: --host: not a host: {s}\n", .{x}) catch {};
         return common.exit_error;
     } else null;
@@ -99,26 +100,22 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     };
 }
 
-/// `https://git.example.com/` → `git.example.com`; a base path stays.
-fn hostOf(text: []const u8) ?[]const u8 {
-    var rest = text;
-    if (std.mem.find(u8, rest, "://")) |i| rest = rest[i + 3 ..];
-    rest = std.mem.trimEnd(u8, rest, "/");
-    if (rest.len == 0 or std.mem.findAny(u8, rest, " \t\r\n@?#") != null) return null;
-    return rest;
-}
-
-/// The host of the remote sync uses, when it is a forge's; else
-/// github.com.
+/// The host of the primary mirror this clone trusts; else of the remote
+/// sync uses, when it is a forge's; else github.com.
 fn defaultHost(comptime B: type, ctx: *context.Context(B)) []const u8 {
     const fallback = "github.com";
     const backend = ctx.backend catch return fallback;
     const arena = ctx.arena;
+    const rc = issuez.repo_config;
+    if (rc.load(B, arena, backend) catch null) |cfg| if (cfg.primary()) |m| {
+        if (rc.trusted(B, arena, backend, m) catch false) if (m.repository()) |r| {
+            return r.host;
+        } else |_| {};
+    };
     const name = (issuez.sync.defaultRemote(B, arena, backend) catch return fallback) orelse
         return fallback;
-    const key = std.fmt.allocPrint(arena, "remote.{s}.url", .{name}) catch return fallback;
-    const url = (backend.configGet(arena, key) catch return fallback) orelse return fallback;
-    const r = (imp.cli.parseRemoteUrl(arena, url) catch return fallback) orelse return fallback;
+    const r = (imp.cli.remoteRepo(arena, backend, name) catch return fallback) orelse
+        return fallback;
     return r.host;
 }
 
@@ -143,10 +140,8 @@ fn httpFor(
 /// one its `/api/v1/version` says; else GitHub (Enterprise).
 fn forgeOf(ctx: anytype, host: []const u8, given: ?contract.Forge) contract.Forge {
     if (given) |f| return f;
-    if (imp.cli.forgeOfHost(host)) |f| return f;
-    const t = httpFor(ctx, .gitea, host, null) orelse return .github;
-    defer t.deinit();
-    return (imp.cli.probeGitea(t, ctx.arena) catch null) orelse .github;
+    if (contract.Forge.ofHost(host)) |f| return f;
+    return @import("import.zig").probe(ctx, host, null) orelse .github;
 }
 
 const Loaded = struct { path: []const u8, file: store.File };
@@ -175,6 +170,22 @@ fn loadStore(ctx: anytype) ?Loaded {
         return null;
     };
     return .{ .path = path, .file = file };
+}
+
+/// A token for `host`: the store's, then token.zig's order.
+fn resolve(
+    comptime B: type,
+    ctx: *context.Context(B),
+    loaded: ?Loaded,
+    forge: contract.Forge,
+    host: []const u8,
+) std.mem.Allocator.Error!?token_mod.Credential {
+    var o: token_mod.Options = .{
+        .store = if (loaded) |l| l.file else null,
+        .store_path = if (loaded) |l| l.path else "",
+    };
+    if (ctx.backend) |backend| o.toolsFromConfig(ctx.arena, backend) else |_| {}
+    return token_mod.resolve(ctx.io, ctx.arena, ctx.environ_map, forge, host, o);
 }
 
 fn loginCmd(
@@ -207,39 +218,23 @@ fn loginCmd(
     if (std.mem.findAny(u8, tok, " \t\r\n") != null)
         return common.fail(ctx.err, "error: a token is one word; this has spaces or lines\n");
 
-    const t = httpFor(ctx, forge, host, tok) orelse return common.oom(ctx.err);
-    defer t.deinit();
-    const who = token_mod.verify(t, arena, forge) catch |err| {
-        switch (err) {
-            error.NotSignedIn => ctx.err.print("error: {s} refused the token\n", .{host}) catch {},
-            error.OutOfMemory => return common.oom(ctx.err),
-            else => ctx.err.print("error: can't check the token with {s}: {s}\n", .{
-                host, if (t.problem().len > 0) t.problem() else @errorName(err),
-            }) catch {},
-        }
-        return common.exit_error;
-    };
-    if (who.missing) |m| {
-        ctx.err.print(
-            "error: the token lacks the scope {s}; make one with it at\n  {s}\n",
-            .{ m, page },
-        ) catch {};
-        return common.exit_error;
-    }
-    const ns = std.Io.Clock.real.now(ctx.io).nanoseconds;
-    const file = store.put(arena, loaded.file, .{
+    const r = issuez.auth.login.login(ctx.io, ctx.gpa, arena, ctx.environ_map, .{
+        .forge = forge,
         .host = host,
-        .login = who.login,
         .token = tok,
-        .scopes = who.scopes,
-        .saved = @intCast(@divFloor(ns, std.time.ns_per_s)),
+        .path = loaded.path,
     }) catch return common.oom(ctx.err);
-    store.save(ctx.io, arena, loaded.path, file) catch |err| {
-        ctx.err.print("error: can't save {s} ({t})\n", .{ loaded.path, err }) catch {};
-        return common.exit_error;
+    const login = switch (r.outcome) {
+        .saved => |l| l,
+        else => {
+            ctx.err.print("error: {f}\n", .{r}) catch {};
+            if (r.outcome == .missing_scope)
+                ctx.err.print("       make one with it at {s}\n", .{page}) catch {};
+            return common.exit_error;
+        },
     };
     ctx.out.print("Signed in to {s} as {s}; the token is in {s}\n", .{
-        host, who.login, loaded.path,
+        host, login, loaded.path,
     }) catch {};
     noteEnvironment(ctx, forge, host);
     return common.exit_ok;
@@ -291,12 +286,7 @@ fn statusCmd(
     for (hosts.items) |entry| {
         const host = entry.name;
         const forge = forgeOf(ctx, host, given orelse entry.forge);
-        const c = token_mod.resolve(ctx.io, arena, ctx.environ_map, forge, host, .{
-            .store = if (loaded) |l| l.file else null,
-            .store_path = if (loaded) |l| l.path else "",
-            .gh = cmd_import.toolPath(B, ctx, .github) orelse "gh",
-            .gt = cmd_import.toolPath(B, ctx, .gitea) orelse "gt",
-        }) catch return common.oom(ctx.err);
+        const c = resolve(B, ctx, loaded, forge, host) catch return common.oom(ctx.err);
         ctx.out.print("{s} ({s})\n", .{ host, forge.displayName() }) catch {};
         const cred = c orelse {
             ctx.out.writeAll("  no token: anonymous, public repositories only\n") catch {};
@@ -354,7 +344,7 @@ fn logoutCmd(
         ctx.err.print("error: can't save {s} ({t})\n", .{ loaded.path, err }) catch {};
         return common.exit_error;
     };
-    const forge = given orelse imp.cli.forgeOfHost(host) orelse .github;
+    const forge = given orelse contract.Forge.ofHost(host) orelse .github;
     ctx.out.print(
         "Forgot the token for {s}; it still works until you revoke it on the forge{s}\n",
         .{ host, if (forge == .github) " (github.com/settings/tokens)" else "" },
@@ -370,13 +360,8 @@ fn tokenCmd(
     given: ?contract.Forge,
 ) u8 {
     const loaded = loadStore(ctx);
-    const forge = given orelse imp.cli.forgeOfHost(host) orelse forgeOf(ctx, host, null);
-    const c = token_mod.resolve(ctx.io, ctx.arena, ctx.environ_map, forge, host, .{
-        .store = if (loaded) |l| l.file else null,
-        .store_path = if (loaded) |l| l.path else "",
-        .gh = cmd_import.toolPath(B, ctx, .github) orelse "gh",
-        .gt = cmd_import.toolPath(B, ctx, .gitea) orelse "gt",
-    }) catch return common.oom(ctx.err);
+    const forge = given orelse contract.Forge.ofHost(host) orelse forgeOf(ctx, host, null);
+    const c = resolve(B, ctx, loaded, forge, host) catch return common.oom(ctx.err);
     const cred = c orelse {
         ctx.err.print("error: no token for {s}; run `git issue auth login --host {s}`\n", .{
             host, host,
@@ -406,11 +391,4 @@ fn readHidden(ctx: anytype, prompt: []const u8) ?[]const u8 {
     ctx.err.writeAll("\n") catch {};
     const l = line orelse return null;
     return ctx.arena.dupe(u8, l) catch null;
-}
-
-test hostOf {
-    const t = std.testing;
-    try t.expectEqualStrings("codeberg.org", hostOf("https://codeberg.org/").?);
-    try t.expectEqualStrings("git.example.com:3000/sub", hostOf("git.example.com:3000/sub").?);
-    try t.expect(hostOf("a b") == null);
 }

@@ -13,6 +13,7 @@ const forge_mod = @import("../forge.zig");
 const imp = issuez.import;
 const contract = imp.contract;
 const importer = imp.importer;
+const UserCache = @import("export.zig").UserCache;
 
 pub const help =
     \\usage: git issue import [<provider>] [options]
@@ -25,6 +26,8 @@ pub const help =
     \\   github:<owner>/<repo>     GitHub
     \\   forgejo:<owner>/<repo>    Forgejo (default codeberg.org)
     \\   gitea:<owner>/<repo>      Gitea (default gitea.com)
+    \\   Another instance goes before the owner (forgejo:<host>/<owner>/<repo>);
+    \\   the repository's URL (https://codeberg.org/acme/app) works too.
     \\   Without one, the provider of the remote's URL.
     \\
     \\Options:
@@ -106,11 +109,10 @@ pub fn target(
     provider: ?[]const u8,
     remote_name: ?[]const u8,
     url: ?[]const u8,
-    token_in: ?[]const u8,
+    token: ?[]const u8,
 ) ?Target {
     const arena = ctx.arena;
     const backend = ctx.backend catch return null;
-    const token = token_in;
     var r: contract.Repository = undefined;
     if (provider) |p| {
         const upstream_only = [_][]const u8{ "gitlab:", "azuredevops:" };
@@ -123,14 +125,36 @@ pub fn target(
             ) catch {};
             return null;
         };
-        r = contract.Repository.parse(p) catch {
+        const address = issuez.repo_config.parseAddress(arena, p, null) catch |e| {
+            if (e == error.OutOfMemory) {
+                _ = common.oom(ctx.err);
+                return null;
+            }
             ctx.err.print(
                 "error: unsupported or invalid provider '{s}'\n" ++
                     "       supported: github:<owner>/<repo>, forgejo:<owner>/<repo>, " ++
-                    "gitea:<owner>/<repo>\n",
+                    "gitea:<owner>/<repo>,\n" ++
+                    "       with the instance before the owner (forgejo:<host>/<owner>/<repo>), " ++
+                    "or the repository's URL\n",
                 .{p},
             ) catch {};
             return null;
+        };
+        r = switch (address) {
+            .repository => |x| x,
+            .which_forge => |web| .{
+                .forge = probe(ctx, web.host, token) orelse {
+                    ctx.err.print(
+                        "error: can't tell which forge {s} is; name it, like " ++
+                            "forgejo:{s}/{s}/{s}\n",
+                        .{ web.host, web.host, web.owner, web.name },
+                    ) catch {};
+                    return null;
+                },
+                .host = web.host,
+                .owner = web.owner,
+                .name = web.name,
+            },
         };
     } else {
         const name = remote_name orelse (issuez.sync.defaultRemote(B, arena, backend) catch |e|
@@ -142,12 +166,7 @@ pub fn target(
             "error: no remote to take the provider from; name one, " ++
                 "like github:<owner>/<repo>\n",
         );
-        const key = std.fmt.allocPrint(arena, "remote.{s}.url", .{name}) catch
-            {
-                _ = common.oom(ctx.err);
-                return null;
-            };
-        const remote_url = (backend.configGet(arena, key) catch |e|
+        const remote_url = (imp.cli.remoteUrl(arena, backend, name) catch |e|
             {
                 common.reportRepoError(B, ctx, e);
                 return null;
@@ -170,8 +189,8 @@ pub fn target(
         const forge = parsed.forge orelse probe(ctx, parsed.host, token) orelse {
             ctx.err.print(
                 "error: can't tell which forge {s} is; name it, like " ++
-                    "forgejo:{s}/{s} --url https://{s}\n",
-                .{ parsed.host, parsed.owner, parsed.name, parsed.host },
+                    "forgejo:{s}/{s}/{s}\n",
+                .{ parsed.host, parsed.host, parsed.owner, parsed.name },
             ) catch {};
             return null;
         };
@@ -216,7 +235,7 @@ fn runWith(
     var im = imp.Importer(B, S).init(repo, &source);
     const options: importer.Options = .{ .state = o.state, .numbers = o.numbers };
     const p = im.plan(arena, options) catch |e| {
-        if (isSourceError(e)) return sourceFailed(ctx, e, source.problem());
+        if (contract.isSourceError(e)) return sourceFailed(ctx, e, source.problem());
         return common.repoFailed(B, ctx, e);
     };
     if (o.dry_run) {
@@ -239,13 +258,6 @@ fn exitOf(result: importer.Result) u8 {
         common.exit_error
     else
         common.exit_ok;
-}
-
-fn isSourceError(e: anyerror) bool {
-    inline for (@typeInfo(contract.SourceError).error_set.error_names.?) |name| {
-        if (e == @field(anyerror, name) and e != error.OutOfMemory) return true;
-    }
-    return false;
 }
 
 fn sourceFailed(ctx: anytype, e: anyerror, problem: []const u8) u8 {
@@ -492,7 +504,7 @@ fn resultJson(s: *json.Stringify, p: importer.Plan, result: importer.Result) jso
 
 /// Forgejo or Gitea, for a host the URL alone doesn't tell: its
 /// `/api/v1/version`, which answers without a token.
-fn probe(ctx: anytype, host: []const u8, token: ?[]const u8) ?contract.Forge {
+pub fn probe(ctx: anytype, host: []const u8, token: ?[]const u8) ?contract.Forge {
     var t = imp.Http.init(ctx.io, ctx.gpa, ctx.environ_map, .{
         .forge = .gitea,
         .host = host,
@@ -504,27 +516,13 @@ fn probe(ctx: anytype, host: []const u8, token: ?[]const u8) ?contract.Forge {
     return imp.cli.probeGitea(&t, ctx.arena) catch null;
 }
 
-/// `https://git.example.com/` → `git.example.com`; a base path stays.
+/// `imp.cli.hostOf`, of a web URL only.
 fn hostOf(url: []const u8) ?[]const u8 {
-    var rest = url;
-    if (std.mem.find(u8, rest, "://")) |i| {
-        const scheme = rest[0..i];
+    if (std.mem.find(u8, url, "://")) |i| {
+        const scheme = url[0..i];
         if (!std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "http")) return null;
-        rest = rest[i + 3 ..];
     }
-    rest = std.mem.trimEnd(u8, rest, "/");
-    if (rest.len == 0 or std.mem.findAny(u8, rest, " \t\r\n@?#") != null) return null;
-    return rest;
-}
-
-/// `git config issue.gh` / `issue.gt`: another program than the one on PATH.
-pub fn toolPath(comptime B: type, ctx: *context.Context(B), forge: contract.Forge) ?[]const u8 {
-    const backend = ctx.backend catch return null;
-    const key = switch (imp.cli.Tool.of(forge)) {
-        .gh => "issue.gh",
-        .gt => "issue.gt",
-    };
-    return backend.configGet(ctx.arena, key) catch null;
+    return imp.cli.hostOf(url);
 }
 
 /// Upstream's `.git/issue-user-cache.<platform>`: `email,login,id,time`
@@ -537,11 +535,9 @@ fn writeUserCache(
     forge: contract.Forge,
     users: []const importer.ResolvedUser,
 ) void {
-    if (B != issuez.GitProcess or users.len == 0) return;
-    const dir = repo.backend.common_dir orelse return;
+    if (users.len == 0) return;
     const arena = ctx.arena;
-    const name = std.fmt.allocPrint(arena, "issue-user-cache.{s}", .{forge.prefix()}) catch return;
-    const path = std.fs.path.join(arena, &.{ dir, name }) catch return;
+    const path = UserCache.path(B, arena, repo, forge) orelse return;
     const cwd = std.Io.Dir.cwd();
     const old = cwd.readFileAlloc(ctx.io, path, arena, .limited(16 << 20)) catch "";
     var out: std.Io.Writer.Allocating = .init(arena);

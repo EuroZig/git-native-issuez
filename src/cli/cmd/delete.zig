@@ -16,6 +16,7 @@ pub const delete_help =
     \\
     \\Options:
     \\   -m, --message <text>   Message for the deletion
+    \\   --local                Here only, though this clone sends through a forge
     \\   -h, --help             Show this help
     \\
 ;
@@ -27,6 +28,7 @@ pub const restore_help =
     \\
     \\Options:
     \\   -m, --message <text>   Message for the restore
+    \\   --local                Here only, though this clone sends through a forge
     \\   -h, --help             Show this help
     \\
 ;
@@ -42,6 +44,7 @@ pub fn main(
     var message: ?[]const u8 = null;
     if (common.parseArgs(ctx, argv, .{
         .command = name,
+        .writes = true,
         .help = if (deleted) delete_help else restore_help,
         .positionals = .{ .first = &prefix },
         .flags = &.{.{ "-m --message", .{ .text = &message } }},

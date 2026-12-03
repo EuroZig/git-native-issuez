@@ -68,7 +68,19 @@ $ git config issue.hoursPerDay 8
 
 The `⇅` badge in the top bar says what isn't pushed (`↑`), what the
 remote's history was refused for (`!`) and what is left in conflict (`✕`).
-`y` syncs in the background, `Y` opens the sync panel.
+`y` syncs in the background: it fetches and merges, sends your issues and
+comments to the forge as you where that's on, runs the
+[mirrors]($link.page('docs/guides/mirror')) where they run on sync
+(`issue.mirrorOnSync`, CI) and pushes. `Y` opens the sync panel; there
+`f` only fetches and merges, `p` only pushes, `m` runs the mirrors and
+`←` `→` pick another remote. `F` sets up the forges the issues are
+mirrored to, and this clone's Send as you: auto, on or off. `I` imports
+issues from GitHub, Gitea or Forgejo.
+
+A refused push asks whether to send your issues and comments to the
+forge as you instead. Whatever wants a token (sending, a mirror, an
+import, a refused push) asks for one, checks it, saves it as
+`git issue auth login` does, and runs again.
 
 ```console
 $ git config issue.remote origin
