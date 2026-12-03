@@ -20,6 +20,12 @@ versions may change the library API; the on-disk format only ever grows (see
   on. People manage their keys and emails over ssh, and admins ban emails and
   domains. See [docs/hosting.md](docs/hosting.md).
 
+### Fixed
+
+- When a server's hook refused a push, the TUI's status line showed git's
+  "failed to push some refs" and hid the hook's reasons. It shows the
+  server's `remote: error:` lines now.
+
 ## [0.7.1] - 2026-12-03
 
 ### Added

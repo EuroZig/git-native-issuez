@@ -131,12 +131,9 @@ pub fn plan(
         .manage => |words| {
             if (std.mem.eql(u8, words[0], "help")) return .{ .print = user_help };
             if (std.mem.eql(u8, words[0], "repo")) return .{ .repo = words };
+            // parseRequest only makes `manage` of the words in `management`.
             for (manage.commands) |c| if (std.mem.eql(u8, words[0], c)) return .{ .manage = words };
-            return .{ .refuse = try std.fmt.allocPrint(
-                ctx.arena,
-                "'{s}' is not built yet in this version of issuez-host",
-                .{words[0]},
-            ) };
+            unreachable;
         },
         .upload_pack, .receive_pack => |typed| {
             const upload = request == .upload_pack;
