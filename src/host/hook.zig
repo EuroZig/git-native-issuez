@@ -365,13 +365,14 @@ fn finish(
 }
 
 /// The author emails of the push's new commits, each once (ignoring
-/// case), without sync's merge identity.
+/// case), without sync's merge identity. A mirror state's commits are the
+/// run's bookkeeping, not anyone's issues: they don't count.
 fn authorEmails(
     arena: Allocator,
     verdicts: []const push_check.Verdict,
 ) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for (verdicts) |v| for (v.new_commits) |c| {
+    for (verdicts) |v| if (v.kind != .mirror_state) for (v.new_commits) |c| {
         const email = c.author.email;
         if (std.ascii.eqlIgnoreCase(email, merge_email)) continue;
         for (out.items) |e| {

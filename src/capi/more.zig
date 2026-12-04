@@ -661,7 +661,7 @@ fn verdictKind(k: check_mod.Kind) api.Kind {
         .milestone => .milestone,
         .attachments => .attachments,
         .tombstone => .tombstone,
-        .other, .invalid => .unknown,
+        .other, .invalid, .mirror_state => .unknown,
     };
 }
 

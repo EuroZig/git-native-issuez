@@ -12,10 +12,10 @@ pub const help =
     \\
     \\For a server's pre-receive hook: may this push be accepted? Reads the
     \\hook's input (<old> <new> <ref> per line) from stdin, or the updates
-    \\from the arguments, and checks the issues, milestones, attachment refs
-    \\and tombstones they bring (docs/format.md §11). Other refs are left to
-    \\the host. Run it inside the hook so git's quarantine is in the
-    \\environment; it writes nothing.
+    \\from the arguments, and checks the issues, milestones, attachment refs,
+    \\tombstones and mirror states they bring (docs/format.md §11). Other refs
+    \\are left to the host. Run it inside the hook so git's quarantine is in
+    \\the environment; it writes nothing.
     \\
     \\Exits 1 and says why on stderr when any update is refused, e.g.
     \\
