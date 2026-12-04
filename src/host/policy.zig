@@ -6,6 +6,7 @@
 //!     # comments and blank lines are ignored
 //!     admin mail:carol@example.org
 //!     admin ssh:SHA256:Kd82...
+//!     relay ssh:SHA256:Mx31...
 //!
 //!     user allow create comment react
 //!     user allow own:description own:field:Title own:field:State
@@ -39,6 +40,12 @@
 //! An action is allowed when an `allow` rule of the role matches and no
 //! `deny` rule does. A role with no rules in the file keeps its defaults
 //! (`defaults` below); the first rule for a role replaces them all.
+//!
+//! A `relay` line names a relayer by key or email, as `admin` lines name
+//! admins: a key, usually a mirror's, that may push commits by other
+//! authors. The author rule doesn't apply to its pushes; the rules apply
+//! for its role. No rule and no `all` gives this, and nobody has it by
+//! default.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -119,12 +126,14 @@ pub const Rule = struct {
     action: Action,
 };
 
-/// What an `admin` line names.
-pub const Admin = struct {
+/// What an `admin` or a `relay` line names.
+pub const Named = struct {
     /// `ssh` or `mail`.
     type: []const u8,
     value: []const u8,
 };
+
+pub const Admin = Named;
 
 /// What the file doesn't say.
 pub const defaults =
@@ -143,29 +152,25 @@ pub const ParseError = error{InvalidPolicy} || Allocator.Error;
 
 pub const Policy = struct {
     admins: []const Admin,
+    relayers: []const Named = &.{},
     rules: []const Rule,
 
     /// Strings point into `text`, which must outlive the policy.
     pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) ParseError!Policy {
-        var admins: std.ArrayList(Admin) = .empty;
-        var rules: std.ArrayList(Rule) = .empty;
-        var stated: std.EnumSet(Role) = .empty;
-        try parseInto(arena, text, diag, &admins, &rules, &stated);
+        var lists: Lists = .{};
+        try parseInto(arena, text, diag, &lists);
 
         var default_diag: Diagnostic = .{};
-        var default_rules: std.ArrayList(Rule) = .empty;
-        var unused_admins: std.ArrayList(Admin) = .empty;
-        var unused_stated: std.EnumSet(Role) = .empty;
-        parseInto(
-            arena,
-            defaults,
-            &default_diag,
-            &unused_admins,
-            &default_rules,
-            &unused_stated,
-        ) catch unreachable;
-        for (default_rules.items) |r| if (!stated.contains(r.role)) try rules.append(arena, r);
-        return .{ .admins = admins.items, .rules = rules.items };
+        var default_lists: Lists = .{};
+        parseInto(arena, defaults, &default_diag, &default_lists) catch unreachable;
+        for (default_lists.rules.items) |r| {
+            if (!lists.stated.contains(r.role)) try lists.rules.append(arena, r);
+        }
+        return .{
+            .admins = lists.admins.items,
+            .relayers = lists.relayers.items,
+            .rules = lists.rules.items,
+        };
     }
 
     /// No file: no admins, the defaults.
@@ -179,11 +184,21 @@ pub const Policy = struct {
 
     /// Is the user with this key and these (active) emails an admin?
     pub fn isAdmin(p: Policy, fingerprint: []const u8, emails: []const []const u8) bool {
-        for (p.admins) |a| {
-            if (std.mem.eql(u8, a.type, "ssh")) {
-                if (std.mem.eql(u8, a.value, fingerprint)) return true;
+        return names(p.admins, fingerprint, emails);
+    }
+
+    /// May the user with this key and these (active) emails push commits
+    /// by other authors?
+    pub fn isRelayer(p: Policy, fingerprint: []const u8, emails: []const []const u8) bool {
+        return names(p.relayers, fingerprint, emails);
+    }
+
+    fn names(list: []const Named, fingerprint: []const u8, emails: []const []const u8) bool {
+        for (list) |n| {
+            if (std.mem.eql(u8, n.type, "ssh")) {
+                if (std.mem.eql(u8, n.value, fingerprint)) return true;
             } else for (emails) |e| {
-                if (std.ascii.eqlIgnoreCase(a.value, e)) return true;
+                if (std.ascii.eqlIgnoreCase(n.value, e)) return true;
             }
         }
         return false;
@@ -202,14 +217,15 @@ pub const Policy = struct {
     }
 };
 
-fn parseInto(
-    arena: Allocator,
-    text: []const u8,
-    diag: *Diagnostic,
-    admins: *std.ArrayList(Admin),
-    rules: *std.ArrayList(Rule),
-    stated: *std.EnumSet(Role),
-) ParseError!void {
+const Lists = struct {
+    admins: std.ArrayList(Admin) = .empty,
+    relayers: std.ArrayList(Named) = .empty,
+    rules: std.ArrayList(Rule) = .empty,
+    /// The roles the file has rules for.
+    stated: std.EnumSet(Role) = .empty,
+};
+
+fn parseInto(arena: Allocator, text: []const u8, diag: *Diagnostic, lists: *Lists) ParseError!void {
     var line_no: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -219,18 +235,17 @@ fn parseInto(
         var words = std.mem.tokenizeAny(u8, line, " \t");
         const first = words.next().?;
         const second = words.next() orelse return fail(diag, line_no, "expected more words");
+        if (std.mem.eql(u8, first, "relay")) {
+            try parseNamed(arena, &lists.relayers, .relayer, second, &words, diag, line_no);
+            continue;
+        }
         const role = std.meta.stringToEnum(Role, first) orelse
             return fail(diag, line_no, "not a role: anonymous, user or admin");
 
         if (role == .admin and !std.mem.eql(u8, second, "allow") and
             !std.mem.eql(u8, second, "deny"))
         {
-            if (words.next() != null) return fail(diag, line_no, "one admin per line");
-            const admin = try parseAdmin(second, diag, line_no);
-            for (admins.items) |a| if (std.mem.eql(u8, a.type, admin.type) and
-                std.ascii.eqlIgnoreCase(a.value, admin.value))
-                return fail(diag, line_no, "the admin is listed twice");
-            try admins.append(arena, admin);
+            try parseNamed(arena, &lists.admins, .admin, second, &words, diag, line_no);
             continue;
         }
 
@@ -258,7 +273,7 @@ fn parseInto(
             else
                 action == .register;
             if (misplaced) return fail(diag, line_no, only_anonymous);
-            try rules.append(arena, .{
+            try lists.rules.append(arena, .{
                 .role = role,
                 .allow = allow,
                 .own = own,
@@ -266,21 +281,46 @@ fn parseInto(
             });
         }
         if (!any) return fail(diag, line_no, "expected actions");
-        stated.insert(role);
+        lists.stated.insert(role);
     }
 }
 
-fn parseAdmin(word: []const u8, diag: *Diagnostic, line_no: usize) error{InvalidPolicy}!Admin {
-    const colon = std.mem.findScalar(u8, word, ':') orelse
-        return fail(diag, line_no, "an admin is ssh:<fingerprint> or mail:<email>");
-    const admin: Admin = .{ .type = word[0..colon], .value = word[colon + 1 ..] };
-    if (std.mem.eql(u8, admin.type, "ssh")) {
-        if (!registry.validFingerprint(admin.value))
+const Noun = enum { admin, relayer };
+
+/// The rest of an `admin` or a `relay` line: one `ssh:` or `mail:` word,
+/// not in `list` yet.
+fn parseNamed(
+    arena: Allocator,
+    list: *std.ArrayList(Named),
+    noun: Noun,
+    word: []const u8,
+    rest: *std.mem.TokenIterator(u8, .any),
+    diag: *Diagnostic,
+    line_no: usize,
+) ParseError!void {
+    const shape = switch (noun) {
+        .admin => "an admin is ssh:<fingerprint> or mail:<email>",
+        .relayer => "a relayer is ssh:<fingerprint> or mail:<email>",
+    };
+    if (rest.next() != null) return fail(diag, line_no, switch (noun) {
+        .admin => "one admin per line",
+        .relayer => "one relayer per line",
+    });
+    const colon = std.mem.findScalar(u8, word, ':') orelse return fail(diag, line_no, shape);
+    const named: Named = .{ .type = word[0..colon], .value = word[colon + 1 ..] };
+    if (std.mem.eql(u8, named.type, "ssh")) {
+        if (!registry.validFingerprint(named.value))
             return fail(diag, line_no, "not a key fingerprint: SHA256:<base64>");
-    } else if (std.mem.eql(u8, admin.type, "mail")) {
-        if (!registry.validEmail(admin.value)) return fail(diag, line_no, "not an email");
-    } else return fail(diag, line_no, "an admin is ssh:<fingerprint> or mail:<email>");
-    return admin;
+    } else if (std.mem.eql(u8, named.type, "mail")) {
+        if (!registry.validEmail(named.value)) return fail(diag, line_no, "not an email");
+    } else return fail(diag, line_no, shape);
+    for (list.items) |n| if (std.mem.eql(u8, n.type, named.type) and
+        std.ascii.eqlIgnoreCase(n.value, named.value))
+        return fail(diag, line_no, switch (noun) {
+            .admin => "the admin is listed twice",
+            .relayer => "the relayer is listed twice",
+        });
+    try list.append(arena, named);
 }
 
 fn fail(diag: *Diagnostic, line: usize, message: []const u8) error{InvalidPolicy} {
@@ -306,6 +346,8 @@ pub fn initialText(arena: Allocator, admins: []const Admin) Allocator.Error![]co
     const w = &aw.writer;
     w.writeAll(
         \\# issuez-host policy. A role's first rule replaces its defaults.
+        \\# "relay ssh:<fingerprint>" names a mirror's key that may push
+        \\# commits by other authors.
         \\
     ) catch return error.OutOfMemory;
     for (admins) |a| w.print("admin {s}:{s}\n", .{ a.type, a.value }) catch
@@ -434,6 +476,12 @@ test "invalid policies say which line and why" {
     try expectInvalid("admin ssh:MD5:x\n", 1, "not a key fingerprint: SHA256:<base64>");
     try expectInvalid("admin mail:a@x.org b\n", 1, "one admin per line");
     try expectInvalid("admin mail:a@x.org\nadmin mail:A@x.org\n", 2, "the admin is listed twice");
+    try expectInvalid("relay\n", 1, "expected more words");
+    try expectInvalid("relay mirror\n", 1, "a relayer is ssh:<fingerprint> or mail:<email>");
+    try expectInvalid("relay allow all\n", 1, "one relayer per line");
+    try expectInvalid("relay mail:*@x.org\n", 1, "not an email");
+    try expectInvalid("relay ssh:MD5:x\n", 1, "not a key fingerprint: SHA256:<base64>");
+    try expectInvalid("relay ssh:SHA256:a\nrelay ssh:SHA256:a\n", 2, "the relayer is listed twice");
 }
 
 test "the initial policy parses to its admins and the defaults" {
@@ -443,6 +491,8 @@ test "the initial policy parses to its admins and the defaults" {
     const text = try initialText(arena, &.{.{ .type = "mail", .value = "carol@example.org" }});
     try testing.expectEqualStrings(
         \\# issuez-host policy. A role's first rule replaces its defaults.
+        \\# "relay ssh:<fingerprint>" names a mirror's key that may push
+        \\# commits by other authors.
         \\admin mail:carol@example.org
         \\
         \\anonymous allow register attachments
@@ -455,6 +505,31 @@ test "the initial policy parses to its admins and the defaults" {
     const d = try Policy.default(arena);
     try testing.expectEqual(d.rules.len, p.rules.len);
     try testing.expect(p.isAdmin("SHA256:x", &.{"carol@example.org"}));
+    try testing.expectEqual(0, p.relayers.len);
+}
+
+test "relayers by key or by email, and nobody by default" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const p = try parseOk(arena,
+        \\relay ssh:SHA256:Mx31
+        \\relay mail:Mirror@Example.org
+        \\admin ssh:SHA256:Mx31
+        \\
+    );
+    try testing.expectEqual(2, p.relayers.len);
+    try testing.expect(p.isRelayer("SHA256:Mx31", &.{}));
+    try testing.expect(p.isRelayer("SHA256:other", &.{"mirror@example.ORG"}));
+    try testing.expect(!p.isRelayer("SHA256:other", &.{"carol@example.org"}));
+    // A relayer is no admin, nor an admin a relayer: each by its own lines.
+    try testing.expect(p.isAdmin("SHA256:Mx31", &.{}));
+    try testing.expect(!p.isAdmin("SHA256:other", &.{"mirror@example.org"}));
+    // relay lines are no role's rules: the defaults stay.
+    try testing.expect(p.allows(.user, .create, false));
+    try testing.expectEqual(0, (try Policy.default(arena)).relayers.len);
+    const admins_only = try parseOk(arena, "admin ssh:SHA256:Kd82\nadmin allow all\n");
+    try testing.expect(!admins_only.isRelayer("SHA256:Kd82", &.{}));
 }
 
 test load {

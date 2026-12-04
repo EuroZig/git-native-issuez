@@ -219,7 +219,13 @@ user deny field:X-Locked
 ```
 
 An `admin` line names one admin by email or by key. If an `admin` line names
-the pusher's key or one of their emails, the pusher is an admin.
+the pusher's key or one of their ID's emails, the pusher is an admin.
+
+A `relay` line names one relayer by key or by email, in the same way:
+`relay ssh:<fingerprint>` or `relay mail:<email>`. A relayer can push commits
+by other authors, for example the issues that a mirror brings from a forge.
+No rule and no `all` gives this, and the policy names no relayer by default.
+See Mirrors.
 
 The roles are `anonymous` (a key that no ID has), `user` (an ID) and `admin`.
 A rule line is `<role> allow <actions>` or `<role> deny <actions>`. These are
@@ -275,15 +281,21 @@ The hook takes these steps for each push:
 4. For a key that no ID has, the push must have exactly one email. Nobody can
    have it, and it cannot be banned. The policy must let anonymous users
    register. The key and the email become a new ID.
-5. For a key that has an ID, every author email must be the ID's own. A push
-   never adds an email to an ID that exists.
+5. For a key that has an ID, every author email must be the ID's own, unless
+   the pusher is a relayer. A push never adds an email to an ID that exists.
+   The role and the relayer test use the key and the ID's emails only. An
+   email in the push that is not the ID's never makes the pusher an admin or
+   a relayer.
 6. It runs the format check, `git issue push-check`, with every author
-   enforced (format.md §11). The policy decides whether the pusher can give
-   numbers and push tombstones.
-7. It applies the policy to each new commit.
+   enforced (format.md §11). For a relayer, commits by other authors pass.
+   The policy decides whether the pusher can give numbers and push
+   tombstones.
+7. It applies the policy to each new commit, for the pusher's role.
 8. Each attachment that a new commit adds must have its bytes on the server
    already (see Attachments).
-9. If the push passes, it saves a new ID to the registry.
+9. If the push passes, it saves a new ID to the registry. After a relayer's
+   push, it bans each author email that no ID has, as after an import, and
+   lists them.
 
 The hook prints each problem, so the pusher sees why a push was refused:
 
@@ -306,6 +318,14 @@ What a commit does decides which actions it needs:
 
 A trailer that repeats a field's current value counts as a change to that
 field. `git issue` writes only real changes.
+
+A merge commit is different. `git issue sync` writes its merges as
+`git-issue <git-issue@invalid>`, and the format check proves that they add
+nothing, so they need no action. Other merges, for example upstream
+git-native-issue's, which are written as the user, restate the fields that
+their parents resolve to. A restated value is no change. A merge needs the
+actions for the fields that it sets to another value, for its events and for
+its text, as any other commit does.
 
 ## Commands
 
@@ -410,14 +430,44 @@ can use this server as its git remote.
   format check refuses that push, so two issues never get the same number,
   but the mirror's push fails.
 - A mirror's pull writes commits by the issues' authors on the forge. The
-  hook refuses commits whose author email is not one of the pusher's, so a
-  mirror cannot push the issues that it pulls yet (see Not built yet).
+  hook refuses commits whose author email is not one of the pusher's,
+  unless the policy names the pusher in a `relay` line.
 - If the server refuses your `git issue sync`, and `.gitissuez` names a
   primary mirror that your clone trusts, sync offers to send your issues
   and comments to that forge as you (docs/mirror.md). They come to this
-  server through the mirror, after the mirror can push other people's
-  commits. Without a primary mirror, sync asks no forge, because this
-  server is not one. It shows the hook's reasons.
+  server through the mirror. Without a primary mirror, sync asks no forge,
+  because this server is not one. It shows the hook's reasons.
+
+To run a mirror into this server, give it an ID of its own:
+
+1. Make a key for the mirror only, for example in CI. Do not use a person's
+   key.
+2. Push one issue of the mirror's own with that key. The push registers the
+   key with the mirror's email as a new ID.
+3. As an admin of the repository, add these lines to its policy:
+
+   ```
+   admin ssh:<the mirror's fingerprint>
+   relay ssh:<the mirror's fingerprint>
+   ```
+
+4. Run the mirror with the key, and this server as its git remote.
+
+The policy applies to relayed commits for the relayer's role, not the
+authors'. A relayed issue is not the relayer's own, so a relayer that is
+only a user can relay comments, but no new issue (its first commit sets
+`State`), no label and no close. That is why the mirror is also an admin.
+
+After each relayed push, the server bans the authors' emails that no ID has,
+and lists them, as after an import. Nobody can then claim a forge user's
+email with a first push. When that person wants to push here, an admin
+lifts the ban, and their first push registers their key.
+
+A relayer can write in anybody's name, registered users included, because a
+mirror must carry the comments of people who also have an ID here. Name only
+a key that does nothing but run the mirror, and name it with `relay ssh:`.
+A person's own key stays unnamed, so their sync never relays by accident:
+foreign commits in their clone are refused, as without relaying.
 
 ## Repositories
 
@@ -548,8 +598,6 @@ These risks remain:
 - A terminal UI over SSH: sign-up and key management, then the issuez TUI,
   read-only for anonymous keys.
 - Turning numbering off for a repository.
-- A mirror's key that pushes other people's commits, the issues that the
-  mirror pulls from a forge.
 - Deleting attachment bytes that nothing references any more.
 - Reads and pushes over HTTP.
 - Rate limits, IP bans, and links to GitHub accounts by their published keys.

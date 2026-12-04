@@ -27,6 +27,16 @@ versions may change the library API; the on-disk format only ever grows (see
   numbers of an import stay as they are. `setup` numbers the issues of the
   repositories that are already on the server.
   `-e ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server.
+- `issuez-host`: a `relay ssh:<fingerprint>` or `relay mail:<email>` line in
+  a repository's policy names a relayer, usually a mirror's key, that can
+  push commits by other authors, such as the issues a mirror brings from a
+  forge. The policy applies for the relayer's role, and the authors' emails
+  that no ID has are banned, as after an import. The role and the relayer
+  test come from the key and the ID's own emails only, never from the
+  push's. A merge other than sync's needs the actions for what it changes
+  against its parents, so a merge cannot carry a change past the policy.
+  Restating the resolved values, as upstream git-native-issue's merges do,
+  needs none.
 
 ### Changed
 
