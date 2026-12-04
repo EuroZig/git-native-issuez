@@ -1,5 +1,6 @@
 //! `issuez-host <command> [args]`. git runs hooks by name from
-//! `core.hooksPath`, so a link named `pre-receive` runs the hook.
+//! `core.hooksPath`, so links named `pre-receive` and `post-receive` run
+//! the hooks.
 
 const std = @import("std");
 const context = @import("context.zig");
@@ -7,6 +8,7 @@ const Context = context.Context;
 const shell = @import("shell.zig");
 const keys_command = @import("keys_command.zig");
 const hook = @import("hook.zig");
+const post_receive = @import("post_receive.zig");
 const setup = @import("setup.zig");
 
 pub const program = "issuez-host";
@@ -18,6 +20,7 @@ pub const Command = enum {
     shell,
     @"keys-command",
     @"pre-receive",
+    @"post-receive",
     setup,
     version,
     @"--version",
@@ -37,6 +40,8 @@ pub const usage =
     \\   keys-command <type> <key> <fp>  sshd's AuthorizedKeysCommand
     \\   pre-receive                     git's pre-receive hook (also run as a
     \\                                   link named pre-receive)
+    \\   post-receive                    git's post-receive hook: numbers new
+    \\                                   issues (also run as a link)
     \\   setup                           Prepare the data directory
     \\   version                         Print the version
     \\   help                            Show this help
@@ -57,8 +62,10 @@ pub const Invocation = struct {
 };
 
 pub fn resolve(argv0: []const u8, args: []const []const u8) Invocation {
-    if (std.mem.eql(u8, std.fs.path.basename(argv0), "pre-receive"))
-        return .{ .command = "pre-receive", .args = args };
+    const base = std.fs.path.basename(argv0);
+    for ([_][]const u8{ "pre-receive", "post-receive" }) |name| {
+        if (std.mem.eql(u8, base, name)) return .{ .command = name, .args = args };
+    }
     if (args.len == 0) return .{ .command = null, .args = args };
     return .{ .command = args[0], .args = args[1..] };
 }
@@ -90,6 +97,7 @@ pub fn run(ctx: *Context, argv0: []const u8, all_args: []const []const u8) u8 {
         .shell => shell.main(ctx, inv.args),
         .@"keys-command" => keys_command.main(ctx, inv.args),
         .@"pre-receive" => hook.main(ctx, inv.args),
+        .@"post-receive" => post_receive.main(ctx, inv.args),
         .setup => setup.main(ctx, inv.args),
     };
 }
@@ -106,6 +114,9 @@ test resolve {
     const hk = resolve("/data/hooks/pre-receive", &.{});
     try t.expectEqualStrings("pre-receive", hk.command.?);
     try t.expectEqual(0, hk.args.len);
+
+    const post = resolve("/data/hooks/post-receive", &.{});
+    try t.expectEqualStrings("post-receive", post.command.?);
 }
 
 const Captured = struct {
@@ -163,7 +174,6 @@ test run {
     c.init(arena);
     try t.expectEqual(context.exit_ok, run(&c.ctx, "issuez-host", &.{ "--data", "/srv", "help" }));
     try t.expectEqualStrings("/srv", c.ctx.layout.root);
-
 
     // As the hook link, without the shell's key.
     c.init(arena);

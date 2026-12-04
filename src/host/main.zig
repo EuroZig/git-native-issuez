@@ -51,4 +51,5 @@ test {
     _ = @import("repos.zig");
     _ = @import("pktline.zig");
     _ = @import("lfs_transfer.zig");
+    _ = @import("numbers.zig");
 }

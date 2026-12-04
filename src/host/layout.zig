@@ -6,6 +6,7 @@
 //!     <data>/ssh/               sshd's host keys
 //!     <data>/registry.lock      the registry lock, shared by all repositories
 //!     <data>/hooks/pre-receive  a link to issuez-host, for core.hooksPath
+//!     <data>/hooks/post-receive the same, to number new issues
 //!
 //! The data directory is `$ISSUEZ_HOST_DATA`, else `/data`.
 

@@ -80,6 +80,10 @@ use. `git push` and `git issue sync` show the server's answer,
 `Registered your key as ID 7, with you@example.org.` Later, `whoami` shows
 the ID.
 
+The server also gives each new issue a number, and shows it:
+`#12 is issue 3f9a1c2 (Crash on start)`. Your next `git issue sync` fetches
+the number (see Numbers).
+
 The email in `git config user.email` is the account. The name is only for
 display. To commit with another email, add it first:
 
@@ -341,6 +345,38 @@ one entry at a time: an email, a domain or a key. A freed key has no ID.
 `admin give` moves an exact email to an ID, or to `banned`. Each change is a
 registry commit that names the admin.
 
+## Numbers
+
+The server gives each new issue a short number, such as `#12`. Clients
+cannot do this safely, because two offline clones can pick the same number.
+Thus the format makes numbers the host's job (format.md §3 and §11).
+
+- After the server accepts a push, git runs the `post-receive` hook. The
+  hook gives a number to each issue of the push that has no number. Issues
+  get numbers in the order of their creation.
+- The number is one commit on the issue, by `issuez-host
+  <issuez-host@invalid>`, with the trailer `X-Number: 12`. The pusher sees
+  `remote: #12 is issue 3f9a1c2 (Crash on start)`.
+- A client gets the number with its next `git issue sync`. A sync keeps the
+  server's number, also when the client changed the issue in the meantime.
+  Then `git issue show '#12'` and the TUI find the issue by its number.
+- The server never uses a number again, not even after its issue is purged.
+  The repository's git configuration value `issuez-host.nextNumber` holds
+  the next number.
+- A deleted issue gets no number.
+- By default, only admins can give numbers themselves: the policy's `numbers`
+  action. The server keeps such a number, and its next number is higher.
+  Numbers from an import stay as they are.
+
+A push never waits for its numbers, and a refused push uses no number. If
+the hook cannot give a number, it prints a warning and the push stays done.
+The next push or the next run of `setup` gives the number. Numbering is
+always on.
+
+A plain `git push` of an issue that the server numbered after your last
+push is refused as `(fetch first)`. `git issue sync` fetches and merges
+first, so it does not have this problem.
+
 ## Repositories
 
 A registry admin creates a repository with a push to a name that does not
@@ -363,11 +399,13 @@ admin. The first push into it is an import:
   email with a first push and own the maintainer's issues.
 
 Every later push gets the usual checks. If the import is refused, the next
-push is an import again.
+push is an import again. The issues of the import that have no number get
+numbers, as after any push.
 
 `setup` does the same for the repositories that are in the volume at the
 start. A repository without a policy gets one that names the registry admins.
-Then setup bans the emails of its history that no ID has.
+Then setup bans the emails of its history that no ID has, and gives numbers
+to the issues that have none.
 
 ## Attachments
 
@@ -410,9 +448,11 @@ another directory, set `ISSUEZ_HOST_DATA` or give `issuez-host --data <dir>`.
 
 ```
 /data/repos/<name>.git    the repositories (bare), with their lfs/objects/
+                          and issuez-host-numbers.lock, the numbering lock
 /data/registry.git        the registry and the registry policy
 /data/registry.lock       the registry lock
 /data/hooks/pre-receive   a link to issuez-host, for core.hooksPath
+/data/hooks/post-receive  the same link, for the numbers
 /data/ssh/                sshd's host keys
 ```
 
@@ -465,7 +505,7 @@ These risks remain:
 
 - A terminal UI over SSH: sign-up and key management, then the issuez TUI,
   read-only for anonymous keys.
-- Issue numbers that the server gives (`X-Number`).
+- Turning numbering off for a repository.
 - Deleting attachment bytes that nothing references any more.
 - Reads and pushes over HTTP.
 - Rate limits, IP bans, and links to GitHub accounts by their published keys.

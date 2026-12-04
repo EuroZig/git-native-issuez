@@ -20,6 +20,12 @@ versions may change the library API; the on-disk format only ever grows (see
   on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
   the client. People manage their keys and emails over ssh, and admins ban
   emails and domains. See [docs/hosting.md](docs/hosting.md).
+- `issuez-host` gives each new issue a number (`#12`) after it accepts a
+  push, and the pusher sees `remote: #12 is issue 3f9a1c2 (Crash on start)`.
+  The next `git issue sync` fetches the number. A number is never used
+  again, not even after its issue is purged. Admins' numbers and the
+  numbers of an import stay as they are. `setup` numbers the issues of the
+  repositories that are already on the server.
 
 ### Changed
 

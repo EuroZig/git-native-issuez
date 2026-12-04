@@ -3,7 +3,8 @@
 //!
 //! 1. sshd's host keys in `ssh/`, made once, so the server keeps its
 //!    identity over image upgrades.
-//! 2. `hooks/pre-receive`, a link to this program, for `core.hooksPath`.
+//! 2. `hooks/pre-receive` and `hooks/post-receive`, links to this program,
+//!    for `core.hooksPath`.
 //! 3. `registry.git`, if missing: ID 1 with the admin's key and email, and
 //!    a registry policy naming that admin. A new server needs both.
 //! 4. Every repository under `repos/`: its `core.hooksPath`, a policy at
@@ -11,7 +12,9 @@
 //!    admins), and a ban on every author email of its issues and
 //!    milestones that no ID has. Otherwise anyone could claim a
 //!    maintainer's email with a first push and own their issues. An admin
-//!    lifts the bans, or gives the emails to their owners' IDs.
+//!    lifts the bans, or gives the emails to their owners' IDs. Then it
+//!    numbers the issues that have no number (`numbers.zig`), so a
+//!    repository from before numbering gets numbers too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,6 +29,7 @@ const registry_mod = @import("registry.zig");
 const registry_store = @import("registry_store.zig");
 const policy_mod = @import("policy.zig");
 const tree_file = @import("tree_file.zig");
+const post_receive = @import("post_receive.zig");
 
 pub const help =
     \\usage: issuez-host setup [--admin-email <email> --admin-key <public key>]
@@ -40,6 +44,8 @@ pub const help =
     \\In a repository that already has issues, every author email that no ID
     \\has is banned, so nobody can claim it with a first push. An admin
     \\lifts the bans as their owners register.
+    \\
+    \\Issues that have no number get one, as after a push.
     \\
 ;
 
@@ -128,15 +134,16 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
         say(ctx, "Made the host key {s}", .{path});
     }
 
-    // 2. The hook.
-    const link = try std.fmt.allocPrint(arena, "{s}/pre-receive", .{hooks});
+    // 2. The hooks.
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_len = std.process.executablePath(ctx.io, &exe_buf) catch |e|
         return fatal(ctx, "can't find my own path: {t}", .{e});
     const exe = exe_buf[0..exe_len];
-    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const current = if (cwd.readLink(ctx.io, link, &link_buf)) |n| link_buf[0..n] else |_| "";
-    if (!std.mem.eql(u8, current, exe)) {
+    for ([_][]const u8{ "pre-receive", "post-receive" }) |hook_name| {
+        const link = try std.fmt.allocPrint(arena, "{s}/{s}", .{ hooks, hook_name });
+        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const current = if (cwd.readLink(ctx.io, link, &link_buf)) |n| link_buf[0..n] else |_| "";
+        if (std.mem.eql(u8, current, exe)) continue;
         cwd.deleteFile(ctx.io, link) catch {};
         cwd.symLink(ctx.io, exe, link, .{}) catch |e|
             return fatal(ctx, "can't link {s}: {t}", .{ link, e });
@@ -239,6 +246,11 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
             };
             try banned.append(arena, a);
         }
+        // A problem here is a warning: the next push or setup tries again.
+        post_receive.numberRepo(ctx, path, null) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Reported => {},
+        };
     }
     if (banned.items.len > 0) {
         const message = "Ban the unclaimed authors of the repositories";
@@ -281,7 +293,8 @@ fn writePolicy(
 }
 
 /// Every author email in the history of the issues and milestones, each
-/// once (ignoring case), without sync's merge identity.
+/// once (ignoring case), without sync's merge identity and the server's
+/// own (its number commits).
 fn authorEmails(arena: Allocator, git: *GitProcess) ![]const []const u8 {
     const format = git.objectFormat();
     var seen: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
@@ -299,6 +312,7 @@ fn authorEmails(arena: Allocator, git: *GitProcess) ![]const []const u8 {
         try queue.appendSlice(arena, c.parents);
         const email = c.author.email;
         if (std.ascii.eqlIgnoreCase(email, merge_email)) continue;
+        if (std.ascii.eqlIgnoreCase(email, registry_store.server_email)) continue;
         for (out.items) |e| {
             if (std.ascii.eqlIgnoreCase(e, email)) break;
         } else try out.append(arena, email);
