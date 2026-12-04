@@ -15,6 +15,11 @@
 //! The caller holds the repository's numbering lock (`lock_file`), so
 //! reading the counter, writing the commits and saving the counter happen
 //! together.
+//!
+//! `ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server
+//! (`enabled`). Who may push a number of their own is the policy's
+//! `numbers` action either way. The counter stays, so turned on again,
+//! numbering goes on from where it stopped.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,6 +35,19 @@ pub const issue_prefix = "refs/issues/";
 
 /// format.md §3: at most 2^53.
 pub const max_number: u64 = 1 << 53;
+
+/// `on` (the default) or `off`. sshd passes it to sessions (`SetEnv`,
+/// from the container's entry point), so the hooks see it.
+pub const env = "ISSUEZ_HOST_NUMBERS";
+
+/// Whether the server gives numbers: `env` unset, empty or `on`, or not
+/// (`off`). Any other value is InvalidSetting.
+pub fn enabled(environ_map: *const std.process.Environ.Map) error{InvalidSetting}!bool {
+    const value = environ_map.get(env) orelse return true;
+    if (value.len == 0 or std.mem.eql(u8, value, "on")) return true;
+    if (std.mem.eql(u8, value, "off")) return false;
+    return error.InvalidSetting;
+}
 
 /// Tries for one issue when pushes keep moving its ref.
 const max_tries = 5;
@@ -410,6 +428,20 @@ test "deleted issues get no number" {
     const r = try fx.numberer().numberAll(arena);
     try testing.expectEqual(0, r.given.len);
     try testing.expectEqual(null, try fx.numberOf(a));
+}
+
+test enabled {
+    var map: std.process.Environ.Map = .init(testing.allocator);
+    defer map.deinit();
+    try testing.expect(try enabled(&map));
+    try map.put(env, "");
+    try testing.expect(try enabled(&map));
+    try map.put(env, "on");
+    try testing.expect(try enabled(&map));
+    try map.put(env, "off");
+    try testing.expect(!try enabled(&map));
+    try map.put(env, "no");
+    try testing.expectError(error.InvalidSetting, enabled(&map));
 }
 
 test oneLine {

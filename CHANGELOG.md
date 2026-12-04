@@ -26,6 +26,7 @@ versions may change the library API; the on-disk format only ever grows (see
   again, not even after its issue is purged. Admins' numbers and the
   numbers of an import stay as they are. `setup` numbers the issues of the
   repositories that are already on the server.
+  `-e ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server.
 
 ### Fixed
 

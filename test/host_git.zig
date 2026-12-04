@@ -52,13 +52,15 @@ const Server = struct {
         try expectSuccess(out);
 
         // ssh <fingerprint> [options] <host> <command>, as sshd would run
-        // the forced command: a bare environment and SSH_ORIGINAL_COMMAND.
+        // the forced command: a bare environment and SSH_ORIGINAL_COMMAND,
+        // and ISSUEZ_HOST_NUMBERS as the container's SetEnv passes it.
         const fake_ssh = try std.fmt.allocPrint(a, "{s}/fake-ssh", .{root});
         const script = try std.fmt.allocPrint(a,
             \\#!/bin/sh
             \\fp=$1; shift
             \\while [ $# -gt 2 ]; do shift; done
             \\exec env -i PATH="$PATH" SSH_ORIGINAL_COMMAND="$2" \
+            \\  ${{ISSUEZ_HOST_NUMBERS:+ISSUEZ_HOST_NUMBERS=$ISSUEZ_HOST_NUMBERS}} \
             \\  {s} --data {s} shell "$fp"
             \\
         , .{ host, data });
@@ -548,6 +550,40 @@ test "numbers: the server numbers new issues after a push, and never twice" {
     });
     try expectSuccess(shown);
     try expectContains(shown.stdout, "issuez-host <issuez-host@invalid>\nNumber the issue #");
+}
+
+test "numbers: ISSUEZ_HOST_NUMBERS=off turns them off, and on again goes on" {
+    var s = try Server.init();
+    defer s.deinit();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    _ = try alice.create("Numbered");
+    try expectContains((try alice.push()).stderr, "remote: #1 is issue ");
+
+    try alice.env.put("ISSUEZ_HOST_NUMBERS", "off");
+    const quiet = try alice.create("Not numbered");
+    const pushed = try alice.push();
+    try expectSuccess(pushed);
+    try testing.expect(std.mem.indexOf(u8, pushed.stderr, "is issue") == null);
+    // Setup gives none either.
+    try s.sb.env.put("ISSUEZ_HOST_NUMBERS", "off");
+    const setup = [_][]const u8{ "--data", s.data, "setup" };
+    try expectSuccess(try s.sb.tool(paths.issuez_host_exe, &setup));
+    try alice.fetch();
+    const shown = try alice.issue(&.{ "show", quiet });
+    try expectSuccess(shown);
+    try testing.expect(std.mem.indexOf(u8, shown.stdout, "Number:") == null);
+
+    // A value that is neither: setup refuses it.
+    try s.sb.env.put("ISSUEZ_HOST_NUMBERS", "maybe");
+    const bad = try s.sb.tool(paths.issuez_host_exe, &setup);
+    try testing.expectEqual(128, bad.code);
+    try expectContains(bad.stderr, "ISSUEZ_HOST_NUMBERS is on or off");
+
+    // On again: setup numbers what came in meanwhile, from the counter.
+    try s.sb.env.put("ISSUEZ_HOST_NUMBERS", "on");
+    try expectSuccess(try s.sb.tool(paths.issuez_host_exe, &setup));
+    try alice.fetch();
+    try expectContains((try alice.issue(&.{ "show", quiet })).stdout, "Number:  #2\n");
 }
 
 test "numbers: an import keeps its numbers, and setup numbers a repository" {

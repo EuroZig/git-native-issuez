@@ -53,6 +53,8 @@ pub const usage =
     \\
     \\Environment:
     \\   ISSUEZ_HOST_DATA                The data directory (default /data)
+    \\   ISSUEZ_HOST_NUMBERS             on (default) or off: whether the server
+    \\                                   numbers new issues
     \\
 ;
 
