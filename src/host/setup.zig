@@ -13,8 +13,10 @@
 //!    milestones that no ID has. Otherwise anyone could claim a
 //!    maintainer's email with a first push and own their issues. An admin
 //!    lifts the bans, or gives the emails to their owners' IDs. Then it
-//!    numbers the issues that have no number (`numbers.zig`), so a
-//!    repository from before numbering gets numbers too. Not with
+//!    numbers the issues that have no number (`numbers.zig`), if the
+//!    repository has the counter. A repository without it can follow a
+//!    forge's numbers, so setup only says how many issues have no number,
+//!    and that `repo number <name>` gives them. Nothing with
 //!    `ISSUEZ_HOST_NUMBERS=off`.
 
 const std = @import("std");
@@ -48,7 +50,9 @@ pub const help =
     \\lifts the bans as their owners register.
     \\
     \\Issues that have no number get one, as after a push, unless
-    \\ISSUEZ_HOST_NUMBERS is off.
+    \\ISSUEZ_HOST_NUMBERS is off. A repository that the server never
+    \\numbered gets none: setup lists it, and a registry admin numbers it
+    \\with `ssh git@<host> repo number <name>`.
     \\
 ;
 
@@ -235,6 +239,8 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
     }.lt);
 
     var banned: std.ArrayList([]const u8) = .empty;
+    const Uncounted = struct { name: []const u8, issues: usize };
+    var uncounted: std.ArrayList(Uncounted) = .empty;
     for (names.items) |name| {
         const path = (try l.repo(arena, name)).?;
         try runTool(ctx, env, &.{ "git", "-C", path, "config", "core.hooksPath", hooks });
@@ -252,11 +258,21 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
             try banned.append(arena, a);
         }
         // A problem here is a warning: the next push or setup tries again.
-        if (numbering) post_receive.numberRepo(ctx, path, null) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Reported => {},
-        };
+        if (numbering) {
+            const result = post_receive.numberRepo(ctx, path, null, .counted) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Reported => continue,
+            };
+            if (result.uncounted > 0)
+                try uncounted.append(arena, .{ .name = name, .issues = result.uncounted });
+        }
     }
+    for (uncounted.items) |u| say(
+        ctx,
+        "{s}: the server never numbered this repository, and {d} of its issues " ++
+            "have no number. To number them: ssh git@<host> repo number {s}",
+        .{ u.name, u.issues, u.name },
+    );
     if (banned.items.len > 0) {
         const message = "Ban the unclaimed authors of the repositories";
         _ = store.saveRegistry(arena, snap, message) catch |e|

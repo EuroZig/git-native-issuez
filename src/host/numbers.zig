@@ -16,6 +16,12 @@
 //! reading the counter, writing the commits and saving the counter happen
 //! together.
 //!
+//! The counter also decides whether the server numbers a repository at
+//! all. Without it, the server gives none: the repository's numbers can be
+//! a forge's, and only an admin knows. An import starts the counter if
+//! none of its issues has a number (`hook.zig`), and `repo number <name>`
+//! starts it for a repository that has none (`repos.zig`).
+//!
 //! `ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server
 //! (`enabled`). Who may push a number of their own is the policy's
 //! `numbers` action either way. The counter stays, so turned on again,
@@ -66,7 +72,14 @@ pub const Result = struct {
     missed: []const []const u8,
     /// Why numbering stopped early, if it did.
     failure: ?anyerror = null,
+    /// Issues without a number that got none, because the repository has
+    /// no counter.
+    uncounted: usize = 0,
 };
+
+/// Whether numbering needs the counter (`counted`), or starts it if it is
+/// missing (`start`).
+pub const Start = enum { counted, start };
 
 /// What the order of numbering needs to know of an issue.
 pub const Candidate = struct {
@@ -95,8 +108,14 @@ pub fn Numberer(comptime B: type) type {
         }
 
         /// Numbers the issues at `names` (refs under `refs/issues/`; others
-        /// are ignored) that have none and are not deleted.
-        pub fn numberRefs(self: Self, arena: Allocator, names: []const []const u8) Error!Result {
+        /// are ignored) that have none and are not deleted. With `counted`,
+        /// a repository without the counter gets no numbers.
+        pub fn numberRefs(
+            self: Self,
+            arena: Allocator,
+            names: []const []const u8,
+            mode: Start,
+        ) Error!Result {
             const repo = Repo.init(self.backend);
             var candidates: std.ArrayList(Candidate) = .empty;
             var missed: std.ArrayList([]const u8) = .empty;
@@ -119,6 +138,11 @@ pub fn Numberer(comptime B: type) type {
                 });
             }
             std.mem.sort(Candidate, candidates.items, {}, Candidate.lessThan);
+            if (mode == .counted and try self.readCounter(arena) == null) return .{
+                .given = &.{},
+                .missed = missed.items,
+                .uncounted = candidates.items.len,
+            };
 
             var next = try self.startNumber(arena, repo);
             const start = next;
@@ -157,12 +181,18 @@ pub fn Numberer(comptime B: type) type {
             return .{ .given = given.items, .missed = missed.items, .failure = failure };
         }
 
-        /// Every issue of the repository: for a first push and for setup.
-        pub fn numberAll(self: Self, arena: Allocator) Error!Result {
+        /// Every issue of the repository: for setup and `repo number`.
+        pub fn numberAll(self: Self, arena: Allocator, mode: Start) Error!Result {
             const all = try self.backend.listRefs(arena, issue_prefix);
             var names: std.ArrayList([]const u8) = .empty;
             for (all) |r| try names.append(arena, r.name);
-            return self.numberRefs(arena, names.items);
+            return self.numberRefs(arena, names.items, mode);
+        }
+
+        /// Starts the counter, if the repository has none, so that the
+        /// server numbers its issues from now on.
+        pub fn startCounter(self: Self, arena: Allocator) Error!void {
+            if (try self.readCounter(arena) == null) try self.saveCounter(arena, 1);
         }
 
         /// The counter, moved above every number in the repository.
@@ -337,7 +367,7 @@ test "numbers from 1, in order, and the counter goes on" {
     const first = try fx.issue("First", null);
     const second = try fx.issue("Second", null);
 
-    const r = try fx.numberer().numberRefs(arena, &.{ second, first, "refs/meta/other" });
+    const r = try fx.numberer().numberRefs(arena, &.{ second, first, "refs/meta/other" }, .start);
     try testing.expectEqual(2, r.given.len);
     try testing.expectEqual(0, r.missed.len);
     try testing.expectEqual(1, (try fx.numberOf(first)).?);
@@ -352,7 +382,7 @@ test "numbers from 1, in order, and the counter goes on" {
     try testing.expectEqual(1, c.parents.len);
 
     // Numbered issues are left alone.
-    const again = try fx.numberer().numberRefs(arena, &.{ first, second });
+    const again = try fx.numberer().numberRefs(arena, &.{ first, second }, .counted);
     try testing.expectEqual(0, again.given.len);
 
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -370,14 +400,14 @@ test "a number is never given again" {
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
     const a = try fx.issue("A", null);
-    _ = try fx.numberer().numberAll(arena);
+    _ = try fx.numberer().numberAll(arena, .start);
     try testing.expectEqual(1, (try fx.numberOf(a)).?);
 
     // The issue goes (a purge removes its ref): #1 stays used.
     const gone = (try fx.sim.resolveRef(a)).?;
     try fx.sim.updateRefs(&.{.{ .name = a, .op = .{ .delete = gone } }});
     const b = try fx.issue("B", null);
-    _ = try fx.numberer().numberAll(arena);
+    _ = try fx.numberer().numberAll(arena, .start);
     try testing.expectEqual(2, (try fx.numberOf(b)).?);
 }
 
@@ -388,14 +418,14 @@ test "the counter starts above the numbers there are, and moves above a client's
     const arena = fx.arena_state.allocator();
     _ = try fx.issue("Imported", 7);
     const new = try fx.issue("New", null);
-    _ = try fx.numberer().numberAll(arena);
+    _ = try fx.numberer().numberAll(arena, .start);
     try testing.expectEqual(8, (try fx.numberOf(new)).?);
     try testing.expectEqual(9, (try fx.numberer().readCounter(arena)).?);
 
     // An admin numbered one #10: the next is #11.
     _ = try fx.issue("Admin's", 10);
     const later = try fx.issue("Later", null);
-    _ = try fx.numberer().numberRefs(arena, &.{later});
+    _ = try fx.numberer().numberRefs(arena, &.{later}, .counted);
     try testing.expectEqual(11, (try fx.numberOf(later)).?);
 }
 
@@ -408,7 +438,7 @@ test "a counter that a crash left twice reads as the higher" {
     try fx.sim.configAdd(counter_key, "5");
     try testing.expectEqual(5, (try fx.numberer().readCounter(arena)).?);
     const a = try fx.issue("A", null);
-    _ = try fx.numberer().numberAll(arena);
+    _ = try fx.numberer().numberAll(arena, .start);
     try testing.expectEqual(5, (try fx.numberOf(a)).?);
     const values = try fx.sim.configGetAll(arena, counter_key);
     try testing.expectEqual(1, values.len);
@@ -418,6 +448,42 @@ test "a counter that a crash left twice reads as the higher" {
     try testing.expectError(error.CounterInvalid, fx.numberer().readCounter(arena));
 }
 
+test "without the counter, only a start gives numbers" {
+    var fx: Fx = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    _ = try fx.issue("Forge's", 16);
+    const a = try fx.issue("A", null);
+    const waiting = try fx.numberer().numberAll(arena, .counted);
+    try testing.expectEqual(0, waiting.given.len);
+    try testing.expectEqual(1, waiting.uncounted);
+    try testing.expectEqual(null, try fx.numberOf(a));
+    try testing.expectEqual(null, try fx.numberer().readCounter(arena));
+
+    // A start numbers it above the numbers there are, and makes the counter.
+    const started = try fx.numberer().numberAll(arena, .start);
+    try testing.expectEqual(17, (try fx.numberOf(a)).?);
+    try testing.expectEqual(0, started.uncounted);
+    const b = try fx.issue("B", null);
+    _ = try fx.numberer().numberAll(arena, .counted);
+    try testing.expectEqual(18, (try fx.numberOf(b)).?);
+}
+
+test "startCounter: from 1, and a counter that exists stays" {
+    var fx: Fx = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const arena = fx.arena_state.allocator();
+    try fx.numberer().startCounter(arena);
+    try testing.expectEqual(1, (try fx.numberer().readCounter(arena)).?);
+    const a = try fx.issue("A", null);
+    _ = try fx.numberer().numberAll(arena, .counted);
+    try testing.expectEqual(1, (try fx.numberOf(a)).?);
+    try fx.numberer().startCounter(arena);
+    try testing.expectEqual(2, (try fx.numberer().readCounter(arena)).?);
+}
+
 test "deleted issues get no number" {
     var fx: Fx = undefined;
     try fx.init();
@@ -425,7 +491,7 @@ test "deleted issues get no number" {
     const arena = fx.arena_state.allocator();
     const a = try fx.issue("A", null);
     _ = try fx.repo().setDeleted(arena, a, .{ .deleted = true }, .{});
-    const r = try fx.numberer().numberAll(arena);
+    const r = try fx.numberer().numberAll(arena, .start);
     try testing.expectEqual(0, r.given.len);
     try testing.expectEqual(null, try fx.numberOf(a));
 }
