@@ -52,6 +52,20 @@ pub const Focus = union(enum) {
     open: struct { id: Id, nth: u8 },
 };
 
+/// A text a selection moves over (v): the description, or a comment by
+/// its index in the issue's comments.
+pub const Text = union(enum) { description, comment: u32 };
+
+/// One step of a selection: a block of a text, a line or so of its source,
+/// and the content rows it was drawn on.
+pub const Unit = struct { lines: md_view.Lines, top: u32, rows: u32 };
+
+/// A text the last frame drew: its units, `start` on in `State.units`.
+pub const Region = struct { text: Text, start: u32, len: u32 };
+
+/// Units `anchor` to `cursor` of a text, by their place in it.
+pub const Selection = struct { text: Text, anchor: u32, cursor: u32 };
+
 pub const State = struct {
     /// Issues opened from one another, the current one last.
     stack: [max_stack]Id = undefined,
@@ -70,9 +84,29 @@ pub const State = struct {
     visible: u16 = 1,
     /// Descriptions and comments as written, not rendered (r).
     raw: bool = false,
+    /// The texts the last frame drew, which a selection moves over.
+    regions: std.ArrayList(Region) = .empty,
+    units: std.ArrayList(Unit) = .empty,
+    /// The selection v started, until it is copied or cancelled.
+    select: ?Selection = null,
+    /// The screen cell of the content's first row, the last frame's.
+    origin_x: i32 = 0,
+    origin_y: i32 = 0,
 
     pub fn deinit(d: *State, gpa: Allocator) void {
         d.items.deinit(gpa);
+        d.regions.deinit(gpa);
+        d.units.deinit(gpa);
+    }
+
+    /// The last frame's region of `text`.
+    pub fn region(d: *const State, text: Text) ?Region {
+        for (d.regions.items) |r| if (std.meta.eql(r.text, text)) return r;
+        return null;
+    }
+
+    fn unitsOf(d: *const State, r: Region) []const Unit {
+        return d.units.items[r.start..][0..r.len];
     }
 
     pub fn clear(d: *State) void {
@@ -90,6 +124,7 @@ pub const State = struct {
         d.focus = 0;
         d.focused = .none;
         d.scroll = 0;
+        d.select = null;
     }
 
     /// False when there is nothing to go back to.
@@ -99,6 +134,7 @@ pub const State = struct {
         d.focus = 0;
         d.focused = .none;
         d.scroll = 0;
+        d.select = null;
         return true;
     }
 
@@ -272,12 +308,16 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
         .{ .y_off = 2, .x_off = 2, .width = win.width -| 4, .height = win.height -| 2 },
     );
     d.visible = @max(content.height, 1);
+    d.origin_x = content.x_off;
+    d.origin_y = content.y_off;
     const hits_before = s.hits.items.items.len;
     const items_before = d.items.items.len;
     // Again when the focused item is gone, then when it is out of view.
     for (0..3) |_| {
         var c: Canvas = .{ .s = s, .f = f, .win = content, .scroll = d.scroll };
         content.clear();
+        d.regions.clearRetainingCapacity();
+        d.units.clearRetainingCapacity();
         try drawContent(&c, i);
         for (c.copies.items) |h| try f.hit(h.win, .{ .copy = h.what });
         d.content_rows = c.y;
@@ -302,6 +342,13 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     }
     d.follow = false;
     d.scroll = @min(d.scroll, d.content_rows -| d.visible);
+    // A text gone, or shorter: the selection with it.
+    if (d.select) |*sel| {
+        if (d.region(sel.text)) |r| {
+            sel.anchor = @min(sel.anchor, r.len - 1);
+            sel.cursor = @min(sel.cursor, r.len - 1);
+        } else d.select = null;
+    }
 }
 
 fn drawActions(s: *AppState, f: ui.Frame, bar: ui.Window, i: u32) Allocator.Error!void {
@@ -469,7 +516,7 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 "No description. Click or press e to write one.",
                 .{ .fg = palette.faint, .italic = true },
             );
-        } else try markdown(c, issue.description, &issue, 2);
+        } else try markdown(c, issue.description, &issue, 2, .description);
         try c.end(span);
     }
     c.skip(1);
@@ -553,7 +600,13 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 }
             }
             // The subject is the text's first paragraph.
-            try markdown(c, try copy_mod.commentText(f.arena, cm), &issue, 4);
+            try markdown(
+                c,
+                try copy_mod.commentText(f.arena, cm),
+                &issue,
+                4,
+                .{ .comment = @intCast(at) },
+            );
             const rx = try reactionsText(f, issue, cm.oid);
             if (rx.len > 0) c.text(4, rx, .{ .fg = palette.muted });
         }
@@ -621,6 +674,30 @@ fn sectionHeaderCopy(
     if (copy) |what| try c.copyButton(l, aw, title_end, what, bg);
 }
 
+/// `body` as written, a unit a source line.
+fn rawText(c: *Canvas, body: []const u8, indent: u16, what: Text) Allocator.Error!void {
+    const d = &c.s.detail;
+    const first: u32 = @intCast(d.units.items.len);
+    const rows = try text_mod.layout(c.f.arena, body, c.win.width -| indent -| 1);
+    var line: u32 = 0;
+    var from: usize = 0;
+    for (rows, 0..) |r, n| {
+        line += @intCast(std.mem.countScalar(u8, body[from..r.start], '\n'));
+        from = r.start;
+        const y = c.y + @as(u32, @intCast(n));
+        const units = d.units.items[first..];
+        if (units.len > 0 and units[units.len - 1].lines.first == line) {
+            units[units.len - 1].rows += 1;
+        } else try d.units.append(c.s.gpa, .{
+            .lines = .{ .first = line, .last = line },
+            .top = y,
+            .rows = 1,
+        });
+    }
+    try addRegion(c, what, first);
+    try paragraph(c, body, indent, .{});
+}
+
 fn paragraph(c: *Canvas, body: []const u8, indent: u16, style: ui.Style) Allocator.Error!void {
     const rows = try text_mod.layout(c.f.arena, body, c.win.width -| indent -| 1);
     for (rows) |r| if (c.line()) |l| {
@@ -637,9 +714,15 @@ fn markdown(
     body: []const u8,
     issue: *const issuez.engine.Issue,
     indent: u16,
+    what: Text,
 ) Allocator.Error!void {
     const width = c.win.width -| indent -| 1;
-    if (width == 0 or c.s.detail.raw) return paragraph(c, body, indent, .{});
+    const d = &c.s.detail;
+    const gpa = c.s.gpa;
+    const first: u32 = @intCast(d.units.items.len);
+    const top = c.y;
+    defer highlight(c, what, first, indent, width);
+    if (width == 0 or d.raw) return rawText(c, body, indent, what);
     const measure = md_view.measureOf(&c.win);
     const pictures = md_view.Pictures.of(
         c.f.images,
@@ -649,8 +732,16 @@ fn markdown(
         &c.win,
     );
     const doc = try md_view.layout(c.f.arena, body, width, measure, pictures) orelse
-        return paragraph(c, body, indent, .{});
-    const top = c.y;
+        return rawText(c, body, indent, what);
+    for (doc.lines, doc.starts, doc.layouts) |lines, start, l| {
+        const at = lines orelse continue;
+        try d.units.append(gpa, .{
+            .lines = at,
+            .top = top + @as(u32, @intCast(start)),
+            .rows = @intCast(l.height),
+        });
+    }
+    try addRegion(c, what, first);
     c.y += @intCast(doc.height);
     const from = @max(top, c.scroll);
     const to = @min(c.y, c.scroll + c.win.height);
@@ -661,6 +752,45 @@ fn markdown(
         .width = width,
         .height = @intCast(to - from),
     }), doc, from - top, measure);
+}
+
+/// The units from `first` on as the region of `what`, if any.
+fn addRegion(c: *Canvas, what: Text, first: u32) Allocator.Error!void {
+    const d = &c.s.detail;
+    const len: u32 = @intCast(d.units.items.len - first);
+    if (len > 0) try d.regions.append(c.s.gpa, .{ .text = what, .start = first, .len = len });
+}
+
+/// The selection's rows of `what`, in view: on the
+/// selection's background, the cursor's marked left of them.
+fn highlight(c: *Canvas, what: Text, first: u32, indent: u16, width: u16) void {
+    const d = &c.s.detail;
+    const sel = d.select orelse return;
+    if (!std.meta.eql(sel.text, what)) return;
+    const units = d.units.items[first..];
+    const lo = @min(sel.anchor, sel.cursor);
+    const hi = @max(sel.anchor, sel.cursor);
+    for (units, 0..) |u, n| {
+        if (n < lo or n > hi) continue;
+        var y = u.top;
+        while (y < u.top + u.rows) : (y += 1) {
+            if (y < c.scroll or y - c.scroll >= c.win.height) continue;
+            const row: u16 = @intCast(y - c.scroll);
+            var x: u16 = indent;
+            while (x < indent + width) : (x += 1) {
+                var cell = c.win.readCell(x, row) orelse continue;
+                cell.style.bg = palette.select_bg;
+                c.win.writeCell(x, row, cell);
+            }
+            if (n == sel.cursor and indent >= 2) _ = ui.text(
+                c.win,
+                indent - 2,
+                row,
+                "▌",
+                .{ .fg = palette.accent },
+            );
+        }
+    }
 }
 
 fn progressBar(l: ui.Window, p: issuez.projection.Progress) void {
@@ -909,6 +1039,13 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         return activate(s, i, .toggle);
     } else if (k.matches('r', .{})) {
         d.raw = !d.raw;
+    } else if (k.matches('v', .{})) {
+        return startSelect(s);
+    } else if (k.matches('o', .{ .ctrl = true })) {
+        // In the editor straight away: a comment when Activity is focused.
+        const activity = if (d.focusItem()) |f| f == .comment else false;
+        _ = activate(s, i, if (activity) .comment else .description);
+        return .open_editor;
     } else if (k.matches('o', .{})) {
         if (s.snap.proj.parent[i] != none) s.openIssue(s.snap.issues[s.snap.proj.parent[i]].id);
     } else {
@@ -920,6 +1057,170 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         for (shortcuts) |sc| if (k.matches(sc[0], .{})) return activate(s, i, .{ .field = sc[1] });
     }
     return .none;
+}
+
+/// v: selects a block of the focused text, the description or the first
+/// comment when Activity is focused, else of the first text in view.
+fn startSelect(s: *AppState) AppState.Action {
+    const d = &s.detail;
+    const want: ?Text = if (d.focusItem()) |it| switch (it) {
+        .description => .description,
+        else => null,
+    } else null;
+    const view_top = d.scroll;
+    const view_bottom = d.scroll + d.visible;
+    const r: Region = pick: {
+        if (want) |t| if (d.region(t)) |r| break :pick r;
+        const activity = if (d.focusItem()) |it| it == .comment else false;
+        for (d.regions.items) |r| {
+            if (activity and r.text == .description) continue;
+            const units = d.unitsOf(r);
+            const last = units[units.len - 1];
+            if (activity or (units[0].top < view_bottom and last.top + last.rows > view_top))
+                break :pick r;
+        }
+        return s.noted("v selects in the description or a comment: none in view", .{});
+    };
+    // The first block in view, else the first.
+    var at: u32 = 0;
+    for (d.unitsOf(r), 0..) |u, n| if (u.top >= view_top) {
+        at = @intCast(n);
+        break;
+    };
+    d.select = .{ .text = r.text, .anchor = at, .cursor = at };
+    show(d, r, at);
+    return .none;
+}
+
+/// The keys while selecting: they move the selection's end, copy it or
+/// cancel it. Others do nothing, so no key acts on the issue unseen.
+pub fn selectKey(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
+    const d = &s.detail;
+    const sel = if (d.select) |*x| x else return .none;
+    const r = d.region(sel.text) orelse {
+        d.select = null;
+        return .none;
+    };
+    if (k.matches(K.escape, .{}) or k.matches('v', .{}) or k.matches('q', .{})) {
+        d.select = null;
+    } else if (k.matches(K.down, .{}) or k.matches('j', .{})) {
+        if (sel.cursor + 1 < r.len) {
+            sel.cursor += 1;
+        } else if (neighbour(d, r, 1)) |next| {
+            // Into the next text: a new selection there.
+            d.select = .{ .text = next.text, .anchor = 0, .cursor = 0 };
+            show(d, next, 0);
+            return .none;
+        }
+    } else if (k.matches(K.up, .{}) or k.matches('k', .{})) {
+        if (sel.cursor > 0) {
+            sel.cursor -= 1;
+        } else if (neighbour(d, r, -1)) |prev| {
+            d.select = .{ .text = prev.text, .anchor = prev.len - 1, .cursor = prev.len - 1 };
+            show(d, prev, prev.len - 1);
+            return .none;
+        }
+    } else if (k.matches(K.home, .{}) or k.matches('g', .{})) {
+        sel.cursor = 0;
+    } else if (k.matches(K.end, .{}) or k.matches('G', .{})) {
+        sel.cursor = r.len - 1;
+    } else if (k.matches('o', .{})) {
+        std.mem.swap(u32, &sel.anchor, &sel.cursor);
+    } else if (k.matches(K.page_down, .{}) or k.matches('d', .{ .ctrl = true })) {
+        d.scrollBy(@intCast(d.visible / 2));
+        return .none;
+    } else if (k.matches(K.page_up, .{}) or k.matches('u', .{ .ctrl = true })) {
+        d.scrollBy(-@as(i32, @intCast(d.visible / 2)));
+        return .none;
+    } else if (k.matches('y', .{}) or k.matches(K.enter, .{})) {
+        try copySelection(s, sel.*, r);
+        d.select = null;
+        return .none;
+    } else return .none;
+    if (d.select) |now| show(d, r, now.cursor);
+    return .none;
+}
+
+/// The text after (`step` 1) or before (-1) `r`, if the last frame drew one.
+fn neighbour(d: *const State, r: Region, step: i2) ?Region {
+    for (d.regions.items, 0..) |x, n| if (std.meta.eql(x.text, r.text)) {
+        const at = @as(i64, @intCast(n)) + step;
+        if (at < 0 or at >= d.regions.items.len) return null;
+        return d.regions.items[@intCast(at)];
+    };
+    return null;
+}
+
+/// Scrolls unit `at` of `r` into view.
+fn show(d: *State, r: Region, at: u32) void {
+    const u = d.unitsOf(r)[at];
+    const bottom = u.top + @min(u.rows, d.visible);
+    if (bottom > d.scroll + d.visible) d.scroll = bottom - d.visible;
+    if (u.top < d.scroll) d.scroll = u.top;
+}
+
+/// A block of a text under a screen cell.
+pub const UnitHit = struct { text: Text, unit: u32, lines: md_view.Lines };
+
+/// The block of a text the last frame drew at the screen cell `col`, `row`.
+pub fn unitAt(s: *const AppState, col: i32, row: i32) ?UnitHit {
+    const d = &s.detail;
+    _ = col;
+    const y0 = @as(i64, row) - d.origin_y;
+    if (y0 < 0 or y0 >= d.visible) return null;
+    const y: u32 = @intCast(y0 + d.scroll);
+    for (d.regions.items) |r| for (d.unitsOf(r), 0..) |u, n| {
+        if (y >= u.top and y < u.top + u.rows)
+            return .{ .text = r.text, .unit = @intCast(n), .lines = u.lines };
+    };
+    return null;
+}
+
+/// A text of the shown issue as the detail view lays it out, in `a`.
+pub fn textOf(s: *const AppState, a: Allocator, text: Text) Allocator.Error!?[]const u8 {
+    const i = s.detail.issue(s.snap) orelse return null;
+    const issue = s.snap.issues[i];
+    return switch (text) {
+        .description => issue.description,
+        .comment => |n| if (n < issue.comments.len)
+            try copy_mod.commentText(a, issue.comments[n])
+        else
+            null,
+    };
+}
+
+/// A selection of block `unit` of `text`, as v starts one.
+pub fn selectAt(s: *AppState, text: Text, unit: u32) void {
+    const d = &s.detail;
+    const r = d.region(text) orelse return;
+    if (unit >= r.len) return;
+    d.select = .{ .text = text, .anchor = unit, .cursor = unit };
+    show(d, r, unit);
+}
+
+/// Puts the selected blocks' source lines on the clipboard, as written.
+fn copySelection(s: *AppState, sel: Selection, r: Region) Allocator.Error!void {
+    const d = &s.detail;
+    var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+    defer arena_state.deinit();
+    const body = try textOf(s, arena_state.allocator(), sel.text) orelse return;
+    const units = d.unitsOf(r);
+    var lines = units[@min(sel.anchor, sel.cursor)].lines;
+    for (units[@min(sel.anchor, sel.cursor)..][0 .. @max(sel.anchor, sel.cursor) -
+        @min(sel.anchor, sel.cursor) + 1]) |u|
+    {
+        lines.first = @min(lines.first, u.lines.first);
+        lines.last = @max(lines.last, u.lines.last);
+    }
+    lines = md_view.balanced(body, lines);
+    const n = lines.last - lines.first + 1;
+    var buf: [64]u8 = undefined;
+    const what = std.fmt.bufPrint(&buf, "{d} {s} of the {s}", .{
+        n,
+        if (n == 1) "line" else "lines",
+        if (sel.text == .description) "description" else "comment",
+    }) catch "the selection";
+    s.copyText(md_view.sourceText(body, lines), what);
 }
 
 pub fn click(s: *AppState, index: u16) AppState.Action {

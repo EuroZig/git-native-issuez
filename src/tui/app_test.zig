@@ -182,6 +182,27 @@ const Harness = struct {
     /// Whether the screen shows the text on some row.
     /// The cell `needle` starts on, on the first row showing it.
     fn cellOf(h: *Harness, needle: []const u8) ?vaxis.Cell {
+        const p = h.posOf(needle) orelse return null;
+        return h.screen.readCell(p.x, p.y);
+    }
+
+    /// A right click on the screen cell `x`, `y`.
+    fn rightClick(h: *Harness, x: u16, y: u16) !void {
+        const m: vaxis.Mouse = .{
+            .col = @intCast(x),
+            .row = @intCast(y),
+            .button = .right,
+            .mods = .{},
+            .type = .press,
+        };
+        try h.input(.{ .mouse = m });
+        var up = m;
+        up.type = .release;
+        try h.input(.{ .mouse = up });
+    }
+
+    /// Where `needle` starts on the screen.
+    fn posOf(h: *Harness, needle: []const u8) ?struct { x: u16, y: u16 } {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(testing.allocator);
         var starts: std.ArrayList(u16) = .empty;
@@ -196,7 +217,7 @@ const Harness = struct {
                 line.appendSlice(testing.allocator, cell.char.grapheme) catch return null;
             }
             const at = std.mem.find(u8, line.items, needle) orelse continue;
-            return h.screen.readCell(starts.items[at], @intCast(y));
+            return .{ .x = starts.items[at], .y = @intCast(y) };
         }
         return null;
     }
@@ -510,6 +531,125 @@ test "detail: an image attachment GitHub linked with <img> is drawn, or named" {
     try testing.expect(!h.shows("Image: image"));
     try testing.expect(h.shows("Look:"));
     try testing.expect(h.shows("after"));
+}
+
+test "detail: v selects blocks of a text, y copies their lines as written" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{
+        .title = "Doc",
+        .body = "# Plan\n\nFirst line\nsecond **line**\n\n```\ncode\n```\n\nEnd.",
+    });
+    try h.app.store.comment(id.slice(), "A *note*\n\nmore text");
+    h.app.state.openIssue(id.slice());
+    const st = &h.app.state;
+    st.detail.focused = .{ .item = .description };
+    try h.draw();
+
+    // From the description's first block: the heading, then down a line.
+    try h.press('v', .{});
+    try testing.expect(h.shows("y ⏎ copy"));
+    try h.press('j', .{});
+    try testing.expectEqual(ui.palette.select_bg, h.cellOf("First line").?.style.bg);
+    try h.press('y', .{});
+    try testing.expectEqualStrings("# Plan\n\nFirst line", st.takeClipboard().?);
+    try testing.expect(h.shows("copied 3 lines of the description"));
+    try testing.expectEqual(null, st.detail.select);
+    try testing.expect(!std.meta.eql(h.cellOf("First line").?.style.bg, ui.palette.select_bg));
+
+    // Into the code block: with both its fences.
+    try h.press('v', .{});
+    try h.press('j', .{});
+    try h.press('j', .{});
+    // The other end: from the third block to the last but one.
+    try h.press('o', .{});
+    try h.press('G', .{});
+    try h.press('k', .{});
+    try h.press('y', .{});
+    try testing.expectEqualStrings("second **line**\n\n```\ncode\n```", st.takeClipboard().?);
+
+    // Past the description's end: the comment, a selection of its own.
+    try h.press('v', .{});
+    try h.press('G', .{});
+    try h.press('j', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("A *note*", st.takeClipboard().?);
+    try testing.expect(h.shows("copied 1 line of the comment"));
+
+    // esc cancels; as written (r), a unit is a line.
+    try h.press('r', .{});
+    try h.press('v', .{});
+    try h.press('j', .{});
+    try h.press('j', .{});
+    try h.press('y', .{});
+    try testing.expectEqualStrings("# Plan\n\nFirst line", st.takeClipboard().?);
+    try h.press('v', .{});
+    try h.press(K.escape, .{});
+    try testing.expectEqual(null, st.detail.select);
+    try testing.expect(h.shows("v select text"));
+}
+
+test "copy: a right click offers the line, its links, the text and the issue" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{
+        .title = "Doc",
+        .body = "Intro\n\nSee [the docs](https://example.com/d) **now**\n\nEnd.",
+    });
+    const st = &h.app.state;
+    try h.draw();
+    // On a list row: that issue's, as C has them, at the mouse.
+    const row = h.posOf("Doc").?;
+    try h.rightClick(row.x, row.y);
+    try testing.expect(h.shows("Reference"));
+    try testing.expect(h.shows("Branch"));
+    const menu = &st.modal.?.menu;
+    try testing.expect(menu.at != null);
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings(
+        issuez.format.uuid.shortId(id.slice()),
+        st.takeClipboard().?,
+    );
+
+    // On a line of the description: the line as written, its link, the
+    // description, a selection from there.
+    st.openIssue(id.slice());
+    try h.draw();
+    const line = h.posOf("See the docs").?;
+    try h.rightClick(line.x + 3, line.y);
+    try testing.expect(h.shows("Select from here"));
+    try testing.expect(h.shows("Link        https://example.com/d"));
+    try h.press(K.enter, .{});
+    const written = "See [the docs](https://example.com/d) **now**";
+    try testing.expectEqualStrings(written, st.takeClipboard().?);
+    try h.rightClick(line.x, line.y);
+    try h.press('j', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("https://example.com/d", st.takeClipboard().?);
+    // Select from here: v's selection, on that line.
+    try h.rightClick(line.x, line.y);
+    const opts = st.modal.?.menu.options;
+    const sel = for (opts, 0..) |o, n| {
+        if (std.mem.startsWith(u8, o.label, "Select")) break n;
+    } else unreachable;
+    st.modal.?.menu.selected = @intCast(sel);
+    try h.press(K.enter, .{});
+    try h.press('j', .{});
+    try h.press('y', .{});
+    try testing.expectEqualStrings(written ++ "\n\nEnd.", st.takeClipboard().?);
+    // Off the text, in the issue: the issue's.
+    const title = h.posOf("opened by").?;
+    try h.rightClick(title.x, title.y);
+    try testing.expect(h.shows("Reference"));
+    try testing.expect(!h.shows("Select from here"));
+    try h.press(K.escape, .{});
+    // On the status bar's message: the message.
+    st.fail("run: git issue auth login", .{});
+    try h.draw();
+    const msg = h.posOf("run: git issue").?;
+    try h.rightClick(msg.x, msg.y);
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("run: git issue auth login", st.takeClipboard().?);
 }
 
 test "copy: the detail view's buttons, the ID and the status message" {
@@ -1315,6 +1455,59 @@ test "in the user's editor: closed without saving, or esc, cancels" {
     try h.click(.{ .modal = .cancel });
     try testing.expect(h.app.state.modal == null);
     try testing.expectEqual(@as(u32, 2), fake.cancels);
+}
+
+test "in the user's editor: ctrl+o sends it there, from the issue or the dialog" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const id = try h.app.store.create(.{ .title = "Elsewhere", .body = "Text" });
+    h.app.state.openIssue(id.slice());
+    try h.draw();
+    const st = &h.app.state;
+
+    // No editor integration: said, and the dialog edits it.
+    try h.press('e', .{});
+    try h.press('o', .{ .ctrl = true });
+    try testing.expect(st.modal != null and !waitingEditor(h));
+    try testing.expect(std.mem.startsWith(u8, st.status(), "no editor integration here"));
+    st.closeModal();
+    try h.press('o', .{ .ctrl = true });
+    try testing.expect(st.modal.?.editor.purpose == .description);
+    try testing.expect(std.mem.startsWith(u8, st.status(), "no editor integration here"));
+    st.closeModal();
+
+    var fake: FakeEditor = .{};
+    defer fake.deinit();
+    h.app.editor_runner = fake.runner();
+    // From the issue: straight there.
+    try h.press('o', .{ .ctrl = true });
+    try testing.expect(waitingEditor(h));
+    try testing.expectEqualStrings("Text", fake.text.items);
+    h.app.editorDone(.cancelled);
+    try testing.expect(st.modal == null);
+
+    // From the dialog, with what was typed; cancelled there, back here.
+    fake.refuse = true;
+    try h.press('e', .{});
+    fake.refuse = false;
+    try h.typeText(" typed");
+    try h.press('o', .{ .ctrl = true });
+    try testing.expect(waitingEditor(h));
+    try testing.expectEqualStrings("Text typed", fake.text.items);
+    h.app.editorDone(.cancelled);
+    try testing.expect(st.modal != null and !waitingEditor(h));
+    try testing.expectEqualStrings("Text typed", st.modal.?.editor.input.text());
+    try testing.expectEqualStrings("not saved in your editor: edit it here", st.status());
+    // esc while it waits: back here too.
+    try h.press('o', .{ .ctrl = true });
+    try h.press(K.escape, .{});
+    try testing.expect(st.modal != null and !waitingEditor(h));
+    try testing.expectEqual(@as(u32, 1), fake.cancels);
+    // Saved there: written.
+    try h.press('o', .{ .ctrl = true });
+    h.app.editorDone(.{ .saved = "Text, from flow" });
+    try testing.expect(st.modal == null);
+    try testing.expectEqualStrings("Text, from flow", descriptionOf(h, id));
 }
 
 test "in the user's editor: when it can't, the text is edited here" {

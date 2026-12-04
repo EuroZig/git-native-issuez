@@ -23,6 +23,22 @@ versions may change the library API; the on-disk format only ever grows (see
 - docs/mirror.md, the site and the README: setting up issuez-sync for
   GitHub and Codeberg from this repository's reference setup, with
   Codeberg's dispatch workflow and a Codeberg-only workflow.
+- In an issue in the TUI, `v` selects part of the description or a
+  comment, a block (a line, a list item, a heading) at a time: `j` and `k`
+  move the selection's end, `o` its other end, and `y` or Enter copies its
+  lines as written, a code block with both fences. Past a text's end the
+  selection goes on in the next one.
+- A right click in the TUI opens a menu of what can be copied there, at
+  the mouse: on a line of a description or comment, the line as written,
+  the links on it, the whole text, or a selection starting there; on an
+  issue's row, card or page, what `C` offers; on the status bar, the
+  message.
+- The TUI's editor integration (descriptions and comments in flow, in a
+  Flow Control terminal) also starts on request: `ctrl+o` in an issue
+  sends the description, or a new comment with Activity focused, and in
+  the description or comment dialog the text typed so far. Cancelled in
+  the editor, text sent from the dialog returns to it. Without an editor
+  integration, the status bar says so.
 
 ### Fixed
 

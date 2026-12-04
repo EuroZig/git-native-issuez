@@ -63,58 +63,64 @@ const non_alphanumeric = blk: {
 pub fn openMenu(s: *AppState, i: u32) void {
     s.closeModal();
     const a = s.modalArena();
-    const issue = s.snap.issues[i];
-    const short = shortId(issue.id);
     var options: std.ArrayList(modal.Menu.Option) = .empty;
-    const add = struct {
-        fn add(
-            o: *std.ArrayList(modal.Menu.Option),
-            ar: Allocator,
-            what: []const u8,
-            preview: []const u8,
-            value: []const u8,
-        ) Allocator.Error!void {
-            const line = std.mem.sliceTo(preview, '\n');
-            const cut = line[0..previewEnd(line, 48)];
-            const more = line.len < preview.len or cut.len < line.len;
-            try o.append(ar, .{
-                .label = try std.fmt.allocPrint(
-                    ar,
-                    "{s: <12}{s}{s}",
-                    .{ what, cut, if (more) "…" else "" },
-                ),
-                .value = value,
-            });
-        }
-    }.add;
-    const ok = blk: {
-        add(&options, a, "ID", short, short) catch break :blk false;
-        add(&options, a, "Full ID", issue.id, issue.id) catch break :blk false;
-        add(&options, a, "Title", issue.title, issue.title) catch break :blk false;
-        const ref = std.fmt.allocPrint(a, "#{s} {s}", .{ short, issue.title }) catch
-            break :blk false;
-        add(&options, a, "Reference", ref, ref) catch break :blk false;
-        const branch = branchName(a, issue.id, issue.title) catch break :blk false;
-        add(&options, a, "Branch", branch, branch) catch break :blk false;
-        if (std.mem.trim(u8, issue.description, " \n").len > 0) {
-            add(&options, a, "Description", issue.description, issue.description) catch
-                break :blk false;
-        }
-        for (issue.provider_ids) |pid| {
-            const url = (detail_view.forgeUrl(a, pid) catch break :blk false) orelse continue;
-            add(&options, a, "Link", url, url) catch break :blk false;
-        }
-        const show = std.fmt.allocPrint(a, "git issue show {s}", .{short}) catch
-            break :blk false;
-        add(&options, a, "Command", show, show) catch break :blk false;
-        break :blk true;
-    };
-    if (!ok) return s.fail("out of memory", .{});
+    issueOptions(s, a, i, &options) catch return s.fail("out of memory", .{});
     s.openModal(.{ .menu = .{
-        .title = std.fmt.allocPrint(a, "Copy from #{s}", .{short}) catch "Copy",
+        .title = std.fmt.allocPrint(a, "Copy from #{s}", .{shortId(s.snap.issues[i].id)}) catch
+            "Copy",
         .options = options.items,
         .purpose = .copy,
     } });
+}
+
+/// What the issue `i` has to copy, as options: its ID, title, reference,
+/// branch name, description, links and `git issue show`.
+pub fn issueOptions(
+    s: *const AppState,
+    a: Allocator,
+    i: u32,
+    options: *std.ArrayList(modal.Menu.Option),
+) Allocator.Error!void {
+    const issue = s.snap.issues[i];
+    const short = shortId(issue.id);
+    try addOption(options, a, "ID", short, short);
+    try addOption(options, a, "Full ID", issue.id, issue.id);
+    try addOption(options, a, "Title", issue.title, issue.title);
+    const ref = try std.fmt.allocPrint(a, "#{s} {s}", .{ short, issue.title });
+    try addOption(options, a, "Reference", ref, ref);
+    const branch = try branchName(a, issue.id, issue.title);
+    try addOption(options, a, "Branch", branch, branch);
+    if (std.mem.trim(u8, issue.description, " \n").len > 0) {
+        try addOption(options, a, "Description", issue.description, issue.description);
+    }
+    for (issue.provider_ids) |pid| {
+        const url = (try detail_view.forgeUrl(a, pid)) orelse continue;
+        try addOption(options, a, "Link", url, url);
+    }
+    const show = try std.fmt.allocPrint(a, "git issue show {s}", .{short});
+    try addOption(options, a, "Command", show, show);
+}
+
+/// An option copying `value`: `what`, then the start of `preview`'s first
+/// line. `chosen` names the copy by `what`.
+pub fn addOption(
+    o: *std.ArrayList(modal.Menu.Option),
+    a: Allocator,
+    what: []const u8,
+    preview: []const u8,
+    value: []const u8,
+) Allocator.Error!void {
+    const line = std.mem.sliceTo(preview, '\n');
+    const cut = line[0..previewEnd(line, 48)];
+    const more = line.len < preview.len or cut.len < line.len;
+    try o.append(a, .{
+        .label = try std.fmt.allocPrint(
+            a,
+            "{s: <12}{s}{s}",
+            .{ what, cut, if (more) "…" else "" },
+        ),
+        .value = value,
+    });
 }
 
 /// Where to cut `line` at most `max` bytes in, not inside a character.

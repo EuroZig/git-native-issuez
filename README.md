@@ -162,6 +162,19 @@ entities or bare URLs. In the TUI, image attachments the text links
 (also as GitHub's `<img>` tags) are drawn in place where the terminal has
 the kitty graphics protocol (Ghostty, kitty, WezTerm), PNGs for now.
 
+The editor integration edits descriptions and comments in your editor,
+for now [Flow Control](https://github.com/neurocyte/flow): run the TUI in
+a terminal of flow (where `FLOW_TERMINAL` is set), with nothing to set up.
+`e`, a click on the description, or `c` for a comment opens the text as a
+file in flow (`flow FILE`, the file in the git directory), and the TUI's
+dialog waits. `ctrl+o` does it on request: in an issue, for the
+description (or a new comment with Activity focused), and in the dialog,
+for the text typed so far. Saved and closed, the text is written; closed
+without saving, or `esc` in the dialog, cancels, or returns to the dialog
+it was sent from. Where flow can't open it, the dialog edits it as before.
+In flow, every editor selection works too: select the part you want, copy
+it, and close without saving.
+
 The board (`2`) is in your order: drag a card to a place in its column or
 in another one, where a line shows where it lands, or move it with `J` and
 `K`. The list does the same once sorted by rank (`s`), without the tree.
@@ -210,7 +223,10 @@ batch mode unless you set your own ssh command, so a key needs an agent.
 `C` copies the selected issue's ID, title, `#id title`, a branch name,
 description, links or `git issue show` command; in an issue, ⧉ copies the
 description or a comment as written, and a click copies an `#ID`, a forge
-link or the status bar's message. The copy goes through the terminal
+link or the status bar's message. To copy part of a text, `v` selects it a
+line at a time (`j` `k`, then `y`), and a right click offers the line
+under the mouse as written, its links, the whole text and the issue's
+ID, title or branch. The copy goes through the terminal
 (OSC 52), so it works over ssh where the terminal allows it.
 
 The colors follow the terminal's light or dark theme, also when it

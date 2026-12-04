@@ -21,9 +21,18 @@ pub const Doc = struct {
     /// Per block: the image drawn in it, for an image block whose
     /// attachment the terminal shows.
     pictures: []const ?Picture,
+    /// Per block: the source lines it was built from, for selecting and
+    /// copying the text as written; null for a block that shows nothing
+    /// (a blank line).
+    lines: []const ?Lines,
     /// Rows, gaps included.
     height: usize,
 };
+
+/// Source lines `first` to `last`, both included, counted from 0. The
+/// text's line breaks are the source's: tabs and `<img>` tags are
+/// rewritten within their line.
+pub const Lines = struct { first: u32, last: u32 };
 
 /// An image in a block: right of its quote bars, `cols` by the block's
 /// rows.
@@ -121,8 +130,164 @@ pub fn layout(
         .layouts = layouts,
         .starts = starts,
         .pictures = placed,
+        .lines = try sourceLines(arena, source, blocks),
         .height = row,
     };
+}
+
+/// Each block's source lines: those its text is sliced from (markdown-term
+/// keeps slices of the source, a block a line or so), and for a block
+/// with no text of the source (a rule, say) the next line written after
+/// the block before.
+fn sourceLines(
+    arena: Allocator,
+    source: []const u8,
+    blocks: []const term.Block,
+) Allocator.Error![]const ?Lines {
+    var starts: std.ArrayList(u32) = .empty;
+    try starts.append(arena, 0);
+    for (source, 0..) |ch, n| if (ch == '\n') try starts.append(arena, @intCast(n + 1));
+    const out = try arena.alloc(?Lines, blocks.len);
+    var next: u32 = 0;
+    for (blocks, out) |block, *l| {
+        var range: Range = .{ .source = source };
+        for (block.spans) |sp| range.add(sp.text);
+        switch (block.kind) {
+            .image => |path| range.add(path),
+            .table => |table| for (table.columns) |col| {
+                for (col.header) |sp| range.add(sp.text);
+                for (col.values) |cell| for (cell) |sp| range.add(sp.text);
+            },
+            else => {},
+        }
+        const found: Lines = if (range.end) |end| .{
+            .first = lineAt(starts.items, range.start),
+            .last = lineAt(starts.items, end),
+        } else if (shows(block)) blk: {
+            // Past blank lines and a code block's closing fence, to the
+            // line this block was written on.
+            var at = @min(next, @as(u32, @intCast(starts.items.len - 1)));
+            while (at + 1 < starts.items.len) : (at += 1) {
+                const t = lineText(source, starts.items, at);
+                if (!blank(t) and !isFence(t)) break;
+            }
+            break :blk .{ .first = at, .last = at };
+        } else {
+            l.* = null;
+            continue;
+        };
+        l.* = found;
+        next = @max(next, found.last + 1);
+    }
+    return out;
+}
+
+/// The bytes of `source` some texts are sliced from.
+const Range = struct {
+    source: []const u8,
+    start: usize = 0,
+    /// The last byte's offset; null until a text of the source is added.
+    end: ?usize = null,
+
+    fn add(r: *Range, t: []const u8) void {
+        if (t.len == 0) return;
+        const base = @intFromPtr(r.source.ptr);
+        const at = @intFromPtr(t.ptr);
+        if (at < base or at + t.len > base + r.source.len) return;
+        const first = at - base;
+        const last = first + t.len - 1;
+        if (r.end) |e| {
+            r.start = @min(r.start, first);
+            r.end = @max(e, last);
+        } else {
+            r.start = first;
+            r.end = last;
+        }
+    }
+};
+
+/// The line holding byte `offset`, by the lines' starts.
+fn lineAt(starts: []const u32, offset: usize) u32 {
+    var lo: usize = 0;
+    var hi: usize = starts.len;
+    while (hi - lo > 1) {
+        const mid = (lo + hi) / 2;
+        if (starts[mid] <= offset) lo = mid else hi = mid;
+    }
+    return @intCast(lo);
+}
+
+fn lineText(source: []const u8, starts: []const u32, n: u32) []const u8 {
+    const end = if (n + 1 < starts.len) starts[n + 1] - 1 else source.len;
+    return source[starts[n]..end];
+}
+
+fn blank(line: []const u8) bool {
+    return std.mem.trim(u8, line, " \t\r").len == 0;
+}
+
+/// Whether a block without text of the source shows anything.
+fn shows(block: term.Block) bool {
+    if (block.kind != .normal) return true;
+    for (block.spans) |sp| if (!blank(sp.text)) return true;
+    return false;
+}
+
+/// `l` of `text`, widened so code fences come in pairs: a code block's
+/// lines are copied with the fences around them.
+pub fn balanced(text: []const u8, l: Lines) Lines {
+    var out = l;
+    var fences: u32 = 0;
+    var n: u32 = l.first;
+    while (n <= l.last) : (n += 1) fences += @intFromBool(isFence(sourceText(text, .{
+        .first = n,
+        .last = n,
+    })));
+    var inside = fences;
+    // Fences before the range: odd means it starts inside a code block.
+    n = 0;
+    var before: u32 = 0;
+    while (n < l.first) : (n += 1) before += @intFromBool(isFence(sourceText(text, .{
+        .first = n,
+        .last = n,
+    })));
+    if (before % 2 == 1) {
+        // Back to the opening fence.
+        while (out.first > 0) {
+            out.first -= 1;
+            if (isFence(sourceText(text, .{ .first = out.first, .last = out.first }))) break;
+        }
+        inside += 1;
+    }
+    if (inside % 2 == 1) {
+        // On to the closing fence.
+        const lines: u32 = @intCast(std.mem.countScalar(u8, text, '\n') + 1);
+        while (out.last + 1 < lines) {
+            out.last += 1;
+            if (isFence(sourceText(text, .{ .first = out.last, .last = out.last }))) break;
+        }
+    }
+    return out;
+}
+
+fn isFence(line: []const u8) bool {
+    const bare = std.mem.trimStart(u8, line, " >");
+    return std.mem.startsWith(u8, bare, "```") or std.mem.startsWith(u8, bare, "~~~");
+}
+
+/// Lines `l` of `text`, as written.
+pub fn sourceText(text: []const u8, l: Lines) []const u8 {
+    var n: u32 = 0;
+    var start: usize = 0;
+    while (n < l.first) : (n += 1) {
+        start = (std.mem.findScalarPos(u8, text, start, '\n') orelse return "") + 1;
+    }
+    var end = start;
+    while (true) : (n += 1) {
+        end = std.mem.findScalarPos(u8, text, end, '\n') orelse return text[start..];
+        if (n == l.last) return text[start..end];
+        end += 1;
+    }
 }
 
 /// The attachment an image's path is: `attachment:<uuid>`, or a forge's
@@ -534,4 +699,43 @@ test "layout: a forge's image URL shows its attachment" {
     // Not an attachment here: no image, no fetch.
     try std.testing.expectEqual(@as(u32, 3), drawn);
     try std.testing.expectEqual(@as(u32, 3), fake.loads);
+}
+
+test "layout: each block's source lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "# Title\n" ++ // 0
+        "\n" ++
+        "A paragraph\n" ++ // 2
+        "over **two** lines.\n" ++ // 3
+        "\n" ++
+        "- one\n" ++ // 5
+        "- two\n" ++ // 6
+        "\n" ++
+        "```zig\n" ++ // 8
+        "const x = 1;\n" ++
+        "```\n" ++ // 10
+        "\n" ++
+        "---\n" ++ // 12
+        "\n" ++
+        "> quoted\t<img src=\"u.png\">\n" ++ // 14
+        "\n" ++
+        "End."; // 16
+    const doc = (try layout(arena, text, 80, .unicode, null)).?;
+    var got: std.ArrayList(u8) = .empty;
+    for (doc.lines) |line| if (line) |l| try got.print(arena, "{d}-{d} ", .{ l.first, l.last });
+    // A line a block, the code's fence with its language too.
+    try std.testing.expectEqualStrings("0-0 2-2 3-3 5-5 6-6 8-8 9-9 12-12 14-14 16-16 ", got.items);
+    // Balanced: a code block's lines with both fences.
+    const t = std.testing;
+    try t.expectEqual(Lines{ .first = 8, .last = 10 }, balanced(text, .{ .first = 9, .last = 9 }));
+    try t.expectEqual(Lines{ .first = 8, .last = 10 }, balanced(text, .{ .first = 8, .last = 9 }));
+    try t.expectEqual(Lines{ .first = 2, .last = 3 }, balanced(text, .{ .first = 2, .last = 3 }));
+    try std.testing.expectEqualStrings(
+        "A paragraph\nover **two** lines.",
+        sourceText(text, .{ .first = 2, .last = 3 }),
+    );
+    try std.testing.expectEqualStrings("End.", sourceText(text, .{ .first = 16, .last = 16 }));
+    try std.testing.expectEqualStrings("", sourceText(text, .{ .first = 30, .last = 31 }));
 }

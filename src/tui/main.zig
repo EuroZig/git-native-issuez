@@ -1148,11 +1148,12 @@ test "a mirror run says the JSON's problem and what a token would do" {
     try std.testing.expectEqualStrings("just this", MirrorWorker.firstError("just this\nand"));
 }
 
-/// Edits a description or comment in the flow whose terminal this runs
-/// in: `flow FILE` opens the file there and exits once its buffer is
-/// closed, with 1 when it was closed without saving. A task of its own,
-/// so the UI keeps going. Cancelling kills `flow`, which leaves the file
-/// open in flow.
+/// The editor integration, for now with flow: edits a description or
+/// comment in the flow whose terminal this runs in (`FLOW_TERMINAL`), as
+/// `e` and `c` open them and ctrl+o asks. `flow FILE` opens the file
+/// there and exits once its buffer is closed, with 1 when it was closed
+/// without saving. A task of its own, so the UI keeps going. Cancelling
+/// kills `flow`, which leaves the file open in flow.
 const EditorWorker = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -1588,7 +1589,8 @@ fn run(
         app.mirror_runner = null;
         mirror_worker.stop();
     }
-    // In a flow terminal, descriptions and comments are edited in flow.
+    // The editor integration: in a flow terminal, descriptions and
+    // comments are edited in flow.
     var editor_worker: EditorWorker = .{
         .io = io,
         .gpa = gpa,
@@ -1750,6 +1752,7 @@ test {
     _ = @import("text.zig");
     _ = @import("markdown.zig");
     _ = @import("copy.zig");
+    _ = @import("context_menu.zig");
     _ = @import("filter.zig");
     _ = @import("ui.zig");
     _ = @import("store.zig");
