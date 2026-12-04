@@ -4,20 +4,21 @@ host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
 cursor 1796326723
-lastrun 1796331665
+lastrun 1796378733
 listed 1796320858
 full 1796320858
 issue 187dbaa9-37bf-440e-8011-022434405f46 16 6692049432
  title 724c86d1b1b966131ba6ff0e097ed615
  body fe69eb5f6a2bcf4495c1eeb809e7292c
- state open
+ state closed completed
  labels
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
+ locked
  react 7390004606 heart matu3ba
  rtotal 0
  hubreact d59921396efc54fb04f323e34ff4c908
- seen 1796331654 1
+ seen 1796378720 1
  comment 455285db4c47897ef58b70844c94848a690d4acf 7390004606 49d73ddb13ddeb8e8b48ca53399ddc7d e3b0c44298fc1c149afbf4c8996fb924
 issue 638cd90a-bb96-4802-9201-99f5ac24a73a 17 6695307716
  title 501d0e752f4268c4690d046d1ba2e400
@@ -55,7 +56,7 @@ issue b78781d1-4961-4dfd-9f81-75b06bf07751 20 6724849793
  seen 1796141288 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
-rel 16 1796331654 0 - -
+rel 16 1796378720 0 - -
 rel 17 1796320886 0 - -
 rel 19 1796067383 0 - -
 rel 20 1796141288 0 - -
