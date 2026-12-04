@@ -299,8 +299,15 @@ pub fn App(comptime B: type) type {
                     s.closeModal();
                     s.info("commented", .{});
                 },
-                .external_edit => {
-                    const r = self.editor_runner orelse return true;
+                .external_edit, .open_editor => {
+                    const r = self.editor_runner orelse {
+                        if (action == .open_editor) s.fail(
+                            "no editor integration here: in a Flow Control terminal, " ++
+                                "the text opens in flow",
+                            .{},
+                        );
+                        return true;
+                    };
                     const m = &(s.modal orelse return true);
                     if (m.* != .editor) return true;
                     const e = &m.editor;
@@ -316,6 +323,12 @@ pub fn App(comptime B: type) type {
                 },
                 .cancel_external_edit => {
                     if (self.editor_runner) |r| r.cancel(r.context);
+                    // Sent from the dialog: back to it, with its text.
+                    if (s.modal) |*m| if (m.* == .editor and m.editor.back_here) {
+                        m.editor.waiting = false;
+                        s.info("not taken from your editor: edit it here", .{});
+                        return true;
+                    };
                     s.closeModal();
                     s.info("cancelled", .{});
                 },

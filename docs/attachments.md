@@ -23,7 +23,11 @@ git issue fsck [--repair]
 
 An attachment is named by a unique prefix of its ID (at least 4
 characters). `show` lists the attachments, and each comment names the
-images it added. `cat` downloads missing bytes by itself.
+images it added. `cat` downloads missing bytes by itself. The TUI draws
+the PNGs a text links (`attachment:<id>`, in Markdown or an `<img>` tag,
+or a forge's URL for one a mirror downloaded)
+in terminals with the kitty graphics protocol, fetching missing bytes in
+the background ([the TUI guide](../site/content/docs/guides/tui.smd)).
 
 Attachments need [git-lfs](https://git-lfs.com). Without it, every
 `attach` subcommand, `comment --attach` and `fsck --repair` refuse before

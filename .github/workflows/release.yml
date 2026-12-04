@@ -203,22 +203,43 @@ jobs:
 
       # The signed packslip bundle (packslip.sigstore.json) for mise's
       # packslip backend: the git-issue archives with their digests, the
-      # minimal flavor as the variant `minimal`, and the completions from
-      # `git issue completion`. Not libissuez: it has no executable. mise
-      # pins this workflow as the signer, so every release is signed here.
-      - name: Packslip variants
-        id: variants
+      # minimal flavor as the variant `minimal`, git-issue and its
+      # git-issue-<command> entry points, the man pages and the completions
+      # from `git issue completion`. Not libissuez: it has no executable.
+      # The Windows archives have git-issue.exe only, so release.toml gives
+      # them their own bin. mise pins this workflow as the signer, so every
+      # release is signed here.
+      - name: Packslip inputs
+        id: packslip
         run: |
           cd zig-out/release
-          echo "minimal=$(printf '%s=minimal ' git-native-issuez-"$VERSION"-minimal-*)" >> "$GITHUB_OUTPUT"
+          # The entry points and man pages as the full Linux archive has
+          # them; mise skips a man page an archive lacks (minimal's tui).
+          # With several executables, each resource names git-issue's.
+          top="git-native-issuez-$VERSION-full-x86_64-linux"
+          files=$(tar -tzf "$top.tar.gz")
+          {
+            echo "bin=$(printf '%s\n' "$files" | sed -n "s|^$top/bin/\(git-issue[^/]*\)\$|\1|p" | sort | tr '\n' ' ')"
+            echo "variants=$(printf '%s=minimal ' git-native-issuez-"$VERSION"-minimal-*.tar.gz)"
+            echo 'resources<<EOF'
+            echo 'completion/bash,zsh,fish/git-issue=exec:git-issue completion {shell}'
+            printf '%s\n' "$files" | sed -n "s|^$top/\(share/man/man1/[^/]*\.1\)\$|man/git-issue=archive:\1|p" | sort
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+          for zip in git-native-issuez-"$VERSION"-*-windows.zip; do
+            printf '[[artifact]]\npath = "zig-out/release/%s"\nbin = ["git-issue"]\n' "$zip"
+            case "$zip" in *-minimal-*) echo 'variant = "minimal"' ;; esac
+            echo
+          done > "$RUNNER_TEMP/release.toml"
+          cat "$GITHUB_OUTPUT" "$RUNNER_TEMP/release.toml"
       - name: Sign with packslip
         uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
         with:
           artifacts: zig-out/release/git-native-issuez-*.tar.gz zig-out/release/git-native-issuez-*.zip
-          bin: git-issue
-          variants: ${{ steps.variants.outputs.minimal }}
-          resources: |
-            completion/bash,zsh,fish=exec:git-issue completion {shell}
+          manifest: ${{ runner.temp }}/release.toml
+          bin: ${{ steps.packslip.outputs.bin }}
+          variants: ${{ steps.packslip.outputs.variants }}
+          resources: ${{ steps.packslip.outputs.resources }}
           upload: "false"
 
       # On a rerun the release may be there already, a draft if an upload
@@ -369,7 +390,8 @@ jobs:
         run: git push
 
   # mise as users run it, on what was published: it verifies the packslip
-  # bundle (signed by this workflow, on this tag) and installs both flavors.
+  # bundle (signed by this workflow, on this tag) and installs both flavors,
+  # with the entry points, the man pages and the completions.
   mise:
     needs: [check, release]
     runs-on: ubuntu-24.04
@@ -403,5 +425,12 @@ jobs:
               exit 1
             fi
             mise exec -- git-issue completion bash > /dev/null
+            # The entry points on PATH, the man pages on MANPATH.
+            mise exec -- git-issue-ls --help > /dev/null
+            manpath=$(mise exec -- printenv MANPATH || true)
+            if ! (IFS=:; for d in $manpath; do [ -f "$d/man1/git-issue-ls.1" ] && exit 0; done; exit 1); then
+              echo "::error::No MANPATH directory has git-issue-ls.1: $manpath"
+              exit 1
+            fi
             cd ..
           done

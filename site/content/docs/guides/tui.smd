@@ -44,7 +44,42 @@ edited in place. Descriptions and comments are rendered as Markdown:
 headings, emphasis, code, lists, quotes, tables and links. `r` shows them
 as written.
 
+Images an issue's text links among its attachments (`![shot](attachment:<id>)`,
+the `<img>` tags GitHub writes for pasted images, or a GitHub, Codeberg,
+Forgejo or Gitea image URL a mirror downloaded) are drawn in
+place in terminals with the kitty graphics protocol (Ghostty, kitty,
+WezTerm): PNGs, scaled down to the width, at most 24 rows tall. Bytes not
+in the clone yet are fetched in the background, as `git issue attach
+fetch` would. Elsewhere, and for JPEG and WebP, a caption names the
+attachment.
+
 [An issue with its description rendered as Markdown](<$image.siteAsset('screens/markdown.png').size(1600, 965).alt('An issue with its description rendered as Markdown')>)
+
+## [Editor integration]($heading.id('editor-integration'))
+
+The editor integration edits descriptions and comments in your editor
+instead of the TUI's dialog. For now that editor is
+[Flow Control](https://github.com/neurocyte/flow): run the TUI in a
+terminal of flow, where `FLOW_TERMINAL` is set. There is nothing to set
+up: start `git issue tui` (or `git issue`) from flow's terminal.
+
+- `e`, or a click on the description, opens it in flow; `c` opens a new
+  comment there. The TUI writes the text to a file in the git directory
+  and runs `flow FILE`, which opens it in the flow you are in. Its dialog
+  waits meanwhile.
+- `ctrl+o` asks for it: in an issue, for the description, or for a new
+  comment when Activity is focused; in the TUI's dialog, for the text
+  typed so far. Without an editor integration, the status bar says so.
+- Saved and closed, the text is written to the issue. Closed without
+  saving, or `esc` in the TUI's dialog, cancels, and the file is removed.
+  Sent from the dialog with `ctrl+o`, it returns to the dialog instead,
+  with its text.
+- Where flow can't open it (not on `PATH`, say), the status bar says why
+  and the dialog edits the text as before.
+
+In flow every editor selection works too, so it is also a way to copy any
+part of a description: open it with `e`, select and copy, close without
+saving.
 
 # [Copying]($heading.id('copying'))
 
@@ -52,7 +87,14 @@ as written.
 description, its links and its `git issue show` command, and copies the
 one you pick. In an issue, ⧉ on the description or a comment copies it as
 written, and a click on the `#ID` or a forge link copies that; a click on
-the status bar's message copies the message. The copy goes through the
+the status bar's message copies the message. To copy part of a text, `v`
+selects a block of it (a line, a list item, a heading), `j` and `k` move
+the selection's end, `o` its other end, and `y` copies those lines as
+written, a code block with its fences. A right click offers what can be
+copied where it is: on a line of a description or comment, that line as
+written, its links, the whole text, or a selection starting there; on an
+issue, anywhere, what `C` offers; on the status bar, the message. The
+copy goes through the
 terminal (OSC 52), so it works over ssh too, where the terminal allows it.
 
 # [Milestones and the timeline]($heading.id('milestones-and-the-timeline'))

@@ -164,7 +164,6 @@ pub fn run(
         wanted(B, ctx, r, .send);
         return common.exit_error;
     }
-    if (!@import("cmd/mirror.zig").canPublish(B, ctx, &conn.forge)) return common.exit_error;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{
         .remote = sender.remoteKeyOf(arena, remote) catch return common.oom(ctx.err),
@@ -264,7 +263,6 @@ pub fn asAuthor(
     const site = r.forge.displayName();
     var conn = authorConnection(B, ctx, remote, r) orelse return;
     defer conn.deinit();
-    if (!@import("cmd/mirror.zig").canPublish(B, ctx, &conn.forge)) return;
     const key = sender.remoteKeyOf(arena, remote) catch return;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{ .remote = key, .mode = .author }) catch |e| {

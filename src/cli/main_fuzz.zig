@@ -792,7 +792,11 @@ fn fuzzCommands(
     const work_count = rand.intRangeAtMost(usize, 1, 3);
     var world = try commandsWorld(arena, rand, work_count);
 
-    var checker: PushChecker = .{ .rand = rand, .identity = world.identity.email };
+    var checker: PushChecker = .{
+        .rand = rand,
+        .identity = world.identity.email,
+        .arena = arena,
+    };
     push_checker = &checker;
     GitSim.receive_hook = checker.hook();
     defer {
@@ -2280,12 +2284,23 @@ fn reject(report: oracle.Report) CaseError {
 /// engine and by the oracle, which must agree; under a permissive policy an
 /// honest sync must pass (format.md §11). Pushes are never refused here,
 /// so the rest of the case runs as before.
+///
+/// So a refused push still lands, and clones fetch what a checking hub
+/// would never have had: an upstream merge of a purged comment's rewrite
+/// with the history it replaced, say. An honest sync that pushes such
+/// commits back (after the hub was rewound) is refused for them, rightly.
+/// What a refused dishonest push was flagged for is remembered, and an
+/// honest push isn't held to pass for the same problem at the same commit.
 const PushChecker = struct {
     rand: std.Random,
     identity: []const u8,
+    /// Outlives each push: the case's.
+    arena: Allocator,
     /// A sync or push command is running: its pushes are honest.
     honest: bool = false,
     failed: bool = false,
+    /// `kind@commit` of the problems that refused a dishonest push.
+    refused: std.StringHashMapUnmanaged(void) = .empty,
 
     fn hook(c: *PushChecker) GitSim.ReceiveHook {
         return .{ .context = c, .receive = receive };
@@ -2374,7 +2389,14 @@ const PushChecker = struct {
         };
 
         for (got, want) |g, w| {
-            if (!w.skip) try compareVerdict(arena, g, w, honest and permissive);
+            if (w.skip) continue;
+            try c.compareVerdict(arena, g, w, honest and permissive);
+            if (!honest and !g.accept) for (g.problems) |p| {
+                if (!p.rejects) continue;
+                const cm = p.commit orelse continue;
+                const key = try problemKey(c.arena, p.kind, cm);
+                try c.refused.put(c.arena, key, {});
+            };
         }
     }
 
@@ -2397,6 +2419,7 @@ const PushChecker = struct {
 
     /// `must_pass`: an honest push under a permissive policy.
     fn compareVerdict(
+        c: *const PushChecker,
         arena: Allocator,
         g: issuez.push_check.Verdict,
         w: oracle.push_check.Expect,
@@ -2469,10 +2492,13 @@ const PushChecker = struct {
                 countOutcome("(push check: " ++ f ++ ")", true);
         }
         if (must_pass and !g.accept) {
-            const only_numbers = for (g.problems) |p| {
-                if (p.rejects and p.kind != .number_taken) break false;
+            // A number taken meanwhile, or what the hub already refused.
+            const excused = for (g.problems) |p| {
+                if (!p.rejects or p.kind == .number_taken) continue;
+                const cm = p.commit orelse break false;
+                if (!c.refused.contains(try problemKey(arena, p.kind, cm))) break false;
             } else true;
-            if (!only_numbers) {
+            if (!excused) {
                 std.debug.print("  an honest push of {s} was refused: {s}\n", .{
                     g.update.ref,
                     try std.mem.join(arena, ",", kinds.items),
@@ -2482,6 +2508,14 @@ const PushChecker = struct {
         }
     }
 };
+
+fn problemKey(
+    arena: Allocator,
+    kind: issuez.push_check.ProblemKind,
+    commit: Oid,
+) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{t}@{f}", .{ kind, commit });
+}
 
 var push_checker: ?*PushChecker = null;
 

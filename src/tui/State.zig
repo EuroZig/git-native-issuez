@@ -15,6 +15,7 @@ const text_mod = @import("text.zig");
 const list_view = @import("list_view.zig");
 const board_view = @import("board_view.zig");
 const detail_view = @import("detail_view.zig");
+const context_menu = @import("context_menu.zig");
 const milestones_view = @import("milestones_view.zig");
 const milestone_view = @import("milestone_view.zig");
 const milestone_filter = @import("milestone_filter.zig");
@@ -55,8 +56,11 @@ pub const Action = union(enum) {
     milestone_link: struct { id: Id, link: store.MilestoneLink },
     state: struct { id: Id, state: []const u8 },
     comment: struct { id: Id, text: []const u8 },
-    /// The open `Editor`'s text into the user's editor, when they have one.
+    /// The open `Editor`'s text into the user's editor, when they have one
+    /// (the editor integration): as `e` and `c` open it.
     external_edit,
+    /// The same, asked for with ctrl+o: without an editor, says so.
+    open_editor,
     /// Stops waiting for the user's editor, and closes the `Editor`.
     cancel_external_edit,
     /// Close an open issue, reopen a done one.
@@ -231,6 +235,8 @@ modal_tip: ?ModalTip = null,
 /// Strings of the open modal and its action.
 modal_arena: std.heap.ArenaAllocator,
 hits: ui.Hits = .{},
+/// Set by the terminal loop where the terminal draws images.
+images: ?ui.Images = null,
 /// One frame's strings, rows and columns. Input reads the rows and
 /// columns of the frame last drawn: what the user sees.
 frame_arena: std.heap.ArenaAllocator,
@@ -691,6 +697,7 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
         .arena = s.frame_arena.allocator(),
         .hits = &s.hits,
         .now = now_s,
+        .images = s.images,
     };
     s.today = .fromUnixLocal(now_s, s.utc_offset_s);
     s.now_s = now_s;
@@ -983,8 +990,11 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         else
             "↑↓ move  + add existing  m move to…  space mark  [ ] prev/next milestone  " ++
                 "n new  N quick add  v split  ⏎ open  esc back",
-        .detail => "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++
-            "A add existing  x close/reopen  t title  r raw  esc back  ? help",
+        .detail => if (s.detail.select != null)
+            "↑↓ j k extend  g G to the start / end  o other end  y ⏎ copy  esc cancel"
+        else
+            "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++
+                "A add existing  x close/reopen  t title  r raw  v select text  esc back  ? help",
     };
     _ = ui.text(bar, 1, 0, hint, .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg });
     // Over the end of the hints, which are cut anyway on most terminals.
@@ -1096,6 +1106,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     if (s.view == .timeline and s.timeline.editing) {
         if (try timeline_view.edit.key(s, k)) |act| return act;
     }
+    // Selecting text: y copies it, not sync.
+    if (s.view == .detail and s.detail.select != null) return detail_view.selectKey(s, k);
     if (k.matches('q', .{})) {
         if (s.view == .detail or s.view == .milestone) {
             s.back();
@@ -1274,6 +1286,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
             return .none;
         },
         .left => {},
+        .right => if (m.type == .press) return s.contextMenu(m, found) else return .none,
         else => return .none,
     }
 
@@ -1385,6 +1398,33 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .copy => |c| copy_mod.clicked(s, c),
         .modal, .backdrop => {},
     }
+    return .none;
+}
+
+/// A right click: what can be copied there, as a menu at the mouse. On
+/// an issue's row or card it selects that issue first, as a click does.
+fn contextMenu(s: *State, m: vaxis.Mouse, found: ?ui.Hits.Found) Allocator.Error!Action {
+    if (s.modal) |*md| {
+        // Another right click moves a right click's menu; others stay.
+        const context = md.* == .menu and md.menu.purpose == .context;
+        if (!context) return .none;
+        s.closeModal();
+    }
+    // Not when it is the message it offers.
+    const on_status = if (found) |h| h.target.eql(.{ .copy = .status }) else false;
+    if (!on_status) s.clearStatus();
+    if (found) |h| switch (h.target) {
+        .row => |r| _ = list_view.click(s, r, false),
+        .card => |c| _ = board_view.click(s, c, false),
+        .mrow => |r| _ = milestone_view.click(s, r, false),
+        .tl_row => |r| _ = try timeline_view.click(s, r, h.x, false),
+        else => {},
+    };
+    // Selecting isn't the start of a drag.
+    s.drag = null;
+    s.timeline.bar_drag = null;
+    s.timeline.row_drag = null;
+    try context_menu.open(s, m, found);
     return .none;
 }
 

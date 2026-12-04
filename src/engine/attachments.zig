@@ -161,6 +161,14 @@ pub fn Attachments(comptime B: type) type {
                 .value = try std.fmt.allocPrint(arena, "{f}", .{s}),
             });
             if (spec.comment) |c| try repo_mod.checkNotBlank(c);
+            // Someone's comment that reads like the tool's subject: marked,
+            // so it stays a comment.
+            if (spec.comment) |c| {
+                if (issue_model.isAttachmentSubject(std.mem.trim(u8, c, " \t\n"))) try tl.append(
+                    arena,
+                    .{ .key = repo_mod.message_key, .value = repo_mod.message_comment },
+                );
+            }
             try self.checkMessage(spec.comment);
             const text = spec.comment orelse
                 (if (specs.len == 1) "Add attachment" else "Add attachments");
@@ -921,6 +929,39 @@ pub fn derivedCommitOf(
         .committer = sig,
         .message = message,
     };
+}
+
+test "attaching without a comment is no comment; the same text written by someone is" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(63);
+    const att = Attachments(GitSim).fromRepo(repo);
+    const created = try repo.create(arena, .{ .title = "Shots" }, .{});
+    const ref = try std.fmt.allocPrint(arena, "refs/issues/{s}", .{created.id});
+    const png: Attachments(GitSim).Input = .{ .name = "a.png", .data = samples.png };
+    const bare = try att.add(arena, ref, .{ .files = &.{png} }, .{});
+    _ = try att.add(arena, ref, .{ .files = &.{png}, .comment = "Add attachment" }, .{});
+    _ = try att.add(arena, ref, .{ .files = &.{png}, .comment = "Before and after" }, .{});
+    _ = try att.remove(arena, ref, &.{bare.ids[0]}, .{}, .{});
+    const issue = try latest(repo, arena, sim, ref);
+    const Kind = issue_model.Comment.Kind;
+    var kinds: [4]Kind = undefined;
+    var n: usize = 0;
+    for (issue.comments) |c| if (c.attachments.len > 0 or
+        issue_model.isAttachmentSubject(c.subject) or
+        std.mem.eql(u8, c.subject, "Before and after"))
+    {
+        kinds[n] = c.kind;
+        n += 1;
+    };
+    try testing.expectEqual(@as(usize, 4), n);
+    try testing.expectEqual(Kind.update, kinds[0]);
+    // Someone's text, the same as the tool's: marked, a comment.
+    try testing.expectEqual(Kind.comment, kinds[1]);
+    try testing.expectEqual(Kind.comment, kinds[2]);
+    try testing.expectEqual(Kind.update, kinds[3]);
+    // The attachment the update added is still the issue's.
+    try testing.expectEqual(@as(usize, 2), issue.attachments.len);
 }
 
 test "add, read, rename, remove" {

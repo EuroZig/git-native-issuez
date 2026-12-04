@@ -8,6 +8,64 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-03
+
+### Added
+
+- The TUI draws image attachments that a description or comment links
+  (`![alt](attachment:<id>)`, the `<img>` tags GitHub writes for pasted
+  images, or a GitHub, Codeberg, Forgejo or Gitea image URL whose bytes a
+  mirror downloaded) in place, in terminals with the kitty
+  graphics protocol (Ghostty, kitty, WezTerm): PNGs, scaled down to the
+  width, at most 24 rows tall, clipped when scrolled. Bytes not in the clone
+  are fetched in the background. Elsewhere, and for JPEG and WebP, the
+  caption names the attachment.
+- docs/mirror.md, the site and the README: setting up issuez-sync for
+  GitHub and Codeberg from this repository's reference setup, with
+  Codeberg's dispatch workflow and a Codeberg-only workflow.
+- In an issue in the TUI, `v` selects part of the description or a
+  comment, a block (a line, a list item, a heading) at a time: `j` and `k`
+  move the selection's end, `o` its other end, and `y` or Enter copies its
+  lines as written, a code block with both fences. Past a text's end the
+  selection goes on in the next one.
+- A right click in the TUI opens a menu of what can be copied there, at
+  the mouse: on a line of a description or comment, the line as written,
+  the links on it, the whole text, or a selection starting there; on an
+  issue's row, card or page, what `C` offers; on the status bar, the
+  message.
+- The TUI's editor integration (descriptions and comments in flow, in a
+  Flow Control terminal) also starts on request: `ctrl+o` in an issue
+  sends the description, or a new comment with Activity focused, and in
+  the description or comment dialog the text typed so far. Cancelled in
+  the editor, text sent from the dialog returns to it. Without an editor
+  integration, the status bar says so.
+
+### Fixed
+
+- A comment whose first paragraph spans several lines (a Markdown list,
+  say) keeps its line breaks. Its text was rebuilt from git's one-line
+  subject, so a rewrite joined them: when a mirror downloaded a comment's
+  image and relinked it, sync wrote the joined text back to the forge.
+  `show`, the TUI's comments and copy, the C API and the MCP server's
+  comment `subject` give the text as written, too.
+- mise (`packslip:EuroZig/git-native-issuez`) puts the
+  `git-issue-<command>` entry points on `PATH` and the man pages on
+  `MANPATH` too, on Linux and macOS: the release's packslip bundle lists
+  them. Installed with 0.7.0, mise found `git-issue` and its completions
+  only.
+- A commit that only adds or removes attachments, with the subject the tool
+  writes for it ("Add attachment"), is an update, not a comment: a mirror
+  downloading a forge's image no longer posts "Add attachment" back to the
+  forge as a comment, and `git issue attach add` without `-m` adds no
+  comment. A comment with images that reads like that subject is marked
+  `X-Message: comment` and stays one.
+- A clone without push access sends to a public primary mirror while
+  `.gitissuez` names other mirrors too. Sending, which only ever goes to
+  the primary and only with your own issues and comments, ran the mirrors'
+  visibility check, which took every other mirror for a possibly private
+  source and refused. The check's error now names the private or unchecked
+  mirror, or the git remote, instead of "another mirror or the git remote".
+
 ## [0.7.0] - 2026-12-03
 
 One `git issue sync` keeps this repository, its git remote and GitHub,

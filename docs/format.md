@@ -83,8 +83,12 @@ or `refs/attachments/` directly.
   without the trailer block) is a comment someone wrote, even when the
   commit also sets fields. Without it, a commit whose only text is its
   subject and that sets fields reads as the writer's own description of
-  the change ("Close issue"), as format 1 does. Writers add it whenever a
-  comment and field trailers share a commit. It describes its commit and
+  the change ("Close issue"), as format 1 does. So does a commit that only
+  adds or removes attachments (§7) with one of the subjects the tool writes
+  for that ("Add attachment", "Add attachments", "Remove attachment",
+  "Remove attachments", "Rename attachment", "Update attachments") and no
+  body. Writers add it whenever a comment and field trailers share a
+  commit, or a comment with images reads like one of those subjects. It describes its commit and
   is not an issue field. A description edit (§5) can't carry a comment:
   its text is the description.
 - `X-Purged: true` and `X-Rewritten-From: <full oid>` are written by a

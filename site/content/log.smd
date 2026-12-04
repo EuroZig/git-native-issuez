@@ -16,6 +16,31 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.7.1]($section.id('v0.7.1').data('date','2026-12-03'))
+
+- **Images in the terminal UI:** image attachments a description or
+  comment links, also as GitHub's `<img>` tags or a forge's image URL a
+  mirror downloaded, are drawn in place in Ghostty, kitty and WezTerm
+  (PNGs). Missing bytes are fetched in the background.
+- **Copying part of a text:** in an issue, `v` selects lines of the
+  description or a comment and `y` copies them as written; a right click
+  offers what can be copied where it is: the line, its links, the text,
+  the issue's ID, title or branch.
+- **Editor integration:** in a Flow Control terminal, `ctrl+o` sends a
+  description or comment to flow on request, also from the TUI's dialog.
+- **Comments keep their Markdown:** a first paragraph over several lines,
+  such as a list, stays as written. Sync joined its lines when it relinked
+  a comment's image and wrote that back to the forge.
+- **No "Add attachment" comments:** a mirror that downloads a forge's
+  image no longer posts "Add attachment" back as a comment.
+- **Sending without push access:** your issues go to a public primary
+  mirror even when `.gitissuez` names other mirrors. A refusal of the
+  visibility check names the mirror or remote it is about.
+- **CI on GitHub and Codeberg:** the mirroring guide shows the reference
+  issuez-sync setup for both, with Codeberg's dispatch workflow.
+- **mise:** the `git-issue-<command>` entry points and the man pages come
+  with it too, on Linux and macOS.
+
 # [v0.7.0]($section.id('v0.7.0').data('date','2026-12-03'))
 
 - **Forge sync:** one `git issue sync` keeps the repository, its git remote

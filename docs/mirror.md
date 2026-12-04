@@ -181,7 +181,9 @@ show the private one's issues. Selecting only a public mirror does not
 bypass this check: a configured source whose visibility was not checked
 is treated as potentially private, and so is a git remote that isn't one
 of the mirrors run (another server, a path): its issues may be private
-too. Standalone export and contributor delivery use the same check.
+too. The error names the source it means. Standalone export uses the
+same check. Contributor delivery doesn't: it sends only your own issues
+and comments, and only to the primary mirror.
 
 ### The hub
 
@@ -555,7 +557,7 @@ jobs:
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.0'
+          version: '0.7.1'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -567,7 +569,7 @@ jobs:
         if: github.event_name == 'repository_dispatch'
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.0'
+          version: '0.7.1'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
@@ -576,7 +578,7 @@ jobs:
         if: github.event.schedule == '17 * * * *'
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.0'
+          version: '0.7.1'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
@@ -585,7 +587,7 @@ jobs:
         if: github.event.schedule == '41 3 * * *'
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.0'
+          version: '0.7.1'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -597,7 +599,7 @@ jobs:
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.7.0'
+          version: '0.7.1'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -670,6 +672,101 @@ covers the forge the workflow runs on.
 | `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 75 try again later |
 | `changed` | `true` when the run changed something here or on a forge |
 | `result` | `git issue sync --json`'s result |
+
+#### GitHub and Codeberg
+
+The reference setup runs on GitHub, with GitHub as the primary. Codeberg
+(or another Forgejo or Gitea) joins it with three changes:
+
+1. Name it in `.gitissuez`:
+
+   ```ini
+   [mirror "codeberg"]
+   	url = forgejo:acme/app
+   ```
+
+2. Give the workflow a token for it, of a dedicated mirror account with
+   access to that repository only ([auth.md](auth.md#the-tokens-to-make)):
+   a secret `CODEBERG_TOKEN`, and in every step that syncs
+
+   ```yaml
+             tokens: |
+               codeberg: ${{ secrets.CODEBERG_TOKEN }}
+   ```
+
+   The hourly and daily runs then pick up what changed on Codeberg too.
+
+3. To mirror a Codeberg issue within a minute, as GitHub's own events do,
+   let Codeberg's events start GitHub's run: enable Actions for the
+   Codeberg repository (its settings, Units) and add
+   `.forgejo/workflows/issuez-dispatch.yml` there. It posts a
+   `repository_dispatch`, which the reference workflow's "Another forge's
+   issue" step takes. `ISSUEZ_DISPATCH_TOKEN` is a fine-grained GitHub
+   token for the one repository with *Contents: read and write* (Forgejo
+   refuses secret names starting with `GITHUB_`):
+
+   ```yaml
+   on:
+     issues:
+     issue_comment:
+   jobs:
+     dispatch:
+       if: github.event.issue.pull_request == null
+       runs-on: codeberg-tiny          # Codeberg's hosted runners; any runner does
+       steps:
+         - env:
+             TOKEN: ${{ secrets.ISSUEZ_DISPATCH_TOKEN }}
+             ISSUE: ${{ github.event.issue.html_url }}
+           run: |
+             curl -fsS -X POST https://api.github.com/repos/acme/app/dispatches \
+               -H "Authorization: Bearer $TOKEN" \
+               -H "Accept: application/vnd.github+json" \
+               -d "{\"event_type\":\"issuez-sync\",\"client_payload\":{\"issue\":\"$ISSUE\"}}"
+   ```
+
+   The mirror's own writes on Codeberg start it too; the run they cause
+   finds nothing to do. With a dedicated mirror account, skip them with
+   `github.actor != '<the account>'` in the `if`.
+
+#### On Codeberg
+
+Without GitHub Actions, the same action runs in Forgejo Actions, from its
+copy on Codeberg (the same tags). In `.forgejo/workflows/issuez.yml` of
+the Codeberg repository, with Codeberg as the primary in `.gitissuez`,
+`CODEBERG_TOKEN` the mirror account's token there and, for a GitHub
+mirror, `GH_MIRROR_TOKEN` a token of a GitHub mirror account with
+*Issues: read and write* on that repository:
+
+```yaml
+name: issuez
+on:
+  issues:
+  issue_comment:
+  schedule:
+    - cron: "17 * * * *"
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+concurrency:
+  group: issuez-sync
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.event.issue.pull_request == null
+    runs-on: codeberg-tiny
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - uses: https://codeberg.org/EuroZig/issuez-sync@v1
+        with:
+          mode: ${{ github.event.issue && 'issue' || (github.event.schedule == '41 3 * * *' && 'full' || 'incremental') }}
+          issue: ${{ github.event.issue.html_url }}
+          token: ${{ secrets.CODEBERG_TOKEN }}
+          tokens: |
+            github: ${{ secrets.GH_MIRROR_TOKEN }}
+```
+
+Codeberg's hosted runners (`codeberg-tiny`) must be enabled for the
+repository; a runner of your own works with its label instead. Start with
+a run by hand with `dry-run: true` added.
 
 ### One issue, from an event
 

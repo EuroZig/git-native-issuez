@@ -111,6 +111,8 @@ pub const Purpose = union(enum) {
     mirror: mirror_setup.Purpose,
     /// The chosen value to the clipboard (C).
     copy,
+    /// A right click's: a value to the clipboard, or a selection there.
+    context: @import("context_menu.zig").At,
     /// The colors (P).
     theme,
 
@@ -126,7 +128,7 @@ pub const Purpose = union(enum) {
             .move, .pane_pick, .quick_add, .add_to, .adopt => null,
             .stage_date, .stage_estimate, .stage_ms_due, .stage_milestone, .stage_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
-            .import_source, .import, .token, .mirror, .copy, .theme => null,
+            .import_source, .import, .token, .mirror, .copy, .context, .theme => null,
         };
     }
 };
@@ -155,6 +157,9 @@ pub const Editor = struct {
     purpose: Purpose,
     /// The text is open in the user's editor: `App.editor_runner`.
     waiting: bool = false,
+    /// Sent to the editor from this dialog (ctrl+o): cancelled there, it
+    /// comes back here instead of closing.
+    back_here: bool = false,
 
     /// The file the user's editor opens, in the git directory.
     pub fn fileName(e: *const Editor, a: Allocator) Allocator.Error![]const u8 {
@@ -186,6 +191,9 @@ pub const Menu = struct {
     selected: u16 = 0,
     scroll: u16 = 0,
     purpose: Purpose,
+    /// The screen cell it opens at, below and right of it where there is
+    /// room (a right click's); null: centered.
+    at: ?struct { col: i32, row: i32 } = null,
 
     pub const Option = struct {
         label: []const u8,
@@ -378,7 +386,7 @@ pub const Modal = union(enum) {
             .editor => |*e| if (e.waiting)
                 "esc cancel"
             else
-                "ctrl+s save  esc cancel  (⏎ new line)",
+                "ctrl+s save  ctrl+o in your editor  esc cancel  (⏎ new line)",
             .menu => "↑↓ j k choose  a letter jumps  ⏎ select  esc cancel",
             .form => "tab/↑↓ next field  ←→ choose  ctrl+s create  esc cancel",
             .milestone_form => "tab/↑↓ next field  ctrl+s save  esc cancel",
@@ -935,6 +943,9 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!Action {
                 closeOrAsk(s, changed, ask, .{});
             } else if (save) {
                 return submit(s);
+            } else if (k.matches('o', .{ .ctrl = true })) {
+                e.back_here = true;
+                return .open_editor;
             } else {
                 s.discard_armed = false;
                 _ = try e.input.key(gpa, a, k);
@@ -1170,6 +1181,8 @@ pub fn editedElsewhere(s: *AppState, result: EditorResult) Allocator.Error!Actio
             return submit(s);
         },
         .cancelled => {
+            // Sent from the dialog: back to it, with its text.
+            if (e.back_here) return s.noted("not saved in your editor: edit it here", .{});
             s.closeModal();
             return s.noted("cancelled", .{});
         },
@@ -1299,6 +1312,7 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             return .none;
         },
         .copy => @import("copy.zig").chosen(s, o),
+        .context => |at| @import("context_menu.zig").chosen(s, at, o),
         .theme => s.chooseTheme(std.meta.stringToEnum(user_state.Theme, o.value).?),
         .view_key => |name| return .{ .save_view = .{
             .slot = custom_view.slotOf(o.value[0]).?,
@@ -1620,11 +1634,22 @@ fn drawEditor(f: ui.Frame, win: ui.Window, e: *Editor) Allocator.Error!void {
     try buttons(f, inner, inner.height -| 1, "Save  ctrl+s");
 }
 
+/// A `w` by `h` box at the screen cell `col`, `row`: below and right of
+/// it, else above or left, inside `win`.
+fn near(win: ui.Window, col: i32, row: i32, w: u16, h: u16) ui.Window {
+    const x0: i32 = col - win.x_off;
+    const y0: i32 = row - win.y_off;
+    const x = std.math.clamp(x0, 0, @max(@as(i32, win.width) - w, 0));
+    const below = y0 + 1;
+    const y = if (below + h <= win.height) below else @max(y0 - h, 0);
+    return win.child(.{ .x_off = @intCast(x), .y_off = @intCast(y), .width = w, .height = h });
+}
+
 fn drawMenu(f: ui.Frame, win: ui.Window, m: *Menu) Allocator.Error!void {
     var w: u16 = @intCast(@min(win.gwidth(m.title) + 6, 60));
     for (m.options) |o| w = @max(w, @as(u16, @intCast(@min(win.gwidth(o.label) + 8, 60))));
     const h: u16 = @intCast(@min(m.options.len + 2, win.height -| 2));
-    const box = ui.centered(win, w, h);
+    const box = if (m.at) |at| near(win, at.col, at.row, w, h) else ui.centered(win, w, h);
     const inner = ui.panel(box, m.title, .{ .bg = palette.panel_bg });
     const rows = inner.height;
     if (m.selected < m.scroll) m.scroll = m.selected;
@@ -2414,9 +2439,15 @@ const help_lines = [_][]const u8{
     "  s state  w workflow  p priority  u assignee  l labels  m milestone",
     "  P parent  b blocked by  S start  d due  E estimate  o go to parent",
     "  r               Markdown as written / rendered",
+    "  ctrl+o          the description, or a comment with Activity focused, in your",
+    "                  editor (editor integration: flow in a Flow Control terminal);",
+    "                  in the dialog, its text",
+    "  v               select text: j k extend, o other end, y copies it as written",
     "  C               copy: ID, title, reference, branch name, description, link",
     "                  (also in lists and on the board); ⧉ copies a description or",
     "                  comment, a click on #ID the ID, on a link the link",
+    "  right click     copy what is there: a line as written, its links, the text,",
+    "                  the issue's ID, title, branch…; or select from that line",
     "  esc ← h         back",
     "",
     "Milestones",

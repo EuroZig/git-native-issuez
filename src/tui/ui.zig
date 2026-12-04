@@ -211,6 +211,9 @@ pub const Frame = struct {
     hits: *Hits,
     /// Unix seconds, for relative times.
     now: i64,
+    /// Attachments drawn as images; null where the terminal can't (and in
+    /// tests): their captions show instead.
+    images: ?Images = null,
 
     pub fn hit(f: Frame, win: Window, target: Target) Allocator.Error!void {
         return f.hits.add(f.gpa, win, target);
@@ -218,6 +221,28 @@ pub const Frame = struct {
 
     pub fn fmt(f: Frame, comptime format: []const u8, args: anytype) []const u8 {
         return std.fmt.allocPrint(f.arena, format, args) catch "…";
+    }
+};
+
+/// Image attachments on the terminal, by the kitty graphics protocol. The
+/// terminal loop implements it; the views only place what it gives.
+pub const Images = struct {
+    context: *anyopaque,
+    loadFn: *const fn (
+        context: *anyopaque,
+        issue_id: []const u8,
+        a: issuez.model.issue.Attachment,
+    ) ?vaxis.Image,
+
+    /// `a`, of the issue `issue_id`, on the terminal, sent there the first
+    /// time; null when it can't be shown (not a PNG, the terminal refused,
+    /// or its bytes aren't here: they are fetched, and the view drawn again).
+    pub fn load(
+        self: Images,
+        issue_id: []const u8,
+        a: issuez.model.issue.Attachment,
+    ) ?vaxis.Image {
+        return self.loadFn(self.context, issue_id, a);
     }
 };
 

@@ -47,6 +47,7 @@ It reads and writes the format of
   - [Coding agents (MCP)](#coding-agents-mcp)
   - [Scripts and other tools](#scripts-and-other-tools)
   - [GitHub, Gitea and Forgejo](#github-gitea-and-forgejo)
+  - [Mirroring in CI: GitHub and Codeberg](#mirroring-in-ci-github-and-codeberg)
 - [Using the library](#using-the-library)
 - [Docs](#docs)
 - [Installing in detail](#installing-in-detail)
@@ -157,7 +158,22 @@ the same on a terminal, and prints the text as written into a pipe or a
 file, or with `--raw`; `--color never` or `NO_COLOR` leaves the styling
 out, `--color always` renders into a pipe too. The Markdown is
 [markdownz](https://github.com/StaffinityAI/markdownz)'s: no raw HTML,
-entities or bare URLs.
+entities or bare URLs. In the TUI, image attachments the text links
+(also as GitHub's `<img>` tags) are drawn in place where the terminal has
+the kitty graphics protocol (Ghostty, kitty, WezTerm), PNGs for now.
+
+The editor integration edits descriptions and comments in your editor,
+for now [Flow Control](https://github.com/neurocyte/flow): run the TUI in
+a terminal of flow (where `FLOW_TERMINAL` is set), with nothing to set up.
+`e`, a click on the description, or `c` for a comment opens the text as a
+file in flow (`flow FILE`, the file in the git directory), and the TUI's
+dialog waits. `ctrl+o` does it on request: in an issue, for the
+description (or a new comment with Activity focused), and in the dialog,
+for the text typed so far. Saved and closed, the text is written; closed
+without saving, or `esc` in the dialog, cancels, or returns to the dialog
+it was sent from. Where flow can't open it, the dialog edits it as before.
+In flow, every editor selection works too: select the part you want, copy
+it, and close without saving.
 
 The board (`2`) is in your order: drag a card to a place in its column or
 in another one, where a line shows where it lands, or move it with `J` and
@@ -207,7 +223,10 @@ batch mode unless you set your own ssh command, so a key needs an agent.
 `C` copies the selected issue's ID, title, `#id title`, a branch name,
 description, links or `git issue show` command; in an issue, ⧉ copies the
 description or a comment as written, and a click copies an `#ID`, a forge
-link or the status bar's message. The copy goes through the terminal
+link or the status bar's message. To copy part of a text, `v` selects it a
+line at a time (`j` `k`, then `y`), and a right click offers the line
+under the mouse as written, its links, the whole text and the issue's
+ID, title or branch. The copy goes through the terminal
 (OSC 52), so it works over ssh where the terminal allows it.
 
 The colors follow the terminal's light or dark theme, also when it
@@ -326,6 +345,27 @@ installed after this one into the same prefix overwrites ours (run
 [Platform Bridges](https://github.com/remenoscodes/git-native-issue#platform-bridges)
 cover providers, tokens and options.
 
+### Mirroring in CI: GitHub and Codeberg
+
+The [issuez-sync](https://github.com/marketplace/actions/issuez-sync)
+action runs `git issue sync` in GitHub Actions or Forgejo Actions: an
+issue's event mirrors that issue within a minute, an hourly and a daily
+run catch the rest. This repository's own setup is the reference to copy:
+[`.gitissuez`](.gitissuez) names the forges,
+[`.github/workflows/issuez.yml`](.github/workflows/issuez.yml) sets every
+input of the action and reads every output.
+
+- **GitHub:** copy both files and change the mirror's `url`; the job's own
+  token is enough. Start with **Run workflow** and `dry-run` on.
+- **Codeberg too:** add it to `.gitissuez`, a mirror account's token to
+  `tokens` (`codeberg: ${{ secrets.CODEBERG_TOKEN }}`), and on Codeberg a
+  small workflow that hands its issue events to GitHub's run.
+- **Codeberg only:** the same action in Forgejo Actions,
+  `uses: https://codeberg.org/EuroZig/issuez-sync@v1`.
+
+The steps, both workflows and the action's inputs and outputs:
+[docs/mirror.md, The reference setup](docs/mirror.md#the-reference-setup).
+
 ## Using the library
 
 Add the package with `zig fetch --save <url>` and import the `issuez`
@@ -412,8 +452,8 @@ docs under `share/`. The Windows archive has `git-issue.exe` only: run
 one by hand, unpack it into a prefix with `bin/` on your `PATH`:
 
 ```sh
-gh release download v0.7.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
-tar -xzf git-native-issuez-0.7.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+gh release download v0.7.1 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+tar -xzf git-native-issuez-0.7.1-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
 ```
 
 On macOS, an archive downloaded with a browser is quarantined and
@@ -425,7 +465,7 @@ On macOS, an archive downloaded with a browser is quarantined and
 It downloads the latest release for your machine, checks it against
 `SHA256SUMS` and unpacks it into `~/.local`.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.0`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.1`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - It doesn't touch your shell configuration: if `~/.local/bin` isn't on
@@ -450,20 +490,31 @@ git-native-issuez up to date with your other packages. A Homebrew without
 
 ### mise
 
-[mise](https://mise.jdx.dev) installs the release archives with its
-`github` backend. Name the archive in `mise.toml`: a release also has
-`libissuez` archives, which mise would otherwise pick.
+[mise](https://mise.jdx.dev) installs and verifies releases with its
+`packslip` backend: each release from 0.7.0 on carries a bundle that the
+release workflow signs, `packslip.sigstore.json`. mise checks that this
+repository's release workflow signed it and that the archive matches, then
+puts `git-issue` on `PATH` with the bash, zsh and fish completions. From
+0.7.1, also the `git-issue-<command>` entry points and the man pages on
+Linux and macOS (the Windows archive has neither).
 
-```toml
-[tools."github:EuroZig/git-native-issuez"]
-version = "latest"
-asset_pattern = "git-native-issuez-*-full-{{ arch(x64='x86_64', arm64='aarch64') }}-{{ os() }}.tar.gz"
+```sh
+mise use packslip:EuroZig/git-native-issuez
 ```
 
-Then `mise install`. Write `minimal` for `full` for the CLI only. mise puts
-the archive's `bin/` on `PATH`, `git-issue-<command>` entry points included,
-and `mise upgrade` keeps it up to date. This works on Linux and macOS; for
-Windows, take the `.zip` archive.
+Or in `mise.toml`:
+
+```toml
+[tools]
+"packslip:EuroZig/git-native-issuez" = "latest"
+# The CLI only:
+# "packslip:EuroZig/git-native-issuez" = { version = "latest", variant = "minimal" }
+```
+
+mise offers a new release as `latest` a day after it is out (its
+`minimum_release_age`); name the version to take it sooner. mise keeps one
+install per version, so to change the variant of an installed version, run
+`mise install --force`. `mise upgrade` keeps it up to date.
 
 ### From source
 

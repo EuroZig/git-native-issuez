@@ -176,9 +176,9 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         const ids = try rt.strs(a, c.attachments);
         const body = try std.mem.join(a, "\n", c.body);
         const full = if (body.len == 0)
-            c.subject
+            c.head
         else
-            try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ c.subject, body });
+            try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ c.head, body });
         try comment_of.append(a, comments.items.len);
         try comments.append(a, .{ .attachment_ids = ids.ptr, .public = .{
             .id = rt.oidOf(c.oid),

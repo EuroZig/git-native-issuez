@@ -324,7 +324,10 @@ pub fn run(
             },
         };
     if (!flags.dry_run) {
-        const hub = remoteUnchecked(B, ctx, local_repo.backend, remote, mirrors);
+        const hub = if (remoteUnchecked(B, ctx, local_repo.backend, remote, mirrors))
+            remote
+        else
+            null;
         if (visibilityRefuses(B, ctx, cfg, mirrors, forges, hub)) |no|
             return setupFailed(ctx, flags, no.mirror, no.err, no.problem);
     }
@@ -438,7 +441,9 @@ fn failed(
     return common.exit_error;
 }
 
-/// The same visibility gate for a single-destination export or delivery.
+/// The same visibility gate for a single-destination export. Sending
+/// (`send.zig`) has none: what goes there is only yours, and only to the
+/// primary mirror the project named, or the remote's own forge.
 pub fn canPublish(comptime B: type, ctx: *context.Context(B), forge: *AnyForge) bool {
     const cfg = if (ctx.repo_config) |*c| c else return true;
     if (cfg.mirrors.len == 0) return true;
@@ -451,7 +456,7 @@ pub fn canPublish(comptime B: type, ctx: *context.Context(B), forge: *AnyForge) 
         .url = r.canonical(ctx.arena) catch return false,
     };
     const one: *[1]AnyForge = @ptrCast(forge);
-    return visibilityRefuses(B, ctx, cfg, &.{mirror}, one, false) == null;
+    return visibilityRefuses(B, ctx, cfg, &.{mirror}, one, null) == null;
 }
 
 /// The git remote holds this repository's issues too: one that isn't
@@ -487,21 +492,36 @@ fn visibilityRefuses(
     cfg: ?*const repo_config.RepoConfig,
     mirrors: []const repo_config.Mirror,
     forges: []AnyForge,
-    /// The git remote isn't among `mirrors`: it may be private.
-    hub_unchecked: bool,
+    /// The git remote's name when it isn't among `mirrors`: it may be
+    /// private.
+    hub_unchecked: ?[]const u8,
 ) ?Refusal {
     const configured = if (cfg) |c| c.mirrors else &.{};
-    if (mirrors.len < 2 and configured.len == 0 and !hub_unchecked) return null;
+    if (mirrors.len < 2 and configured.len == 0 and hub_unchecked == null) return null;
     const oom: Refusal = .{ .mirror = mirrors[0].name, .err = error.OutOfMemory };
     const private = ctx.arena.alloc(bool, mirrors.len) catch return oom;
     // Uninspected sources are not proof that the hub has only public data.
-    var any_private = hub_unchecked;
+    // `why` names the first such source, or private mirror, for the error.
+    var why: []const u8 = "";
+    if (hub_unchecked) |name| why = std.fmt.allocPrint(
+        ctx.arena,
+        "the git remote '{s}' wasn't checked and may be private",
+        .{name},
+    ) catch return oom;
+    var any_private = hub_unchecked != null;
     for (configured) |source| {
         for (mirrors) |m| {
             const from = source.repository() catch continue;
             const to = m.repository() catch continue;
             if (from.eql(to)) break;
-        } else any_private = true;
+        } else {
+            if (!any_private) why = std.fmt.allocPrint(
+                ctx.arena,
+                "mirror '{s}' wasn't checked by this run and may be private",
+                .{source.name},
+            ) catch return oom;
+            any_private = true;
+        }
     }
     if (mirrors.len == 1 and !any_private) return null;
     for (forges, private, mirrors) |*f, *p, m| {
@@ -513,6 +533,11 @@ fn visibilityRefuses(
             }) catch {};
             return .{ .mirror = m.name, .err = e, .problem = problem };
         };
+        if (p.* and !any_private) why = std.fmt.allocPrint(
+            ctx.arena,
+            "mirror '{s}' ({s}) is private",
+            .{ m.name, m.url },
+        ) catch return oom;
         any_private = any_private or p.*;
     }
     if (!any_private) return null;
@@ -524,11 +549,10 @@ fn visibilityRefuses(
         const allowed = backend.configGet(ctx.arena, key) catch null;
         if (allowed) |v| if (std.ascii.eqlIgnoreCase(v, "true")) continue;
         ctx.err.print(
-            "error: mirror '{s}' ({s}) is public, and another mirror or the git remote is " ++
-                "private or was not checked: its issues could be published there.\n" ++
-                "       If that is what you want: " ++
-                "git config issue.mirror.{s}.allowPublic true\n",
-            .{ m.name, m.url, m.name },
+            "error: mirror '{s}' ({s}) is public, and {s}:\n" ++
+                "       its issues could be published there. If that is what you want:\n" ++
+                "       git config issue.mirror.{s}.allowPublic true\n",
+            .{ m.name, m.url, why, m.name },
         ) catch {};
         return .{ .mirror = m.name, .err = error.Public };
     }

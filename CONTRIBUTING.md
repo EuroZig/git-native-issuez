@@ -134,6 +134,14 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    only), where issuez-sync installs from when GitHub is down
    (`.github/codeberg-release.sh`, token in the secret `CODEBERG_TOKEN`); if
    only `codeberg` fails, rerunning it uploads what is missing.
+   Before it publishes, `release` signs a packslip bundle,
+   `packslip.sigstore.json`, for mise's `packslip:` backend, and attests
+   the archives; after it, the `mise` job installs both flavors with mise
+   from what was published. mise remembers the workflow that signed a
+   release and refuses one signed by another, so the signing stays in
+   `release.yml`: moving or renaming it makes every mise user confirm the
+   new signer. If only `mise` fails, the release is out; mise offers it as
+   `latest` a day later (its `minimum_release_age`).
    Don't move the Go tags: Go's checksum database remembers a version for good.
    If a job fails after the gate, rerun the failed jobs: `release` takes
    up a release that is already there (it replaces the archives and
