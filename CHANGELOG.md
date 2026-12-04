@@ -46,6 +46,13 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Fixed
 
+- `git issue push-check` refused every push of a mirror's state,
+  `refs/issuez-mirror/<name>`, which sync pushes to its git remote after a
+  mirror run, so a host that checks pushes refused it from everyone. It
+  accepts a create or a fast-forward now, if every new commit holds one
+  file, `state`. The host decides who may push it. On `issuez-host`, the
+  `refs` action decides, which only admins have by default. In the C API,
+  such a verdict's kind is `ISSUEZ_KIND_UNKNOWN`.
 - When a server's hook refused a push, the TUI's status line showed git's
   "failed to push some refs" and hid the hook's reasons. It shows the
   server's `remote: error:` lines now.

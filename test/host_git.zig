@@ -291,6 +291,52 @@ test "refs outside the issues are the admins'" {
     try expectSuccess(try carol.run(&.{ "git", "push", "-q", "origin", "HEAD:refs/heads/main" }));
 }
 
+test "mirror states: the admins' to push, as a mirror run writes them" {
+    var s = try Server.init();
+    defer s.deinit();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    _ = try alice.create("Crash");
+    try expectSuccess(try alice.push());
+    const ref = "refs/issuez-mirror/github";
+    const push = [_][]const u8{ "git", "push", "-q", "origin", ref ++ ":" ++ ref };
+
+    const first = [_][]const u8{ "sh", "-c", mirror_run, "sh", "one" };
+    const next = [_][]const u8{ "sh", "-c", mirror_run, "sh", "one", ref };
+
+    // A user's mirror run can't share its state here.
+    try expectSuccess(try alice.run(&first));
+    try expectRefused(try alice.run(&push), "the policy doesn't let users do refs");
+
+    // An admin's can, and the next run's state fast-forwards it.
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try expectSuccess(try carol.run(&first));
+    try expectSuccess(try carol.run(&push));
+    try expectSuccess(try carol.run(&next));
+    try expectSuccess(try carol.run(&push));
+    const served = try s.sb.run(&.{ "git", "-C", s.served, "rev-parse", ref });
+    const local = try carol.run(&.{ "git", "rev-parse", ref });
+    try testing.expectEqualStrings(local.stdout, served.stdout);
+
+    // Not even an admin pushes a state that isn't one file, or deletes one.
+    const two = [_][]const u8{ "sh", "-c", mirror_run, "sh", "two", ref };
+    try expectSuccess(try carol.run(&two));
+    try expectRefused(try carol.run(&push), "a mirror state commit whose tree isn't one file");
+    const delete = [_][]const u8{ "git", "push", "-q", "origin", ":" ++ ref };
+    try expectRefused(try carol.run(&delete), "deletes a ref");
+}
+
+/// A shell script that writes a state commit as a mirror run does: `$1`
+/// is `one` for the file `state` alone, `two` for a second file next to
+/// it. `$2`, when given, is the parent.
+const mirror_run =
+    \\b=$(printf 'issuez-mirror 1\ncursor %s\n' "$$" | git hash-object -w --stdin)
+    \\e=$(printf '100644 blob %s\tstate' "$b")
+    \\[ "$1" = two ] && e="$e$(printf '\n100644 blob %s\tmore' "$b")"
+    \\t=$(printf '%s\n' "$e" | git mktree)
+    \\c=$(git commit-tree "$t" ${2:+-p "$2"} -m 'Mirror run, github')
+    \\git update-ref refs/issuez-mirror/github "$c"
+;
+
 /// A maintainer's issue, pushed straight into the repository before the
 /// server is set up.
 fn oldHistory(sb: *Sandbox, served: []const u8) anyerror!void {

@@ -19,8 +19,9 @@
 //!
 //! Ref updates: a rewrite or a delete of an issue is `purge`, as is a
 //! tombstone; milestones are `milestones`, attachment refs `attachments`,
-//! and refs outside the issue namespaces `refs`. `refs/meta/public-policy` is
-//! the admins' alone, whatever the rules say.
+//! and mirror states (`refs/issuez-mirror/*`) and refs outside the issue
+//! namespaces `refs`. `refs/meta/public-policy` is the admins' alone,
+//! whatever the rules say.
 //!
 //! The owner of an issue is the ID that holds its root's author email now.
 
@@ -116,6 +117,8 @@ fn Run(comptime B: type) type {
                 .tombstone => try r.check(ref, null, .purge, false),
                 .milestone => try r.check(ref, null, .milestones, false),
                 .attachments => try r.check(ref, null, .attachments, try r.ownsIssue(v.id, null)),
+                // A mirror's state: the mirror is an admin, as a rule.
+                .mirror_state => try r.check(ref, null, .refs, false),
                 .issue => try r.issue(v),
             }
         }
@@ -402,7 +405,6 @@ fn actionsOf(arena: Allocator, denials: []const Denial) ![]const u8 {
         try aw.writer.print("{s}{f}", .{ if (i > 0) " " else "", d.action });
     return aw.written();
 }
-
 
 test "create: users may, with the fields the defaults allow on their own issue" {
     var fx: Fx = undefined;

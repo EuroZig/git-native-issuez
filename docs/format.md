@@ -20,7 +20,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-sync/<remote>/<kind>/{issues,milestones,attachments}/<uuid>` | sync bookkeeping, local only (§8) |
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
-| `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
+| `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote, fast-forward only, so hosts that mirror share it (§11, [mirror.md](mirror.md)) |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -704,9 +704,12 @@ Each update `<old> <new> <ref>` gets a verdict:
   `refs/issuez-*` are ignored: they are the host's business. `issuez-host`
   keeps a repository's policy in one, `refs/meta/public-policy`
   ([hosting.md](hosting.md));
-- the local-only refs (`refs/issuez-*` other than `refs/issuez-purged/`)
-  and names under these prefixes that aren't a canonical UUID are
-  rejected;
+- the local-only refs (`refs/issuez-*` other than `refs/issuez-purged/`
+  and `refs/issuez-mirror/`) are rejected. So are names under these
+  prefixes that aren't a canonical UUID, and names under
+  `refs/issuez-mirror/` that aren't a mirror's name: 1 to 64 of
+  `A-Za-z0-9-_.`, not starting with `.` or `-`, without `..`, and not
+  ending in `.lock`;
 - a delete, and an update whose old tip isn't an ancestor of the new one,
   are rejected, except for purges (below).
 
@@ -780,3 +783,11 @@ a tip a replaced history dropped. So no other commit, an issue's own
 included, can ride along under a derived tip. A derived ref's history is
 checked against the tombstones like an issue's. The LFS
 bytes are not checked: they are the host's LFS server's.
+
+An update of `refs/issuez-mirror/<name>` must be a create or a
+fast-forward. Every new commit has a tree with one entry, `state`, a blob
+with mode `100644`, as a mirror run writes it. The check does not read the
+blob. A state that does not parse is no state, and the next run rebuilds
+it. The commits' authors are not checked, because they are a run's
+bookkeeping and not anyone's issues. Who may push a mirror's state is the
+host's to decide.

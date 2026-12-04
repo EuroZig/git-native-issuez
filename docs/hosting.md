@@ -243,7 +243,8 @@ the actions:
 - `milestones`: push milestones.
 - `numbers`: give issue numbers (`X-Number`).
 - `purge`: push tombstones (format.md §10).
-- `refs`: push refs outside the issue namespaces, for example code.
+- `refs`: push refs outside the issue namespaces, for example code, and a
+  mirror's state (`refs/issuez-mirror/<name>`, see Mirrors).
 - `all`: every action.
 
 `own:` limits an action to the pusher's own issues: the issues whose first
@@ -385,6 +386,33 @@ A plain `git push` of an issue that the server numbered after your last
 push is refused as `(fetch first)`. `git issue sync` fetches and merges
 first, so it does not have this problem.
 
+## Mirrors
+
+A mirror (docs/mirror.md) keeps the issues of a repository the same as on
+GitHub, Gitea or Forgejo. The mirror runs in a clone, for example in CI, and
+can use this server as its git remote.
+
+- After each run, the mirror pushes its state, `refs/issuez-mirror/<name>`,
+  to its git remote. The state is what the forge showed at the last run.
+  With it, every place that runs the mirror starts from the same snapshot.
+  The format check accepts a state only as a create or a fast-forward, with
+  one file, `state`, in each commit (format.md §11). The `refs` action
+  decides who can push it. By default, only admins can.
+- A mirror's pull writes the trailer `Provider-ID`, which links an issue to
+  its copy on a forge. This is the action `field:Provider-ID`. By default,
+  only admins have it, so a user cannot link an issue to another issue on a
+  forge.
+- If the repository's `.gitissuez` names a primary mirror, the issue numbers
+  follow the forge's numbers. Then start the server with
+  `-e ISSUEZ_HOST_NUMBERS=off`, and push the mirror's work with an ID that
+  has the `numbers` action. If the server also gives numbers, a clone can
+  give an issue a number that the server already gave to another issue. The
+  format check refuses that push, so two issues never get the same number,
+  but the mirror's push fails.
+- A mirror's pull writes commits by the issues' authors on the forge. The
+  hook refuses commits whose author email is not one of the pusher's, so a
+  mirror cannot push the issues that it pulls yet (see Not built yet).
+
 ## Repositories
 
 A registry admin creates a repository with a push to a name that does not
@@ -514,6 +542,8 @@ These risks remain:
 - A terminal UI over SSH: sign-up and key management, then the issuez TUI,
   read-only for anonymous keys.
 - Turning numbering off for a repository.
+- A mirror's key that pushes other people's commits, the issues that the
+  mirror pulls from a forge.
 - Deleting attachment bytes that nothing references any more.
 - Reads and pushes over HTTP.
 - Rate limits, IP bans, and links to GitHub accounts by their published keys.
