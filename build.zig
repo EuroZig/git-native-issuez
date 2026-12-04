@@ -387,7 +387,10 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/host_git.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "paths", .module = opts.createModule() }},
+                .imports = &.{
+                    .{ .name = "paths", .module = opts.createModule() },
+                    .{ .name = "issuez", .module = issuez },
+                },
             }),
         });
         test_step.dependOn(&b.addRunArtifact(t).step);
