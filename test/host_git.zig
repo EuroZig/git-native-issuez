@@ -165,6 +165,13 @@ fn expectRefused(out: Sandbox.Output, why: []const u8) !void {
     }
 }
 
+fn expectLacks(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) != null) {
+        std.debug.print("'{s}' in:\n{s}\n", .{ needle, haystack });
+        return error.TestUnexpectedResult;
+    }
+}
+
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, haystack, needle) == null) {
         std.debug.print("'{s}' not in:\n{s}\n", .{ needle, haystack });
@@ -330,48 +337,12 @@ test "forge issues: commits by the forge's users are refused, from an admin too"
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var s = try Server.init();
     defer s.deinit();
-    const a = s.sb.arena();
-    // A forge with one issue by octo and a comment by ada: an import
-    // writes them as a mirror's pull does, by their forge identities and
-    // with Provider-ID.
     var forge: TestServer = undefined;
-    var routes = [_]TestServer.Route{
-        .{
-            .target = "/repos/octo/demo",
-            .body = "{\"id\":1,\"private\":false,\"has_issues\":true}",
-        },
-        .{
-            .target = "/repos/octo/demo/issues?state=open&per_page=100&sort=created&direction=asc",
-            .body =
-            \\[{"number":7,"title":"From the forge","user":{"login":"octo","id":1},
-            \\"labels":[],"state":"open","assignees":[],"comments":1,
-            \\"created_at":"2024-01-01T10:00:00Z","updated_at":"2024-01-01T11:00:00Z",
-            \\"body":"Opened on GitHub."}]
-            ,
-        },
-        .{ .target = "/users/octo", .body = "{\"login\":\"octo\",\"id\":1}" },
-        .{ .target = "/users/ada", .body = "{\"login\":\"ada\",\"id\":2}" },
-        .{
-            .target = "/repos/octo/demo/issues/7/comments?per_page=100",
-            .body =
-            \\[{"id":70,"user":{"login":"ada","id":2},"body":"Same here.",
-            \\"created_at":"2024-01-01T11:00:00Z","updated_at":"2024-01-01T11:00:00Z"}]
-            ,
-        },
-    };
+    var routes = forge_routes;
     try forge.start(testing.io, testing.allocator, &routes);
     defer forge.stop();
-
     var carol = try s.user("carol", carol_email, carol_fp);
-    for ([_][]const u8{
-        "GH_TOKEN",    "GITHUB_TOKEN",  "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-        "GITEA_TOKEN", "FORGEJO_TOKEN", "GITEA_INSTANCE_URL",  "GITEA_CLI_HOST",
-    }) |name| _ = carol.env.swapRemove(name);
-    try carol.env.put("GIT_ISSUE_API_URL", try forge.origin(a));
-    try carol.env.put("GH_TOKEN", "tok");
-    for ([_][]const u8{ "issue.gh", "issue.gt" }) |key|
-        try expectSuccess(try carol.run(&.{ "git", "config", key, "/nonexistent/x" }));
-    try expectSuccess(try carol.issue(&.{ "import", "github:octo/demo" }));
+    try importFrom(&carol, &forge);
     const log = try carol.run(&.{ "git", "log", "--format=%an <%ae>%n%B", "--glob=refs/issues/*" });
     try expectSuccess(log);
     try expectContains(log.stdout, "Provider-ID: github:octo/demo#7");
@@ -384,6 +355,92 @@ test "forge issues: commits by the forge's users are refused, from an admin too"
     const served = try s.sb.run(&.{ "git", "-C", s.served, "for-each-ref", "refs/issues/" });
     try expectSuccess(served);
     try testing.expectEqualStrings("", served.stdout);
+}
+
+test "forge issues: a refused sync offers to send only to a primary mirror" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Server.init();
+    defer s.deinit();
+    var forge: TestServer = undefined;
+    var routes = forge_routes;
+    try forge.start(testing.io, testing.allocator, &routes);
+    defer forge.stop();
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try importFrom(&carol, &forge);
+
+    // No primary mirror: this server is no forge, so the sync asks none
+    // and shows the hook's reasons alone.
+    for (&routes) |*r| r.used = false;
+    const plain = try carol.issue(&.{ "sync", "origin" });
+    try expectRefused(plain, "isn't one of your emails");
+    try expectLacks(plain.stderr, "hint:");
+    for (routes) |r| if (r.used) {
+        std.debug.print("the sync asked the forge for {s}\n", .{r.target});
+        return error.TestUnexpectedResult;
+    };
+
+    // With a primary mirror that this clone trusts, the hint names the
+    // forge and its account, not this server. Without a terminal it only
+    // says how to turn sending on.
+    const config =
+        \\[mirrors]
+        \\    primary = github
+        \\
+        \\[mirror "github"]
+        \\    url = github:octo/demo
+        \\
+    ;
+    const path = try std.fmt.allocPrint(s.sb.arena(), "{s}/.gitissuez", .{carol.dir});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = config });
+    try expectSuccess(try carol.issue(&.{ "mirror", "trust", "--all" }));
+    const offered = try carol.issue(&.{ "sync", "origin" });
+    try expectRefused(offered, "isn't one of your emails");
+    try expectContains(offered.stderr, "hint: you can't push to octo/demo. To send your issues " ++
+        "and comments to GitHub\n      as @carol-gh instead: git config issue.origin.send true");
+}
+
+/// A GitHub with one issue by octo and a comment by ada, where the
+/// token's account, carol-gh, can't push. An import writes them as a
+/// mirror's pull does: by their forge identities, with Provider-ID.
+const forge_routes = [_]TestServer.Route{
+    .{
+        .target = "/repos/octo/demo",
+        .body = "{\"id\":1,\"private\":false,\"has_issues\":true," ++
+            "\"permissions\":{\"push\":false}}",
+    },
+    .{
+        .target = "/repos/octo/demo/issues?state=open&per_page=100&sort=created&direction=asc",
+        .body =
+        \\[{"number":7,"title":"From the forge","user":{"login":"octo","id":1},
+        \\"labels":[],"state":"open","assignees":[],"comments":1,
+        \\"created_at":"2024-01-01T10:00:00Z","updated_at":"2024-01-01T11:00:00Z",
+        \\"body":"Opened on GitHub."}]
+        ,
+    },
+    .{ .target = "/users/octo", .body = "{\"login\":\"octo\",\"id\":1}" },
+    .{ .target = "/users/ada", .body = "{\"login\":\"ada\",\"id\":2}" },
+    .{ .target = "/user", .body = "{\"login\":\"carol-gh\",\"id\":3}" },
+    .{
+        .target = "/repos/octo/demo/issues/7/comments?per_page=100",
+        .body =
+        \\[{"id":70,"user":{"login":"ada","id":2},"body":"Same here.",
+        \\"created_at":"2024-01-01T11:00:00Z","updated_at":"2024-01-01T11:00:00Z"}]
+        ,
+    },
+};
+
+/// `u` imports the forge's issues, with a token from the environment and
+/// none of the machine's forge logins.
+fn importFrom(u: *User, forge: *const TestServer) !void {
+    for ([_][]const u8{
+        "GH_TOKEN",    "GITHUB_TOKEN",  "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "GITEA_TOKEN", "FORGEJO_TOKEN", "GITEA_INSTANCE_URL",  "GITEA_CLI_HOST",
+    }) |name| _ = u.env.swapRemove(name);
+    try u.env.put("GIT_ISSUE_API_URL", try forge.origin(u.server.sb.arena()));
+    try u.env.put("GH_TOKEN", "tok");
+    for ([_][]const u8{ "issue.gh", "issue.gt" }) |key|
+        try expectSuccess(try u.run(&.{ "git", "config", key, "/nonexistent/x" }));
+    try expectSuccess(try u.issue(&.{ "import", "github:octo/demo" }));
 }
 
 /// A shell script that writes a state commit as a mirror run does: `$1`

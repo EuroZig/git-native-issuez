@@ -412,6 +412,12 @@ can use this server as its git remote.
 - A mirror's pull writes commits by the issues' authors on the forge. The
   hook refuses commits whose author email is not one of the pusher's, so a
   mirror cannot push the issues that it pulls yet (see Not built yet).
+- If the server refuses your `git issue sync`, and `.gitissuez` names a
+  primary mirror that your clone trusts, sync offers to send your issues
+  and comments to that forge as you (docs/mirror.md). They come to this
+  server through the mirror, after the mirror can push other people's
+  commits. Without a primary mirror, sync asks no forge, because this
+  server is not one. It shows the hook's reasons.
 
 ## Repositories
 
