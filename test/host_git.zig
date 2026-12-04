@@ -44,9 +44,9 @@ const Server = struct {
         try sb.git(&.{ "init", "-q", "--bare", served });
         if (prepare) |f| try f(&sb, served);
         const out = try sb.tool(paths.issuez_host_exe, &.{
-            "--data",        data,
-            "setup",         "--admin-email",
-            carol_email,     "--admin-key",
+            "--data",       data,
+            "setup",        "--admin-email",
+            carol_email,    "--admin-key",
             carol_key_line,
         });
         try expectSuccess(out);
@@ -139,7 +139,11 @@ const User = struct {
         return u.run(&.{ line[0..sep], line[sep + 1 ..], try a.dupe(u8, "git@host"), command });
     }
 
+    /// The server numbers new issues after a push, with a commit on each:
+    /// this takes those commits first (fast-forwards only), as a sync
+    /// would. A ref that also has new local commits stays as it is.
     fn push(u: *User) !Sandbox.Output {
+        _ = try u.run(&.{ "git", "fetch", "-q", "origin", "refs/issues/*:refs/issues/*" });
         return u.run(&.{ "git", "push", "-q", "origin", "refs/issues/*:refs/issues/*" });
     }
 
@@ -477,6 +481,102 @@ test "git issue sync works through the server" {
     );
 }
 
+/// The full ref of an issue from its short ID.
+fn issueRef(u: *User, short: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(u.server.sb.arena(), "refs/issues/{s}", .{try fullId(u, short)});
+}
+
+test "numbers: the server numbers new issues after a push, and never twice" {
+    var s = try Server.init();
+    defer s.deinit();
+    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
+    const first = try alice.create("First");
+    _ = try alice.create("Second");
+    const pushed = try alice.push();
+    try expectSuccess(pushed);
+    try expectContains(pushed.stderr, "remote: #1 is issue ");
+    try expectContains(pushed.stderr, "remote: #2 is issue ");
+
+    // After a sync the client has them, and #2 names an issue.
+    try expectSuccess(try alice.issue(&.{ "sync", "origin" }));
+    const two = try alice.issue(&.{ "show", "#2" });
+    try expectSuccess(two);
+    try expectContains(two.stdout, "Number:  #2\n");
+
+    // An edit made before the sync keeps the server's number in the merge.
+    const third = try alice.create("Third");
+    const numbered = try alice.issue(&.{ "sync", "origin" });
+    try expectSuccess(numbered);
+    try expectContains(numbered.stderr, "remote: #3 is issue ");
+    try expectSuccess(try alice.issue(&.{ "comment", third, "-m", "Before the fetch" }));
+    var bob = try s.user("bob", "bob@example.org", "SHA256:bob");
+    try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
+    try expectSuccess(try bob.issue(&.{ "comment", third, "-m", "Meanwhile" }));
+    try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
+    try expectSuccess(try alice.issue(&.{ "sync", "origin" }));
+    const merged = try alice.issue(&.{ "show", third });
+    try expectSuccess(merged);
+    try expectContains(merged.stdout, "Number:  #3\n");
+    try expectContains(merged.stdout, "Meanwhile");
+
+    // #3 goes, as a purge removes it: the next issue still gets #4.
+    const ref = try issueRef(&alice, third);
+    try expectSuccess(try s.sb.run(&.{ "git", "-C", s.served, "update-ref", "-d", ref }));
+    try expectSuccess(try alice.run(&.{ "git", "update-ref", "-d", ref }));
+    _ = try alice.create("Fourth");
+    const fourth = try alice.push();
+    try expectSuccess(fourth);
+    try expectContains(fourth.stderr, "remote: #4 is issue ");
+
+    // An admin numbers an issue #10: it keeps it, and the next is #11.
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try expectSuccess(try carol.issue(&.{ "create", "By hand", "--number", "10" }));
+    const by_hand = try carol.push();
+    try expectSuccess(by_hand);
+    try testing.expect(std.mem.indexOf(u8, by_hand.stderr, "#10 is issue") == null);
+    _ = try alice.create("Fifth");
+    const fifth = try alice.push();
+    try expectSuccess(fifth);
+    try expectContains(fifth.stderr, "remote: #11 is issue ");
+    const counter = try s.sb.run(&.{ "git", "-C", s.served, "config", "issuez-host.nextNumber" });
+    try testing.expectEqualStrings("12\n", counter.stdout);
+
+    // The number commit is the server's.
+    try alice.fetch();
+    const shown = try alice.run(&.{
+        "git", "log", "-1", "--format=%an <%ae>%n%B", try issueRef(&alice, first),
+    });
+    try expectSuccess(shown);
+    try expectContains(shown.stdout, "issuez-host <issuez-host@invalid>\nNumber the issue #");
+}
+
+test "numbers: an import keeps its numbers, and setup numbers a repository" {
+    var s = try Server.initWith(&oldHistory);
+    defer s.deinit();
+    const a = s.sb.arena();
+    // Setup numbered the maintainer's issue.
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try carol.fetch();
+    const old = try carol.issue(&.{ "show", "#1" });
+    try expectSuccess(old);
+    try expectContains(old.stdout, "Old bug");
+
+    // An import: #5 stays, the other gets #6.
+    const numbered = [_][]const u8{ "create", "Numbered", "--number", "5" };
+    try expectSuccess(try s.sb.tool(paths.git_issue_exe, &numbered));
+    const push_all = [_][]const u8{
+        "git", "push", "-q", "git@host:new.git", "refs/issues/*:refs/issues/*",
+    };
+    const imported = try Sandbox.exec(a, s.sb.repo, &push_all, carol.env);
+    try expectSuccess(imported);
+    try expectContains(imported.stderr, "Imported.");
+    try expectContains(imported.stderr, "remote: #6 is issue ");
+    try testing.expect(std.mem.indexOf(u8, imported.stderr, "#5 is issue") == null);
+    const served_new = try std.fmt.allocPrint(a, "{s}/repos/new.git", .{s.data});
+    const counter = try s.sb.run(&.{ "git", "-C", served_new, "config", "issuez-host.nextNumber" });
+    try testing.expectEqualStrings("7\n", counter.stdout);
+}
+
 test "repository names work without .git" {
     var s = try Server.init();
     defer s.deinit();
@@ -623,11 +723,14 @@ test "attachments: upload with an ID, download for anyone, pushes need the bytes
     try expectContains(refused.stdout, "status 403");
     try expectContains(refused.stdout, "a key without an ID can't upload attachments here");
 
-    // A push whose attachment has no bytes on the server is refused.
+    // A push whose attachment has no bytes on the server is refused. The
+    // commit goes on the server's tip, which has the issue's number.
+    try alice.fetch();
     const tip = std.mem.trimEnd(u8, (try alice.run(&.{
         "git", "rev-parse", try std.fmt.allocPrint(a, "refs/issues/{s}", .{try fullId(&alice, id)}),
     })).stdout, "\n");
-    const msg = try std.fmt.allocPrint(a,
+    const msg = try std.fmt.allocPrint(
+        a,
         "Screenshot\n\nX-Attachment: 5b0c4e0e-2b8a-4f5e-9d39-6c1c1f0f2a77 " ++
             "image/png {d} sha256:{s} shot.png\n",
         .{ image.len, &oid },

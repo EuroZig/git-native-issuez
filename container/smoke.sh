@@ -81,7 +81,8 @@ git_as admin admin@example.org git init -q "$work/admin-repo"
 out=$(cd "$work/admin-repo" && git_as admin admin@example.org \
     git push "$url/p.git" 'refs/issues/*:refs/issues/*' 2>&1) || fail "create by push: $out"
 echo "$out" | grep -q 'Created p.git' || fail "no 'Created': $out"
-echo "ok: push-to-create"
+echo "$out" | grep -q 'remote: #1 is issue' || fail "no number for the import: $out"
+echo "ok: push-to-create, and the import gets numbers"
 
 # A user clones it; their first push registers their key.
 git_as alice alice@example.org git clone -q "$url/p.git" "$work/alice-repo" 2>/dev/null
@@ -91,7 +92,8 @@ git_as alice alice@example.org "$git_issue" create "Second" >/dev/null
 out=$(git_as alice alice@example.org git push origin 'refs/issues/*:refs/issues/*' 2>&1) ||
     fail "first push: $out"
 echo "$out" | grep -q 'Registered your key as ID 2' || fail "no registration: $out"
-echo "ok: a first push registers"
+echo "$out" | grep -q 'remote: #2 is issue' || fail "no number: $out"
+echo "ok: a first push registers, and its issue gets a number"
 
 # The policy: users don't push code.
 git_as alice alice@example.org git commit -q --allow-empty -m code

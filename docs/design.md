@@ -424,6 +424,14 @@ describes what it does. Its parts:
 - `hook.zig` is the pre-receive hook. It runs the library's push check twice:
   once to read the authors, then with authors enforced. Then it applies the
   policy.
+- `post_receive.zig` is the post-receive hook, which git runs after it moved
+  the refs. `numbers.zig` gives the push's new issues their numbers: one
+  commit on each issue's tip, which moves the ref only from the tip that it
+  read. A counter in the repository's git configuration holds the next
+  number, so a number is never given twice. A lock file in the repository
+  keeps the counter and the commits together. The server writes these
+  commits itself, so no pre-receive hook checks them. `setup.zig` runs the
+  same numbering on every repository.
 - `registry.zig` and `policy.zig` parse and change their text formats, with
   no I/O. `evaluator.zig` turns the push check's verdicts into policy actions.
   `manage.zig` and `admin.zig` are the ssh commands, as functions over the

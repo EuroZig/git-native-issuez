@@ -383,7 +383,7 @@ fn authorEmails(
 
 const ParseUpdatesError = error{BadLine} || Allocator.Error;
 
-fn parseUpdates(
+pub fn parseUpdates(
     arena: Allocator,
     format: object.ObjectFormat,
     input: []const u8,
