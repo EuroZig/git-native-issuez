@@ -14,7 +14,8 @@
 //!    maintainer's email with a first push and own their issues. An admin
 //!    lifts the bans, or gives the emails to their owners' IDs. Then it
 //!    numbers the issues that have no number (`numbers.zig`), so a
-//!    repository from before numbering gets numbers too.
+//!    repository from before numbering gets numbers too. Not with
+//!    `ISSUEZ_HOST_NUMBERS=off`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,6 +31,7 @@ const registry_store = @import("registry_store.zig");
 const policy_mod = @import("policy.zig");
 const tree_file = @import("tree_file.zig");
 const post_receive = @import("post_receive.zig");
+const numbers = @import("numbers.zig");
 
 pub const help =
     \\usage: issuez-host setup [--admin-email <email> --admin-key <public key>]
@@ -45,7 +47,8 @@ pub const help =
     \\has is banned, so nobody can claim it with a first push. An admin
     \\lifts the bans as their owners register.
     \\
-    \\Issues that have no number get one, as after a push.
+    \\Issues that have no number get one, as after a push, unless
+    \\ISSUEZ_HOST_NUMBERS is off.
     \\
 ;
 
@@ -117,6 +120,8 @@ fn fatal(ctx: *Context, comptime fmt: []const u8, args: anytype) error{Reported}
 
 fn run(ctx: *Context, admin: ?Admin) Error!u8 {
     const arena = ctx.arena;
+    const numbering = numbers.enabled(ctx.environ_map) catch
+        return fatal(ctx, "{s} is on or off", .{numbers.env});
     const l = ctx.layout;
     const cwd = std.Io.Dir.cwd();
     const repos = try l.repos(arena);
@@ -247,7 +252,7 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
             try banned.append(arena, a);
         }
         // A problem here is a warning: the next push or setup tries again.
-        post_receive.numberRepo(ctx, path, null) catch |e| switch (e) {
+        if (numbering) post_receive.numberRepo(ctx, path, null) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Reported => {},
         };

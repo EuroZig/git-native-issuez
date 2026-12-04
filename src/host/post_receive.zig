@@ -3,7 +3,8 @@
 //! git runs it after it moved the refs, so the push is done: the hook
 //! numbers the updated issues that have no number (`numbers.zig`) and
 //! tells the pusher which numbers it gave. If it cannot, it warns and
-//! exits with success. The next push, or setup, numbers them.
+//! exits with success. The next push, or setup, numbers them. With
+//! `ISSUEZ_HOST_NUMBERS=off` it does nothing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -50,6 +51,12 @@ pub fn run(ctx: *Context, input: []const u8) u8 {
         error.BadLine => return warn(ctx, "the hook's input is not <old> <new> <ref> lines", .{}),
     };
     if (names.len == 0) return context.exit_ok;
+    const on = numbers.enabled(ctx.environ_map) catch {
+        const msg = "warning: {s} is neither on nor off: no numbers given\n";
+        ctx.err.print(msg, .{numbers.env}) catch {};
+        return context.exit_ok;
+    };
+    if (!on) return context.exit_ok;
     numberRepo(ctx, ".", names) catch |e| switch (e) {
         error.OutOfMemory => return ctx.oom(),
         error.Reported => {},

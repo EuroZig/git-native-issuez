@@ -32,6 +32,8 @@ The server is a container: OpenSSH with one login, `git`, and
    variables. Later starts ignore them. To change the size limit of
    attachments, also give `-e ISSUEZ_HOST_MAX_OBJECT_BYTES=<bytes>` (see
    Attachments).
+   To turn off the numbers that the server gives new issues, give
+   `-e ISSUEZ_HOST_NUMBERS=off` (see Numbers).
 3. Create a repository: push to a name that does not exist yet. The URL is
    `ssh://git@<host>:2222/<name>.git`. Put everything you want to import in
    this first push, the issues included:
@@ -370,8 +372,14 @@ Thus the format makes numbers the host's job (format.md §3 and §11).
 
 A push never waits for its numbers, and a refused push uses no number. If
 the hook cannot give a number, it prints a warning and the push stays done.
-The next push or the next run of `setup` gives the number. Numbering is
-always on.
+The next push or the next run of `setup` gives the number.
+
+To turn numbering off on the whole server, start the container with
+`-e ISSUEZ_HOST_NUMBERS=off`. Then the server gives no numbers, after a push
+or in `setup`. The `numbers` action still decides who can give numbers
+themselves. If you turn numbering on again, the server goes on from its
+counter, and the next start of the container numbers the issues that came
+in while it was off.
 
 A plain `git push` of an issue that the server numbered after your last
 push is refused as `(fetch first)`. `git issue sync` fetches and merges
