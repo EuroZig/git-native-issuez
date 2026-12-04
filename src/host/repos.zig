@@ -1,5 +1,5 @@
 //! The served repositories: push-to-create, and `ssh git@<host> repo
-//! list | delete <name> [--yes]`, for registry admins.
+//! list | delete <name> [--yes] | number <name>`, for registry admins.
 //!
 //! A registry admin creates a repository by pushing to a name that
 //! doesn't exist: the shell makes it bare under `repos/`, with the hook and
@@ -7,6 +7,10 @@
 //! push into a marked repository is an import (`hook.zig`): the format
 //! rules apply, the author rules don't, and the authors' emails that no ID
 //! has are banned, as setup does. Then the mark goes.
+//!
+//! `repo number <name>` numbers a repository that the server never
+//! numbered, and starts its counter, so that pushes and setup number its
+//! new issues from then on (`numbers.zig`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -18,6 +22,8 @@ const layout_mod = @import("layout.zig");
 const registry_mod = @import("registry.zig");
 const registry_store = @import("registry_store.zig");
 const policy_mod = @import("policy.zig");
+const numbers = @import("numbers.zig");
+const post_receive = @import("post_receive.zig");
 
 /// A file in a new repository's git directory, until its import push.
 pub const import_mark = "issuez-host-import";
@@ -110,7 +116,39 @@ pub fn main(ctx: *Context, is_admin: bool, words: []const []const u8) u8 {
         ctx.out.print("Deleted {s}.\n", .{n}) catch return context.exit_error;
         return context.exit_ok;
     }
-    return ctx.fail("repo takes list or delete", .{});
+    if (std.mem.eql(u8, sub, "number")) {
+        if (rest.len != 1) return ctx.fail("repo number takes one name", .{});
+        return number(ctx, rest[0]) catch |e| switch (e) {
+            error.OutOfMemory => ctx.oom(),
+            error.Reported => context.exit_fatal,
+        };
+    }
+    return ctx.fail("repo takes list, delete or number", .{});
+}
+
+fn number(ctx: *Context, typed: []const u8) CreateError!u8 {
+    const arena = ctx.arena;
+    const on = numbers.enabled(ctx.environ_map) catch
+        return ctx.fail("{s} is neither on nor off", .{numbers.env});
+    if (!on) return ctx.fail("numbering is off on this server ({s}=off)", .{numbers.env});
+    const n = try layout_mod.fullRepoName(arena, typed);
+    const path = (try ctx.layout.repo(arena, n)) orelse
+        return ctx.fail("repository '{s}' not found", .{n});
+    std.Io.Dir.cwd().access(ctx.io, path, .{}) catch
+        return ctx.fail("repository '{s}' not found", .{n});
+    const mark = try std.fs.path.join(arena, &.{ path, import_mark });
+    if (std.Io.Dir.cwd().access(ctx.io, mark, .{})) |_| {
+        return ctx.fail("{s} is waiting for its import push", .{n});
+    } else |_| {}
+    const result = post_receive.numberRepo(ctx, path, null, .start) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Reported => return context.exit_fatal,
+    };
+    // The numbers went to stderr, as after a push: the summary to stdout.
+    ctx.out.print("Numbered {d} issues of {s}. Its new issues get numbers from now on.\n", .{
+        result.given.len, n,
+    }) catch return context.exit_error;
+    return context.exit_ok;
 }
 
 pub const Listed = struct { name: []const u8, new: bool };

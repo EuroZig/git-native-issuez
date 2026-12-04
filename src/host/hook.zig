@@ -41,6 +41,7 @@ const admin = @import("admin.zig");
 const repos = @import("repos.zig");
 const tree_file = @import("tree_file.zig");
 const lfs_transfer = @import("lfs_transfer.zig");
+const numbers = @import("numbers.zig");
 const attachment_fmt = issuez.format.attachment;
 
 pub const help =
@@ -240,7 +241,10 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
 
 /// The first push into a repository push-to-create made: a registry
 /// admin's, checked for the format only (its history has many authors),
-/// whose unclaimed authors get banned, as setup does.
+/// whose unclaimed authors get banned, as setup does. If none of its
+/// issues has a number, it starts the counter, so the server numbers them
+/// (post-receive). Numbers that are there can be a forge's: then the
+/// server gives none until `repo number`.
 fn importPush(
     ctx: *Context,
     served: *GitProcess,
@@ -267,9 +271,20 @@ fn importPush(
     if (checkPushedPolicy(ctx, served, updates)) |code| return code;
     const why = "Ban the unclaimed authors of an import";
     if (banUnclaimed(ctx, store, snap, emails, why)) |code| return code;
+    const numbered = for (verdicts) |v| {
+        const issue = v.issue orelse continue;
+        if (issue.number != null) break true;
+    } else false;
+    if (!numbered) numbers.Numberer(GitProcess).init(served).startCounter(arena) catch |e|
+        return ctx.fatal("can't start the numbers: {t}", .{e});
     std.Io.Dir.cwd().deleteFile(ctx.io, repos.import_mark) catch |e|
         return ctx.fatal("can't clear the import mark: {t}", .{e});
     ctx.err.writeAll("Imported. From now on, pushes here are checked as usual.\n") catch {};
+    if (numbered) ctx.err.writeAll(
+        \\Its issues have numbers already, so the server gives no new ones. To
+        \\have it number new issues: ssh git@<host> repo number <name>
+        \\
+    ) catch {};
     return context.exit_ok;
 }
 

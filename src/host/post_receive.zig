@@ -4,7 +4,8 @@
 //! numbers the updated issues that have no number (`numbers.zig`) and
 //! tells the pusher which numbers it gave. If it cannot, it warns and
 //! exits with success. The next push, or setup, numbers them. With
-//! `ISSUEZ_HOST_NUMBERS=off` it does nothing.
+//! `ISSUEZ_HOST_NUMBERS=off`, or in a repository without the counter, it
+//! does nothing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -57,7 +58,7 @@ pub fn run(ctx: *Context, input: []const u8) u8 {
         return context.exit_ok;
     };
     if (!on) return context.exit_ok;
-    numberRepo(ctx, ".", names) catch |e| switch (e) {
+    _ = numberRepo(ctx, ".", names, .counted) catch |e| switch (e) {
         error.OutOfMemory => return ctx.oom(),
         error.Reported => {},
     };
@@ -80,7 +81,12 @@ pub const Error = error{ OutOfMemory, Reported };
 /// Numbers the issues at `names` in the repository at `path`, or all of
 /// them when `names` is null, under the repository's numbering lock, and
 /// prints a line for each number. A problem is a warning (Reported).
-pub fn numberRepo(ctx: *Context, path: []const u8, names: ?[]const []const u8) Error!void {
+pub fn numberRepo(
+    ctx: *Context,
+    path: []const u8,
+    names: ?[]const []const u8,
+    mode: numbers.Start,
+) Error!numbers.Result {
     const arena = ctx.arena;
     // The server's own identity, and none of git's hook environment.
     const env = try registry_store.serverEnviron(arena, ctx.environ_map);
@@ -96,7 +102,11 @@ pub fn numberRepo(ctx: *Context, path: []const u8, names: ?[]const []const u8) E
     };
     defer git.close();
     const n = numbers.Numberer(GitProcess).init(&git);
-    const result = (if (names) |list| n.numberRefs(arena, list) else n.numberAll(arena)) catch |e| {
+    const numbered = if (names) |list|
+        n.numberRefs(arena, list, mode)
+    else
+        n.numberAll(arena, mode);
+    const result = numbered catch |e| {
         switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.CounterInvalid => _ = warn(
@@ -112,6 +122,7 @@ pub fn numberRepo(ctx: *Context, path: []const u8, names: ?[]const []const u8) E
     if (result.failure) |e| _ = warn(ctx, "can't number every issue: {t}", .{e});
     for (result.missed) |id|
         ctx.err.print("warning: issue {s} has no number yet\n", .{id[0..@min(7, id.len)]}) catch {};
+    return result;
 }
 
 /// `warning: <msg>` on stderr, and success: the push itself is done.

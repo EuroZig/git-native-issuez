@@ -49,7 +49,7 @@ pub const user_help =
     \\   keys      List, add or remove your SSH keys
     \\   emails    List, add or remove your git emails
     \\   admin     Bans, wildcards and emails of others (registry admins)
-    \\   repo      List or delete repositories (registry admins)
+    \\   repo      List, delete or number repositories (registry admins)
     \\
     \\Clone with `git clone git@<host>:<name>.git`. Anyone may read. Your
     \\first push registers your key, with the one email your commits use.

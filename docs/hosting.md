@@ -359,6 +359,7 @@ admin wildcard remove <domain>
 admin give <email> <ID>
 repo list
 repo delete <name> [--yes]
+repo number <name>
 ```
 
 `admin ban` of an email that an ID holds bans the person: every key, email
@@ -366,7 +367,8 @@ and wildcard of the ID goes to `banned`, and the reply lists them. An email
 that an ID has only through its wildcard is banned alone. `admin unban` frees
 one entry at a time: an email, a domain or a key. A freed key has no ID.
 `admin give` moves an exact email to an ID, or to `banned`. Each change is a
-registry commit that names the admin.
+registry commit that names the admin. `repo number` starts the numbers of a
+repository (see Numbers).
 
 ## Numbers
 
@@ -390,6 +392,22 @@ Thus the format makes numbers the host's job (format.md §3 and §11).
 - By default, only admins can give numbers themselves: the policy's `numbers`
   action. The server keeps such a number, and its next number is higher.
   Numbers from an import stay as they are.
+
+The server numbers a repository only if the repository has the counter
+`issuez-host.nextNumber`. The numbers of a repository can be a forge's, and
+then numbers from the server collide with the forge's next numbers. Only an
+admin knows which repositories these are, so the server never starts
+numbering a repository with numbers on its own:
+
+- An import starts the counter if none of its issues has a number. Then the
+  server numbers its issues, from `#1`.
+- An import with a number in it gets no counter. Its numbers stay, and the
+  server gives no new ones. The import says so.
+- A repository that the server never numbered gets no numbers from `setup`.
+  Setup lists it, with the count of its issues that have no number.
+- A registry admin starts the counter with `ssh git@<host> repo number
+  <name>`. This numbers the issues that have none, and the server numbers
+  new issues from then on.
 
 A push never waits for its numbers, and a refused push uses no number. If
 the hook cannot give a number, it prints a warning and the push stays done.
@@ -423,12 +441,13 @@ can use this server as its git remote.
   only admins have it, so a user cannot link an issue to another issue on a
   forge.
 - If the repository's `.gitissuez` names a primary mirror, the issue numbers
-  follow the forge's numbers. Then start the server with
-  `-e ISSUEZ_HOST_NUMBERS=off`, and push the mirror's work with an ID that
-  has the `numbers` action. If the server also gives numbers, a clone can
-  give an issue a number that the server already gave to another issue. The
-  format check refuses that push, so two issues never get the same number,
-  but the mirror's push fails.
+  follow the forge's numbers. Then the server must not give numbers in that
+  repository: do not run `repo number` for it. An import with the forge's
+  numbers starts no counter. Push the mirror's work with an ID that has the
+  `numbers` action. If the server also gives numbers, a clone can give an
+  issue a number that the server already gave to another issue. The format
+  check refuses that push, so two issues never get the same number, but the
+  mirror's push fails.
 - A mirror's pull writes commits by the issues' authors on the forge. The
   hook refuses commits whose author email is not one of the pusher's,
   unless the policy names the pusher in a `relay` line.
@@ -491,13 +510,15 @@ admin. The first push into it is an import:
   email with a first push and own the maintainer's issues.
 
 Every later push gets the usual checks. If the import is refused, the next
-push is an import again. The issues of the import that have no number get
-numbers, as after any push.
+push is an import again. If none of the import's issues has a number, they
+get numbers, as after any push. If one has a number, the server gives none
+(see Numbers).
 
 `setup` does the same for the repositories that are in the volume at the
 start. A repository without a policy gets one that names the registry admins.
-Then setup bans the emails of its history that no ID has, and gives numbers
-to the issues that have none.
+Then setup bans the emails of its history that no ID has. It gives numbers
+to the issues that have none only if the server numbered the repository
+before (see Numbers).
 
 ## Attachments
 
