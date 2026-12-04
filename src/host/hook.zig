@@ -9,12 +9,17 @@
 //! 4. A key no ID has: the push must carry exactly one email, unclaimed
 //!    and not banned, and the policy must let anonymous users register.
 //!    A new ID gets the key and that email.
-//!    A key with an ID: every author email must be the ID's. A push never
-//!    adds an email to an ID that exists; `ssh git@<host> emails add` does.
-//! 5. The format check, with enforced authors (format.md §11).
-//! 6. The policy, commit by commit (`evaluator.zig`).
+//!    A key with an ID: every author email must be the ID's, unless the
+//!    policy names the key or one of the ID's emails in a `relay` line. A
+//!    push never adds an email to an ID that exists; `ssh git@<host>
+//!    emails add` does. The role and the relay test come from the key and
+//!    the ID's emails only: a foreign email in the push counts for neither.
+//! 5. The format check, with enforced authors, or none for a relayer
+//!    (format.md §11).
+//! 6. The policy, commit by commit, for the pusher's role (`evaluator.zig`).
 //! 7. If all of it passes and step 4 made an ID, commit it to the
-//!    registry. The lock goes when the process ends.
+//!    registry. After a relayer's push, ban the foreign emails that no ID
+//!    has, as after an import. The lock goes when the process ends.
 //!
 //! If git then fails to move the refs, the new ID stays: it is valid.
 
@@ -168,8 +173,27 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
             else => ctx.fatal("can't register the key: {t}", .{e}),
         };
         created = true;
-    } else for (emails) |email| {
-        if (snap.registry.emailBelongsTo(email, id)) continue;
+    }
+
+    // The ID's emails, and the push's that are its own (one of its
+    // wildcards may give them). The others are foreign: they never make
+    // the pusher an admin or a relayer.
+    var pusher_emails: std.ArrayList([]const u8) = .empty;
+    var foreign: std.ArrayList([]const u8) = .empty;
+    const listed = snap.registry.emailsOf(arena, id) catch return ctx.oom();
+    for (listed) |e| if (e.isExactMail() and !snap.registry.isDormant(e))
+        pusher_emails.append(arena, e.value) catch return ctx.oom();
+    for (emails) |email| {
+        const own = snap.registry.emailBelongsTo(email, id);
+        (if (own) &pusher_emails else &foreign).append(arena, email) catch return ctx.oom();
+    }
+    const role: policy_mod.Role = if (policy.isAdmin(fingerprint, pusher_emails.items))
+        .admin
+    else
+        .user;
+    // A new ID has only its one email, and a first push never relays.
+    const relayer = !created and policy.isRelayer(fingerprint, pusher_emails.items);
+    if (!relayer) for (foreign.items) |email| {
         const owner = snap.registry.ownerOfEmail(email);
         if (owner != null and owner.?.id == .banned) return ctx.fail("{s} is banned", .{email});
         if (owner != null) return ctx.fail("{s} belongs to another user", .{email});
@@ -177,23 +201,12 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
             "{s} isn't one of your emails. Add it with: ssh git@<host> emails add {s}",
             .{ email, email },
         );
-    }
+    };
 
-    // The ID's emails, and the push's (which may come from its wildcard).
-    var pusher_emails: std.ArrayList([]const u8) = .empty;
-    const listed = snap.registry.emailsOf(arena, id) catch return ctx.oom();
-    for (listed) |e| if (e.isExactMail() and !snap.registry.isDormant(e))
-        pusher_emails.append(arena, e.value) catch return ctx.oom();
-    pusher_emails.appendSlice(arena, emails) catch return ctx.oom();
-    const role: policy_mod.Role = if (policy.isAdmin(fingerprint, pusher_emails.items))
-        .admin
-    else
-        .user;
-
-    const check_policy = evaluator.pushCheckPolicy(policy, role, pusher_emails.items);
+    const check_policy = evaluator.pushCheckPolicy(policy, role, pusher_emails.items, relayer);
     const verdicts = check.check(arena, updates, check_policy) catch |e|
         return ctx.fatal("can't check the push: {t}", .{e});
-    var refused = printProblems(ctx, verdicts);
+    var refused = printProblems(ctx, verdicts, relayer);
     const pusher: evaluator.Pusher = .{ .role = role, .id = id, .registry = &snap.registry };
     const denials = evaluator.evaluate(
         GitProcess,
@@ -218,6 +231,10 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
     // Who may push the policy came first; now what it says must parse, or
     // it would refuse every later push.
     if (checkPushedPolicy(ctx, &served, updates)) |code| return code;
+    if (relayer) {
+        const why = "Ban the unclaimed authors of a relayed push";
+        if (banUnclaimed(ctx, &store, &snap, foreign.items, why)) |code| return code;
+    }
     return finish(ctx, &store, &snap, created, id, fingerprint, emails);
 }
 
@@ -245,30 +262,11 @@ fn importPush(
     const is_admin = admin.isRegistryAdmin(arena, &snap.registry, reg_policy, fingerprint) catch
         return ctx.oom();
     if (!is_admin) return ctx.fail("only a registry admin may import into a new repository", .{});
-    if (printProblems(ctx, verdicts) or missingBytes(ctx, verdicts))
+    if (printProblems(ctx, verdicts, false) or missingBytes(ctx, verdicts))
         return ctx.fail("push refused", .{});
     if (checkPushedPolicy(ctx, served, updates)) |code| return code;
-
-    var banned: std.ArrayList([]const u8) = .empty;
-    for (emails) |email| {
-        if (snap.registry.ownerOfEmail(email) != null) continue;
-        snap.registry.giveEmail(.banned, email) catch |e| switch (e) {
-            error.OutOfMemory => return ctx.oom(),
-            else => continue, // not an email anyone can claim
-        };
-        banned.append(arena, email) catch return ctx.oom();
-    }
-    if (banned.items.len > 0) {
-        _ = store.saveRegistry(arena, snap.*, "Ban the unclaimed authors of an import") catch |e|
-            return ctx.fatal("can't save the registry: {t}", .{e});
-        ctx.err.writeAll(
-            \\warning: these authors' emails had no ID, so they are banned: nobody can
-            \\warning: claim them with a first push. Lift a ban, or give the email to its
-            \\warning: owner's ID, once you know whose key it is.
-            \\
-        ) catch {};
-        for (banned.items) |a| ctx.err.print("warning:   {s}\n", .{a}) catch {};
-    }
+    const why = "Ban the unclaimed authors of an import";
+    if (banUnclaimed(ctx, store, snap, emails, why)) |code| return code;
     std.Io.Dir.cwd().deleteFile(ctx.io, repos.import_mark) catch |e|
         return ctx.fatal("can't clear the import mark: {t}", .{e});
     ctx.err.writeAll("Imported. From now on, pushes here are checked as usual.\n") catch {};
@@ -302,9 +300,11 @@ fn missingBytes(ctx: *Context, verdicts: []const push_check.Verdict) bool {
 }
 
 /// Prints the format check's problems; true when any refuses the push.
-fn printProblems(ctx: *Context, verdicts: []const push_check.Verdict) bool {
+/// A relayer's commits by others are flagged, which is no news to them.
+fn printProblems(ctx: *Context, verdicts: []const push_check.Verdict, relayed: bool) bool {
     var refused = false;
     for (verdicts) |v| for (v.problems) |p| {
+        if (relayed and !p.rejects and p.kind == .author_mismatch) continue;
         const hex = if (p.commit) |c| c.hex() else null;
         ctx.err.print("{s}: {s}: {s}{s}{s}\n", .{
             if (p.rejects) "error" else "warning",
@@ -337,6 +337,39 @@ fn checkPushedPolicy(ctx: *Context, served: *GitProcess, updates: []const push_c
             }),
         };
     }
+    return null;
+}
+
+/// Bans each of `emails` that no ID has, so that nobody can claim another
+/// project's author with a first push, and lists them. An exit code when
+/// the registry can't be saved.
+fn banUnclaimed(
+    ctx: *Context,
+    store: *const registry_store.Store(GitProcess),
+    snap: *registry_store.Store(GitProcess).Snapshot,
+    emails: []const []const u8,
+    message: []const u8,
+) ?u8 {
+    const arena = ctx.arena;
+    var banned: std.ArrayList([]const u8) = .empty;
+    for (emails) |email| {
+        if (snap.registry.ownerOfEmail(email) != null) continue;
+        snap.registry.giveEmail(.banned, email) catch |e| switch (e) {
+            error.OutOfMemory => return ctx.oom(),
+            else => continue, // not an email anyone can claim
+        };
+        banned.append(arena, email) catch return ctx.oom();
+    }
+    if (banned.items.len == 0) return null;
+    _ = store.saveRegistry(arena, snap.*, message) catch |e|
+        return ctx.fatal("can't save the registry: {t}", .{e});
+    ctx.err.writeAll(
+        \\warning: these authors' emails had no ID, so they are banned: nobody can
+        \\warning: claim them with a first push. Lift a ban, or give the email to its
+        \\warning: owner's ID, once you know whose key it is.
+        \\
+    ) catch {};
+    for (banned.items) |a| ctx.err.print("warning:   {s}\n", .{a}) catch {};
     return null;
 }
 

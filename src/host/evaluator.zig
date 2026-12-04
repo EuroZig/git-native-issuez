@@ -1,10 +1,13 @@
 //! The policy over a push: what each pushed commit does, as policy
 //! actions, and whether the pusher's role may do it.
 //!
-//! It reads `push_check`'s verdicts, which must come from a check with
-//! `--authors enforce` (`pushCheckPolicy`): then every new commit is the
-//! pusher's, and the merges it accepts are sync's, which add nothing, so
-//! they are skipped here.
+//! It reads `push_check`'s verdicts, from a check with `--authors enforce`,
+//! or `warn` for a relayer (`pushCheckPolicy`). A merge by sync's identity
+//! that the check didn't flag adds nothing, so it is skipped. Any other
+//! merge, a person's (upstream's merge is written so) or a relayed one, is
+//! judged by what it changes: the fields it sets to something other than
+//! what its parents resolve to (`push_check.mergeChanges`), its events and
+//! its text. Restating the resolved values is no change.
 //!
 //! What a commit does:
 //! - a root: `create`, and its fields;
@@ -59,14 +62,20 @@ pub const Denial = struct {
 
 /// The format check's policy for this pusher: enforced authors, and
 /// numbers and purges as the policy allows them.
+/// What the format check enforces for a pusher: every new commit theirs,
+/// unless the policy names them a relayer (`relay`), whose commits may be
+/// anyone's (flagged, not refused).
 pub fn pushCheckPolicy(
     policy: Policy,
     role: Role,
     emails: []const []const u8,
+    relayer: bool,
 ) push_check.Policy {
     return .{
         .pusher_emails = emails,
-        .author_policy = .enforce,
+        // Under warn, a relayed commit's foreign author is only flagged,
+        // and a merge that adds something stays flagged for `evaluate`.
+        .author_policy = if (relayer) .warn else .enforce,
         .allow_numbers = policy.allows(role, .numbers, false),
         .allow_purge = policy.allows(role, .purge, false),
     };
@@ -130,21 +139,42 @@ fn Run(comptime B: type) type {
                 if (v.action == .delete) return;
             }
             const owner = try r.ownsIssue(v.id, v.issue);
+            // The new tip's history, for merges: loaded once, when needed.
+            var history: ?[]const issue_model.CommitInput = null;
             for (v.new_commits) |c| {
-                if (c.parents.len > 1) continue;
+                if (c.parents.len > 1) {
+                    if (isSyncMerge(c) and !flagged(v, c.oid)) continue;
+                    if (history == null) {
+                        const repo = issuez.Repo(B).init(r.backend);
+                        history = try repo.loadCommits(r.arena, v.update.new.?);
+                    }
+                    const changed = try push_check.mergeChanges(r.arena, c, v.id, history.?);
+                    const acts = try r.actions(c, changed);
+                    if (acts.len == 0) continue;
+                    if (v.touches_locked) try r.check(ref, c.oid, .locked, owner);
+                    for (acts) |a| try r.check(ref, c.oid, a, owner);
+                    continue;
+                }
                 if (v.touches_locked) try r.check(ref, c.oid, .locked, owner);
-                for (try r.actions(c)) |a| try r.check(ref, c.oid, a, owner);
+                for (try r.actions(c, null)) |a| try r.check(ref, c.oid, a, owner);
             }
         }
 
-        /// What one non-merge commit does.
-        fn actions(r: *Self, c: issue_model.CommitInput) Error![]const Action {
+        /// What one commit does. For a merge, `changed` is the trailers
+        /// that change something (null: it can't be resolved, so all).
+        fn actions(
+            r: *Self,
+            c: issue_model.CommitInput,
+            changed: ?[]const trailers.Trailer,
+        ) Error![]const Action {
             var out: std.ArrayList(Action) = .empty;
             const block = try trailers.parse(r.arena, c.message, .{});
             if (c.parents.len == 0) try out.append(r.arena, .create);
+            const merge = c.parents.len > 1;
 
             var sets = false;
-            for (block.trailers) |t| if (keyAction(t.key)) |a| {
+            const setting = if (merge) changed orelse block.trailers else block.trailers;
+            for (setting) |t| if (keyAction(t.key)) |a| {
                 sets = true;
                 try appendOnce(r.arena, &out, a);
             };
@@ -159,6 +189,9 @@ fn Run(comptime B: type) type {
                     const own = try r.authorsCommit(target);
                     try out.append(r.arena, if (own) .comment else .moderate);
                 }
+            } else if (merge) {
+                // A reader shows a merge's text as a comment (format.md §2).
+                if (try mergeHasText(r.arena, c.message, block)) try out.append(r.arena, .comment);
             } else if (c.parents.len > 0 and try isComment(r.arena, c.message, block, sets)) {
                 try out.append(r.arena, .comment);
             }
@@ -210,6 +243,31 @@ fn Run(comptime B: type) type {
             });
         }
     };
+}
+
+/// Written by sync's merge identity (format.md §4). The identity alone
+/// proves nothing: the check flags such a merge when it adds something.
+fn isSyncMerge(c: issue_model.CommitInput) bool {
+    return std.mem.eql(u8, c.author.email, issuez.sync.merge_identity_email);
+}
+
+/// Did the format check flag commit `oid`'s author, or every merge of the
+/// update (its merge budget ran out)?
+fn flagged(v: push_check.Verdict, oid: Oid) bool {
+    for (v.problems) |p| {
+        if (p.kind != .author_mismatch) continue;
+        if (p.commit == null or p.commit.?.eql(oid)) return true;
+    }
+    return false;
+}
+
+/// A merge's text: a body under its subject, or `X-Message: comment`.
+fn mergeHasText(arena: Allocator, message: []const u8, block: trailers.Block) !bool {
+    if (trailers.lastValue(block, "X-Message")) |v|
+        if (std.ascii.eqlIgnoreCase(v, "comment")) return true;
+    const text = try trailers.textLines(arena, try trailers.bodyLines(arena, message), .{});
+    for (text) |line| if (std.mem.trim(u8, line, " \t\r").len > 0) return true;
+    return false;
 }
 
 /// The action a trailer key stands for; null for the format's own keys,
@@ -292,9 +350,11 @@ const Fx = struct {
     reg: registry_mod.Registry,
     policy: Policy,
     clock: i64 = 1_700_000_000,
-    /// Problems the format check found in the last push, for the tests
-    /// whose pushes must be valid.
+    /// Problems the format check found in the last push that refuse it,
+    /// for the tests whose pushes must be valid.
     problems: []const u8 = "",
+    /// Pushes are a relayer's: other authors' commits are flagged only.
+    relay: bool = false,
 
     fn init(fx: *Fx, policy_text: []const u8) !void {
         fx.arena_state = .init(testing.allocator);
@@ -309,6 +369,8 @@ const Fx = struct {
         const text = try std.fmt.allocPrint(arena, "admin mail:{s}\n{s}", .{ carol, policy_text });
         fx.policy = try Policy.parse(arena, text, &diag);
         fx.clock = 1_700_000_000;
+        fx.relay = false;
+        fx.problems = "";
     }
 
     fn deinit(fx: *Fx) void {
@@ -316,6 +378,13 @@ const Fx = struct {
     }
 
     fn commit(fx: *Fx, parent: ?Oid, email: []const u8, message: []const u8) !Oid {
+        const arena = fx.arena_state.allocator();
+        const parents: []const Oid = if (parent) |p| try arena.dupe(Oid, &.{p}) else &.{};
+        return fx.merge(parents, email, message);
+    }
+
+    /// A commit on `parents`, a merge when there are two.
+    fn merge(fx: *Fx, parents_in: []const Oid, email: []const u8, message: []const u8) !Oid {
         const arena = fx.arena_state.allocator();
         const tree = try fx.sim.writeObject(.tree, "");
         fx.clock += 60;
@@ -325,7 +394,7 @@ const Fx = struct {
             .time = fx.clock,
             .tz_offset_minutes = 0,
         };
-        const parents: []const Oid = if (parent) |p| try arena.dupe(Oid, &.{p}) else &.{};
+        const parents = try arena.dupe(Oid, parents_in);
         const c: object.Commit = .{
             .tree = tree,
             .parents = parents,
@@ -382,10 +451,11 @@ const Fx = struct {
         const verdicts = try issuez.PushCheck(GitSim).init(&fx.sim).check(
             arena,
             &updates,
-            pushCheckPolicy(fx.policy, role, &.{email}),
+            pushCheckPolicy(fx.policy, role, &.{email}, fx.relay),
         );
         var aw: std.Io.Writer.Allocating = .init(arena);
-        for (verdicts) |v| for (v.problems) |p| try aw.writer.print("{s}; ", .{p.message});
+        for (verdicts) |v| for (v.problems) |p| if (p.rejects)
+            try aw.writer.print("{s}; ", .{p.message});
         fx.problems = aw.written();
         const pusher: Pusher = .{ .role = role, .id = id, .registry = &fx.reg };
         return evaluate(GitSim, &fx.sim, arena, fx.policy, pusher, verdicts);
@@ -561,15 +631,77 @@ test "milestones and tombstones: admins" {
     try testing.expectEqualStrings("purge", try actionsOf(fx.arena_state.allocator(), denials));
 }
 
+test "merges: restating what the parents resolve to is no change, anything else is" {
+    var fx: Fx = undefined;
+    try fx.init("");
+    defer fx.deinit();
+    const root = try fx.aliceIssue();
+    const tip = try fx.commit(root, alice, "Ping.\n");
+    try fx.setRef(issue_ref, tip);
+    const parents = [_]Oid{ tip, root };
+    // As upstream's merge writes it, by Bob on Alice's issue: it restates
+    // the resolved state.
+    const upstream = "Merge issue from origin\n\nState: open\n";
+    try fx.expectDenied("", try fx.push(bob, issue_ref, try fx.merge(&parents, bob, upstream)));
+    // A merge that changes something is judged like any commit.
+    const labels = "Merge issue from origin\n\nState: open\nLabels: urgent\n";
+    const labeled = try fx.merge(&parents, bob, labels);
+    try fx.expectDenied("field:Labels", try fx.push(bob, issue_ref, labeled));
+    const closes = try fx.merge(&parents, bob, "Merge issue from origin\n\nState: closed\n");
+    try fx.expectDenied("field:State", try fx.push(bob, issue_ref, closes));
+    const own_close = try fx.merge(&parents, alice, "Merge issue from origin\n\nState: closed\n");
+    try fx.expectDenied("", try fx.push(alice, issue_ref, own_close));
+    // Its events and its text count too.
+    const arena = fx.arena_state.allocator();
+    const del = try std.fmt.allocPrint(
+        arena,
+        "Merge issue from origin\n\nX-Event: comment-delete\nX-Comment: {f}\n",
+        .{tip},
+    );
+    try fx.expectDenied("moderate", try fx.push(bob, issue_ref, try fx.merge(&parents, bob, del)));
+    const text = "Merge issue from origin\n\nSee also #3.\n\nState: open\n";
+    const commented = try fx.merge(&parents, bob, text);
+    try fx.expectDenied("", try fx.push(bob, issue_ref, commented));
+    var diag: policy_mod.Diagnostic = .{};
+    fx.policy = try Policy.parse(arena, "user allow create\n", &diag);
+    try fx.expectDenied("comment", try fx.push(bob, issue_ref, commented));
+}
+
+test "relayed: others' commits pass the format check, and the policy is the relayer's" {
+    var fx: Fx = undefined;
+    try fx.init("");
+    defer fx.deinit();
+    fx.relay = true;
+    const root = try fx.aliceIssue();
+    // Bob, a user, relays Alice's comment and her label: her issue, but
+    // not his, so the label is refused.
+    const comment = try fx.commit(root, alice, "Still crashes.\n");
+    try fx.expectDenied("", try fx.push(bob, issue_ref, comment));
+    const label = try fx.commit(root, alice, "Label\n\nLabels: bug\n");
+    try fx.expectDenied("field:Labels", try fx.push(bob, issue_ref, label));
+    // A relayed merge by sync's identity: skipped when it adds nothing,
+    // judged when the check flags it.
+    const merge_email = issuez.sync.merge_identity_email;
+    const parents = [_]Oid{ comment, root };
+    const plain = try fx.merge(&parents, merge_email, "Merge issue from origin\n\nState: open\n");
+    try fx.setRef(issue_ref, comment);
+    try fx.expectDenied("", try fx.push(bob, issue_ref, plain));
+    const hidden = "Merge issue from origin\n\nState: open\nLabels: bug\n";
+    const sneaky = try fx.merge(&parents, merge_email, hidden);
+    try fx.expectDenied("field:Labels", try fx.push(bob, issue_ref, sneaky));
+}
+
 test "numbers and purges follow the policy into the format check" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const p = try Policy.default(arena_state.allocator());
-    const user = pushCheckPolicy(p, .user, &.{bob});
+    const user = pushCheckPolicy(p, .user, &.{bob}, false);
     try testing.expect(!user.allow_numbers and !user.allow_purge);
     try testing.expectEqual(push_check.AuthorPolicy.enforce, user.author_policy);
-    const admin = pushCheckPolicy(p, .admin, &.{carol});
+    const admin = pushCheckPolicy(p, .admin, &.{carol}, false);
     try testing.expect(admin.allow_numbers and admin.allow_purge);
+    const relayer = pushCheckPolicy(p, .user, &.{bob}, true);
+    try testing.expectEqual(push_check.AuthorPolicy.warn, relayer.author_policy);
 }
 
 test "a role may be given an action on others' issues" {

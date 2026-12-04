@@ -422,8 +422,10 @@ describes what it does. Its parts:
   directory comes in as `--data`, and the shell passes it and the key to git
   as `ISSUEZ_HOST_DATA` and `ISSUEZ_KEY`.
 - `hook.zig` is the pre-receive hook. It runs the library's push check twice:
-  once to read the authors, then with authors enforced. Then it applies the
-  policy.
+  once to read the authors, then with authors enforced, or only flagged for
+  a key that a `relay` line names. Then it applies the policy. Merges other
+  than sync's count for what they change against their parents
+  (`push_check.mergeChanges`).
 - `post_receive.zig` is the post-receive hook, which git runs after it moved
   the refs. `numbers.zig` gives the push's new issues their numbers: one
   commit on each issue's tip, which moves the ref only from the tip that it

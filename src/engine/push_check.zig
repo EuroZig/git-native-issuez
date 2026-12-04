@@ -254,6 +254,67 @@ fn sameRestated(arena: Allocator, want: trailers.Trailer, value: []const u8) All
     return true;
 }
 
+fn saysNothing(key: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(key, "X-Number") or
+        std.ascii.eqlIgnoreCase(key, purge_mod.rewritten_from_key);
+}
+
+/// The trailers of merge `c`, in issue `id` whose history is `history`,
+/// that set something other than what its parents resolve to (§4): what
+/// the merge itself changes. Restating a resolved value, as either tool's
+/// merge does, changes nothing. `X-Number` and `X-Rewritten-From` are left
+/// to their own rules. Null when the parents can't be resolved.
+pub fn mergeChanges(
+    arena: Allocator,
+    c: CommitInput,
+    id: []const u8,
+    history: []const CommitInput,
+) Allocator.Error!?[]const trailers.Trailer {
+    var ancestry = try Ancestry.init(arena, history);
+    var ancestors: std.ArrayList(usize) = .empty;
+    const all = try ancestry.walk(arena, c.parents, std.math.maxInt(usize), &ancestors);
+    assert(all);
+    return changedTrailers(arena, c, id, history, ancestors.items);
+}
+
+/// `mergeChanges`, `ancestors` the indices in `history` of the commits the
+/// merge's parents reach.
+fn changedTrailers(
+    scratch: Allocator,
+    c: CommitInput,
+    id: []const u8,
+    history: []const CommitInput,
+    ancestors: []usize,
+) Allocator.Error!?[]const trailers.Trailer {
+    const subject = @import("sync.zig").merge_subject;
+    std.mem.sortUnstable(usize, ancestors, {}, std.sort.asc(usize));
+    const before = try scratch.alloc(CommitInput, ancestors.len);
+    for (before, ancestors) |*x, i| x.* = history[i];
+    const resolved = issue_model.resolveMerge(
+        scratch,
+        id,
+        before,
+        c.parents,
+        c.author,
+        subject ++ "\n",
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const restated = try issue_model.restatedTrailers(scratch, resolved);
+    const block = try trailers.parse(scratch, c.message, .{});
+    var out: std.ArrayList(trailers.Trailer) = .empty;
+    for (block.trailers) |t| {
+        if (saysNothing(t.key)) continue;
+        const same = for (restated.items) |want| {
+            if (!std.ascii.eqlIgnoreCase(want.key, t.key)) continue;
+            break try sameRestated(scratch, want, t.value);
+        } else false;
+        if (!same) try out.append(scratch, t);
+    }
+    return out.items;
+}
+
 pub fn PushCheck(comptime B: type) type {
     return struct {
         const Self = @This();
@@ -560,11 +621,6 @@ pub fn PushCheck(comptime B: type) type {
         }
 
         /// Says nothing, or has its own check (§11).
-        fn saysNothing(key: []const u8) bool {
-            return std.ascii.eqlIgnoreCase(key, "X-Number") or
-                std.ascii.eqlIgnoreCase(key, purge_mod.rewritten_from_key);
-        }
-
         /// Whether merge `c`'s trailers are what its parents resolve to,
         /// `ancestors` the indices in `history` of the commits they reach.
         fn restatesParents(
@@ -574,32 +630,9 @@ pub fn PushCheck(comptime B: type) type {
             history: []const CommitInput,
             ancestors: []usize,
         ) Error!bool {
-            const subject = @import("sync.zig").merge_subject;
-            std.mem.sortUnstable(usize, ancestors, {}, std.sort.asc(usize));
-            const before = try scratch.alloc(CommitInput, ancestors.len);
-            for (before, ancestors) |*x, i| x.* = history[i];
-            const resolved = issue_model.resolveMerge(
-                scratch,
-                id,
-                before,
-                c.parents,
-                c.author,
-                subject ++ "\n",
-            ) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            const restated = try issue_model.restatedTrailers(scratch, resolved);
-            const block = try trailers.parse(scratch, c.message, .{});
-            for (block.trailers) |t| {
-                if (saysNothing(t.key)) continue;
-                const same = for (restated.items) |want| {
-                    if (!std.ascii.eqlIgnoreCase(want.key, t.key)) continue;
-                    break try sameRestated(scratch, want, t.value);
-                } else false;
-                if (!same) return false;
-            }
-            return true;
+            const changed = (try changedTrailers(scratch, c, id, history, ancestors)) orelse
+                return false;
+            return changed.len == 0;
         }
 
         const Exemptions = struct {

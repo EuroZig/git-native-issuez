@@ -399,6 +399,82 @@ test "forge issues: a refused sync offers to send only to a primary mirror" {
         "and comments to GitHub\n      as @carol-gh instead: git config issue.origin.send true");
 }
 
+test "relay: a mirror's key pushes the forge's issues, and their authors are banned" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var s = try Server.init();
+    defer s.deinit();
+    var forge: TestServer = undefined;
+    var routes = forge_routes;
+    try forge.start(testing.io, testing.allocator, &routes);
+    defer forge.stop();
+
+    // The mirror's own ID, from a first push of its own, then named in
+    // relay and admin lines.
+    var mirror = try s.user("mirror", "mirror@example.org", "SHA256:mirror");
+    _ = try mirror.create("The mirror's own");
+    try expectSuccess(try mirror.push());
+    var carol = try s.user("carol", carol_email, carol_fp);
+    try setPolicy(&carol, "admin mail:" ++ carol_email ++ "\n" ++
+        "admin ssh:SHA256:mirror\nrelay ssh:SHA256:mirror\n");
+
+    // Its sync of the forge's issue passes, the issue keeps the forge's
+    // number (an admin's), and the authors no ID has are banned and listed.
+    try importFrom(&mirror, &forge);
+    const synced = try mirror.issue(&.{ "sync", "origin", "--no-send" });
+    try expectSuccess(synced);
+    try expectLacks(synced.stderr, "is issue");
+    try mirror.fetch();
+    try expectSuccess(try mirror.issue(&.{ "show", "#7" }));
+    // A relayed new issue without a number gets the next one.
+    mirror.as("dave@example.org");
+    _ = try mirror.create("Dave's");
+    const numbered = try mirror.push();
+    try expectSuccess(numbered);
+    try expectContains(numbered.stderr, "#8 is issue");
+    try expectContains(synced.stderr, "these authors' emails had no ID, so they are banned");
+    try expectContains(synced.stderr, "warning:   ada@users.noreply.github.com");
+    try expectLacks(synced.stderr, "isn't the pusher");
+
+    // Ada, once the admin lifts her ban, registers with her own first push.
+    try expectSuccess(try carol.ssh("admin unban ada@users.noreply.github.com"));
+    var ada = try s.user("ada", "ada@users.noreply.github.com", "SHA256:ada");
+    _ = try ada.create("Ada's own");
+    const first = try ada.push();
+    try expectSuccess(first);
+    try expectContains(first.stderr, "Registered your key");
+}
+
+test "relay: a relayer's role decides, and only the ID's own emails make it one" {
+    var s = try Server.init();
+    defer s.deinit();
+    var carol = try s.user("carol", carol_email, carol_fp);
+    const id = try carol.create("Crash");
+    try expectSuccess(try carol.push());
+    var mirror = try s.user("mirror", "mirror@example.org", "SHA256:mirror");
+    _ = try mirror.create("The mirror's own");
+    try expectSuccess(try mirror.push());
+    // A relayer, not an admin. An admin line for dave's email doesn't make
+    // the mirror an admin when its push carries dave's commits.
+    try setPolicy(&carol, "admin mail:" ++ carol_email ++ "\nadmin mail:dave@example.org\n" ++
+        "relay ssh:SHA256:mirror\n");
+    try mirror.fetch();
+
+    // Dave's comment on Carol's issue goes through, and Dave is banned.
+    mirror.as("dave@example.org");
+    try expectSuccess(try mirror.issue(&.{ "comment", id, "-m", "Relayed." }));
+    const relayed = try mirror.push();
+    try expectSuccess(relayed);
+    try expectContains(relayed.stderr, "warning:   dave@example.org");
+
+    // His label on her issue needs the policy's leave, for the mirror's
+    // role: a user's.
+    try expectSuccess(try mirror.issue(&.{ "edit", id, "--add-label", "bug" }));
+    try expectRefused(
+        try mirror.push(),
+        "the policy doesn't let users do field:Labels on someone else's issue",
+    );
+}
+
 /// A GitHub with one issue by octo and a comment by ada, where the
 /// token's account, carol-gh, can't push. An import writes them as a
 /// mirror's pull does: by their forge identities, with Provider-ID.
