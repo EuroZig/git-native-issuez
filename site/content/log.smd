@@ -27,6 +27,9 @@ only ever grows.
   a comment's image and wrote that back to the forge.
 - **No "Add attachment" comments:** a mirror that downloads a forge's
   image no longer posts "Add attachment" back as a comment.
+- **Sending without push access:** your issues go to a public primary
+  mirror even when `.gitissuez` names other mirrors. A refusal of the
+  visibility check names the mirror or remote it is about.
 - **CI on GitHub and Codeberg:** the mirroring guide shows the reference
   issuez-sync setup for both, with Codeberg's dispatch workflow.
 - **mise:** the `git-issue-<command>` entry points and the man pages come

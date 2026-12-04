@@ -43,6 +43,12 @@ versions may change the library API; the on-disk format only ever grows (see
   forge as a comment, and `git issue attach add` without `-m` adds no
   comment. A comment with images that reads like that subject is marked
   `X-Message: comment` and stays one.
+- A clone without push access sends to a public primary mirror while
+  `.gitissuez` names other mirrors too. Sending, which only ever goes to
+  the primary and only with your own issues and comments, ran the mirrors'
+  visibility check, which took every other mirror for a possibly private
+  source and refused. The check's error now names the private or unchecked
+  mirror, or the git remote, instead of "another mirror or the git remote".
 
 ## [0.7.0] - 2026-12-03
 

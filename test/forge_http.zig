@@ -229,10 +229,13 @@ test "sync without push access: told how, then sends to the forge as you" {
     const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
     try std.Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = cfg,
-        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n" ++
+            "[mirror \"cb\"]\n\turl = forgejo:codeberg.org/octo/demo\n",
     });
     // Sending goes only to a primary mirror trusted here; trusted, a
-    // sync outside CI still doesn't run it (issue.mirrorOnSync).
+    // sync outside CI still doesn't run it (issue.mirrorOnSync). Only
+    // your own writes go, so another mirror, maybe private, is no
+    // reason not to.
     try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "github" }));
 
     var out = try sb.run(&.{ exe, "create", "Mine", "-m", "Details." });
@@ -640,7 +643,8 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     // private, so its issues don't go to a public forge unasked.
     out = try sb.run(&.{ exe, "sync", "--mirror", "github", "origin" });
     try testing.expectEqual(@as(u8, 2), out.code);
-    try testing.expect(std.mem.find(u8, out.stderr, "the git remote") != null);
+    try testing.expect(std.mem.find(u8, out.stderr, "is public, and the git remote 'origin' " ++
+        "wasn't checked and may be private") != null);
     try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
     try Sandbox.expectSuccess(try sb.run(&.{
         "git", "config", "issue.mirror.github.allowPublic", "true",
@@ -691,6 +695,7 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     });
     out = try sb.run(&.{ exe, "sync", "--no-remote", "--mirror", "github" });
     try testing.expectEqual(@as(u8, 2), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "and mirror 'private' wasn't checked") != null);
     try testing.expect(std.mem.find(u8, out.stderr, "allowPublic true") != null);
     out = try sb.run(&.{ exe, "export", "github:octo/demo", "--cross-platform" });
     try testing.expect(out.code != 0);

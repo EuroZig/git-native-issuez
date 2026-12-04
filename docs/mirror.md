@@ -181,7 +181,9 @@ show the private one's issues. Selecting only a public mirror does not
 bypass this check: a configured source whose visibility was not checked
 is treated as potentially private, and so is a git remote that isn't one
 of the mirrors run (another server, a path): its issues may be private
-too. Standalone export and contributor delivery use the same check.
+too. The error names the source it means. Standalone export uses the
+same check. Contributor delivery doesn't: it sends only your own issues
+and comments, and only to the primary mirror.
 
 ### The hub
 
