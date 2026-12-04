@@ -210,7 +210,10 @@ What a forge showed when a run last looked is kept per mirror in
 it). A change on a forge is what differs from that snapshot. A run adds one
 commit to it, and none when nothing changed, so a cron job every few
 minutes doesn't grow it (or the remote it is pushed to) by itself. Its
-time of the last run is that of the last run that changed something.
+time of the last run is that of the last run that changed something. A host
+that runs `git issue push-check` accepts it as a create or a fast-forward,
+and decides who may push it: on `issuez-host`, admins
+([hosting.md](hosting.md)).
 
 A run lists only the issues updated on each forge since the last listing
 (with ten minutes of overlap, for clocks a little apart): a run with

@@ -109,6 +109,8 @@ pub fn printPush(
         out.print("The remote had new issue changes; merged them first:\n", .{}) catch {};
         printMerge(out, err, remote, m, false);
     }
+    // What the server said, as git push shows it: a hook's notices.
+    for (report.messages) |m| err.print("remote: {s}\n", .{m}) catch {};
     if (report.pushed == 0 and report.attachment_refs == 0) {
         out.writeAll("Everything up-to-date\n") catch {};
     } else if (report.pushed > 0) {

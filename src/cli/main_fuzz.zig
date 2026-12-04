@@ -2566,6 +2566,7 @@ fn pushCheckStep(
     if (oneIn(rand, 6)) if (updates.items.len > 0) {
         const junk = [_][]const u8{
             "refs/issuez-guard/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+            "refs/issuez-mirror/github",
             "refs/issues/not-a-uuid",
             "refs/heads/main",
         };

@@ -8,6 +8,51 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `git issue sync` and `git issue push` show what the server says while it
+  takes a push, its `remote:` lines, as `git push` does. A hook's notice,
+  such as issuez-host's "Registered your key", was lost before.
+- `issuez-host` serves repositories over SSH, from a container (`zig build
+  container`). Anyone can read. A key's first push registers it with the one
+  email of its commits, and the pre-receive hook applies each repository's
+  policy to every push: who may create, comment, change which fields, and so
+  on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
+  the client. People manage their keys and emails over ssh, and admins ban
+  emails and domains. See [docs/hosting.md](docs/hosting.md).
+- `issuez-host` gives each new issue a number (`#12`) after it accepts a
+  push, and the pusher sees `remote: #12 is issue 3f9a1c2 (Crash on start)`.
+  The next `git issue sync` fetches the number. A number is never used
+  again, not even after its issue is purged. Admins' numbers and the
+  numbers of an import stay as they are. The server numbers a repository
+  only after an import without numbers, or after a registry admin runs
+  `repo number <name>`, because a repository with numbers can follow a
+  forge's. `setup` lists the repositories that it does not number.
+  `-e ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server.
+- `issuez-host`: a `relay ssh:<fingerprint>` or `relay mail:<email>` line in
+  a repository's policy names a relayer, usually a mirror's key, that can
+  push commits by other authors, such as the issues a mirror brings from a
+  forge. The policy applies for the relayer's role, and the authors' emails
+  that no ID has are banned, as after an import. The role and the relayer
+  test come from the key and the ID's own emails only, never from the
+  push's. A merge other than sync's needs the actions for what it changes
+  against its parents, so a merge cannot carry a change past the policy.
+  Restating the resolved values, as upstream git-native-issue's merges do,
+  needs none.
+
+### Fixed
+
+- `git issue push-check` refused every push of a mirror's state,
+  `refs/issuez-mirror/<name>`, which sync pushes to its git remote after a
+  mirror run, so a host that checks pushes refused it from everyone. It
+  accepts a create or a fast-forward now, if every new commit holds one
+  file, `state`. The host decides who may push it. On `issuez-host`, the
+  `refs` action decides, which only admins have by default. In the C API,
+  such a verdict's kind is `ISSUEZ_KIND_UNKNOWN`.
+- When a server's hook refused a push, the TUI's status line showed git's
+  "failed to push some refs" and hid the hook's reasons. It shows the
+  server's `remote: error:` lines now.
+
 ## [0.7.1] - 2026-12-03
 
 ### Added

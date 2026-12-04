@@ -16,6 +16,7 @@ const purge_mod = @import("purge.zig");
 const attachments_mod = @import("attachments.zig");
 const issue_model = @import("../model/issue.zig");
 const labels_fmt = @import("../format/labels.zig");
+const mirror_state = @import("../mirror/state.zig");
 
 const Oid = object.Oid;
 const CommitInput = issue_model.CommitInput;
@@ -63,8 +64,12 @@ pub const Kind = enum {
     milestone,
     attachments,
     tombstone,
-    /// `refs/issuez-*` other than tombstones, and names under our
-    /// prefixes that aren't UUIDs.
+    /// `refs/issuez-mirror/<name>`: what a mirror's forge showed at its
+    /// last run, which sync pushes so that every place that runs the
+    /// mirror shares it. `id` is the mirror's name.
+    mirror_state,
+    /// `refs/issuez-*` other than tombstones and mirror states, and names
+    /// under our prefixes that aren't UUIDs or mirror names.
     invalid,
 };
 
@@ -79,7 +84,8 @@ pub const ProblemKind = enum {
     deleted,
     /// Fails fsck, can't be read within the limits, or has an
     /// `X-Rewritten-From` that names one of its commits or another
-    /// commit's first ID.
+    /// commit's first ID. For a mirror state: a commit whose tree isn't
+    /// one file, `state`.
     invalid_history,
     format_version,
     /// A new commit carries `X-Number` and clients may not number.
@@ -133,6 +139,7 @@ pub const prefixes = struct {
     pub const milestones = "refs/milestones/";
     pub const attachments = attachments_mod.ref_prefix;
     pub const tombstones = purge_mod.ref_prefix;
+    pub const mirror_states = mirror_state.ref_prefix;
     pub const local = "refs/issuez-";
 };
 
@@ -147,6 +154,11 @@ fn classify(ref: []const u8) struct { kind: Kind, id: []const u8 } {
         const id = ref[o[0].len..];
         return .{ .kind = if (uuid_fmt.isCanonical(id)) o[1] else .invalid, .id = id };
     };
+    if (std.mem.startsWith(u8, ref, prefixes.mirror_states)) {
+        const name = ref[prefixes.mirror_states.len..];
+        const ok = mirror_state.validName(name);
+        return .{ .kind = if (ok) .mirror_state else .invalid, .id = name };
+    }
     if (std.mem.startsWith(u8, ref, prefixes.local)) return .{ .kind = .invalid, .id = "" };
     return .{ .kind = .other, .id = "" };
 }
@@ -240,6 +252,67 @@ fn sameRestated(arena: Allocator, want: trailers.Trailer, value: []const u8) All
     if (x.len != y.len) return false;
     for (x, y) |p, q| if (!std.mem.eql(u8, p, q)) return false;
     return true;
+}
+
+fn saysNothing(key: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(key, "X-Number") or
+        std.ascii.eqlIgnoreCase(key, purge_mod.rewritten_from_key);
+}
+
+/// The trailers of merge `c`, in issue `id` whose history is `history`,
+/// that set something other than what its parents resolve to (§4): what
+/// the merge itself changes. Restating a resolved value, as either tool's
+/// merge does, changes nothing. `X-Number` and `X-Rewritten-From` are left
+/// to their own rules. Null when the parents can't be resolved.
+pub fn mergeChanges(
+    arena: Allocator,
+    c: CommitInput,
+    id: []const u8,
+    history: []const CommitInput,
+) Allocator.Error!?[]const trailers.Trailer {
+    var ancestry = try Ancestry.init(arena, history);
+    var ancestors: std.ArrayList(usize) = .empty;
+    const all = try ancestry.walk(arena, c.parents, std.math.maxInt(usize), &ancestors);
+    assert(all);
+    return changedTrailers(arena, c, id, history, ancestors.items);
+}
+
+/// `mergeChanges`, `ancestors` the indices in `history` of the commits the
+/// merge's parents reach.
+fn changedTrailers(
+    scratch: Allocator,
+    c: CommitInput,
+    id: []const u8,
+    history: []const CommitInput,
+    ancestors: []usize,
+) Allocator.Error!?[]const trailers.Trailer {
+    const subject = @import("sync.zig").merge_subject;
+    std.mem.sortUnstable(usize, ancestors, {}, std.sort.asc(usize));
+    const before = try scratch.alloc(CommitInput, ancestors.len);
+    for (before, ancestors) |*x, i| x.* = history[i];
+    const resolved = issue_model.resolveMerge(
+        scratch,
+        id,
+        before,
+        c.parents,
+        c.author,
+        subject ++ "\n",
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const restated = try issue_model.restatedTrailers(scratch, resolved);
+    const block = try trailers.parse(scratch, c.message, .{});
+    var out: std.ArrayList(trailers.Trailer) = .empty;
+    for (block.trailers) |t| {
+        if (saysNothing(t.key)) continue;
+        const same = for (restated.items) |want| {
+            if (!std.ascii.eqlIgnoreCase(want.key, t.key)) continue;
+            break try sameRestated(scratch, want, t.value);
+        } else false;
+        if (!same) try out.append(scratch, t);
+    }
+    return out.items;
 }
 
 pub fn PushCheck(comptime B: type) type {
@@ -337,6 +410,7 @@ pub fn PushCheck(comptime B: type) type {
                     .invalid => try invalid(&run, u, c.id),
                     .issue, .milestone => try issueOrMilestone(&run, u, c.kind, c.id),
                     .attachments => try attachments(&run, u, c.id),
+                    .mirror_state => try mirrorState(&run, u, c.id),
                 };
             }
             try pushedNumbers(&run, verdicts);
@@ -385,7 +459,9 @@ pub fn PushCheck(comptime B: type) type {
 
         fn invalid(r: *Run, u: Update, id: []const u8) Error!Verdict {
             var problems: Problems = .{ .arena = r.arena };
-            if (std.mem.startsWith(u8, u.ref, prefixes.local) and
+            if (std.mem.startsWith(u8, u.ref, prefixes.mirror_states))
+                try problems.add(.bad_ref_name, "not a mirror name")
+            else if (std.mem.startsWith(u8, u.ref, prefixes.local) and
                 !std.mem.startsWith(u8, u.ref, prefixes.tombstones))
                 try problems.add(.local_ref, "a local-only ref")
             else
@@ -545,11 +621,6 @@ pub fn PushCheck(comptime B: type) type {
         }
 
         /// Says nothing, or has its own check (§11).
-        fn saysNothing(key: []const u8) bool {
-            return std.ascii.eqlIgnoreCase(key, "X-Number") or
-                std.ascii.eqlIgnoreCase(key, purge_mod.rewritten_from_key);
-        }
-
         /// Whether merge `c`'s trailers are what its parents resolve to,
         /// `ancestors` the indices in `history` of the commits they reach.
         fn restatesParents(
@@ -559,32 +630,9 @@ pub fn PushCheck(comptime B: type) type {
             history: []const CommitInput,
             ancestors: []usize,
         ) Error!bool {
-            const subject = @import("sync.zig").merge_subject;
-            std.mem.sortUnstable(usize, ancestors, {}, std.sort.asc(usize));
-            const before = try scratch.alloc(CommitInput, ancestors.len);
-            for (before, ancestors) |*x, i| x.* = history[i];
-            const resolved = issue_model.resolveMerge(
-                scratch,
-                id,
-                before,
-                c.parents,
-                c.author,
-                subject ++ "\n",
-            ) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
-            const restated = try issue_model.restatedTrailers(scratch, resolved);
-            const block = try trailers.parse(scratch, c.message, .{});
-            for (block.trailers) |t| {
-                if (saysNothing(t.key)) continue;
-                const same = for (restated.items) |want| {
-                    if (!std.ascii.eqlIgnoreCase(want.key, t.key)) continue;
-                    break try sameRestated(scratch, want, t.value);
-                } else false;
-                if (!same) return false;
-            }
-            return true;
+            const changed = (try changedTrailers(scratch, c, id, history, ancestors)) orelse
+                return false;
+            return changed.len == 0;
         }
 
         const Exemptions = struct {
@@ -940,6 +988,49 @@ pub fn PushCheck(comptime B: type) type {
             const name = try std.fmt.allocPrint(r.arena, "{s}{s}", .{ prefixes.issues, id });
             for (r.updates) |u| if (std.mem.eql(u8, u.ref, name)) return u.new;
             return r.b().resolveRef(name);
+        }
+
+        /// A mirror's state: created or fast-forwarded, every new commit's
+        /// tree one file, `state`. The file isn't read: a state that
+        /// doesn't parse is no state, and the next run rebuilds it.
+        fn mirrorState(r: *Run, u: Update, name: []const u8) Error!Verdict {
+            if (u.new == null) return deleteVerdict(r, u, .mirror_state, name);
+            const new = u.new.?;
+            var problems: Problems = .{ .arena = r.arena };
+            const history = (try historyOf(r, new, &problems)) orelse
+                return verdictOf(u, .mirror_state, name, try actionOf(r, u, null), &problems);
+            const action = try actionOf(r, u, history);
+            if (action == .rewrite) try problems.add(.non_fast_forward, "not a fast-forward");
+            const base: ?[]const CommitInput = if (u.old) |o|
+                (try historyOf(r, o, &problems)) orelse
+                    return verdictOf(u, .mirror_state, name, action, &problems)
+            else
+                null;
+            const fresh = try newCommits(r, history, base);
+            for (fresh) |c| if (!try isStateCommit(r, c)) try problems.at(
+                .invalid_history,
+                c.oid,
+                "a mirror state commit whose tree isn't one file, state",
+            );
+            var v = verdictOf(u, .mirror_state, name, action, &problems);
+            v.new_commits = fresh;
+            return v;
+        }
+
+        /// The tree is the one `Store.save` writes: `state`, a blob, mode
+        /// 100644, and nothing else.
+        fn isStateCommit(r: *Run, c: CommitInput) Error!bool {
+            const a = r.arena;
+            const tree = c.tree orelse return false;
+            const o = (try r.b().readObject(a, tree)) orelse return false;
+            if (o.kind != .tree) return false;
+            const entries = object.Tree.parse(a, r.format(), o.data) catch return false;
+            if (entries.len != 1 or !std.mem.eql(u8, entries[0].name, "state")) return false;
+            const blob = (try r.b().readObject(a, entries[0].oid)) orelse return false;
+            if (blob.kind != .blob) return false;
+            // The same entry, written as `save` writes it: the mode too.
+            const want = try object.Tree.serializeAlloc(a, &.{entries[0]});
+            return std.mem.eql(u8, want, o.data);
         }
 
         fn attachments(r: *Run, u: Update, id: []const u8) Error!Verdict {
@@ -1722,4 +1813,80 @@ test "attachments refs must be derived" {
         .{ .ref = dname, .old = null, .new = on_theirs },
     }, .{});
     try testing.expect(!foreign[1].accept and hasProblem(foreign[1], .not_derived));
+}
+
+test "mirror states: created and fast-forwarded as a run writes them, nothing else" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const s = try TestServer.init(arena, 11);
+    const sig: object.Signature = .{
+        .name = "m",
+        .email = "m@x",
+        .time = 1,
+        .tz_offset_minutes = 0,
+    };
+    const who: @import("../backend/contract.zig").Identity = .{ .author = sig, .committer = sig };
+    const ref = "refs/issuez-mirror/github";
+
+    // Two commits as a mirror's runs write them.
+    var store = try mirror_state.Store(GitSim).init(s.sim, "github");
+    var st: mirror_state.State = .{ .url = "github:acme/app", .host = "github.com" };
+    st.cursor = 5;
+    try store.save(arena, &st, who, "Mirror run, github\n");
+    const first = (try s.sim.resolveRef(ref)).?;
+    st.cursor = 6;
+    try store.save(arena, &st, who, "Mirror run, github\n");
+    const second = (try s.sim.resolveRef(ref)).?;
+    try s.set(ref, null);
+
+    const created = try s.check(&.{.{ .ref = ref, .old = null, .new = second }}, .{});
+    try testing.expectEqual(Kind.mirror_state, created[0].kind);
+    try testing.expectEqualStrings("github", created[0].id);
+    try testing.expectEqual(Action.create, created[0].action);
+    try testing.expect(created[0].accept);
+    try testing.expectEqual(@as(usize, 2), created[0].new_commits.len);
+
+    try s.set(ref, first);
+    const ff = try s.check(&.{.{ .ref = ref, .old = first, .new = second }}, .{});
+    try testing.expect(ff[0].accept);
+    try testing.expectEqual(Action.fast_forward, ff[0].action);
+    try testing.expectEqual(@as(usize, 1), ff[0].new_commits.len);
+
+    try s.set(ref, second);
+    const back = try s.check(&.{.{ .ref = ref, .old = second, .new = first }}, .{});
+    try testing.expect(hasProblem(back[0], .non_fast_forward));
+    const del = try s.check(&.{.{ .ref = ref, .old = second, .new = null }}, .{});
+    try testing.expect(hasProblem(del[0], .deleted));
+
+    // Not a mirror's name.
+    const bad_ref = "refs/issuez-mirror/.x";
+    const bad = try s.check(&.{.{ .ref = bad_ref, .old = null, .new = first }}, .{});
+    try testing.expectEqual(Kind.invalid, bad[0].kind);
+    try testing.expect(hasProblem(bad[0], .bad_ref_name));
+
+    // Trees that aren't one file, state, mode 100644: two files, an
+    // issue's empty tree, another mode.
+    const blob = try s.sim.writeObject(.blob, "issuez-mirror 1\n");
+    const two = try s.sim.writeObject(.tree, try object.Tree.serializeAlloc(arena, &.{
+        .{ .name = "state", .oid = blob },
+        .{ .name = "more", .oid = blob },
+    }));
+    var exe: std.ArrayList(u8) = .empty;
+    try exe.appendSlice(arena, "100755 state\x00");
+    try exe.appendSlice(arena, blob.slice());
+    const mode = try s.sim.writeObject(.tree, exe.items);
+    const issue = try s.repo.create(arena, .{ .title = "T" }, .{});
+    for ([_]?Oid{ two, mode, null }) |tree| {
+        const tip = if (tree) |t| try s.sim.writeObject(.commit, try (object.Commit{
+            .tree = t,
+            .parents = &.{second},
+            .author = sig,
+            .committer = sig,
+            .message = "Mirror run, github\n",
+        }).serializeAlloc(arena)) else issue.tip;
+        const v = try s.check(&.{.{ .ref = ref, .old = second, .new = tip }}, .{});
+        try testing.expect(!v[0].accept);
+        try testing.expect(hasProblem(v[0], .invalid_history));
+    }
 }

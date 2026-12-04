@@ -86,7 +86,16 @@ fn lessText(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-const Ours = enum { other, issue, milestone, attachments, tombstone, local, bad_name };
+const Ours = enum {
+    other,
+    issue,
+    milestone,
+    attachments,
+    tombstone,
+    mirror_state,
+    local,
+    bad_name,
+};
 
 fn classify(ref: []const u8) struct { Ours, []const u8 } {
     const ours = [_]struct { []const u8, Ours }{
@@ -99,8 +108,23 @@ fn classify(ref: []const u8) struct { Ours, []const u8 } {
         const id = ref[o[0].len..];
         return .{ if (isUuid(id)) o[1] else .bad_name, id };
     };
+    if (std.mem.startsWith(u8, ref, "refs/issuez-mirror/")) {
+        const name = ref["refs/issuez-mirror/".len..];
+        return .{ if (isMirrorName(name)) .mirror_state else .bad_name, name };
+    }
     if (std.mem.startsWith(u8, ref, "refs/issuez-")) return .{ .local, "" };
     return .{ .other, "" };
+}
+
+/// format.md §11: 1 to 64 of `A-Za-z0-9-_.`, not starting with `.` or
+/// `-`, without `..`, not ending in `.lock`.
+fn isMirrorName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64 or s[0] == '.' or s[0] == '-') return false;
+    for (s) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.';
+        if (!ok) return false;
+    }
+    return std.mem.find(u8, s, "..") == null and !std.mem.endsWith(u8, s, ".lock");
 }
 
 /// Lowercase hex, hyphenated 8-4-4-4-12: what an `X-Author-Id` must be
@@ -209,6 +233,7 @@ pub fn expect(
             },
             .issue, .milestone => try issueOrMilestone(&run, u, kind, id, i),
             .attachments => try attachments(&run, u, id),
+            .mirror_state => try mirrorState(&run, u, id),
         };
     }
     // Two issues newly given one number in the same push.
@@ -470,6 +495,41 @@ fn tombstone(r: *Run, u: Update) Allocator.Error!Expect {
     var e = try k.done(action);
     e.new_count = fresh.len;
     return e;
+}
+
+/// format.md §11: a create or a fast-forward whose new commits each hold
+/// one file, `state` (a blob, mode 100644), and nothing else.
+fn mirrorState(r: *Run, u: Update, name: []const u8) Allocator.Error!Expect {
+    const c = r.c;
+    if (u.new == null) return deleteOf(r, .mirror_state, name);
+    var k: Kinds = .{ .arena = c.arena };
+    const action = try actionOf(c, u);
+    const h = (try history(c, u.new.?)) orelse {
+        try k.add("invalid_history");
+        return k.done(action);
+    };
+    if (std.mem.eql(u8, action, "rewrite")) try k.add("non_fast_forward");
+    const base = if (u.old) |o| if (try history(
+        c,
+        o,
+    )) |oh| try keysOf(c.arena, oh) else null else null;
+    const fresh = try freshOf(r, h, base);
+    for (fresh) |f| if (!try holdsState(c, f.commit)) try k.add("invalid_history");
+    var e = try k.done(action);
+    e.new_count = fresh.len;
+    return e;
+}
+
+fn holdsState(c: commands.Clone, cm: object.Commit) Allocator.Error!bool {
+    const t = c.objects.get(try cm.tree.hexAlloc(c.arena)) orelse return false;
+    if (t.kind != .tree) return false;
+    // `100644 state\0` and the blob's ID: the whole tree.
+    const head = "100644 state\x00";
+    if (t.data.len != head.len + c.format.byteLen()) return false;
+    if (!std.mem.startsWith(u8, t.data, head)) return false;
+    const entries = object.Tree.parse(c.arena, c.format, t.data) catch return false;
+    const blob = c.objects.get(try entries[0].oid.hexAlloc(c.arena)) orelse return false;
+    return blob.kind == .blob;
 }
 
 fn isPurge(c: commands.Clone, cm: object.Commit) Allocator.Error!bool {
