@@ -59,7 +59,7 @@ issue b78781d1-4961-4dfd-9f81-75b06bf07751 20 6724849793
 issue 4845ea0d-3fb4-4979-ac4f-200b4859b39b 26 6816329443
  title 625b61bcfc4d68e81e2403531db1518c
  body c09694432d9127a96305a394a40295ee
- state open
+ state closed completed
  labels priority:medium status:review
  assignees
  header 5ce48725c176352468f179c809b433e0
