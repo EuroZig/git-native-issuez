@@ -29,7 +29,7 @@
     "upstream_url": "https://github.com/remenoscodes/git-native-issue",
     "license": "MIT",
     // The latest release, shown in the hero. Update it with every release.
-    "release": "v0.7.0",
+    "release": "v0.7.1",
     "eurozig_name": "EuroZig e.V. (in founding)",
     "eurozig_url": "https://eurozig.eu",
     "eurozig_domain": "eurozig.eu",
