@@ -311,7 +311,7 @@ issue 978354d4-e40d-4694-a027-581d62e50fa0 54 6816340242
 issue c782c41c-b329-487e-b296-8d0c760d90fa 55 6816340409
  title 265072b9d9f81422d628066879c259f7
  body a26c46f960e6135ec6eb33eb94189f4e
- state open
+ state closed completed
  labels hosting planned priority:medium status:in-progress
  assignees
  header 5ce48725c176352468f179c809b433e0
