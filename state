@@ -207,7 +207,7 @@ issue a7318e12-14c6-4dea-a68d-9adeac5e206e 42 6816335504
 issue a79f9207-6c69-41d1-9aaa-a80dfa5ca332 43 6816335948
  title 5bbf59a9aba8f76d27c7cd3fb69597bd
  body 24b3c61468b774c7dde169f647d0bf73
- state open
+ state closed completed
  labels hosting priority:medium
  assignees
  header 5ce48725c176352468f179c809b433e0
