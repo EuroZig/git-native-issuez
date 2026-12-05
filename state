@@ -251,7 +251,7 @@ issue e9e5121e-fcc6-4c11-9ef8-f3cd17d44b05 47 6816337481
 issue 3affb320-2081-4a05-9a4f-cbee87868114 48 6816338067
  title 4dadc1ebbcb133510aee37a6ec896555
  body 41db20a04f862ba8be6ddefee7b7e821
- state open
+ state closed completed
  labels hosting priority:medium sync tui
  assignees
  header 5ce48725c176352468f179c809b433e0
