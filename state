@@ -7,7 +7,6 @@ cursor 1796326723
 lastrun 1796474296
 listed 1796474296
 full 1796474296
-pending c782c41c-b329-487e-b296-8d0c760d90fa 1796498169 github-actions[bot] 41898282
 issue 187dbaa9-37bf-440e-8011-022434405f46 16 6692049432
  title 724c86d1b1b966131ba6ff0e097ed615
  body 198c2cbc08f5e4dbca998c0ced42d7cb
@@ -309,6 +308,14 @@ issue 978354d4-e40d-4694-a027-581d62e50fa0 54 6816340242
  assignees
  header 5ce48725c176352468f179c809b433e0
  seen 1796498169 0
+issue c782c41c-b329-487e-b296-8d0c760d90fa 55 6816340409
+ title 265072b9d9f81422d628066879c259f7
+ body a26c46f960e6135ec6eb33eb94189f4e
+ state open
+ labels hosting planned priority:medium status:in-progress
+ assignees
+ header 5ce48725c176352468f179c809b433e0
+ seen 1796498170 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
 rel 16 1796378720 0 - -
