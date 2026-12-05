@@ -1,0 +1,47 @@
+name: setup
+description: >-
+  Zig at mise.toml's version and, when asked, Go at the Go binding's
+  version and the packages the tests use. For ci.yml and release.yml,
+  after actions/checkout.
+
+inputs:
+  go:
+    description: Go, for the Go binding's tests (part of zig build ci).
+    default: "false"
+  packages:
+    description: >-
+      On Linux, the tools some tests use. macOS has zsh and mandoc; a test
+      whose tool is missing is skipped.
+    default: "false"
+  cache:
+    description: Zig's caches. Off where the build gets signed.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # mise.toml pins Zig for everyone; CI takes the same version.
+    - id: zig
+      shell: sh
+      run: |
+        version=$(sed -n 's/^zig = "\(.*\)"$/\1/p' mise.toml)
+        [ -n "$version" ] || { echo "::error file=mise.toml::no zig version"; exit 1; }
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: EuroZig/setup-zig@v3
+      with:
+        version: ${{ steps.zig.outputs.version }}
+        use-cache: ${{ inputs.cache }}
+
+    - if: inputs.go == 'true'
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: bindings/go/go.mod
+        cache: false
+
+    # gawk: upstream's fsck needs awk interval regexes, which mawk lacks.
+    # uuid-runtime: upstream's test-merge.sh uses uuidgen.
+    # git-lfs: the attachment test in test/cli_git.zig (skipped without it).
+    # zsh, fish, mandoc: the completion and man page tests.
+    - if: inputs.packages == 'true' && runner.os == 'Linux'
+      shell: sh
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq gawk uuid-runtime git-lfs zsh fish mandoc

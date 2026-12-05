@@ -6,7 +6,8 @@ approach before you put in the work.
 
 ## Setup
 
-- Zig **0.17.1** (`minimum_zig_version` in `build.zig.zon` is 0.17.0; 0.16
+- Zig **0.17.1**, as `mise.toml` pins it for mise and CI
+  (`minimum_zig_version` in `build.zig.zon` is 0.17.0; 0.16
   is no longer supported).
 - git ≥ 2.30.
 - For the upstream suite: bash, and on Debian-like systems gawk (upstream's
@@ -112,15 +113,20 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    too (`EuroZig/issuez-sync@vX.Y.Z`). `docs/mirror.md` and the site's
    mirroring guide show that workflow and `.gitissuez` word for word:
    copy them there too (`sh tools/check-reference-setup.sh`, run by CI,
-   says where they differ).
-2. Merge to `main`, then tag the merge commit and push the tag:
+   says where they differ). Add the release to the site's log,
+   `site/content/log.smd`, with the same date. The site's front page and
+   its `zig fetch` example follow the latest release by themselves:
+   `pages.yml` rebuilds the site after every release run.
+2. Merge to `main`, check the merge commit with
+   `sh tools/check-release.sh X.Y.Z`, then tag it and push the tag:
 
    ```sh
    git tag vX.Y.Z && git push origin vX.Y.Z
    ```
 
-   `.github/workflows/release.yml` checks that the tag matches
-   `build.zig.zon` and that `CHANGELOG.md` has the version, runs the
+   `.github/workflows/release.yml` checks the same (the tag matches
+   `build.zig.zon`, and `CHANGELOG.md` and the site's log have the
+   version, dated the day of the tagged commit), runs the
    tests natively on Linux and macOS (x86_64 and aarch64, both flavors;
    `zig build ci` on x86_64 Linux), and only if they all pass runs
    `zig build release` and publishes the release with the changelog entry
