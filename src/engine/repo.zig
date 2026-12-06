@@ -719,7 +719,7 @@ pub fn Repo(comptime B: type) type {
         /// what the forge wouldn't take from you (`mirror.sender`).
         policy: ?Policy = null,
         /// `.gitissuez`'s mirrors, for `gh#40` and `#40` (the default
-        /// mirror's) in `resolve`. None: `#40` is `X-Number`'s.
+        /// mirror's) in `resolve`. None: `#40` names no issue.
         mirrors: []const repo_config.Mirror = &.{},
 
         pub const Policy = struct {

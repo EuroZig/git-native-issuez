@@ -31,9 +31,12 @@ pub const instructions =
     \\Issues of the git repository, stored in git refs (refs/issues/*) in the
     \\git-native-issue format and shared with `git issue` and every clone.
     \\Issue IDs are UUIDs; a unique prefix (the 7-character short_id, say) is
-    \\enough. Every change is a commit, nothing is rewritten. Writes take an
-    \\optional expect_version (an issue's `version`): if the issue changed since,
-    \\the write fails instead of overwriting. Sync with remotes is not done
+    \\enough. An issue's forge ID names it too, wherever an ID is taken: gh#40
+    \\(a .gitissuez mirror's alias or name, as in forge_ids), #40 on the
+    \\default mirror, or a full Provider-ID. Every change is a commit, nothing
+    \\is rewritten. Writes take an optional expect_version (an issue's
+    \\`version`): if the issue changed since, the write fails instead of
+    \\overwriting. Sync with remotes is not done
     \\here: run `git issue sync <remote>`. Every tool takes an optional repo,
     \\an absolute path to the repository; without it, the server's repository
     \\(the directory the client started it in). Pass repo when working in
@@ -283,7 +286,7 @@ pub const IdArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .repo = repo_description,
     };
 };
@@ -388,7 +391,7 @@ pub const CommentArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .text = "Markdown. The first line is the subject.",
         .original_author = original_author_description,
         .original_id = original_id_description,
@@ -434,7 +437,7 @@ pub const EditArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .title = "The new title.",
         .description = "Replaces the description.",
         .labels = "Replaces every label.",
@@ -479,7 +482,7 @@ pub const ReactArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .emoji = "`:+1:` or the character itself.",
         .comment = "React to this comment (its ID or a unique prefix, see show_issue) " ++
             "instead of the issue.",
@@ -500,7 +503,7 @@ pub const StateArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .state = "open, closed, or another state (letters, digits, - and _).",
         .reason = "Why it was closed: duplicate, wontfix, invalid or completed.",
         .fixed_by = "The commit that fixes it.",

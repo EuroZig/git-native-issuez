@@ -855,6 +855,12 @@ test "tree and problems" {
         "1e1e1e1 [open] Orphan\n       problem: parent not found (0f0f0f0)\n",
         problems.stdout,
     );
+    // `--format full` names milestones from the projection; its problems
+    // still need --problems.
+    const orphan_full = try gitIssue(&sb, &.{ "ls", "--format", "full" });
+    try expectSuccess(orphan_full);
+    try testing.expect(std.mem.find(u8, orphan_full.stdout, "1e1e1e1 [open] Orphan") != null);
+    try testing.expect(std.mem.find(u8, orphan_full.stdout, "problem:") == null);
     const fsck = try gitIssue(&sb, &.{"fsck"});
     try expectSuccess(fsck); // noted, not an error
     try testing.expect(std.mem.find(u8, fsck.stderr, "note: 1e1e1e1: parent not found") != null);

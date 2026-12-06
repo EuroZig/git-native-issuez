@@ -265,8 +265,9 @@ pub const Projection = struct {
 
     /// The name of issue `i`'s effective milestone, an inherited one
     /// included: the milestone's current name, not the copy an issue
-    /// keeps in `Milestone`, which a rename doesn't rewrite. That copy
-    /// only where there is no link, or the link doesn't resolve.
+    /// keeps in `Milestone`, which may be older (a rename before 0.8.0, or
+    /// by an older client). That copy only where there is no link, or the
+    /// link doesn't resolve.
     pub fn milestoneName(p: *const Projection, i: u32) ?[]const u8 {
         if (p.milestone[i]) |id| if (p.milestoneNameOf(id)) |name| return name;
         return p.issues[i].milestone;

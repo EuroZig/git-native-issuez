@@ -503,11 +503,14 @@ pub fn resolveOne(
             // `#40` is the default mirror's: without one, name the forge.
             const default = issuez.repo_config.RepoConfig.defaultOf(repo.mirrors);
             if (prefix.len > 1 and prefix[0] == '#' and default == null) {
-                const hint = if (repo.mirrors.len == 0)
-                    "hint: #n is an issue's number on .gitissuez's mirror, and it names none\n"
-                else
-                    "hint: .gitissuez names several mirrors and no default: name one, gh#40\n";
-                err.writeAll(hint) catch {};
+                if (repo.mirrors.len == 0) err.writeAll(
+                    "hint: #n is an issue's number on the forge .gitissuez mirrors it to, " ++
+                        "and there is no .gitissuez mirror (X-Number isn't read since 0.8.0)\n",
+                ) catch {} else err.print(
+                    "hint: .gitissuez has several mirrors and no [mirrors] default: " ++
+                        "name the forge, {s}{s}\n",
+                    .{ repo.mirrors[0].label(), prefix },
+                ) catch {};
             }
             return null;
         },

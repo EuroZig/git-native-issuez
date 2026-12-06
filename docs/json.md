@@ -90,8 +90,8 @@ Conventions:
   `assignees` lists everyone assigned, by email (format.md §3); `assignee`
   is one of them, usually the first, `null` when there are none.
 - `milestone` is the name of the milestone `milestone_id` links, as it is
-  called now: a rename doesn't rewrite the copy each issue keeps (that
-  stays in `fields`). Without a link, or one that names no milestone, it
+  called now, also where the copy each issue keeps in `fields` is older
+  (a rename before 0.8.0, or one a client before it made). Without a link, or one that names no milestone, it
   is the text as written. `effective_milestone_id` follows `inherit` up the
   parent chain, and `effective_milestone` is its name.
 - `number` is the issue's number on the default mirror's forge (the only

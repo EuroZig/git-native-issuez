@@ -197,12 +197,14 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             },
         }
         if (format == .oneline) continue;
-        if (proj) |p| {
+        // Problems only with --problems: `--format full` builds the
+        // projection for milestone names alone.
+        if (only_problems) if (proj) |p| {
             for (p.problemsOf(p.find(issue.id).?)) |pr| ctx.out.print(
                 "       problem: {s}\n",
                 .{ext_flags.describeProblem(arena, pr)},
             ) catch {};
-        }
+        };
         if (only_conflicts) for (issue.conflicts) |c| ctx.out.print(
             "       conflict: {f} kept '{s}', not '{s}'\n",
             .{ c.target, c.value, c.lost },
