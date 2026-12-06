@@ -436,8 +436,10 @@ pub fn Catalog(comptime B: type) type {
                     spec.expect,
                     CompleteBuilder{ .catalog = self, .id = id, .text = message },
                 );
-                // Completing and renaming at once: the issues after.
-                if (restate.len > 0) _ = try self.repo.editBatch(arena, restate, .{});
+                // Completing and renaming at once: the issues right after,
+                // in a transaction of their own (the completion's guards
+                // pin the issues the restatements write).
+                if (restate.len > 0) _ = try self.restater().editBatch(arena, restate, .{});
                 return tip;
             }
             if (restate.len == 0) {
@@ -453,14 +455,26 @@ pub fn Catalog(comptime B: type) type {
                 .expect = spec.expect,
                 .tip = &tip,
             };
-            _ = try self.repo.editBatchWith(arena, restate, more);
+            _ = try self.restater().editBatchWith(arena, restate, more);
             return tip;
+        }
+
+        /// The repo that writes a rename's restatements: without a send
+        /// policy, which refuses a `Milestone` edit (`mirror.sender`). The
+        /// restatements copy the catalog's name for upstream readers; they
+        /// aren't the user's edit of the issues, and sending keeps
+        /// milestones local.
+        fn restater(self: Self) R {
+            var repo = self.repo;
+            repo.policy = null;
+            return repo;
         }
 
         /// After a rename, `Milestone: <name>` on every issue that links
         /// the milestone and still has another name written, so upstream,
         /// which knows only that text, shows the new one (format.md §6).
-        /// Written with the rename, in one transaction.
+        /// Written with the rename, in one transaction (with a completion,
+        /// right after it).
         fn restatements(
             self: Self,
             arena: Allocator,
@@ -956,6 +970,54 @@ test "a rename restates Milestone on the issues that link it" {
     _ = try cat.edit(arena, v1.id, .{ .name = "v1.0" }, .{});
     const again = try loadIssue(repo, arena, epic.id);
     try testing.expect(again.tip.eql(e.tip));
+}
+
+test "a rename restates Milestone under a policy that refuses milestone edits" {
+    // As a clone that sends through a forge (`mirror.sender`): its own
+    // milestone edits are refused, a rename's restatements aren't.
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, var repo = try fx.open(54);
+    const NoMilestones = struct {
+        fn check(
+            _: *anyopaque,
+            _: Allocator,
+            _: ?*const Issue,
+            what: repo_mod.Repo(GitSim).PolicyWrite,
+        ) ?repo_mod.Repo(GitSim).Refusal {
+            return switch (what) {
+                .update => |u| if (u.edit.milestone != null)
+                    .{ .key = "Milestone", .why = "not here" }
+                else
+                    null,
+                .create => null,
+            };
+        }
+    };
+    var context: u8 = 0;
+    const cat0 = Catalog(GitSim).init(sim);
+    const v1 = try cat0.create(arena, .{ .name = "v1" }, .{});
+    const done = try cat0.create(arena, .{ .name = "done" }, .{});
+    const a = try repo.create(arena, .{ .title = "A", .milestone = .linked(v1.id) }, .{});
+    const b = try repo.create(arena, .{ .title = "B", .milestone = .linked(done.id) }, .{});
+    _ = try repo.setState(arena, try refOf(arena, b.id), .{ .state = .closed }, .{});
+
+    repo.policy = .{ .context = &context, .check = NoMilestones.check };
+    try testing.expectError(error.NotAllowedHere, repo.update(
+        arena,
+        try refOf(arena, a.id),
+        .{ .edit = .{ .milestone = .{ .text = "x" } } },
+        .{},
+    ));
+    const cat = Catalog(GitSim).fromRepo(repo);
+    _ = try cat.edit(arena, v1.id, .{ .name = "v1.0" }, .{});
+    try testing.expectEqualStrings("v1.0", (try loadIssue(repo, arena, a.id)).field("Milestone").?);
+    // Renamed and completed at once: the issues right after.
+    _ = try cat.edit(arena, done.id, .{ .name = "shipped", .status = .completed }, .{});
+    try testing.expectEqualStrings(
+        "shipped",
+        (try loadIssue(repo, arena, b.id)).field("Milestone").?,
+    );
 }
 
 test "milestone guards: retired, inherited work, damaged issues" {
