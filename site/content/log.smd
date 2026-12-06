@@ -27,13 +27,15 @@ only ever grows.
   for its IDs and for `--mirror`, `sync --issue` and `default`.
 - **The default mirror:** `[mirrors] default` replaces `primary` (still
   read), and is only needed with several mirrors. Without push access,
-  your issues go to the only mirror, else the default.
+  your issues go to the only mirror; with several, the default, else the
+  one on the remote's forge.
 - **No more `X-Number`:** an issue's numbers are its forge IDs. `--number`
   is gone, and JSON's, MCP's and the C API's `number` is the default
   mirror's. Old `X-Number` trailers stay in the history.
 - **Milestones:** `show`, `ls`, `--json`, MCP and the terminal UI show a
-  linked milestone's current name, also when inherited from the parent (#61, reported by Julian Dax); a
-  rename writes the new name into the issues for upstream too. Imports
+  linked milestone's current name, also when inherited from the parent
+  (#61, reported by Julian Dax); a rename writes the new name into the
+  issues for upstream too. Imports
   link the catalog milestone with the issue's milestone name, and a
   forge's milestone change moves the link.
 - **Mirroring:** a forge's own text stays as its author wrote it (CRLF

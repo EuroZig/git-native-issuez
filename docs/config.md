@@ -79,7 +79,9 @@ writes it from the repository's web or git URL; import, export and
 `alias`: a short name (a letter, then letters, digits and `-`) that the
 mirror's issue IDs are shown with (`alias = gh`: `gh#40`) and that names
 the mirror wherever its name does (`--mirror gh`, `default = gh`). No
-other mirror may have it as name or alias. It can change any time.
+other mirror may have it as name or alias. It can change any time;
+settings that name the mirror by it (`default = gh`, `commitNumbers`)
+aren't rewritten, so change those too.
 
 The name is for good: it names the mirror's state
 (`refs/issuez-mirror/<name>`), its trust in each clone and its key in
