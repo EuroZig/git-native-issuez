@@ -583,7 +583,8 @@ pub fn exitOf(result: issuez.mirror.run.Result) u8 {
 
 pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFlags) void {
     const w = ctx.out;
-    var changed = result.held.len > 0 or result.failures.len > 0 or result.stopped != null;
+    var changed = result.held.len > 0 or result.failures.len > 0 or result.stopped != null or
+        result.milestones_linked > 0;
     for (result.pulled) |p| {
         changed = changed or p.imported + p.applied + p.linked + p.transferred > 0;
     }
@@ -627,6 +628,17 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
             }) catch {};
         w.writeAll("\n") catch {};
     }
+    if (result.milestones_linked > 0) w.print(
+        "{s}{d} issue(s) linked to the catalog milestone their milestone names\n",
+        .{ pre, result.milestones_linked },
+    ) catch {};
+    var imported: u32 = 0;
+    for (result.pulled) |p| imported += p.imported;
+    if (flags.dry_run and imported > 0) w.print(
+        "[dry-run] The {d} issue(s) a run would import aren't here yet: what it then " ++
+            "sends back for them, and the forges' milestones, aren't in this preview.\n",
+        .{imported},
+    ) catch {};
     for (result.pushed) |p| {
         const nothing = p.writes == 0 and p.failures.len == 0 and p.stopped == null;
         if (nothing and !flags.dry_run) continue;
@@ -670,6 +682,8 @@ pub fn resultFields(
             try s.beginArray();
             try s.endArray();
         }
+        try s.objectField("milestones_linked");
+        try s.write(0);
         try s.objectField("stopped");
         try s.write(null);
         try s.objectField("problem");
@@ -711,6 +725,8 @@ pub fn resultFields(
     try s.beginArray();
     for (result.failures) |f| try failureJson(s, "target", f.target, f.number, f.err, f.problem);
     try s.endArray();
+    try s.objectField("milestones_linked");
+    try s.write(result.milestones_linked);
     try s.objectField("stopped");
     try s.write(if (result.stopped) |e| @errorName(e) else null);
     try s.objectField("problem");

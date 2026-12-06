@@ -25,6 +25,7 @@ const Signature = @import("../backend/object.zig").Signature;
 const Oid = @import("../backend/object.zig").Oid;
 const repo_config = @import("../engine/repo_config.zig");
 const labels_mod = @import("../mirror/labels.zig");
+const milestone_mod = @import("../engine/milestone.zig");
 
 pub const Options = struct {
     state: contract.StateFilter = .open,
@@ -455,10 +456,7 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                 .body = try self.textIn(arena, remote.body),
                 .labels = labels.items,
                 .assignees = assignees.items,
-                .milestone = if (remote.milestone) |m| if (oneLineOrNull(m)) |t|
-                    .{ .text = t }
-                else
-                    null else null,
+                .milestone = if (remote.milestone) |m| try self.milestoneFor(arena, m) else null,
                 .id = it.id,
                 .priority = priority,
                 .workflow = workflow,
@@ -481,6 +479,22 @@ pub fn Importer(comptime B: type, comptime S: type) type {
             const closing = remote.state == .closed;
             try self.writeTimeline(arena, r, created.id, remote, comments, &.{}, closing, &d);
             return d;
+        }
+
+        /// A remote milestone as `--milestone` takes a name: the one open
+        /// catalog milestone with it, linked, else the name as text.
+        fn milestoneFor(
+            self: *Self,
+            arena: Allocator,
+            name: []const u8,
+        ) Error!?repo_mod.MilestoneEdit {
+            const t = oneLineOrNull(name) orelse return null;
+            const catalog = milestone_mod.Catalog(B).fromRepo(self.repo);
+            return switch (try catalog.choose(arena, .{ .name = t })) {
+                .ok => |c| c.edit(),
+                // A completed or retired one takes no new open issue.
+                .refused => .named(t),
+            };
         }
 
         fn update(self: *Self, arena: Allocator, r: contract.Repository, it: Item) Error!Done {
@@ -834,6 +848,20 @@ fn fixture() FakeSource {
     };
 }
 
+test "import: a milestone the catalog has, open, is linked" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(22);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(repo);
+    const v1 = try cat.create(arena, .{ .name = "v1" }, .{});
+    var src = fixture();
+    var imp = Importer(GitSim, FakeSource).init(repo, &src);
+    const r = try imp.apply(arena, try imp.plan(arena, .{ .state = .all }), null, .{});
+    const one = (try repo.find(arena, r.done[0].id)).?;
+    try testing.expectEqualStrings(v1.id, one.milestone_id.?);
+    try testing.expectEqualStrings("v1", one.milestone.?);
+}
+
 test "import, then import again" {
     var fx: TestRepo = .{};
     defer fx.deinit();
@@ -864,6 +892,8 @@ test "import, then import again" {
     try testing.expectEqualStrings("bug", one.labels[0]);
     try testing.expectEqualStrings("hubot@example.com", one.assignees[0].email);
     try testing.expectEqualStrings("v1", one.milestone.?);
+    // No catalog milestone with that name: the name only.
+    try testing.expect(one.milestone_id == null);
     const cid = one.comments[0].provider_comment_id.?;
     try testing.expectEqualStrings("github:octo/demo#comment-11", cid);
     try testing.expectEqualStrings("Hubot", one.comments[0].author.name);

@@ -32,7 +32,8 @@ than the one on `PATH`.
 For each remote issue (pull requests are skipped):
 
 - the root commit: title, body, `State: open`, `Labels`, the assignees,
-  `Milestone` (as text), and `Provider-ID: github:owner/repo#12`, which
+  `Milestone` (linked to the open catalog milestone with that name, as
+  `--milestone` does; else as text), and `Provider-ID: github:owner/repo#12`, which
   is the issue's number there (`gh#12`, `#12` on the default mirror). Its author is the
   remote author (their profile's name and email, else
   `<login>@users.noreply.github.com` or `<login>@noreply.<host>`), at the

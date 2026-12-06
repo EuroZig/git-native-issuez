@@ -37,8 +37,17 @@ const fingerprint = state_mod.fingerprint;
 /// A body's or a comment's fingerprint without the marker and the
 /// header a mirror puts around it: a copy upstream exported without them
 /// is the same text, and a new forge's link in the header is no change to it.
+/// Line ends count as git keeps them, `\r\n` as `\n`: a forge's CRLF text
+/// and its copy here are the same.
 pub fn content(t: []const u8) state_mod.Fingerprint {
-    return fingerprint(text.strip(t).text);
+    return state_mod.textPrint(text.strip(t).text);
+}
+
+/// Fingerprint `fp`, of now or by an older run that kept CRs, is that of
+/// text `t`'s content.
+pub fn sameContent(fp: state_mod.Fingerprint, t: []const u8) bool {
+    if (std.mem.eql(u8, &fp, &content(t))) return true;
+    return std.mem.eql(u8, &fp, &fingerprint(text.strip(t).text));
 }
 
 /// What the forge shows of issue `m`, into its snapshot `s`.
