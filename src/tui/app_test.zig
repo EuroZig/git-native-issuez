@@ -3552,6 +3552,10 @@ test "help: keys scroll it, a few close it" {
     try h.press('?', .{});
     try testing.expect(h.shows("Everywhere"));
     try testing.expect(!h.shows("has:due"));
+    // What each key does starts in one column, under every section.
+    const views = h.posOf("list, board, milestones").?;
+    try testing.expectEqual(views.x, h.posOf("new issue").?.x);
+    try testing.expectEqual(views.x, h.posOf("first / last").?.x);
     // G to the end, g back, j a line, space a page.
     try h.press('G', .{});
     try testing.expect(h.shows("has:due"));
