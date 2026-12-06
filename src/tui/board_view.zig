@@ -331,6 +331,12 @@ fn drawCard(
     if (snap.proj.progress(i)) |p| {
         l.text(f.fmt("{d}/{d}", .{ p.closed, p.total }), .{ .fg = palette.muted, .bg = bg });
     }
+    // Its forge IDs, as far as they fit.
+    for (try s.forgeIds(f.arena, i)) |id| {
+        const t = f.fmt("{f}", .{id});
+        if (l.x + 1 + t.len > inner.width) break;
+        l.word(t, .{ .fg = palette.medium, .bg = bg });
+    }
 
     // Title, two rows.
     const rows = try text_mod.layout(f.arena, issue.title, inner.width);

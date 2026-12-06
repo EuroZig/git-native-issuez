@@ -50,7 +50,7 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
             null
         else
             set_only,
-        .original_author, .original_id => if (milestone) null else set_only,
+        .original_author, .original_id, .provider_id => if (milestone) null else set_only,
         .prepared_attachment => if (milestone) null else &.{.add},
         .rank_before, .rank_after => if (update) set_only else null,
         .edit_comment,
@@ -170,7 +170,11 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
                 );
                 if (multiline) try check.addValue(.newline, s, "must be one line");
             },
-            .number => if (op.num < 1) try check.add(.bad_format, "numbers start at 1"),
+            // X-Number isn't written any more: forges number issues.
+            .number => try check.add(
+                .read_only_field,
+                "issues are numbered by their forges (Provider-ID), not X-Number",
+            ),
             .attachments => if (verb == .remove) {
                 if (!uuid_fmt.isCanonical(s))
                     try check.addValue(.bad_format, s, "attachments are removed by their UUID");
@@ -341,6 +345,11 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                 .subject => p.subject = s,
                 .original_author => both(&p.edit.original.author, &p.create.original.author, s),
                 .original_id => both(&p.edit.original.id, &p.create.original.id, s),
+                .provider_id => both(
+                    &p.edit.original.provider_id,
+                    &p.create.original.provider_id,
+                    s,
+                ),
                 .edit_comment => p.edit_comment = rt.oidFrom(op.oid),
                 .expect_edits => p.expect_edits = op.num,
                 .prepared_attachment => {
@@ -460,7 +469,7 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                     .{ .set = @intCast(op.num) };
                 if (verb != .clear) p.create.estimate_minutes = @intCast(op.num);
             },
-            .number => both(&p.edit.number, &p.create.number, @as(u64, @intCast(op.num))),
+            .number => {},
             .locked => {
                 both(&p.edit.locked, &p.create.locked, op.num != 0);
                 if (op.num != 0 and s.len > 0) both(&p.edit.lock_reason, &p.create.lock_reason, s);
@@ -856,7 +865,6 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.MilestoneCompleted, error.MilestoneRetired, error.OpenWorkInMilestone => .milestone,
         error.OpenDescendants, error.ClosedAncestor => if (p.has_state) .state else .parent,
         error.ActiveChildren => .deleted,
-        error.NumberAlreadySet, error.NumberTaken => .number,
         error.UnsupportedType,
         error.AnimatedImage,
         error.MediaMismatch,

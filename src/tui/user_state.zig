@@ -41,6 +41,9 @@ pub const Project = struct {
     /// its worktrees share it.
     path: []const u8 = "",
     views: []const custom_view.Saved = &.{},
+    /// Mirrors of `.gitissuez` whose issue IDs (`gh#40`) aren't shown here,
+    /// by name.
+    hidden_forges: []const []const u8 = &.{},
 };
 
 pub const Template = struct {
@@ -65,8 +68,38 @@ pub fn withViews(
 ) Allocator.Error!State {
     var out = state;
     var list: std.ArrayList(Project) = .empty;
-    for (state.projects) |p| if (!std.mem.eql(u8, p.path, project)) try list.append(a, p);
-    if (views.len > 0) try list.append(a, .{ .path = project, .views = views });
+    var hidden: []const []const u8 = &.{};
+    for (state.projects) |p| {
+        if (std.mem.eql(u8, p.path, project)) hidden = p.hidden_forges else try list.append(a, p);
+    }
+    if (views.len > 0 or hidden.len > 0)
+        try list.append(a, .{ .path = project, .views = views, .hidden_forges = hidden });
+    out.projects = list.items;
+    return out;
+}
+
+/// The mirrors whose IDs are hidden in the project at `project`.
+pub fn hiddenForgesOf(state: State, project: []const u8) []const []const u8 {
+    for (state.projects) |p| if (std.mem.eql(u8, p.path, project)) return p.hidden_forges;
+    return &.{};
+}
+
+/// `state` with `hidden` as the project's hidden mirrors, its views kept;
+/// an entry left with neither goes.
+pub fn withHiddenForges(
+    a: Allocator,
+    state: State,
+    project: []const u8,
+    hidden: []const []const u8,
+) Allocator.Error!State {
+    var out = state;
+    var list: std.ArrayList(Project) = .empty;
+    var views: []const custom_view.Saved = &.{};
+    for (state.projects) |p| {
+        if (std.mem.eql(u8, p.path, project)) views = p.views else try list.append(a, p);
+    }
+    if (views.len > 0 or hidden.len > 0)
+        try list.append(a, .{ .path = project, .views = views, .hidden_forges = hidden });
     out.projects = list.items;
     return out;
 }
@@ -303,4 +336,20 @@ test "update: what the other writer saved meanwhile is kept" {
             st.templates = try ar.dupe(Template, &.{.{ .name = "T", .views = v }});
         }
     }.f));
+}
+
+test "withHiddenForges and withViews keep each other's part of a project" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var st: State = .{};
+    st = try withHiddenForges(a, st, "/r", &.{"codeberg"});
+    try std.testing.expectEqualStrings("codeberg", hiddenForgesOf(st, "/r")[0]);
+    st = try withViews(a, st, "/r", &.{.{ .name = "bugs" }});
+    try std.testing.expectEqual(@as(usize, 1), hiddenForgesOf(st, "/r").len);
+    try std.testing.expectEqual(@as(usize, 1), viewsOf(st, "/r").len);
+    st = try withViews(a, st, "/r", &.{});
+    try std.testing.expectEqual(@as(usize, 1), st.projects.len);
+    st = try withHiddenForges(a, st, "/r", &.{});
+    try std.testing.expectEqual(@as(usize, 0), st.projects.len);
 }

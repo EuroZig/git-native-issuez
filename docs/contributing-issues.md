@@ -29,7 +29,8 @@ You can't push to acme/app. Send your issues and comments to GitHub as @you? [Y/
 Yes sets `git config issue.origin.send true` (no: `false`; run it
 yourself to change your mind). Sending takes your own token: sign in
 with `git issue auth login` first ([auth.md](auth.md)). The forge is
-`.gitissuez`'s primary mirror, else the one the remote's URL names.
+`.gitissuez`'s mirror (the default when there are several), else the one
+the remote's URL names.
 
 From then on `git issue sync` sends instead of pushing (`--no-send`
 pushes instead, once; `--dry-run` says what would go):
@@ -74,8 +75,8 @@ push is refused, and sends the same way.
 
 ## For maintainers
 
-1. Name the forges in a committed `.gitissuez`, with the one people
-   should use as the primary ([mirror.md](mirror.md#setting-it-up)).
+1. Name the forges in a committed `.gitissuez`; with several, the one
+   people should use as the default ([mirror.md](mirror.md#setting-it-up)).
 2. Run the mirror: from cron, or better from CI, so issues come in
    within a minute. On GitHub, a workflow on `issues` and
    `issue_comment` runs `git issue sync --issue <the event's issue>`,
@@ -93,8 +94,8 @@ push is refused, and sends the same way.
    Switching between the two is safe: the mirror remembers every account
    it wrote as.
 
-   People with push access who trusted the primary mirror and saved a
-   token for its forge post their own new issues and comments there as
+   People with push access who trusted the mirror (the default when there
+   are several) and saved a token for its forge post their own new issues and comments there as
    themselves, before each push; the mirror links them instead of posting
    copies (`git config issue.<remote>.send false` turns sending off;
    [mirror.md](mirror.md#as-yourself-with-push-access)).

@@ -21,12 +21,28 @@ pub const Mirror = struct {
     /// another instance than the forge's default, its host first:
     /// `forgejo:git.example.com/owner/repo`.
     url: []const u8,
-    /// `[mirrors] primary` names it: `X-Number` comes from this one.
-    primary: bool = false,
+    /// A short name to show its issues' IDs by (`gh#40`) and to name it
+    /// by, like the name; unique among the names and aliases.
+    alias: ?[]const u8 = null,
+    /// `[mirrors] default` names it (`primary`, its old name, too). The
+    /// only mirror is the default without it: see `defaultMirror`.
+    is_default: bool = false,
 
     /// The repository `url` names.
     pub fn repository(m: Mirror) ic.Repository.ParseError!ic.Repository {
         return ic.Repository.parseUrl(m.url);
+    }
+
+    /// What its issues' IDs are shown with: the alias, else the name.
+    pub fn label(m: Mirror) []const u8 {
+        return m.alias orelse m.name;
+    }
+
+    /// Named so: its name or its alias, ignoring case.
+    pub fn isNamed(m: Mirror, name: []const u8) bool {
+        if (std.ascii.eqlIgnoreCase(m.name, name)) return true;
+        const a = m.alias orelse return false;
+        return std.ascii.eqlIgnoreCase(a, name);
     }
 };
 
@@ -69,15 +85,20 @@ pub const View = struct {
 pub const Deletions = enum { mirror, hub };
 
 pub const Mirrors = struct {
-    /// The mirror `X-Number` comes from; none: no numbers.
-    primary: ?[]const u8 = null,
+    /// The mirror's name `default` (or `primary`) gives, by its name.
+    /// Needed only with several mirrors: see `RepoConfig.defaultMirror`.
+    default: ?[]const u8 = null,
+    /// The file says `primary`, the old name of `default`; writing
+    /// `default` drops it.
+    legacy_primary: bool = false,
     deletions: Deletions = .mirror,
     /// More deletes than this in one run wait for `--confirm`.
     max_deletes: u32 = 10,
     max_writes: u32 = 500,
     priority_label: []const u8 = "priority:",
     workflow_label: []const u8 = "status:",
-    /// The mirror whose numbers commit messages use (`Fixes #12`).
+    /// The mirror whose numbers commit messages use (`Fixes #12`), by its
+    /// name; null: the default mirror's.
     commit_numbers: ?[]const u8 = null,
 };
 
@@ -97,9 +118,33 @@ pub const RepoConfig = struct {
         return null;
     }
 
-    pub fn primary(c: RepoConfig) ?Mirror {
-        for (c.mirrors) |m| if (m.primary) return m;
+    /// By its name, or its alias ignoring case.
+    pub fn byNameOrAlias(c: RepoConfig, name: []const u8) ?Mirror {
+        if (c.mirror(name)) |m| return m;
+        for (c.mirrors) |m| if (m.isNamed(name)) return m;
         return null;
+    }
+
+    /// The mirror issues go to when one has to be picked (sending without
+    /// push access, `#n`, links between forges): the only one, else the
+    /// one `[mirrors] default` names; null with none, or several and no
+    /// default.
+    pub fn defaultMirror(c: RepoConfig) ?Mirror {
+        return defaultOf(c.mirrors);
+    }
+
+    /// `defaultMirror` of a config's `mirrors`.
+    pub fn defaultOf(mirrors: []const Mirror) ?Mirror {
+        if (mirrors.len == 1) return mirrors[0];
+        for (mirrors) |m| if (m.is_default) return m;
+        return null;
+    }
+
+    /// The mirror whose numbers commit messages use: `commitNumbers`,
+    /// else the default.
+    pub fn commitNumbersMirror(c: RepoConfig) ?Mirror {
+        if (c.settings.commit_numbers) |n| return c.mirror(n);
+        return c.defaultMirror();
     }
 
     /// The person with this login on `mirror_name`, any of theirs there.
@@ -153,8 +198,8 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
             .mirror => try mirrorKey(arena, &problems, &mirrors, e),
             .mirrors => {
                 try mirrorsKey(arena, &problems, &out.settings, e);
-                if (std.mem.eql(u8, e.key, "primary") or std.mem.eql(u8, e.key, "commitnumbers"))
-                    try names.append(arena, e);
+                if (std.mem.eql(u8, e.key, "default") or std.mem.eql(u8, e.key, "primary") or
+                    std.mem.eql(u8, e.key, "commitnumbers")) try names.append(arena, e);
             },
             .person => try personKey(arena, &people, e),
             .view => try viewKey(arena, &problems, &views, e),
@@ -164,17 +209,32 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     for (mirrors.items) |m| if (m.url.len == 0)
         try problems.append(arena, .{ .line = 0, .message = "a mirror without url" });
     try duplicateLogins(arena, &problems, people.items);
+    try duplicateAliases(arena, &problems, mirrors.items);
+    // `default` wins over `primary`, its old name, wherever they are.
+    var has_default = false;
+    for (names.items) |e| {
+        if (std.mem.eql(u8, e.key, "default")) has_default = true;
+    }
+    out.settings.default = null;
+    out.settings.commit_numbers = null;
     for (names.items) |e| {
         const m = for (mirrors.items) |*m| {
-            if (std.mem.eql(u8, m.name, e.value)) break m;
+            if (m.isNamed(e.value)) break m;
         } else {
             try bad(arena, &problems, e, "the name of a [mirror]");
             continue;
         };
-        if (std.mem.eql(u8, e.key, "primary")) {
-            for (mirrors.items) |*x| x.primary = false;
-            m.primary = true;
+        if (std.mem.eql(u8, e.key, "commitnumbers")) {
+            out.settings.commit_numbers = m.name;
+            continue;
         }
+        if (std.mem.eql(u8, e.key, "primary")) {
+            out.settings.legacy_primary = true;
+            if (has_default) continue;
+        }
+        for (mirrors.items) |*x| x.is_default = false;
+        m.is_default = true;
+        out.settings.default = m.name;
     }
     out.mirrors = mirrors.items;
     out.people = people.items;
@@ -196,8 +256,43 @@ fn mirrorKey(
         try list.append(arena, .{ .name = e.subsection.?, .url = "" });
         break :blk &list.items[list.items.len - 1];
     };
-    if (!std.mem.eql(u8, e.key, "url")) return unknown(arena, problems, e);
-    m.url = e.value;
+    const Key = enum { url, alias };
+    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
+        .url => m.url = e.value,
+        .alias => {
+            if (!validMirrorName(e.value))
+                return bad(arena, problems, e, "a letter, then letters, digits and -");
+            m.alias = e.value;
+        },
+    }
+}
+
+/// An alias that is another mirror's name or alias: the later one loses
+/// it.
+fn duplicateAliases(
+    arena: Allocator,
+    problems: *Problems,
+    mirrors: []Mirror,
+) Allocator.Error!void {
+    for (mirrors, 0..) |*m, i| {
+        const a = m.alias orelse continue;
+        for (mirrors, 0..) |o, j| {
+            if (i == j) continue;
+            const clash = std.ascii.eqlIgnoreCase(o.name, a) or
+                (j < i and o.alias != null and std.ascii.eqlIgnoreCase(o.alias.?, a));
+            if (!clash) continue;
+            try problems.append(arena, .{
+                .line = 0,
+                .message = try std.fmt.allocPrint(
+                    arena,
+                    "mirror.{s}.alias {s} names [mirror \"{s}\"] already",
+                    .{ m.name, a, o.name },
+                ),
+            });
+            m.alias = null;
+            break;
+        }
+    }
 }
 
 fn mirrorsKey(
@@ -207,6 +302,7 @@ fn mirrorsKey(
     e: gitconfig.Entry,
 ) Allocator.Error!void {
     const Key = enum {
+        default,
         primary,
         deletions,
         maxdeletes,
@@ -216,7 +312,8 @@ fn mirrorsKey(
         commitnumbers,
     };
     switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
-        .primary => s.primary = e.value,
+        // Checked and set once every mirror is known.
+        .default, .primary => {},
         .deletions => s.deletions = std.meta.stringToEnum(Deletions, e.value) orelse
             return bad(arena, problems, e, "mirror or hub"),
         .maxdeletes => s.max_deletes = number(e.value) orelse
@@ -225,7 +322,7 @@ fn mirrorsKey(
             return bad(arena, problems, e, "a number"),
         .prioritylabel => s.priority_label = e.value,
         .workflowlabel => s.workflow_label = e.value,
-        .commitnumbers => s.commit_numbers = e.value,
+        .commitnumbers => {},
     }
 }
 
@@ -555,8 +652,59 @@ pub fn addMirror(name: []const u8, url: []const u8) Edit {
     return .{ .set = .{ .section = "mirror", .subsection = name, .key = "url", .value = url } };
 }
 
-/// A `[mirror]` to remove, and what names it: `[mirrors]` primary and
-/// commitNumbers, the people's logins on it.
+/// What adding a mirror writes: `[mirrors] default` when asked, or when it
+/// is the second and none is the default yet (the first stays where its
+/// issues went); then the mirror, with its alias.
+pub fn addMirrorEdits(
+    arena: Allocator,
+    cfg: RepoConfig,
+    name: []const u8,
+    url: []const u8,
+    alias: ?[]const u8,
+    make_default: bool,
+) Allocator.Error![]const Edit {
+    var out: std.ArrayList(Edit) = .empty;
+    // `[mirrors]` first: a new file then starts with it.
+    // The only one is the default without saying so.
+    const default: ?[]const u8 = if (make_default and cfg.mirrors.len > 0)
+        name
+    else if (cfg.mirrors.len == 1 and cfg.settings.default == null)
+        cfg.mirrors[0].name
+    else
+        null;
+    if (default) |d| {
+        try out.append(arena, .{ .set = .{ .section = "mirrors", .key = "default", .value = d } });
+        if (cfg.settings.legacy_primary)
+            try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "primary" } });
+    }
+    try out.append(arena, addMirror(name, url));
+    if (alias) |a| try out.append(arena, aliasEdit(name, a));
+    return out.items;
+}
+
+/// A mirror's alias as `alias`; "" removes it.
+pub fn aliasEdit(name: []const u8, alias: []const u8) Edit {
+    if (alias.len == 0)
+        return .{ .unset = .{ .section = "mirror", .subsection = name, .key = "alias" } };
+    return .{ .set = .{ .section = "mirror", .subsection = name, .key = "alias", .value = alias } };
+}
+
+/// Whether `alias` can be mirror `name`'s: a valid name, and no other
+/// mirror's name or alias.
+pub fn aliasFree(cfg: RepoConfig, name: []const u8, alias: []const u8) bool {
+    if (alias.len == 0) return true;
+    if (!validMirrorName(alias)) return false;
+    for (cfg.mirrors) |m| {
+        if (std.mem.eql(u8, m.name, name)) continue;
+        if (std.ascii.eqlIgnoreCase(m.name, alias)) return false;
+        if (m.alias) |a| if (std.ascii.eqlIgnoreCase(a, alias)) return false;
+    }
+    return true;
+}
+
+/// A `[mirror]` to remove, and what names it: `[mirrors]` default and
+/// commitNumbers, the people's logins on it. With one mirror left, no
+/// default is needed: that one is.
 pub fn removeMirror(
     arena: Allocator,
     cfg: RepoConfig,
@@ -564,8 +712,12 @@ pub fn removeMirror(
 ) Allocator.Error![]const Edit {
     var out: std.ArrayList(Edit) = .empty;
     try out.append(arena, .{ .remove_section = .{ .section = "mirror", .subsection = name } });
-    if (cfg.settings.primary) |p| if (std.mem.eql(u8, p, name))
-        try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "primary" } });
+    const names_it = if (cfg.settings.default) |d| std.mem.eql(u8, d, name) else false;
+    if (names_it or (cfg.settings.default != null and cfg.mirrors.len <= 2)) {
+        try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "default" } });
+        if (cfg.settings.legacy_primary)
+            try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "primary" } });
+    }
     if (cfg.settings.commit_numbers) |c| if (std.mem.eql(u8, c, name))
         try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "commitNumbers" } });
     for (cfg.people) |p| if (p.loginOn(name) != null)
@@ -577,7 +729,8 @@ pub fn removeMirror(
 
 /// A `[mirrors]` setting, with its default.
 pub const Setting = enum {
-    primary,
+    /// `default`: the mirror issues go to when there are several.
+    default_mirror,
     commit_numbers,
     deletions,
     max_deletes,
@@ -587,7 +740,7 @@ pub const Setting = enum {
 
     pub fn key(s: Setting) []const u8 {
         return switch (s) {
-            .primary => "primary",
+            .default_mirror => "default",
             .commit_numbers => "commitNumbers",
             .deletions => "deletions",
             .max_deletes => "maxDeletes",
@@ -597,11 +750,11 @@ pub const Setting = enum {
         };
     }
 
-    /// The value when unset; "" for none (no primary; commit numbers the
-    /// primary's).
+    /// The value when unset; "" for none (no default mirror, or the only
+    /// one; commit numbers the default mirror's).
     pub fn default(s: Setting) []const u8 {
         return switch (s) {
-            .primary, .commit_numbers => "",
+            .default_mirror, .commit_numbers => "",
             .deletions => "mirror",
             .max_deletes => "10",
             .max_writes => "500",
@@ -613,7 +766,7 @@ pub const Setting = enum {
     /// Its value now, as text ("" for none).
     pub fn current(s: Setting, arena: Allocator, m: Mirrors) Allocator.Error![]const u8 {
         return switch (s) {
-            .primary => m.primary orelse "",
+            .default_mirror => m.default orelse "",
             .commit_numbers => m.commit_numbers orelse "",
             .deletions => @tagName(m.deletions),
             .max_deletes => std.fmt.allocPrint(arena, "{d}", .{m.max_deletes}),
@@ -629,7 +782,7 @@ pub const Setting = enum {
 pub fn settingEdit(cfg: RepoConfig, s: Setting, value_in: []const u8) error{InvalidValue}!Edit {
     const value = std.mem.trim(u8, value_in, " \t");
     switch (s) {
-        .primary, .commit_numbers => if (value.len > 0 and cfg.mirror(value) == null)
+        .default_mirror, .commit_numbers => if (value.len > 0 and cfg.mirror(value) == null)
             return error.InvalidValue,
         .deletions => if (!std.mem.eql(u8, value, "mirror") and !std.mem.eql(u8, value, "hub"))
             return error.InvalidValue,
@@ -644,6 +797,21 @@ pub fn settingEdit(cfg: RepoConfig, s: Setting, value_in: []const u8) error{Inva
         return .{ .unset = .{ .section = "mirrors", .key = s.key() } };
     }
     return .{ .set = .{ .section = "mirrors", .key = s.key(), .value = value } };
+}
+
+/// `settingEdit`, and for the default mirror the `primary` line, its old
+/// name, dropped.
+pub fn settingEdits(
+    arena: Allocator,
+    cfg: RepoConfig,
+    s: Setting,
+    value: []const u8,
+) (Allocator.Error || error{InvalidValue})![]const Edit {
+    var out: std.ArrayList(Edit) = .empty;
+    try out.append(arena, try settingEdit(cfg, s, value));
+    if (s == .default_mirror and cfg.settings.legacy_primary)
+        try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "primary" } });
+    return out.items;
 }
 
 /// An `[issue]` setting `.gitissuez` may hold (git config overrides it).
@@ -888,7 +1056,9 @@ test parse {
         \\    sshCommand = rm -rf /
     );
     try testing.expectEqual(@as(usize, 2), c.mirrors.len);
-    try testing.expectEqualStrings("codeberg", c.primary().?.name);
+    // `primary` is the old name of `default`.
+    try testing.expectEqualStrings("codeberg", c.defaultMirror().?.name);
+    try testing.expect(c.settings.legacy_primary);
     try testing.expectEqual(Deletions.hub, c.settings.deletions);
     try testing.expectEqual(@as(u32, 3), c.settings.max_deletes);
     const ada = c.personOn("codeberg", "ADA-L").?;
@@ -903,7 +1073,7 @@ test parse {
     try testing.expectEqual(@as(usize, 4), c.problems.len);
     const want = "unknown key mirrors.remote";
     try testing.expectEqualStrings(want, c.problems[0].message);
-    try testing.expect(!c.mirrors[0].primary);
+    try testing.expect(!c.mirrors[0].is_default);
 }
 
 test "parse: a login under two people is a problem" {
@@ -939,29 +1109,129 @@ test "parse: a login on a mirror whose name has capitals" {
     try testing.expectEqualStrings("ada-gh", c.people[0].loginOn("GitHub").?);
 }
 
-test "parse: [mirrors] primary and commitNumbers name a mirror" {
+test "parse: [mirrors] default and commitNumbers name a mirror" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const none = try parse(a,
+    // The only mirror is the default without one.
+    const one = try parse(a,
         \\[mirror "github"]
         \\    url = github:acme/app
     );
-    try testing.expect(none.primary() == null);
+    try testing.expectEqualStrings("github", one.defaultMirror().?.name);
+    try testing.expectEqualStrings("github", one.commitNumbersMirror().?.name);
+    const two = try parse(a,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+    );
+    try testing.expect(two.defaultMirror() == null);
     const typo = try parse(a,
         \\[mirrors]
-        \\    primary = githbu
+        \\    default = githbu
         \\    commitNumbers = nope
         \\[mirror "github"]
         \\    url = github:acme/app
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
     );
-    try testing.expect(typo.primary() == null);
+    try testing.expect(typo.defaultMirror() == null);
     try testing.expectEqual(@as(usize, 2), typo.problems.len);
     try testing.expectEqual(@as(u32, 2), typo.problems[0].line);
     try testing.expectEqualStrings(
-        "mirrors.primary is the name of a [mirror]",
+        "mirrors.default is the name of a [mirror]",
         typo.problems[0].message,
     );
+    // By alias too; `default` wins over `primary`, its old name.
+    const both = try parse(a,
+        \\[mirrors]
+        \\    primary = github
+        \\    default = CB
+        \\    commitNumbers = gh
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+        \\    alias = cb
+    );
+    try testing.expectEqual(@as(usize, 0), both.problems.len);
+    try testing.expectEqualStrings("codeberg", both.defaultMirror().?.name);
+    try testing.expectEqualStrings("codeberg", both.settings.default.?);
+    try testing.expectEqualStrings("github", both.settings.commit_numbers.?);
+    try testing.expectEqualStrings("github", both.commitNumbersMirror().?.name);
+    try testing.expect(both.settings.legacy_primary);
+}
+
+test "parse: [mirror] alias" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try parse(a,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+        \\    alias = GH
+        \\[mirror "gitea"]
+        \\    url = gitea:acme/app
+        \\    alias = github
+        \\[mirror "west"]
+        \\    url = forgejo:git.example.com/acme/app
+        \\    alias = 9west
+    );
+    try testing.expectEqualStrings("gh", c.mirrors[0].label());
+    try testing.expectEqualStrings("github", c.byNameOrAlias("Gh").?.name);
+    try testing.expectEqualStrings("gitea", c.byNameOrAlias("gitea").?.name);
+    try testing.expect(c.byNameOrAlias("nope") == null);
+    // Another's alias or name, and a bad one: dropped, reported.
+    try testing.expect(c.mirrors[1].alias == null);
+    try testing.expectEqualStrings("codeberg", c.mirrors[1].label());
+    try testing.expect(c.mirrors[2].alias == null);
+    try testing.expect(c.mirrors[3].alias == null);
+    try testing.expectEqual(@as(usize, 3), c.problems.len);
+    try testing.expect(aliasFree(c, "codeberg", "cb"));
+    try testing.expect(!aliasFree(c, "codeberg", "GH"));
+    try testing.expect(!aliasFree(c, "codeberg", "gitea"));
+    try testing.expect(aliasFree(c, "github", "gh"));
+    try testing.expect(!aliasFree(c, "github", "-x"));
+}
+
+test "addMirrorEdits: the second mirror makes the first the default" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const none: RepoConfig = .{};
+    const first = try addMirrorEdits(a, none, "github", "github:acme/app", "gh", false);
+    const text = try gitconfig.edit(a, "", first);
+    try testing.expectEqualStrings(
+        "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n",
+        text,
+    );
+    const second = try addMirrorEdits(a, try parse(a, text), "cb", "forgejo:acme/app", null, false);
+    const both = try parse(a, try gitconfig.edit(a, text, second));
+    try testing.expectEqualStrings("github", both.defaultMirror().?.name);
+    // Removing one of two: the one left needs no default.
+    const removed = try gitconfig.edit(a, try gitconfig.edit(a, text, second), try removeMirror(
+        a,
+        both,
+        "cb",
+    ));
+    try testing.expect(std.mem.find(u8, removed, "default") == null);
+    // An old `primary` goes when `default` is written.
+    const old = try parse(a, "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n" ++
+        "\turl = github:acme/app\n[mirror \"cb\"]\n\turl = forgejo:acme/app\n");
+    const edits = try settingEdits(a, old, .default_mirror, "cb");
+    const now = try parse(a, try gitconfig.edit(
+        a,
+        "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n" ++
+            "\turl = github:acme/app\n[mirror \"cb\"]\n\turl = forgejo:acme/app\n",
+        edits,
+    ));
+    try testing.expectEqualStrings("cb", now.defaultMirror().?.name);
+    try testing.expect(!now.settings.legacy_primary);
 }
 
 test "editFile: the work tree's .gitissuez, edited in place; trust and untrust" {
@@ -977,11 +1247,11 @@ test "editFile: the work tree's .gitissuez, edited in place; trust and untrust" 
             .key = "url",
             .value = "forgejo:acme/app",
         } },
-        .{ .set = .{ .section = "mirrors", .key = "primary", .value = "codeberg" } },
+        .{ .set = .{ .section = "mirrors", .key = "default", .value = "codeberg" } },
     });
     const cfg = (try load(GitSim, a, sim)).?;
     try testing.expectEqual(@as(usize, 1), cfg.mirrors.len);
-    try testing.expectEqualStrings("codeberg", cfg.primary().?.name);
+    try testing.expectEqualStrings("codeberg", cfg.defaultMirror().?.name);
     try testing.expect(!try trusted(GitSim, a, sim, cfg.mirrors[0]));
     _ = try trust(GitSim, a, sim, cfg.mirrors[0]);
     try testing.expect(try trusted(GitSim, a, sim, cfg.mirrors[0]));
@@ -1065,8 +1335,8 @@ test "removeMirror and settingEdit: what names it goes; defaults unset" {
     try testing.expectEqualStrings("hub", (try settingEdit(cfg, .deletions, "hub")).set.value);
     try testing.expectError(error.InvalidValue, settingEdit(cfg, .deletions, "both"));
     try testing.expectError(error.InvalidValue, settingEdit(cfg, .max_writes, "0"));
-    try testing.expectError(error.InvalidValue, settingEdit(cfg, .primary, "gitlab"));
-    try testing.expect(try settingEdit(cfg, .primary, "") == .unset);
+    try testing.expectError(error.InvalidValue, settingEdit(cfg, .default_mirror, "gitlab"));
+    try testing.expect(try settingEdit(cfg, .default_mirror, "") == .unset);
     try testing.expectEqualStrings("100", try Setting.max_writes.current(a, cfg.settings));
 }
 

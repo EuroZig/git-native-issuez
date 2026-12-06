@@ -2564,15 +2564,15 @@ test "a merge keeps the number the remote has" {
 
     // Whichever writes later: the remote's number stays, not the newer one.
     a = try onClone(arena, &world, 0);
-    _ = try a.sync.repo.edit(arena, first_ref, .{ .number = 3 }, .{});
+    _ = try @import("repo.zig").legacyNumberForTests(a.sync.repo, arena, first.id, 3);
     try a.sim.commit();
     bob = try onClone(arena, &world, 1);
-    _ = try bob.sync.repo.edit(arena, first_ref, .{ .number = 2 }, .{});
-    _ = try bob.sync.repo.edit(arena, second_ref, .{ .number = 4 }, .{});
+    _ = try @import("repo.zig").legacyNumberForTests(bob.sync.repo, arena, first.id, 2);
+    _ = try @import("repo.zig").legacyNumberForTests(bob.sync.repo, arena, second.id, 4);
     _ = try bob.sync.push(arena, "origin", .{});
     try bob.sim.commit();
     a = try onClone(arena, &world, 0);
-    _ = try a.sync.repo.edit(arena, second_ref, .{ .number = 5 }, .{});
+    _ = try @import("repo.zig").legacyNumberForTests(a.sync.repo, arena, second.id, 5);
 
     _ = try a.sync.merge(arena, "origin", .{});
     for ([_]struct { ref: []const u8, want: u64 }{

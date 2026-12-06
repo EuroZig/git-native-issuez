@@ -74,6 +74,7 @@ func run() error {
 
 	policy := issuez.PushPolicy{
 		AllowNumbers:        config("allowNumbers") == "true",
+		HostRepository:      config("hostRepository"),
 		AllowPurge:          config("allowPurge") == "true",
 		ObjectDir:           os.Getenv("GIT_OBJECT_DIRECTORY"),
 		AlternateObjectDirs: os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES"),

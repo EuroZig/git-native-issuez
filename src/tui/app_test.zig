@@ -397,14 +397,13 @@ test "edit fields in the detail view" {
     try testing.expect(h.snap().isDone(h.byTitle("New title").?));
 }
 
-test "detail: number, lock, ref, origin, reactions and purged comments" {
+test "detail: lock, ref, origin, reactions and purged comments" {
     const h = try Harness.create();
     defer h.destroy();
     const a = h.arena_state.allocator();
     const repo = issuez.Repo(GitSim).init(&h.sim);
     const created = try repo.create(a, .{
         .title = "Imported",
-        .number = 12,
         .original = .{ .author = "octo@github", .id = "gh-12" },
     }, .{});
     const ref = try std.fmt.allocPrint(a, "refs/issues/{s}", .{created.id});
@@ -428,7 +427,6 @@ test "detail: number, lock, ref, origin, reactions and purged comments" {
     try h.draw();
     try h.press(K.enter, .{});
     try testing.expectEqual(ui.View.detail, h.app.state.view);
-    try testing.expect(h.shows("#12"));
     try testing.expect(h.shows(" locked "));
     try testing.expect(h.shows("locked: too heated"));
     try testing.expect(h.shows("ref v2"));
@@ -5044,6 +5042,93 @@ const FakeMirror = struct {
     }
 };
 
+test "forge IDs: in the list, on cards and in the detail; shown or hidden per forge (F, v)" {
+    const local: GitSim.World.Clone = .{ .name = "local" };
+    const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{local}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" ++
+            "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+    }} });
+    defer h.destroy();
+    const a = h.arena_state.allocator();
+    const repo = issuez.Repo(GitSim).init(&h.sim);
+    const created = try repo.create(a, .{ .title = "Mirrored" }, .{});
+    _ = try repo.recordExport(a, created.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    _ = try repo.recordExport(a, created.id, .{
+        .forge = "Codeberg",
+        .number = 7,
+        .what = .{ .issue = "forgejo:acme/app#7" },
+    }, .{});
+    h.app.loadTeamViews();
+    try h.app.store.reload();
+    try h.draw();
+    // The list: a Forge column, the alias or the name.
+    try testing.expect(h.shows("Forge"));
+    try testing.expect(h.shows("gh#40 codeberg#7"));
+    // F: each forge has a "show IDs" box; v, or a click on it, toggles it.
+    try h.press('F', .{});
+    try testing.expect(h.shows("[x] show IDs"));
+    try testing.expect(h.shows("Show IDs  v"));
+    // The boxes line up, whatever the names' lengths.
+    var box_x: ?u16 = null;
+    var boxes: u32 = 0;
+    for (h.app.state.hits.items.items) |x| {
+        const o = switch (x.target) {
+            .modal => |m| if (m == .option) m.option else continue,
+            else => continue,
+        };
+        if (o.field != @import("mirror_setup.zig").checkbox_field) continue;
+        if (box_x) |bx| try testing.expectEqual(bx, x.x) else box_x = x.x;
+        boxes += 1;
+    }
+    try testing.expectEqual(@as(u32, 2), boxes);
+    h.app.state.modal.?.mirror_setup.select(.{ .mirror = "codeberg" });
+    try h.press('v', .{});
+    try testing.expect(h.shows("[ ] show IDs"));
+    try testing.expect(h.shows("github (gh)"));
+    _ = h.app.state.takeHiddenForges().?;
+    const setup = h.app.state.modal.?.mirror_setup;
+    const row: u8 = @intCast(setup.selected);
+    try h.click(.option(@import("mirror_setup.zig").checkbox_field, row));
+    try testing.expect(!h.shows("[ ] show IDs"));
+    try h.click(.option(@import("mirror_setup.zig").checkbox_field, row));
+    try testing.expect(h.shows("[ ] show IDs"));
+    const hidden = h.app.state.takeHiddenForges().?;
+    try testing.expectEqual(@as(usize, 1), hidden.len);
+    try testing.expectEqualStrings("codeberg", hidden[0]);
+    try h.press(K.escape, .{});
+    try h.draw();
+    try testing.expect(h.shows("gh#40"));
+    try testing.expect(!h.shows("codeberg#7"));
+    // On the board's card too.
+    try h.press('2', .{});
+    try testing.expect(h.shows("gh#40"));
+    try testing.expect(!h.shows("codeberg#7"));
+    // The issue itself names every forge's.
+    try h.press('1', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.detail, h.app.state.view);
+    try testing.expect(h.shows("gh#40"));
+    try testing.expect(h.shows("codeberg#7"));
+    // F, ⏎ on codeberg, its alias: .gitissuez says so, and the IDs show it.
+    try h.press(K.escape, .{});
+    try h.press('F', .{});
+    h.app.state.modal.?.mirror_setup.select(.{ .mirror = "codeberg" });
+    try h.press(K.enter, .{});
+    h.app.state.modal.?.menu.selected = 3;
+    try h.press(K.enter, .{});
+    try h.typeText("cb");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("codeberg (cb)"));
+    const file = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.indexOf(u8, file, "alias = cb") != null);
+    try testing.expectEqualStrings("cb", h.app.state.forges[1].label());
+}
+
 test "sync panel: the mirrors of .gitissuez, and m runs them" {
     const h = try Harness.createWorld(.{ .seed = 5, .clones = &.{
         .{ .name = "local", .config = &.{
@@ -5053,7 +5138,7 @@ test "sync panel: the mirrors of .gitissuez, and m runs them" {
         .{ .name = "hub" },
     }, .files = &.{.{
         .path = ".gitissuez",
-        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:acme/app\n" ++
+        .data = "[mirrors]\n\tdefault = github\n[mirror \"github\"]\n\turl = github:acme/app\n" ++
             "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
     }} });
     defer h.destroy();
@@ -5100,7 +5185,7 @@ test "sync: y invokes the full pipeline once with the selected remote" {
     }
 }
 
-test "forges: F sets up the mirrors; added from a git remote, trusted, primary, settings" {
+test "forges: F sets up the mirrors; added from a git remote, trusted, default, settings" {
     const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{.{ .name = "local", .config = &.{
         .{ .key = "remote.origin.url", .value = "sim:hub" },
         .{ .key = "remote.codeberg.url", .value = "git@codeberg.org:acme/app.git" },
@@ -5127,13 +5212,14 @@ test "forges: F sets up the mirrors; added from a git remote, trusted, primary, 
     );
     try testing.expect(h.shows("trusted here"));
     try testing.expect(h.shows("Forges (1)"));
-    // p: the primary; ★ shows it.
+    // p: the only forge is where issues go anyway; nothing written.
     try h.press('p', .{});
-    try testing.expect(h.shows("★ codeberg"));
-    const after_p = h.app.state.modal.?.mirror_setup;
-    try testing.expect(after_p.rows[after_p.selected] == .mirror);
-    try testing.expectEqualStrings("[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n\n" ++
-        "[mirrors]\n\tprimary = codeberg\n", h.sim.readFile(".gitissuez").?);
+    try testing.expect(h.shows("codeberg is the only forge"));
+    try testing.expect(!h.shows("★ codeberg"));
+    try testing.expectEqualStrings(
+        "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+        h.sim.readFile(".gitissuez").?,
+    );
     // A setting: max writes 100, then empty, the default again.
     const setup = &h.app.state.modal.?.mirror_setup;
     setup.select(.{ .setting = .max_writes });
@@ -5164,6 +5250,17 @@ test "forges: F sets up the mirrors; added from a git remote, trusted, primary, 
     try testing.expectEqualStrings("example", h.app.state.modal.?.prompt.input.text());
     try h.press(K.enter, .{});
     try testing.expect(h.shows("gitea:git.example.com/acme/app"));
+    // The second: the first stays the default; ★ shows it. p moves it.
+    try testing.expect(h.shows("★ codeberg"));
+    const two = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.indexOf(u8, two, "default = codeberg") != null);
+    h.app.state.modal.?.mirror_setup.select(.{ .mirror = "example" });
+    try h.press('p', .{});
+    try testing.expect(h.shows("★ example"));
+    const after_p = h.app.state.modal.?.mirror_setup;
+    try testing.expect(after_p.rows[after_p.selected] == .mirror);
+    const moved = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.indexOf(u8, moved, "default = example") != null);
     // t: not trusted here; d: removed, after asking.
     h.app.state.modal.?.mirror_setup.select(.{ .mirror = "example" });
     try h.press('t', .{});
@@ -5173,7 +5270,10 @@ test "forges: F sets up the mirrors; added from a git remote, trusted, primary, 
     h.app.state.modal.?.confirm.selected = 1;
     try h.press(K.enter, .{});
     try testing.expect(h.shows("removed example"));
-    try testing.expect(std.mem.indexOf(u8, h.sim.readFile(".gitissuez").?, "example") == null);
+    // One left: no default needed.
+    const one = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.indexOf(u8, one, "example") == null);
+    try testing.expect(std.mem.indexOf(u8, one, "default") == null);
 }
 
 test "forges: this clone's sending as you, auto, on or off" {

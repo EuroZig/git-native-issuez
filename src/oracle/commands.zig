@@ -210,19 +210,9 @@ pub const Clone = struct {
 
     pub fn matching(c: Clone, prefix: []const u8) Allocator.Error![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
-        // `#12`: the issues whose `X-Number` reads as exactly that.
-        if (prefix.len > 1 and prefix[0] == '#') {
-            for (c.clone.refs) |r| {
-                if (!std.mem.startsWith(u8, r.name, "refs/issues/")) continue;
-                const n = c.naive(r.oid) catch continue;
-                if (std.mem.eql(
-                    u8,
-                    n.number,
-                    prefix[1..],
-                ) and validNumber(n.number)) try out.append(c.arena, r.name);
-            }
-            return out.items;
-        }
+        // `#12`: the default mirror's forge ID, and the worlds have no
+        // `.gitissuez`: none.
+        if (std.mem.findScalar(u8, prefix, '#') != null) return out.items;
         for (c.clone.refs) |r| {
             if (!std.mem.startsWith(u8, r.name, "refs/issues/")) continue;
             if (std.mem.startsWith(u8, r.name["refs/issues/".len..], prefix)) try out.append(
@@ -1095,7 +1085,6 @@ pub fn expectedCreateMessage(
     for (try extTrailers(arena, a.ext, x, null)) |t| {
         w.writer.print("{s}: {s}\n", .{ t.key, t.value }) catch return error.OutOfMemory;
     }
-    if (a.number) |n| w.writer.print("X-Number: {s}\n", .{n}) catch return error.OutOfMemory;
     for (a.fields) |f| {
         const eq = std.mem.findScalar(u8, f, '=').?;
         if (eq + 1 < f.len) w.writer.print(
@@ -1180,9 +1169,6 @@ pub fn expectedEditTrailers(
         if (a.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
     }
     if (a.title) |t| try list.append(arena, .{ .key = "Title", .value = t });
-    // Written once: only when it has none (or none that reads as one).
-    if (a.number) |n| if (!validNumber(previous.number))
-        try list.append(arena, .{ .key = "X-Number", .value = n });
     const no_labels = a.ext.cleared("labels");
     if (a.set_labels != null or a.add.len > 0 or a.remove.len > 0 or no_labels) {
         var next: std.ArrayList([]const u8) = .empty;

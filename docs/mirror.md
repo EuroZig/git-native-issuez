@@ -125,25 +125,32 @@ you'd open it, or `forge:owner/repo`, `forge:host/owner/repo`. It writes
 `.gitissuez`, trusts the forge in this clone and says what's next: the
 `git issue auth login --host` to run when no token is at hand, a dry run,
 and committing `.gitissuez`. `--name` names it (else after its host:
-`github`, `codeberg`), `--primary` makes it the primary, `--forge
-gitea` or `forgejo` says what runs a host it doesn't know.
+`github`, `codeberg`), `--alias` gives it a short name its issues' IDs
+show with (`gh#40`), `--default` makes it the default, `--forge gitea`
+or `forgejo` says what runs a host it doesn't know.
+
+With one forge, issues go there. With several, the default is where
+they go when one has to be picked (sending without push access, `#n`):
+adding the second makes the first the default, unless `--default` says
+otherwise. `primary`, its old name, is still read.
 
 ```
-git issue mirror add https://github.com/acme/app --primary
+git issue mirror add https://github.com/acme/app --alias gh
 git issue mirror add https://git.example.com/acme/app --forge forgejo --name example
 ```
 
 In the terminal UI, `F` does the same: add a forge from one of the git
 remotes or a URL (an unknown host asks which forge runs it), pick the
-primary, change the settings. Or by hand: the forges go into
+default, change the settings. Or by hand: the forges go into
 [`.gitissuez`](config.md), committed with the code:
 
 ```
 [mirrors]
-	primary = github         # this repository's #n follow GitHub's
+	default = github         # where issues go when one forge has to be picked
 
 [mirror "github"]
 	url = github:acme/app
+	alias = gh               # its issues show as gh#40
 
 [mirror "codeberg"]
 	url = forgejo:acme/app   # Codeberg; another instance: forgejo:git.example.com/acme/app
@@ -162,7 +169,7 @@ go by it.
 Then, in the clone that runs it:
 
 ```
-git issue auth login                     # the primary's host, else the remote's
+git issue auth login                     # the default mirror's host, else the remote's
 git issue auth login --host codeberg.org
 git issue mirror status                  # the URLs, and whether they are trusted here
 git issue mirror trust --all             # records them in this clone's git config
@@ -183,7 +190,7 @@ is treated as potentially private, and so is a git remote that isn't one
 of the mirrors run (another server, a path): its issues may be private
 too. The error names the source it means. Standalone export uses the
 same check. Contributor delivery doesn't: it sends only your own issues
-and comments, and only to the primary mirror.
+and comments, and only to the default mirror.
 
 ### The hub
 
@@ -354,8 +361,12 @@ Someone who can read the repository but not push to it works in their
 clone as usual; `git issue sync` sends their own writes to the forge,
 as them, and the repository's mirror brings them in:
 
-- When a push is refused, sync asks the forge (`.gitissuez`'s primary
-  mirror, else the remote's forge) whether you may push there. If not, it
+- When a push is refused, sync asks the forge whether you may push there:
+  `.gitissuez`'s mirror; with several, the default, else the one on the
+  remote's forge; with none, the remote's forge. The mirror must be
+  trusted here (`git issue mirror trust`); with several and none of them
+  the default or the remote's, sync says to set `[mirrors] default`. If
+  you may not push, it
   asks once: "You can't push to acme/app. Send your issues and comments
   to GitHub as @you?" The answer is kept in git config
   `issue.<remote>.send`; without a terminal, sync prints the line to set.
@@ -395,8 +406,9 @@ mirror's account, with a line saying who wrote it. Someone with push
 access posts their own as themselves instead, on their own, when all of
 these hold:
 
-- `.gitissuez` names a primary mirror, and this clone trusts it
-  (`git issue mirror trust`): the mirror posts everything there anyway,
+- `.gitissuez` names a mirror to send to (the only one; with several,
+  the default, else the one on the remote's forge), and this clone trusts
+  it (`git issue mirror trust`): the mirror posts everything there anyway,
   so only who posts it changes;
 - you saved a token for that forge (`git issue auth login`, or git's
   credential helper), not one from the environment or `--token`, nor
@@ -479,11 +491,9 @@ git-native-issuez pinned to their latest releases (`@v1` and
 ```ini
 # The forges this repository's issues are mirrored to (docs/config.md).
 # .github/workflows/issuez.yml keeps them the same with issuez-sync.
-[mirrors]
-	primary = github
-
 [mirror "github"]
 	url = github:EuroZig/git-native-issuez
+	alias = gh
 ```
 
 [`.github/workflows/issuez.yml`](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml):
@@ -675,12 +685,16 @@ covers the forge the workflow runs on.
 
 #### GitHub and Codeberg
 
-The reference setup runs on GitHub, with GitHub as the primary. Codeberg
+The reference setup runs on GitHub, with GitHub as the default. Codeberg
 (or another Forgejo or Gitea) joins it with three changes:
 
-1. Name it in `.gitissuez`:
+1. Name it in `.gitissuez`, GitHub staying the default
+   (`git issue mirror add https://codeberg.org/acme/app` writes both):
 
    ```ini
+   [mirrors]
+   	default = github
+
    [mirror "codeberg"]
    	url = forgejo:acme/app
    ```
@@ -732,7 +746,7 @@ The reference setup runs on GitHub, with GitHub as the primary. Codeberg
 
 Without GitHub Actions, the same action runs in Forgejo Actions, from its
 copy on Codeberg (the same tags). In `.forgejo/workflows/issuez.yml` of
-the Codeberg repository, with Codeberg as the primary in `.gitissuez`,
+the Codeberg repository, with Codeberg as the default in `.gitissuez`,
 `CODEBERG_TOKEN` the mirror account's token there and, for a GitHub
 mirror, `GH_MIRROR_TOKEN` a token of a GitHub mirror account with
 *Issues: read and write* on that repository:
@@ -777,7 +791,7 @@ applied here and pushed to the other forges.
 
 ```
 git issue sync --issue https://github.com/acme/app/issues/12
-git issue sync --issue github#12          # by the mirror's name
+git issue sync --issue github#12          # by the mirror's name, or its alias (gh#12)
 git issue sync --issue 5ffb2ef            # an issue here
 ```
 
@@ -795,11 +809,11 @@ The sync panel (`Y`) lists the mirrors with their last change, how many
 issues are there and whether they are trusted here; `m` runs the trusted
 ones (`git issue sync --no-remote`), and a sync (`y`) runs them where a
 plain `git issue sync` would. `F` opens the forges' setup: the
-mirrors with their URL, primary (★) and trust, the `[mirrors]` settings
+mirrors with their URL, the default (★, with several) and trust, the `[mirrors]` settings
 with their defaults, the people (`[person]`), the `[issue]` settings and
 this clone's own: Send as you (`issue.<remote>.send` of the sync remote:
 auto, on, off).
-`a` adds a forge, `p` makes one the primary, `t` trusts it here or stops,
+`a` adds a forge, `p` makes one the default, `t` trusts it here or stops,
 `d` removes a forge (with its logins in `[person]` sections) or a person,
 `⏎` changes a URL, a setting or a person's name, email and logins. "Add the
 people the forges saw" adds a `[person]` for each name behind logins no

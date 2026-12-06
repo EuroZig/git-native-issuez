@@ -154,7 +154,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// Its name in `.gitissuez`: the state ref's.
             name: []const u8,
             forge: *F,
-            primary: bool = false,
+            /// The default mirror (`RepoConfig.defaultMirror`): its people's
+            /// logins are this repository's, `#n` of an issue not on a forge
+            /// links to its copy, and commits' numbers are its by default.
+            is_default: bool = false,
         };
 
         repo: Repo,
@@ -258,14 +261,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 return imageHere(r.ctx, url);
             }
 
-            /// A login there, as this repository's (the primary's) people.
+            /// A login there, as this repository's (the default's) people.
             fn mentionIn(
                 context: ?*const anyopaque,
                 arena: Allocator,
                 login: []const u8,
             ) Allocator.Error!?[]const u8 {
                 const r: *const RefIn = @ptrCast(@alignCast(context.?));
-                return mentionTo(r.ctx, r.target, primaryOf(r.ctx.self), arena, login);
+                return mentionTo(r.ctx, r.target, defaultOf(r.ctx.self), arena, login);
             }
 
             fn map(
@@ -275,18 +278,19 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ) Allocator.Error!?refs.Target {
                 const r: *const RefIn = @ptrCast(@alignCast(context.?));
                 const forge = r.ctx.self.targets[r.target].forge.repository();
+                // `#n` here is the default mirror's number (forge IDs).
+                if (r.ctx.self.targets[r.target].is_default) return .{ .number = n };
+                const default = defaultOf(r.ctx.self);
                 for (r.ctx.hub) |h| if (numberOn(r.ctx, r.target, h) == n) {
-                    if (h.number) |num| return .{ .number = num };
+                    if (default) |d| if (numberOn(r.ctx, d, h)) |num| return .{ .number = num };
                     return .{ .text = @import("../format/uuid.zig").shortId(h.id) };
                 };
-                const t = r.ctx.self.targets[r.target];
-                if (t.primary and r.ctx.incoming[r.target].contains(n)) return .{ .number = n };
                 return .{ .text = try exporter.issueUrl(arena, forge, n) };
             }
         };
 
-        fn primaryOf(self: *const Self) ?usize {
-            for (self.targets, 0..) |t, n| if (t.primary) return n;
+        fn defaultOf(self: *const Self) ?usize {
+            for (self.targets, 0..) |t, n| if (t.is_default) return n;
             return if (self.targets.len > 0) 0 else null;
         }
 
@@ -310,7 +314,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return try std.fmt.allocPrint(arena, "{s} ({s})", .{ login, forge });
         }
 
-        /// For the push to `target`: from the primary's logins to its.
+        /// For the push to `target`: from the default's logins to its.
         fn imageHere(ctx: *const Ctx, url: []const u8) ?[]const u8 {
             for (ctx.states) |*st| if (st.imageOf(url)) |u| return u;
             return null;
@@ -391,7 +395,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 login: []const u8,
             ) Allocator.Error!?[]const u8 {
                 const m: *const MentionOut = @ptrCast(@alignCast(context.?));
-                const from = primaryOf(m.ctx.self) orelse return null;
+                const from = defaultOf(m.ctx.self) orelse return null;
                 return mentionTo(m.ctx, from, m.target, arena, login);
             }
         };
@@ -456,8 +460,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             touched: []std.StringHashMapUnmanaged(void),
             /// What the forge actually showed, before applying hub changes.
             observed: []std.StringHashMapUnmanaged(state_mod.Issue),
-            /// Per target, numbers there this run imports: on the primary
-            /// forge they keep their number here, so `#n` stays.
+            /// Per target, numbers there this run imports.
             incoming: []std.AutoHashMapUnmanaged(u64, void),
             /// Per target, every issue there, by number.
             remotes: []std.AutoHashMapUnmanaged(u64, ic.Issue),
@@ -1422,8 +1425,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (self.targets, pushed, 0..) |t, *report, idx| {
                 if (ctx.export_stopped[idx]) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
-                const primary: ?ic.Repository = for (self.targets) |x| {
-                    if (x.primary) break x.forge.repository();
+                const default_mirror: ?ic.Repository = for (self.targets) |x| {
+                    if (x.is_default) break x.forge.repository();
                 } else null;
                 const mo = try arena.create(MentionOut);
                 mo.* = .{ .ctx = ctx, .target = idx };
@@ -1433,7 +1436,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .mentions = .{ .context = mo, .call = MentionOut.call },
                     .images = .{ .context = io, .call = ImageOut.call },
                     .labels = ctx.label_map,
-                    .primary = primary,
+                    .default_mirror = default_mirror,
                     .repositories = repositories,
                     .dry_run = options.dry_run,
                     .budget = &ctx.budgets[idx],
@@ -1915,8 +1918,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     ctx.pulled[i].imported += 1;
                     continue;
                 }
-                const number: ?u64 = if (t.primary) ri.number else null;
-                const done = try ctx.imports[i].importAs(arena, r, ri, null, number, sent_uuid);
+                const done = try ctx.imports[i].importAs(arena, r, ri, null, sent_uuid);
                 try ctx.imported[i].put(arena, ri.number, done.id);
                 ctx.pulled[i].imported += 1;
             }
@@ -2039,7 +2041,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         /// Decision 2 on 39debbe: a close by a commit whose "fixes #n"
         /// names another issue here, in the numbers commits use (the
-        /// `commitNumbers` mirror's, else the primary's): numbers differ
+        /// `commitNumbers` mirror's, else the default's): numbers differ
         /// between forges, so a commit pushed to all of them closes the
         /// wrong one on some.
         fn closedByOthersCommit(
@@ -2065,7 +2067,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (ctx.self.targets, 0..) |t, n| {
                 if (by_name) |want| {
                     if (std.mem.eql(u8, t.name, want)) which = n;
-                } else if (t.primary) which = n;
+                } else if (t.is_default) which = n;
             }
             for (named) |n| if (numberOn(ctx, which, h.*) == n) return false;
             return true;
@@ -2663,7 +2665,7 @@ const World = struct {
         w.gh.clock = 1_800_000_000;
         w.cb.clock = 1_800_000_000;
         w.targets = .{
-            .{ .name = "github", .forge = &w.gh, .primary = true },
+            .{ .name = "github", .forge = &w.gh, .is_default = true },
             .{ .name = "codeberg", .forge = &w.cb },
         };
     }
@@ -2697,6 +2699,12 @@ const World = struct {
         }
     }
 
+    /// A hub issue's number on forge `f`: its `Provider-ID` there.
+    fn numberOn(f: *const FakeForge, h: HubIssue) ?u64 {
+        for (h.provider_ids) |pid| if (f.repo.numberOf(pid)) |n| return n;
+        return null;
+    }
+
     fn copy(w: *World, f: *FakeForge, id: []const u8) !*FakeForge.Issue {
         const issue = (try w.repo.find(w.arena, id)).?;
         for (issue.provider_ids) |pid| if (f.repo.numberOf(pid)) |n| return f.get(n).?;
@@ -2715,7 +2723,7 @@ test "mirror: an issue opened on one forge reaches the other, and edits go round
     try testing.expectEqual(@as(u32, 1), r.pulled[0].imported);
     try testing.expectEqual(@as(usize, 1), w.cb.count());
     const hub = (try w.repo.loadAll(w.arena))[0];
-    try testing.expectEqual(@as(?u64, n), hub.number);
+    try testing.expectEqual(@as(?u64, n), World.numberOn(&w.gh, hub));
     const on_cb = try w.copy(&w.cb, hub.id);
     try testing.expectEqualStrings("It crashes.", text.strip(on_cb.body).text);
     try testing.expectEqual(@as(usize, 1), on_cb.comments.items.len);
@@ -3268,8 +3276,8 @@ test "mirror: #n references point at the same issue on every forge" {
     const two = for (hub) |h| {
         if (std.mem.eql(u8, h.title, "Second")) break h;
     } else return error.Missing;
-    // The hub's numbers are the primary's (GitHub's).
-    try testing.expectEqual(@as(?u64, second), two.number);
+    // The hub's #n are the default's (GitHub's), its forge IDs.
+    try testing.expectEqual(@as(?u64, second), World.numberOn(&w.gh, two));
     try testing.expectEqualStrings("Blocks #3 here, see `#3` too.", two.description);
     // On Codeberg, #3 is GitHub's #3's copy there (#1); the code span stays.
     const on_cb = try w.copy(&w.cb, two.id);
@@ -3296,7 +3304,7 @@ test "mirror: a close by a commit naming another issue's number is undone" {
     // "Fixes #2" (GitHub's #2, the login) pushed there closes dark mode.
     const hub = try w.repo.loadAll(w.arena);
     const hb = for (hub) |h| {
-        if (h.number == b) break h;
+        if (World.numberOn(&w.gh, h) == b) break h;
     } else return error.Missing;
     const on_cb = try w.copy(&w.cb, hb.id);
     try testing.expectEqual(@as(u64, 2), on_cb.number);
@@ -3585,7 +3593,8 @@ test "mirror: sub-issues and blockers; on Forgejo a parent depends on its child"
     try w.quiet();
     var ids: [3][]const u8 = undefined;
     for (try w.repo.loadAll(w.arena)) |h| {
-        const k: usize = if (h.number.? == a) 0 else if (h.number.? == b) 1 else 2;
+        const num = World.numberOn(&w.gh, h).?;
+        const k: usize = if (num == a) 0 else if (num == b) 1 else 2;
         ids[k] = h.id;
     }
     const ca = (try w.copy(&w.cb, ids[0])).number;

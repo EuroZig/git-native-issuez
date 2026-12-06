@@ -55,6 +55,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .arena = ctx.arena,
         .proj = proj,
         .all = all,
+        .mirrors = ctx.mirrors(),
         .shown = Printer.visibility(ctx.arena, proj, all) catch return common.oom(ctx.err),
     };
     const top = printer.topNodes(start) catch return common.oom(ctx.err);
@@ -83,6 +84,7 @@ const Printer = struct {
     arena: std.mem.Allocator,
     proj: Projection,
     all: bool,
+    mirrors: []const issuez.repo_config.Mirror = &.{},
     /// Per issue. Without --all, done issues with nothing open below them
     /// are hidden.
     shown: []const bool,
@@ -165,7 +167,10 @@ const Printer = struct {
             fn enter(n: *@This(), i: u32, _: bool, _: ?void) !void {
                 try n.s.beginObject();
                 try n.s.objectField("issue");
-                try json.issue(n.s, n.p.arena, n.p.proj.issues[i], .{ .projection = n.p.proj });
+                try json.issue(n.s, n.p.arena, n.p.proj.issues[i], .{
+                    .projection = n.p.proj,
+                    .mirrors = n.p.mirrors,
+                });
                 try n.s.objectField("children");
                 try n.s.beginArray();
             }

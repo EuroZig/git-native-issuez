@@ -42,7 +42,7 @@ pub const help =
     \\
     \\Options:
     \\   --host <host>     The forge: github.com, codeberg.org,
-    \\                     git.example.com:3000 (default: the primary mirror's
+    \\                     git.example.com:3000 (default: the default mirror's
     \\                     when trusted here, else the remote's, else github.com)
     \\   --forge <forge>   github, gitea or forgejo, for a host git issue
     \\                     can't tell by itself
@@ -100,14 +100,15 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     };
 }
 
-/// The host of the primary mirror this clone trusts; else of the remote
+/// The host of the default mirror (the only one, or `[mirrors] default`)
+/// when this clone trusts it; else of the remote
 /// sync uses, when it is a forge's; else github.com.
 fn defaultHost(comptime B: type, ctx: *context.Context(B)) []const u8 {
     const fallback = "github.com";
     const backend = ctx.backend catch return fallback;
     const arena = ctx.arena;
     const rc = issuez.repo_config;
-    if (rc.load(B, arena, backend) catch null) |cfg| if (cfg.primary()) |m| {
+    if (rc.load(B, arena, backend) catch null) |cfg| if (cfg.defaultMirror()) |m| {
         if (rc.trusted(B, arena, backend, m) catch false) if (m.repository()) |r| {
             return r.host;
         } else |_| {};

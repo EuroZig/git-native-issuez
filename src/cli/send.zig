@@ -4,8 +4,8 @@
 //! whether this clone does that: `true`, `false`, or unset (asked once
 //! when a push is refused). With it unset, a clone that pushes sends its
 //! own new issues and comments as you before the push (`asAuthor`) where
-//! `.gitissuez` names a primary mirror this clone trusts and you saved a
-//! token for it, not in CI.
+//! `.gitissuez` names a mirror this clone trusts to send to
+//! (`sender.pickTarget`) and you saved a token for it, not in CI.
 
 const std = @import("std");
 const issuez = @import("issuez");
@@ -34,8 +34,8 @@ pub fn inCi(comptime B: type, ctx: *const context.Context(B)) bool {
     return ctx.environ_map.get("CI") != null;
 }
 
-/// Where sending goes: `.gitissuez`'s primary mirror, else the forge the
-/// remote's URL names. Null when neither says.
+/// Where sending goes (`sender.pickTarget`): the only mirror, the default
+/// with several, else the remote's forge. Null when none is.
 pub fn target(
     comptime B: type,
     ctx: *context.Context(B),
@@ -147,12 +147,12 @@ pub fn run(
     var lock = @import("cmd/export.zig").Lock.take(B, ctx) orelse return common.exit_tempfail;
     defer lock.release(ctx);
     const arena = ctx.arena;
-    const r = target(B, ctx, repo.backend, remote) orelse return common.fail(
-        ctx.err,
-        "error: can't tell which forge to send to: trust .gitissuez's primary mirror\n" ++
-            "       (git issue mirror trust), or sync with a remote on GitHub, Codeberg\n" ++
-            "       or another Forgejo or Gitea\n",
-    );
+    const pick = sender.pickTarget(B, repo.backend, arena, remote, ctx.repoConfig());
+    const r = pick.repository() orelse {
+        const why = sender.whyNoTarget(arena, pick) catch return common.oom(ctx.err);
+        ctx.err.print("error: can't tell which forge to send to: {s}\n", .{why}) catch {};
+        return common.exit_error;
+    };
     const site = r.forge.displayName();
     var conn = forge_mod.open(B, ctx, r, .{}) orelse return common.exit_error;
     defer conn.deinit();

@@ -1047,6 +1047,103 @@ test "issues in milestones" {
     );
 }
 
+test "a renamed milestone shows its new name (GH #61)" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    try expectSuccess(try gitIssue(&sb, &.{ "milestone", "create", "Old name" }));
+    const first = try createdId(
+        try gitIssue(&sb, &.{ "create", "first", "--milestone-id", "Old name" }),
+    );
+    const child = try createdId(try gitIssue(&sb, &.{ "create", "child", "--parent", first }));
+    try expectSuccess(
+        try gitIssue(&sb, &.{ "milestone", "edit", "Old name", "--name", "New name" }),
+    );
+    _ = try createdId(try gitIssue(&sb, &.{ "create", "second", "--milestone-id", "New name" }));
+    const free = try createdId(try gitIssue(&sb, &.{ "create", "free", "--milestone", "someday" }));
+
+    const show = try gitIssue(&sb, &.{ "show", first });
+    try expectSuccess(show);
+    try testing.expect(std.mem.find(u8, show.stdout, "Milestone: New name\n") != null);
+    try testing.expect(std.mem.find(u8, show.stdout, "Old name") == null);
+    // Inherited from the parent, which the child doesn't store.
+    const inherited = try gitIssue(&sb, &.{ "show", child });
+    try expectSuccess(inherited);
+    const line = "Milestone: New name (inherited)\n";
+    try testing.expect(std.mem.find(u8, inherited.stdout, line) != null);
+    // No link: the text as written.
+    const text = try gitIssue(&sb, &.{ "show", free });
+    try testing.expect(std.mem.find(u8, text.stdout, "Milestone: someday\n") != null);
+
+    const ls = try gitIssue(&sb, &.{ "ls", "--format", "full" });
+    try expectSuccess(ls);
+    try testing.expect(std.mem.find(u8, ls.stdout, "milestone:Old name") == null);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ls.stdout, "milestone:New name"));
+
+    const json = try gitIssue(&sb, &.{ "show", first, "--json" });
+    try expectSuccess(json);
+    const o = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json.stdout, .{})).object;
+    try testing.expectEqualStrings("New name", o.get("milestone").?.string);
+    try testing.expectEqualStrings("New name", o.get("effective_milestone").?.string);
+    // The rename restated it, for upstream.
+    try testing.expectEqualStrings("New name", o.get("fields").?.object.get("Milestone").?.string);
+    const cj = try gitIssue(&sb, &.{ "show", child, "--json" });
+    const c = (try std.json.parseFromSliceLeaky(std.json.Value, arena, cj.stdout, .{})).object;
+    try testing.expect(c.get("milestone").? == .null);
+    try testing.expectEqualStrings("New name", c.get("effective_milestone").?.string);
+}
+
+test "forge IDs: show and --json name an issue's IDs on .gitissuez's mirrors" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    const path = try std.fmt.allocPrint(arena, "{s}/.gitissuez", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = path,
+        .data = "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" ++
+            "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+    });
+    const id = try createdId(try gitIssue(&sb, &.{ "create", "Mirrored" }));
+    // What an export records, as a commit of its own.
+    const ref = std.mem.trimEnd(u8, (try sb.run(&.{
+        "git", "for-each-ref", "--format=%(refname)", "refs/issues/",
+    })).stdout, "\n");
+    const tree = std.mem.trimEnd(u8, (try sb.run(&.{
+        "git", "hash-object", "-t", "tree", "-w", "/dev/null",
+    })).stdout, "\n");
+    for ([_][]const u8{ "github:acme/app#40", "forgejo:acme/app#7" }) |pid| {
+        const msg = try std.fmt.allocPrint(arena, "Record export\n\nProvider-ID: {s}\n", .{pid});
+        const out = try sb.run(&.{ "git", "commit-tree", tree, "-p", ref, "-m", msg });
+        try expectSuccess(out);
+        const tip = std.mem.trimEnd(u8, out.stdout, "\n");
+        try sb.git(&.{ "update-ref", ref, tip });
+    }
+
+    const show = try gitIssue(&sb, &.{ "show", id });
+    try expectSuccess(show);
+    try testing.expect(std.mem.find(u8, show.stdout, "Forges:  gh#40, codeberg#7\n") != null);
+    // Named by them, the mirror by alias or name.
+    for ([_][]const u8{ "gh#40", "GH#40", "codeberg#7", "github:acme/app#40" }) |forge_id| {
+        const by = try gitIssue(&sb, &.{ "show", forge_id });
+        try expectSuccess(by);
+        try testing.expect(std.mem.find(u8, by.stdout, "Mirrored") != null);
+    }
+    const missing = try gitIssue(&sb, &.{ "show", "gh#41" });
+    try testing.expectEqual(@as(u8, 1), missing.code);
+    const json = try gitIssue(&sb, &.{ "show", id, "--json" });
+    try expectSuccess(json);
+    const o = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json.stdout, .{})).object;
+    const ids = o.get("forge_ids").?.array.items;
+    try testing.expectEqual(@as(usize, 2), ids.len);
+    try testing.expectEqualStrings("github", ids[0].object.get("mirror").?.string);
+    try testing.expectEqualStrings("gh#40", ids[0].object.get("id").?.string);
+    try testing.expectEqual(@as(i64, 40), ids[0].object.get("number").?.integer);
+    try testing.expectEqualStrings(
+        "https://codeberg.org/acme/app/issues/7",
+        ids[1].object.get("url").?.string,
+    );
+}
+
 test "attachments" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

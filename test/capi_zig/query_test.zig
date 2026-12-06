@@ -66,7 +66,6 @@ const World = struct {
             ),
             c.issuez_set_priority(c.ISSUEZ_PRIORITY_HIGH),
             c.issuez_set_milestone(w.m.idStr()),
-            c.issuez_set_number(3),
             c.issuez_set_due_date(.{ .year = 2026, .month = 1, .day = 1 }),
         }, &ada0);
         w.b = try make(h, &.{
@@ -74,7 +73,6 @@ const World = struct {
             c.issuez_add_label(fixture.str("feature")),
             c.issuez_set_priority(c.ISSUEZ_PRIORITY_LOW),
             c.issuez_set_workflow_state(fixture.str("review")),
-            c.issuez_set_number(1),
             c.issuez_set_due_date(.{ .year = 2025, .month = 6, .day = 1 }),
         }, &bob1);
         _ = try make(h, &.{
@@ -88,7 +86,6 @@ const World = struct {
             c.issuez_set_title(fixture.str("Child")),
             c.issuez_set_parent(w.a.idStr()),
             c.issuez_add_blocker(w.b.idStr()),
-            c.issuez_set_number(2),
         }, &ada3);
         _ = try make(
             h,
@@ -234,8 +231,6 @@ test "issuez_query_run: every sort" {
     const cases = [_]Case{
         .{ c.ISSUEZ_SORT_CREATED, 0, &.{}, "Child,Dark mode,Login crash" },
         .{ c.ISSUEZ_SORT_UPDATED, 0, &.{}, "Child,Dark mode,Login crash" },
-        .{ c.ISSUEZ_SORT_NUMBER, 0, &.{}, "Login crash,Child,Dark mode" },
-        .{ c.ISSUEZ_SORT_NUMBER, 1, &.{}, "Dark mode,Child,Login crash" },
         .{ c.ISSUEZ_SORT_PRIORITY, 0, &.{}, "Login crash,Dark mode,Child" },
         .{ c.ISSUEZ_SORT_DUE_DATE, 0, &.{}, "Dark mode,Login crash,Child" },
         .{ c.ISSUEZ_SORT_COMMENTS, 0, &.{}, "Child,Login crash,Dark mode" },
@@ -396,4 +391,34 @@ test "issuez_query_run: out of memory at any allocation holds nothing" {
         c.issuez_error_free(err);
     }
     try testing.expect(n > 0);
+}
+
+test "issuez_query_run: SORT_NUMBER, by the default mirror's forge number" {
+    var r = try fixture.Repo.init(.{
+        .gitissuez = "[mirror \"github\"]\n\turl = github:acme/app\n",
+    });
+    defer r.deinit();
+    const h = r.handle;
+    for ([_]struct { []const u8, u64 }{ .{ "Three", 3 }, .{ "One", 1 }, .{ "Two", 2 } }) |x| {
+        const made = try fixture.titled(h, x[0]);
+        const message = try std.fmt.allocPrint(
+            r.arena(),
+            "Record export\n\nProvider-ID: github:acme/app#{d}\n",
+            .{x[1]},
+        );
+        try fixture.foreignCommit(&r, made.idSlice(), message);
+    }
+    _ = try fixture.titled(h, "Not there");
+    const sorted = [_]c.issuez_op{num(c.ISSUEZ_OPT_Q_ORDER, c.ISSUEZ_SORT_NUMBER)};
+    var list: ?*c.issuez_issue_list = null;
+    var err: ?*c.issuez_error = null;
+    try expect.code(c.ISSUEZ_OK, c.issuez_query_run(h, &sorted, 1, null, &list, &err), err);
+    defer c.issuez_issue_list_free(list);
+    var titles: std.ArrayList(u8) = .empty;
+    for (0..c.issuez_issue_list_len(list)) |k| {
+        const info = c.issuez_issue_info_of(c.issuez_issue_list_at(list, k));
+        if (k > 0) try titles.append(r.arena(), ',');
+        try titles.appendSlice(r.arena(), fixture.slice(info.*.title));
+    }
+    try testing.expectEqualStrings("Three,Two,One,Not there", titles.items);
 }

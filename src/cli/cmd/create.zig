@@ -17,7 +17,6 @@ pub const help =
     \\   -l, --label <label>       Add a label (repeatable)
     \\   -a, --assignee <email>    Assign to someone ("<uuid> <email>" also works)
     \\   --add-assignee <email>    Assign to someone more (repeatable)
-    \\   --number <n>              The issue's number in its host (#n); unique here
     \\   --field <key>=<value>     A host field (an X- key the format doesn't use)
     \\   --original-author <name>  Imported: its author in the other tracker
     \\   --original-id <id>        Imported: its ID in the other tracker
@@ -38,7 +37,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     // `-a` first, then `--add-assignee`s.
     var assignee: ?issuez.format.fields.Assignee = null;
     var more: std.ArrayList(issuez.format.fields.Assignee) = .empty;
-    var number: ?u64 = null;
     var extras: common.Extras = .{};
     var priority: ?core.Priority = null;
     var milestone: ?[]const u8 = null;
@@ -65,9 +63,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             const was = extras.parse(arena, ctx.err, &parser.args, arg) orelse
                 return common.exit_error;
             if (!was) return parser.unknown(arg);
-        } else if (common.isFlag(arg, "--number")) {
-            const v = parser.value(arg) orelse return common.exit_error;
-            number = common.numberOf(ctx.err, v) orelse return common.exit_error;
         } else if (common.isFlag(arg, "--add-assignee")) {
             const v = parser.value(arg) orelse return common.exit_error;
             if (common.hasNewline(v) or !common.validateAssignee(ctx.err, v))
@@ -102,7 +97,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 return common.oom(ctx.err)
         else
             more.items,
-        .number = number,
         .extra = extras.fields.items,
         .original = extras.original,
         .priority = priority,

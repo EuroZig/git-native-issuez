@@ -610,7 +610,9 @@ fn issueOrMilestone(
                 }
             }
         }
-        needs_number = new_number == null;
+        // Only with a host repository (format.md §11), which the worlds
+        // don't name: X-Number is no longer a number to give.
+        needs_number = false;
         if (fresh.len > 0) if (u.old) |o| {
             const n = try c.naive(o);
             touches_locked = std.mem.eql(u8, n.locked, "true");

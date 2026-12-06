@@ -397,7 +397,7 @@ pub const Modal = union(enum) {
             else
                 "y sync  f fetch & merge  p push  F forges  ←→ remote  ↑↓ choose  ⏎ open  " ++
                     "a accept remote  l keep local  esc close",
-            .mirror_setup => "a add a forge  ⏎ edit  p primary  t trust  d remove  " ++
+            .mirror_setup => "a add a forge  ⏎ edit  p default  v IDs  t trust  d remove  " ++
                 "↑↓ j k choose  esc close",
             .picker => |*p| if (p.multi) "type to filter  ↑↓ choose  tab mark several  ⏎ add  " ++
                 "esc cancel" else "type to filter  ↑↓ choose  ⏎ select  esc cancel",
@@ -536,7 +536,10 @@ pub const Modal = union(enum) {
                 else => {},
             },
             .option => |o| switch (m.*) {
-                .mirror_setup => |*p| return mirror_setup.button(s, p, o.option),
+                .mirror_setup => |*p| return if (o.field == mirror_setup.checkbox_field)
+                    mirror_setup.toggleIds(s, p, o.option)
+                else
+                    mirror_setup.button(s, p, o.option),
                 .sync_panel => |*p| {
                     if (o.field == 0) return nextRemote(s, p, if (o.option == 0) -1 else 1);
                     if (o.option == 4) return .{ .mirror_setup = .open };
@@ -2418,7 +2421,8 @@ const help_lines = [_][]const u8{
     "  f               open, done, all       ctrl+r   reload",
     "  M               milestones            P        colors (not in an issue)",
     "  F               forges: mirrors, people, settings (.gitissuez), and this",
-    "                  clone's Send as you: auto, on, off",
+    "                  clone's Send as you: auto, on, off; v shows or hides a",
+    "                  forge's issue IDs (gh#40) here",
     "  ?               this help             q        quit (back in an issue)",
     "  C               copy from the selected issue; a click on a message copies it",
     "  !               star git issue on GitHub, while the status bar asks",

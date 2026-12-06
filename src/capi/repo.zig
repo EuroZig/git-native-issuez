@@ -116,6 +116,10 @@ pub const Backend = struct {
     pub fn configList(self: *Self, arena: Allocator) Error![]const GitProcess.ConfigEntry {
         return self.traced("git.config", GitProcess.configList, .{arena});
     }
+    /// `.gitissuez`: the work tree's, else `HEAD`'s.
+    pub fn repoFile(self: *Self, arena: Allocator, path: []const u8) Error!?[]const u8 {
+        return self.traced("git.repo-file", GitProcess.repoFile, .{ arena, path });
+    }
     pub fn remoteNames(self: *Self, arena: Allocator) Error![]const []const u8 {
         return self.traced("git.remote", GitProcess.remoteNames, .{arena});
     }
@@ -241,6 +245,8 @@ pub const RepoObj = struct {
     import_target: ?*RepoObj = null,
     /// The effective settings.
     settings: issuez.Settings = .{},
+    /// `.gitissuez`'s mirrors when the repo was opened, for forge IDs.
+    mirrors: []const issuez.repo_config.Mirror = &.{},
     /// Issues kept loaded for queries.
     cache: cache_mod.Cache = .{},
     /// issuez_repo_set_logger: this repo's calls log here.
@@ -361,6 +367,8 @@ pub const RepoObj = struct {
         var e: IssueRepo = .init(&s.backend);
         e.limits = r.limits;
         e.settings = r.settings;
+        // `gh#40` and `#40` name issues by their forge IDs.
+        e.mirrors = r.mirrors;
         return e;
     }
 };
@@ -624,6 +632,9 @@ fn open(
         else
             configured.invalid_workflow_state,
     };
+    // Read once: the mirrors only name the forges an issue's IDs are on.
+    if (issuez.repo_config.load(Backend, arena, &s.backend) catch null) |cfg|
+        r.mirrors = cfg.mirrors;
     r.git_dir = try rt.dupeZ(arena, s.git.common_dir orelse r.open_path);
     r.putBack(s);
     rt.log(.info, .{ .operation = "repo.open", .repo_path = r.git_dir.slice() });

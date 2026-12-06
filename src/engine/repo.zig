@@ -18,6 +18,8 @@ const fields_fmt = @import("../format/fields.zig");
 const rank_fmt = @import("../format/rank.zig");
 const order_mod = @import("order.zig");
 const settings_mod = @import("settings.zig");
+const repo_config = @import("repo_config.zig");
+const ic = @import("../import/contract.zig");
 const errors_mod = @import("errors.zig");
 const issue_model = @import("../model/issue.zig");
 
@@ -43,8 +45,10 @@ pub const message_key = "X-Message";
 pub const message_comment = "comment";
 
 /// A blob listing every issue's parent, so finding an issue's children
-/// doesn't load every issue. Lines are `<id> <tip> -` (no parent) or
-/// `<id> <tip> =<parent>`. An entry counts only while its tip is the
+/// doesn't load every issue. Lines are `<id> <tip> -|=<parent> #-|#<n>
+/// -|<provider ids>` (no parent or its parent, no `X-Number` or it, none
+/// or the `Provider-ID`s comma-separated). An entry counts only while its
+/// tip is the
 /// issue's, so a stale or broken cache costs loads, never a wrong answer.
 /// Local, never pushed, can be deleted at any time.
 pub const parent_cache_ref = "refs/issuez-cache/parents";
@@ -59,6 +63,18 @@ pub fn refFor(
 ) Allocator.Error![]const u8 {
     if (!uuid_fmt.isCanonical(ref_or_id)) return ref_or_id;
     return std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, ref_or_id });
+}
+
+/// Tests only: a commit with `X-Number: n` on issue `id`, as clones before
+/// 0.8.0 wrote it (format.md §3), for what still reads it.
+pub fn legacyNumberForTests(repo: anytype, arena: Allocator, id: []const u8, n: u64) !Oid {
+    const ref = try refNameOf(arena, id);
+    const tip = (try repo.backend.resolveRef(ref)).?;
+    const message = try std.fmt.allocPrint(arena, "Number\n\nX-Number: {d}\n", .{n});
+    const who = try repo.identity(arena, null);
+    const new = try repo.writeCommit(arena, &.{tip}, who, message);
+    try repo.backend.updateRefs(&.{.{ .name = ref, .op = moveOp(tip, new) }});
+    return new;
 }
 
 /// Internal: the library's own plumbing, not API; it may change.
@@ -79,8 +95,9 @@ pub const all_ref_prefixes = [_][]const u8{
     "refs/issuez-cache/",
     "refs/issuez-sync/",
 };
-/// Version 2 adds each issue's number; older caches are rebuilt.
-const parent_cache_header = "issuez-parents 2\n";
+/// Version 2 adds each issue's number, 3 its `Provider-ID`s; older caches
+/// are rebuilt.
+const parent_cache_header = "issuez-parents 3\n";
 /// Stale or missing entries before the cache is rewritten.
 const parent_cache_slack = 64;
 
@@ -195,8 +212,6 @@ pub const CreateSpec = struct {
     workflow: ?[]const u8 = null,
     /// `X-Rank`, a key `format.rank` makes.
     rank: ?[]const u8 = null,
-    /// `X-Number`, unique in this clone (format.md §3).
-    number: ?u64 = null,
     /// The UUID it gets, canonical: one an issue had in the clone that
     /// sent it through a forge, so references there stay right. Null: a
     /// new one. Taken already: ConcurrentModification.
@@ -498,9 +513,6 @@ pub const EditSpec = struct {
     /// Not with a description (an event's text is the description) or a
     /// message.
     comment: ?[]const u8 = null,
-    /// `X-Number`, written once: a different number is NumberAlreadySet,
-    /// the same one changes nothing.
-    number: ?u64 = null,
     /// `X-Locked`, with `lock_reason` (unlocking clears the reason).
     locked: ?bool = null,
     lock_reason: ?[]const u8 = null,
@@ -547,7 +559,8 @@ pub const EditSpec = struct {
             spec.start_date == null and spec.due_date == null and
             spec.estimate_minutes == null and spec.workflow == null and
             spec.rank == null and spec.description == null and
-            spec.state == null and spec.comment == null and spec.number == null and
+            spec.state == null and spec.comment == null and
+            spec.original.provider_id == null and
             spec.locked == null and spec.ref == null and spec.extra.len == 0 and
             spec.attachments.isEmpty();
     }
@@ -573,7 +586,6 @@ pub const Change = enum {
     description,
     state,
     comment,
-    number,
     lock,
     ref,
     fields,
@@ -706,6 +718,9 @@ pub fn Repo(comptime B: type) type {
         /// anything it allows. A clone that sends through a forge refuses
         /// what the forge wouldn't take from you (`mirror.sender`).
         policy: ?Policy = null,
+        /// `.gitissuez`'s mirrors, for `gh#40` and `#40` (the default
+        /// mirror's) in `resolve`. None: `#40` is `X-Number`'s.
+        mirrors: []const repo_config.Mirror = &.{},
 
         pub const Policy = struct {
             context: *anyopaque,
@@ -847,12 +862,8 @@ pub fn Repo(comptime B: type) type {
             InvalidValue,
         };
 
-        /// A hierarchy, milestone or number rule refuses the write.
+        /// A hierarchy or milestone rule refuses the write.
         pub const GuardError = error{
-            /// The issue has another number already: numbers are written once.
-            NumberAlreadySet,
-            /// Another issue here has that number.
-            NumberTaken,
             /// A parent or blocker that isn't here.
             ReferenceNotFound,
             ParentIsSelf,
@@ -984,12 +995,28 @@ pub fn Repo(comptime B: type) type {
         }
 
         /// Like upstream's `refs/issues/<prefix>*`. A full UUID is looked up
-        /// directly, without listing every issue.
+        /// directly, without listing every issue. A forge ID names the
+        /// issues with it: `gh#40` (a mirror's alias or name, `mirrors`),
+        /// `#40` (the default mirror's; nothing without one),
+        /// `github:acme/app#40` (a `Provider-ID`).
         pub fn resolve(self: Self, arena: Allocator, prefix: []const u8) LoadError!Resolution {
-            // `#12`: by `X-Number`, through the parents cache.
-            if (prefix.len > 0 and prefix[0] == '#') {
-                const n = fields_fmt.parseNumber(prefix[1..]) orelse return .none;
-                const owners = try self.findNumber(arena, n);
+            if (std.mem.findScalar(u8, prefix, '#')) |hash| {
+                const n = fields_fmt.parseNumber(prefix[hash + 1 ..]) orelse return .none;
+                const owners = if (hash == 0) blk: {
+                    const m = repo_config.RepoConfig.defaultOf(self.mirrors) orelse return .none;
+                    const r = m.repository() catch return .none;
+                    break :blk try self.findForge(arena, r, n);
+                } else if (std.mem.findScalar(u8, prefix[0..hash], ':') != null) blk: {
+                    const r = ic.Repository.fromProviderId(prefix) orelse return .none;
+                    break :blk try self.findForge(arena, r, n);
+                } else blk: {
+                    const label = prefix[0..hash];
+                    const m = for (self.mirrors) |m| {
+                        if (m.isNamed(label)) break m;
+                    } else return .none;
+                    const r = m.repository() catch return .none;
+                    break :blk try self.findForge(arena, r, n);
+                };
                 return switch (owners.len) {
                     0 => .none,
                     1 => .{ .one = owners[0] },
@@ -1115,19 +1142,6 @@ pub fn Repo(comptime B: type) type {
                 _ = try out.getOrPutValue(arena, issue.id, issue);
                 try blocked.append(arena, issue);
             };
-
-            // Whoever shares a number with one of them: a duplicate is a
-            // problem of both.
-            for (0..out.count()) |k| {
-                const n = out.values()[k].number orelse continue;
-                const owners = index.numbers.get(n) orelse continue;
-                for (owners.items) |r| {
-                    if (out.contains(r.id())) continue;
-                    const issue = index.loaded.get(r.id()) orelse
-                        (try self.loadReadable(arena, r)) orelse continue;
-                    _ = try out.getOrPutValue(arena, issue.id, issue);
-                }
-            }
             return out.values();
         }
 
@@ -1421,13 +1435,6 @@ pub fn Repo(comptime B: type) type {
             } else if (ms.mode) |m| {
                 try list.append(arena, .{ .key = "X-Milestone-Mode", .value = @tagName(m) });
             }
-            if (spec.number) |n| {
-                if (n == 0 or n > fields_fmt.max_number) return error.InvalidValue;
-                try list.append(arena, .{
-                    .key = "X-Number",
-                    .value = try std.fmt.allocPrint(arena, "{d}", .{n}),
-                });
-            }
             if (spec.locked) {
                 try list.append(arena, .{ .key = "X-Locked", .value = "true" });
                 if (spec.lock_reason) |v| if (v.len > 0)
@@ -1474,7 +1481,6 @@ pub fn Repo(comptime B: type) type {
                     .milestone_id = ms.id,
                     .milestone_mode = ms.mode,
                     .milestone_changed = true,
-                    .number = spec.number,
                 });
                 var random: [16]u8 = undefined;
                 self.backend.randomBytes(&random);
@@ -1889,6 +1895,7 @@ pub fn Repo(comptime B: type) type {
                 fields.message = null;
                 fields.author = null;
                 fields.expect = null;
+                fields.original.provider_id = null;
                 if (u.comment_event) |ce| if (ce.event == .edit) {
                     fields.comment = null;
                     fields.attachments = .{};
@@ -1925,6 +1932,8 @@ pub fn Repo(comptime B: type) type {
                 var fields = e;
                 fields.state = null;
                 fields.comment = null;
+                // Provenance rides along (an import's close restates it).
+                if (e.state != null) fields.original.provider_id = null;
                 const has_fields = !fields.isEmpty();
                 if (e.state != null and !has_fields and e.comment == null)
                     break :blk try me.writeState(arena, ref_or_id, e);
@@ -2549,10 +2558,6 @@ pub fn Repo(comptime B: type) type {
                 if (spec.state == null) return error.InvalidValue;
                 try self.checkText(value, self.limits.max_trailer_value_bytes);
             };
-            if (spec.number) |n| {
-                if (n == 0 or n > fields_fmt.max_number) return error.InvalidValue;
-                try changes.append(arena, .number);
-            }
             if (spec.locked) |_| try changes.append(arena, .lock);
             if (spec.lock_reason) |v| {
                 if (spec.locked == null) return error.InvalidValue;
@@ -2571,6 +2576,11 @@ pub fn Repo(comptime B: type) type {
                 try changes.append(arena, .attachments);
             }
             try checkOriginal(spec.original);
+            // A forge ID it is recorded with: an issue's, with its number.
+            if (spec.original.provider_id) |pid| {
+                const r = ic.Repository.fromProviderId(pid) orelse return error.InvalidValue;
+                if (r.numberOf(pid) == null) return error.InvalidValue;
+            }
             if (spec.comment) |text| {
                 if (spec.description != null or givenMessage(spec.message) != null)
                     return error.CommentNotAlone;
@@ -2786,14 +2796,6 @@ pub fn Repo(comptime B: type) type {
                     if (spec.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
                 }
                 if (spec.title) |t| try list.append(arena, .{ .key = "Title", .value = t });
-                if (spec.number) |n| {
-                    if (current.number) |had| {
-                        if (had != n) return error.NumberAlreadySet;
-                    } else try list.append(arena, .{
-                        .key = "X-Number",
-                        .value = try std.fmt.allocPrint(arena, "{d}", .{n}),
-                    });
-                }
                 const labels_changed = spec.set_labels != null or spec.add_labels.len > 0 or
                     spec.remove_labels.len > 0;
                 if (labels_changed) {
@@ -2950,10 +2952,11 @@ pub fn Repo(comptime B: type) type {
                 }
                 const fields_written = list.items.len;
                 try spec.original.trailerList(arena, &list);
-                // Only the number it already has: nothing to write, and a
-                // commit without trailers would read as a comment.
-                if (fields_written == 0 and spec.comment == null and spec.description == null)
-                    return error.NothingToEdit;
+                // Nothing to write, and a commit without trailers would
+                // read as a comment.
+                const records = spec.original.provider_id != null;
+                if (fields_written == 0 and !records and spec.comment == null and
+                    spec.description == null) return error.NothingToEdit;
                 if (spec.comment) |text| {
                     try list.append(arena, .{ .key = message_key, .value = message_comment });
                     const split = splitMessage(text);
@@ -2962,6 +2965,8 @@ pub fn Repo(comptime B: type) type {
                 const attachments_only = b.changes.len == 1 and b.changes[0] == .attachments;
                 const subject = givenMessage(spec.message) orelse if (attachments_only)
                     spec.attachments.subject()
+                else if (b.changes.len == 0 and records)
+                    try recordSubject(arena, spec.original.provider_id.?)
                 else
                     try defaultEditSubject(arena, b.changes);
                 const split = splitMessage(subject);
@@ -3033,7 +3038,6 @@ pub fn Repo(comptime B: type) type {
                     .milestone_id = id_after,
                     .milestone_mode = mode_after,
                     .milestone_changed = ms.id != null or ms.mode != null,
-                    .number = if (current.number == null) spec.number else null,
                     .batch = b.batch,
                 });
             }
@@ -3054,8 +3058,6 @@ pub fn Repo(comptime B: type) type {
             milestone_changed: bool = false,
             /// A deleted issue comes back.
             restored: bool = false,
-            /// A number being given: no other issue here may have it.
-            number: ?u64 = null,
             /// The other issues a batch writes, as it leaves them.
             batch: ?*const Batched = null,
         };
@@ -3244,7 +3246,11 @@ pub fn Repo(comptime B: type) type {
             refreshed: ?Guarded.ParentCache = null,
             /// `X-Number` to the issues that have it.
             numbers: std.AutoHashMapUnmanaged(u64, std.ArrayList(IssueRef)) = .empty,
+            /// The issues with `Provider-ID`s, and theirs.
+            forged: std.ArrayList(Forged) = .empty,
         };
+
+        const Forged = struct { ref: IssueRef, provider_ids: []const []const u8 };
 
         /// From `parent_cache_ref`, loading only issues whose tip changed.
         /// The refreshed cache is written by a write that succeeds, so a
@@ -3265,9 +3271,11 @@ pub fn Repo(comptime B: type) type {
                 const id = r.id();
                 const entry: ?ParentEntry = if (cached) |c| c.get(id) else null;
                 var number: ?u64 = null;
+                var pids: []const []const u8 = &.{};
                 const parent: ?[]const u8 = if (entry != null and entry.?.tip.eql(r.tip)) blk: {
                     hits += 1;
                     number = entry.?.number;
+                    pids = entry.?.provider_ids;
                     break :blk entry.?.parent;
                 } else blk: {
                     const issue = (try self.loadReadable(arena, r)) orelse {
@@ -3276,6 +3284,7 @@ pub fn Repo(comptime B: type) type {
                     };
                     try index.loaded.put(arena, id, issue);
                     number = issue.number;
+                    pids = try cacheableIds(arena, issue.provider_ids);
                     break :blk issue.parent;
                 };
                 const hex = r.tip.hex();
@@ -3287,9 +3296,18 @@ pub fn Repo(comptime B: type) type {
                 ) else try text.appendSlice(arena, "-");
                 if (number) |n| try text.print(
                     arena,
-                    " #{d}\n",
+                    " #{d}",
                     .{n},
-                ) else try text.appendSlice(arena, " #-\n");
+                ) else try text.appendSlice(arena, " #-");
+                if (pids.len == 0) try text.appendSlice(arena, " -\n") else {
+                    for (pids, 0..) |pid, k| try text.print(
+                        arena,
+                        "{s}{s}",
+                        .{ if (k == 0) " " else ",", pid },
+                    );
+                    try text.append(arena, '\n');
+                    try index.forged.append(arena, .{ .ref = r, .provider_ids = pids });
+                }
                 if (number) |n| {
                     const gop = try index.numbers.getOrPut(arena, n);
                     if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -3314,7 +3332,26 @@ pub fn Repo(comptime B: type) type {
             return index;
         }
 
-        const ParentEntry = struct { tip: Oid, parent: ?[]const u8, number: ?u64 };
+        const ParentEntry = struct {
+            tip: Oid,
+            parent: ?[]const u8,
+            number: ?u64,
+            provider_ids: []const []const u8,
+        };
+
+        /// The `Provider-ID`s a cache line can hold: none with a space or a
+        /// comma, which a forge's never has.
+        fn cacheableIds(
+            arena: Allocator,
+            ids: []const []const u8,
+        ) Allocator.Error![]const []const u8 {
+            var out: std.ArrayList([]const u8) = .empty;
+            for (ids) |id| {
+                if (id.len == 0 or std.mem.findAny(u8, id, " ,\n") != null) continue;
+                try out.append(arena, id);
+            }
+            return out.items;
+        }
 
         /// Null when it isn't a cache we can read.
         fn readParentCache(
@@ -3334,6 +3371,7 @@ pub fn Repo(comptime B: type) type {
                 const tip_hex = it.next() orelse return null;
                 const parent_text = it.next() orelse return null;
                 const number_text = it.next() orelse return null;
+                const ids_text = it.next() orelse return null;
                 if (it.next() != null) return null;
                 const parent: ?[]const u8 = if (std.mem.eql(u8, parent_text, "-"))
                     null
@@ -3348,7 +3386,20 @@ pub fn Repo(comptime B: type) type {
                 else
                     return null;
                 const t = Oid.parseHex(self.backend.objectFormat(), tip_hex) catch return null;
-                try out.put(arena, id, .{ .tip = t, .parent = parent, .number = number });
+                var ids: std.ArrayList([]const u8) = .empty;
+                if (!std.mem.eql(u8, ids_text, "-")) {
+                    var parts = std.mem.splitScalar(u8, ids_text, ',');
+                    while (parts.next()) |p| {
+                        if (p.len == 0) return null;
+                        try ids.append(arena, p);
+                    }
+                }
+                try out.put(arena, id, .{
+                    .tip = t,
+                    .parent = parent,
+                    .number = number,
+                    .provider_ids = ids.items,
+                });
             }
             return out;
         }
@@ -3369,14 +3420,44 @@ pub fn Repo(comptime B: type) type {
             };
         }
 
-        /// The issues with `X-Number` n, through the parents cache (which
-        /// this refreshes when stale, best effort). Several means another
-        /// clone gave the same number.
-        pub fn findNumber(self: Self, arena: Allocator, n: u64) LoadError![]const IssueRef {
+        /// The issues whose number on forge `r` is `n` (a `Provider-ID` of
+        /// theirs), through the parents cache (refreshed when stale, best
+        /// effort). Several: two issues carry one remote issue.
+        pub fn findForge(
+            self: Self,
+            arena: Allocator,
+            r: ic.Repository,
+            n: u64,
+        ) LoadError![]const IssueRef {
             const index = try self.childIndex(arena);
             if (index.refreshed) |c| self.writeParentCache(c);
-            const owners = index.numbers.get(n) orelse return &.{};
-            return owners.items;
+            return forgedWith(arena, index, r, n);
+        }
+
+        /// `findForge`, without writing the cache: for checks that must
+        /// not write.
+        pub fn forgeOwners(
+            self: Self,
+            arena: Allocator,
+            r: ic.Repository,
+            n: u64,
+        ) LoadError![]const IssueRef {
+            return forgedWith(arena, try self.childIndex(arena), r, n);
+        }
+
+        fn forgedWith(
+            arena: Allocator,
+            index: ChildIndex,
+            r: ic.Repository,
+            n: u64,
+        ) Allocator.Error![]const IssueRef {
+            var out: std.ArrayList(IssueRef) = .empty;
+            for (index.forged.items) |f| for (f.provider_ids) |pid| {
+                if (r.numberOf(pid) != n) continue;
+                try out.append(arena, f.ref);
+                break;
+            };
+            return out.items;
         }
 
         /// Every `X-Number` with the issues that have it, without writing
@@ -3393,16 +3474,6 @@ pub fn Repo(comptime B: type) type {
             var g: Guard = .{ .repo = self, .arena = arena, .self_id = p.id, .batch = p.batch };
             const eql = std.mem.eql;
 
-            if (p.number) |n| {
-                // Two writers giving the same number here meet on its
-                // guard ref; the cache finds who has it already.
-                try g.bumpGuard(try std.fmt.allocPrint(arena, "number-{d}", .{n}));
-                if (g.index == null) g.index = try self.childIndex(arena);
-                if (g.index.?.numbers.get(n)) |owners| for (owners.items) |r| {
-                    if (p.id) |id| if (eql(u8, r.id(), id)) continue;
-                    return error.NumberTaken;
-                };
-            }
             if (p.parent_changed) if (p.parent) |parent| {
                 if (p.id) |id| if (eql(u8, id, parent)) return error.ParentIsSelf;
                 var cur = (try g.get(parent)) orelse return error.ReferenceNotFound;
@@ -3763,6 +3834,16 @@ fn assigneeTexts(
 fn checkAssignee(v: []const u8) error{InvalidValue}!void {
     const a = fields_fmt.Assignee.parse(v) orelse return error.InvalidValue;
     if (core_fmt.checkEmail(a.email) != null) return error.InvalidValue;
+}
+
+/// "Record export to Forgejo #12": the issue's ID on a forge (§9), like an
+/// export's record, for a host that numbers its issues.
+fn recordSubject(arena: Allocator, provider_id: []const u8) Allocator.Error![]const u8 {
+    const r = ic.Repository.fromProviderId(provider_id).?;
+    return std.fmt.allocPrint(arena, "Record export to {s} #{d}", .{
+        r.siteName(),
+        r.numberOf(provider_id).?,
+    });
 }
 
 fn defaultEditSubject(arena: Allocator, changes: []const Change) Allocator.Error![]const u8 {
@@ -4141,6 +4222,51 @@ test "resolve: none, one, ambiguous" {
     _ = try repo.create(arena, .{ .title = "two" }, .{});
     try testing.expect(try repo.resolve(arena, "zzzz") == .none);
     try testing.expect((try repo.resolve(arena, "")) == .many);
+}
+
+test "resolve: forge IDs, by mirror alias or name, the default's #n, a Provider-ID" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, var repo = try fx.open(9);
+    const a = try repo.create(arena, .{ .title = "on both" }, .{});
+    const b = try repo.create(arena, .{ .title = "on GitHub" }, .{});
+    _ = try repo.recordExport(arena, a.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    _ = try repo.recordExport(arena, a.id, .{
+        .forge = "Forgejo",
+        .number = 7,
+        .what = .{ .issue = "forgejo:git.example.com/acme/app#7" },
+    }, .{});
+    _ = try repo.recordExport(arena, b.id, .{
+        .forge = "GitHub",
+        .number = 41,
+        .what = .{ .issue = "github:acme/app#41" },
+    }, .{});
+    // Without mirrors only a Provider-ID names one.
+    try testing.expect(try repo.resolve(arena, "gh#40") == .none);
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "github:ACME/app#40")).one.id());
+    const cfg = try repo_config.parse(arena,
+        \\[mirrors]
+        \\    default = github
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+        \\[mirror "west"]
+        \\    url = forgejo:git.example.com/acme/app
+    );
+    repo.mirrors = cfg.mirrors;
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "gh#40")).one.id());
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "GitHub#40")).one.id());
+    try testing.expectEqualStrings(b.id, (try repo.resolve(arena, "#41")).one.id());
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "west#7")).one.id());
+    try testing.expect(try repo.resolve(arena, "west#40") == .none);
+    try testing.expect(try repo.resolve(arena, "nope#40") == .none);
+    try testing.expect(try repo.resolve(arena, "gh#040") == .none);
+    // Again from the cache it wrote.
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "west#7")).one.id());
 }
 
 test "comments that would read as trailers are refused" {
@@ -4524,7 +4650,6 @@ test "provider trailers of an import" {
         .title = "Crash",
         .original = .{ .provider_id = "github:o/r#7" },
         .author = octocat,
-        .number = 7,
     }, .{});
     const ref = try refNameOf(arena, created.id);
     _ = try repo.comment(arena, ref, .{

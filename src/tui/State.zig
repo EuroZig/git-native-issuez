@@ -234,6 +234,15 @@ modal: ?Modal = null,
 modal_tip: ?ModalTip = null,
 /// Strings of the open modal and its action.
 modal_arena: std.heap.ArenaAllocator,
+/// Owns `forges` and `hidden_forges`.
+forge_arena: std.heap.ArenaAllocator,
+/// `.gitissuez`'s mirrors, for the issues' forge IDs (`gh#40`); set when it
+/// is read (`setForges`).
+forges: []const issuez.repo_config.Mirror = &.{},
+/// The mirrors whose IDs this user hides in this repository, by name: kept
+/// in tui.zon by the program (`takeHiddenForges`).
+hidden_forges: []const []const u8 = &.{},
+hidden_forges_changed: bool = false,
 hits: ui.Hits = .{},
 /// Set by the terminal loop where the terminal draws images.
 images: ?ui.Images = null,
@@ -288,6 +297,7 @@ pub fn init(gpa: Allocator, snap: *const Snapshot) State {
         .gpa = gpa,
         .snap = snap,
         .modal_arena = .init(gpa),
+        .forge_arena = .init(gpa),
         .frame_arena = .init(gpa),
         .input_arena = .init(gpa),
     };
@@ -307,6 +317,7 @@ pub fn deinit(s: *State) void {
     s.detail.deinit(s.gpa);
     s.clipboard.deinit(s.gpa);
     s.modal_arena.deinit();
+    s.forge_arena.deinit();
     s.frame_arena.deinit();
     s.input_arena.deinit();
     s.* = undefined;
@@ -416,6 +427,83 @@ pub fn chooseTheme(s: *State, t: user_state.Theme) void {
         .dark => "dark",
         .light => "light",
     }});
+}
+
+// Forge IDs.
+
+/// `.gitissuez`'s mirrors and the ones hidden here, copied.
+pub fn setForges(
+    s: *State,
+    mirrors: []const issuez.repo_config.Mirror,
+    hidden: []const []const u8,
+) Allocator.Error!void {
+    var next: std.heap.ArenaAllocator = .init(s.gpa);
+    errdefer next.deinit();
+    const a = next.allocator();
+    const ms = try a.alloc(issuez.repo_config.Mirror, mirrors.len);
+    for (mirrors, ms) |m, *o| o.* = .{
+        .name = try a.dupe(u8, m.name),
+        .url = try a.dupe(u8, m.url),
+        .alias = if (m.alias) |x| try a.dupe(u8, x) else null,
+        .is_default = m.is_default,
+    };
+    const hs = try a.alloc([]const u8, hidden.len);
+    for (hidden, hs) |h, *o| o.* = try a.dupe(u8, h);
+    s.forge_arena.deinit();
+    s.forge_arena = next;
+    s.forges = ms;
+    s.hidden_forges = hs;
+}
+
+/// Whether mirror `name`'s IDs are hidden here.
+pub fn forgeHidden(s: *const State, name: []const u8) bool {
+    for (s.hidden_forges) |h| if (std.mem.eql(u8, h, name)) return true;
+    return false;
+}
+
+/// Shows or hides mirror `name`'s IDs, saved for the next session by the
+/// program (`takeHiddenForges`).
+pub fn showForge(s: *State, name: []const u8, show: bool) void {
+    if (s.forgeHidden(name) != show) return;
+    var hidden: std.ArrayList([]const u8) = .empty;
+    const a = s.forge_arena.allocator();
+    for (s.hidden_forges) |h| if (!std.mem.eql(u8, h, name))
+        hidden.append(a, h) catch return s.fail("out of memory", .{});
+    if (!show) hidden.append(a, a.dupe(u8, name) catch return s.fail("out of memory", .{})) catch
+        return s.fail("out of memory", .{});
+    s.hidden_forges = hidden.items;
+    s.hidden_forges_changed = true;
+    s.info("{s}'s IDs {s} here", .{ name, if (show) "shown" else "hidden" });
+}
+
+/// The hidden mirrors, once after `showForge` changed them.
+pub fn takeHiddenForges(s: *State) ?[]const []const u8 {
+    if (!s.hidden_forges_changed) return null;
+    s.hidden_forges_changed = false;
+    return s.hidden_forges;
+}
+
+/// Issue `i`'s IDs on the mirrors shown here (`gh#40`), in `.gitissuez`'s
+/// order.
+pub fn forgeIds(
+    s: *const State,
+    a: Allocator,
+    i: u32,
+) Allocator.Error![]const issuez.forge_ids.ForgeId {
+    if (s.forges.len == 0) return &.{};
+    var shown: std.ArrayList(issuez.repo_config.Mirror) = .empty;
+    for (s.forges) |m| if (!s.forgeHidden(m.name)) try shown.append(a, m);
+    return issuez.forge_ids.of(a, shown.items, s.snap.issues[i].provider_ids);
+}
+
+/// `gh#40 cb#12`, or "" without any.
+pub fn forgeIdText(s: *const State, a: Allocator, i: u32) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try s.forgeIds(a, i), 0..) |f, k| {
+        if (k > 0) try out.append(a, ' ');
+        try out.print(a, "{f}", .{f});
+    }
+    return out.items;
 }
 
 /// The theme chosen since the last call, once.

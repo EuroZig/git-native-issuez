@@ -23,7 +23,7 @@ pub const help =
     \\Show an issue with its comments and updates. Deleted comments are left
     \\out; edited ones show their current text.
     \\
-    \\   <issue-id>    Full UUID or a unique prefix
+    \\   <issue-id>    Full UUID or a unique prefix, or a forge ID (gh#40)
     \\   --ids         Show each update's comment ID (for comment --edit, ...)
     \\   --history     Also every earlier version of the description and of
     \\                 edited, deleted or restored comments
@@ -40,7 +40,7 @@ pub const help =
 const rule_heavy = "============================================================";
 const rule_light = "------------------------------------------------------------";
 
-const header_fields = [_][]const u8{ "Assignee", "Priority", "Milestone" };
+const header_fields = [_][]const u8{ "Assignee", "Priority" };
 
 pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
     const arena = ctx.arena;
@@ -80,6 +80,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         json.issue(&s, arena, issue, .{
             .full = true,
             .projection = proj,
+            .mirrors = ctx.mirrors(),
             .waiting = if (waiting_all) |w|
                 .{ .site = if (waiting != null) w.site else null }
             else
@@ -105,7 +106,12 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         waiting_all.?.site,
         if (x.new) "not mirrored yet" else "not all mirrored yet",
     }) catch {};
-    if (issue.number) |n| w.print("Number:  #{d}\n", .{n}) catch {};
+    const forges = issuez.forge_ids.of(arena, ctx.mirrors(), issue.provider_ids) catch &.{};
+    for (forges, 0..) |f, k| w.print("{s}{f}", .{
+        if (k == 0) "Forges:  " else ", ",
+        f,
+    }) catch {};
+    if (forges.len > 0) w.writeAll("\n") catch {};
     if (issue.locked) w.print("Locked{s}{s}\n", .{
         if (issue.lock_reason != null) ": " else "",
         issue.lock_reason orelse "",
@@ -123,6 +129,15 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     for (header_fields) |key| {
         if (issue.field(key)) |v| w.print("{s}: {s}\n", .{ key, v }) catch {};
     }
+    // Problems come from other issues too, and the milestone from a parent.
+    const proj = ext_flags.projectAround(B, ctx, repo, ref);
+    const at = if (proj) |*p| p.find(issue.id) else null;
+    if (at) |i| {
+        if (proj.?.milestoneName(i)) |name| w.print("Milestone: {s}{s}\n", .{
+            name,
+            if (proj.?.milestoneInherited(i)) " (inherited)" else "",
+        }) catch {};
+    } else if (issue.milestone) |name| w.print("Milestone: {s}\n", .{name}) catch {};
     if (issue.assignees.len > 1) {
         w.writeAll("Assignees:") catch {};
         for (
@@ -142,7 +157,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             .{ c.target, c.value, c.lost },
         ) catch {};
     }
-    printProblems(B, ctx, repo, ref, issue);
+    if (at) |i| for (proj.?.problemsOf(i)) |p| w.print(
+        "Problem: {s}\n",
+        .{ext_flags.describeProblem(arena, p)},
+    ) catch {};
     if (issue.attachments.len > 0) {
         w.print("Attachments ({d}):\n", .{issue.attachments.len}) catch {};
         for (issue.attachments) |a| w.print("  {s}  {s:<10}  {f}  {s}\n", .{
@@ -368,26 +386,10 @@ fn reference(
     return std.fmt.allocPrint(arena, "{s} {s}", .{ short, target.title }) catch short;
 }
 
-/// Problems can come from other issues too, like an open child of a
-/// closed issue, so this always projects the issues around it.
-fn printProblems(
-    comptime B: type,
-    ctx: *context.Context(B),
-    repo: issuez.engine.Repo(B),
-    ref: issuez.engine.IssueRef,
-    issue: issuez.engine.Issue,
-) void {
-    const proj = ext_flags.projectAround(B, ctx, repo, ref) orelse return;
-    const i = proj.find(issue.id) orelse return;
-    for (proj.problemsOf(i)) |p| ctx.out.print(
-        "Problem: {s}\n",
-        .{ext_flags.describeProblem(ctx.arena, p)},
-    ) catch {};
-}
-
 fn isHeaderField(key: []const u8) bool {
     for (header_fields) |h| if (std.mem.eql(u8, h, key)) return true;
-    return false;
+    // Printed by name, the milestone's current one (GH #61).
+    return std.mem.eql(u8, key, "Milestone");
 }
 
 /// What a purge wrote about the commit (format.md §10), not its text.

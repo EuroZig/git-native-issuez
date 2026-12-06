@@ -8,10 +8,11 @@ keys in git config, so each clone can still set its own.
 
 ```
 [mirrors]
-	primary = github
+	default = github
 
 [mirror "github"]
 	url = github:acme/app
+	alias = gh
 
 [mirror "codeberg"]
 	url = forgejo:acme/app
@@ -58,8 +59,8 @@ Only these, each overridden by the same key in git config:
 
 | Key | Default | What |
 | --- | --- | --- |
-| `primary` | none | the mirror whose numbers this repository's `#n` follow (`X-Number`) |
-| `commitNumbers` | `primary` | the mirror whose numbers commit messages use (`Fixes #12`) |
+| `default` | the only mirror | where issues go when one forge has to be picked (sending without push access, `#n`, links between forges); needed only with several mirrors. `primary`, its old name, is still read |
+| `commitNumbers` | `default` | the mirror whose numbers commit messages use (`Fixes #12`) |
 | `deletions` | `mirror` | `mirror`: a delete goes everywhere; `hub`: deleted here only |
 | `maxDeletes` | `10` | more deletes than this in one run wait for `--confirm` |
 | `maxWrites` | `500` | writes per forge in one run |
@@ -74,6 +75,11 @@ Only these, each overridden by the same key in git config:
 them (`gitea:git.example.com:3000/sub/owner/repo`). `git issue mirror add`
 writes it from the repository's web or git URL; import, export and
 `sync <provider>` take the same forms.
+
+`alias`: a short name (a letter, then letters, digits and `-`) that the
+mirror's issue IDs are shown with (`alias = gh`: `gh#40`) and that names
+the mirror wherever its name does (`--mirror gh`, `default = gh`). No
+other mirror may have it as name or alias. It can change any time.
 
 The name is for good: it names the mirror's state
 (`refs/issuez-mirror/<name>`), its trust in each clone and its key in
@@ -129,4 +135,4 @@ clone or its secrets. They live in its git config:
 | `issue.transport` | `auto`, `http` or `cli`: how the forges are reached ([auth.md](auth.md)) |
 | `issue.remote` | the git remote `git issue sync` syncs with when none is named |
 | `issue.mirrorOnSync` | whether a plain `git issue sync` (and `y` in the terminal UI) runs the trusted mirrors: by default `true` in CI (`CI` set), else `false`; `--mirror` names one anyway |
-| `issue.<remote>.send` | `true`: this clone can't push, and sends your own to the forge as you in place of the push; `false`: never sends, never asks; unset: asked once when a push is refused, and with push access your new issues and comments go as you before the push where the primary mirror is trusted and you saved a token (not in CI) ([mirror.md](mirror.md#without-push-access)) |
+| `issue.<remote>.send` | `true`: this clone can't push, and sends your own to the forge as you in place of the push; `false`: never sends, never asks; unset: asked once when a push is refused, and with push access your new issues and comments go as you before the push where the default mirror is trusted and you saved a token (not in CI) ([mirror.md](mirror.md#without-push-access)) |

@@ -100,6 +100,8 @@ pub const Options = struct {
     init_flags: []const []const u8 = &.{},
     /// More open options, after the environment's.
     ops: []const c.issuez_op = &.{},
+    /// The work tree's `.gitissuez`, written before the repo is opened.
+    gitissuez: []const u8 = "",
 };
 
 /// A new repository in a temp dir, opened. `deinit` checks that the library's
@@ -131,6 +133,11 @@ pub const Repo = struct {
             &.{r.path},
         });
         _ = try runGit(a, r.root, flags);
+        if (options.gitissuez.len > 0) {
+            const path = try std.fs.path.join(a, &.{ r.path, ".gitissuez" });
+            const data = options.gitissuez;
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = data });
+        }
         r.handle = try r.open(options.ops);
         return r;
     }

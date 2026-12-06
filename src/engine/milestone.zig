@@ -423,16 +423,106 @@ pub fn Catalog(comptime B: type) type {
                 break :blk try trailers.build(arena, split.subject, split.body, tl.items);
             };
             const name = try repo_mod.milestoneRefName(arena, id);
-            if (spec.status == .completed) return self.repo.appendMilestone(
-                arena,
-                name,
-                spec.author,
-                spec.expect,
-                CompleteBuilder{ .catalog = self, .id = id, .text = message },
-            );
-            const fixed: R.FixedEdit = .{ .text = message };
-            return self.repo.appendMilestone(arena, name, spec.author, spec.expect, fixed);
+            // Read before anything is written: a write lands whole or not.
+            const restate = if (spec.name) |n|
+                try self.restatements(arena, id, n, spec.author)
+            else
+                &.{};
+            if (spec.status == .completed) {
+                const tip = try self.repo.appendMilestone(
+                    arena,
+                    name,
+                    spec.author,
+                    spec.expect,
+                    CompleteBuilder{ .catalog = self, .id = id, .text = message },
+                );
+                // Completing and renaming at once: the issues after.
+                if (restate.len > 0) _ = try self.repo.editBatch(arena, restate, .{});
+                return tip;
+            }
+            if (restate.len == 0) {
+                const fixed: R.FixedEdit = .{ .text = message };
+                return self.repo.appendMilestone(arena, name, spec.author, spec.expect, fixed);
+            }
+            var tip: Oid = undefined;
+            const more: OneCommit = .{
+                .catalog = self,
+                .name = name,
+                .text = message,
+                .author = spec.author,
+                .expect = spec.expect,
+                .tip = &tip,
+            };
+            _ = try self.repo.editBatchWith(arena, restate, more);
+            return tip;
         }
+
+        /// After a rename, `Milestone: <name>` on every issue that links
+        /// the milestone and still has another name written, so upstream,
+        /// which knows only that text, shows the new one (format.md §6).
+        /// Written with the rename, in one transaction.
+        fn restatements(
+            self: Self,
+            arena: Allocator,
+            id: []const u8,
+            name: []const u8,
+            author: ?repo_mod.Signature,
+        ) Error![]const R.BatchEdit {
+            var edits: std.ArrayList(R.BatchEdit) = .empty;
+            // Issues that can't be loaded are left out, as in the guards.
+            for (try self.repo.loadForGuards(arena)) |issue| {
+                const linked = issue.milestone_id orelse continue;
+                if (!std.mem.eql(u8, linked, id)) continue;
+                if (issue.milestone) |text| if (std.mem.eql(u8, text, name)) continue;
+                try edits.append(arena, .{
+                    .ref_name = try repo_mod.refNameOf(arena, issue.id),
+                    .spec = .{
+                        .milestone = .{ .text = name },
+                        .message = "Rename milestone",
+                        .author = author,
+                    },
+                });
+            }
+            return edits.items;
+        }
+
+        /// A milestone's commit in an issue batch's transaction.
+        const OneCommit = struct {
+            catalog: Self,
+            name: []const u8,
+            text: []const u8,
+            author: ?repo_mod.Signature,
+            expect: ?Oid,
+            /// The new tip, of the last attempt.
+            tip: *Oid,
+
+            pub fn ops(
+                c: OneCommit,
+                arena: Allocator,
+                out: *std.ArrayList(@import("../backend/contract.zig").RefUpdate),
+            ) Error!void {
+                const repo = c.catalog.repo;
+                const tip = (try repo.backend.resolveRef(c.name)) orelse
+                    return error.ReferenceNotFound;
+                if (c.expect) |want| if (!want.eql(tip)) return error.VersionMismatch;
+                // Loaded like any write's, for the history limits.
+                _ = try repo.load(arena, .{ .name = c.name, .tip = tip });
+                const message = try repo.stampAuthor(arena, c.text);
+                const who = try repo.identity(arena, c.author);
+                c.tip.* = try repo.writeCommit(arena, &.{tip}, who, message);
+                try out.append(
+                    arena,
+                    .{ .name = c.name, .op = .{ .update = .{ .new = c.tip.*, .old = tip } } },
+                );
+            }
+
+            pub fn moved(c: OneCommit) Error!bool {
+                const want = c.expect orelse return false;
+                const now = (try c.catalog.repo.backend.resolveRef(c.name)) orelse
+                    return error.ReferenceNotFound;
+                return !now.eql(want);
+            }
+        };
 
         /// A milestone's new due date, for `editBatch`.
         pub const DueEdit = struct {
@@ -595,7 +685,7 @@ pub fn Catalog(comptime B: type) type {
             all: []const Milestone,
         ) Allocator.Error![]projection_mod.MilestoneInfo {
             const out = try arena.alloc(projection_mod.MilestoneInfo, all.len);
-            for (all, out) |m, *info| info.* = .{ .id = m.id, .status = m.status };
+            for (all, out) |m, *info| info.* = .{ .id = m.id, .status = m.status, .name = m.name };
             return out;
         }
 
@@ -667,6 +757,10 @@ const TestRepo = @import("test_repo.zig").TestRepo;
 
 fn refOf(a: Allocator, id: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "refs/issues/{s}", .{id});
+}
+
+fn loadIssue(repo: anytype, a: Allocator, id: []const u8) !Issue {
+    return repo.load(a, (try repo.resolve(a, id)).one);
 }
 
 test "catalog" {
@@ -829,6 +923,39 @@ test "issues in milestones" {
         if (p.kind == .milestone_retired) retired += 1;
     }
     try testing.expectEqual(@as(usize, 1), retired); // Epic: the explicit one
+}
+
+test "a rename restates Milestone on the issues that link it" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(53);
+    const cat = Catalog(GitSim).init(sim);
+
+    const v1 = try cat.create(arena, .{ .name = "v1" }, .{});
+    const epic = try repo.create(arena, .{ .title = "Epic", .milestone = .linked(v1.id) }, .{});
+    const task = try repo.create(arena, .{ .title = "Task", .parent = epic.id }, .{});
+    const text = try repo.create(arena, .{ .title = "Text", .milestone = .named("v1") }, .{});
+    _ = try repo.setState(arena, try refOf(arena, task.id), .{ .state = .closed }, .{});
+    _ = try repo.setState(arena, try refOf(arena, epic.id), .{ .state = .closed }, .{});
+    // Completed: the restatement links nothing new, so it is allowed.
+    _ = try cat.edit(arena, v1.id, .{ .status = .completed }, .{});
+    _ = try cat.edit(arena, v1.id, .{ .name = "v1.0" }, .{});
+
+    const e = try loadIssue(repo, arena, epic.id);
+    try testing.expectEqualStrings("v1.0", e.field("Milestone").?);
+    try testing.expectEqualStrings(v1.id, e.milestone_id.?);
+    try testing.expectEqualStrings("Rename milestone", e.comments[e.comments.len - 1].subject);
+    // Inheriting: nothing written to write over. Plain text: no link.
+    const t = try loadIssue(repo, arena, task.id);
+    try testing.expect(t.field("Milestone") == null);
+    const x = try loadIssue(repo, arena, text.id);
+    try testing.expectEqualStrings("v1", x.field("Milestone").?);
+
+    // Nothing left to restate: the issue isn't written again.
+    _ = try cat.edit(arena, v1.id, .{ .due = .clear }, .{});
+    _ = try cat.edit(arena, v1.id, .{ .name = "v1.0" }, .{});
+    const again = try loadIssue(repo, arena, epic.id);
+    try testing.expect(again.tip.eql(e.tip));
 }
 
 test "milestone guards: retired, inherited work, damaged issues" {

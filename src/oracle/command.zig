@@ -110,7 +110,6 @@ pub const Create = struct {
     assignee: ?[]const u8 = null,
     /// `--add-assignee` each.
     more_assignees: []const []const u8 = &.{},
-    number: ?[]const u8 = null,
     /// `--field KEY=VALUE` each, and provenance.
     fields: []const []const u8 = &.{},
     original_author: ?[]const u8 = null,
@@ -125,7 +124,6 @@ pub const Create = struct {
         try out.each("-l", x.labels);
         try out.opt("-a", x.assignee);
         try out.each("--add-assignee", x.more_assignees);
-        try out.opt("--number", x.number);
         try out.each("--field", x.fields);
         try out.opt("--original-author", x.original_author);
         try out.opt("--original-id", x.original_id);
@@ -233,7 +231,6 @@ pub const Edit = struct {
     /// `--add-assignee` and `--unassign` each.
     add_assignees: []const []const u8 = &.{},
     unassign: []const []const u8 = &.{},
-    number: ?[]const u8 = null,
     /// `--lock` (true) or `--unlock` (false), with `--lock-reason`.
     lock: ?bool = null,
     lock_reason: ?[]const u8 = null,
@@ -258,7 +255,7 @@ pub const Edit = struct {
         return x.title != null or x.set_labels != null or x.add.len > 0 or
             x.remove.len > 0 or x.assignee != null or x.priority != null or
             x.milestone != null or !x.ext.isEmpty() or x.state != null or
-            x.add_assignees.len > 0 or x.unassign.len > 0 or x.number != null or
+            x.add_assignees.len > 0 or x.unassign.len > 0 or
             x.lock != null or x.ref != null or x.fields.len > 0;
     }
 
@@ -271,7 +268,6 @@ pub const Edit = struct {
         try out.opt("-a", x.assignee);
         try out.each("--add-assignee", x.add_assignees);
         try out.each("--unassign", x.unassign);
-        try out.opt("--number", x.number);
         if (x.lock) |l| try out.word(if (l) "--lock" else "--unlock");
         try out.opt("--lock-reason", x.lock_reason);
         try out.opt("--ref", x.ref);

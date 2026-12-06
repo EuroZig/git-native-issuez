@@ -104,7 +104,7 @@ func TestRepo_Load(t *testing.T) {
 		SetLabels("bug", "ui").SetPriority(issuez.PriorityHigh).SetMilestone(m.ID).
 		AddAssignee(issuez.Person{Email: "grace@example.invalid", UserID: "0c8d7a52-3f1e-4b6a-9d2c-5e4f3a2b1c0d"}).
 		SetDueDate(issuez.Date{Year: 2026, Month: time.December, Day: 1}).SetEstimate(90*time.Minute).
-		SetNumber(12).SetExtra("X-Forgejo-Project", "3").SetOriginal("octo@github", "gh-12"), at(1))
+		SetExtra("X-Forgejo-Project", "3").SetOriginal("octo@github", "gh-12"), at(1))
 	if err != nil {
 		t.Fatal(err)
 	}

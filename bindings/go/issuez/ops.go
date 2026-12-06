@@ -327,8 +327,10 @@ func (e *Edit) RankAfter(id string) *Edit {
 // SetDeleted soft-deletes the issue, or restores it.
 func (e *Edit) SetDeleted(deleted bool) *Edit { return e.num(VerbSet, FieldDeleted, b2i(deleted)) }
 
-// SetNumber gives the issue its number: write-once, normally the
-// server's job.
+// SetNumber is refused (ProblemReadOnlyField): X-Number isn't written any
+// more; an issue's numbers are its forge IDs (Issue.ForgeIDs).
+//
+// Deprecated: kept so code that calls it builds.
 func (e *Edit) SetNumber(n uint64) *Edit { return e.num(VerbSet, FieldNumber, int64(n)) }
 
 // SetExtra writes a host field (key with an allowed prefix, "X-Forgejo-"
@@ -402,6 +404,7 @@ const (
 	targetExpectEdits    = uint32(C.ISSUEZ_OPT_EXPECT_EDITS)
 	targetRankBefore     = uint32(C.ISSUEZ_OPT_RANK_BEFORE)
 	targetRankAfter      = uint32(C.ISSUEZ_OPT_RANK_AFTER)
+	targetProviderID     = uint32(C.ISSUEZ_OPT_PROVIDER_ID)
 )
 
 // ExpectEdits makes an update that edits a text (SetDescription, or
@@ -422,6 +425,14 @@ func (e *Edit) SetSubject(s string) *Edit {
 func (e *Edit) SetOriginal(author, id string) *Edit {
 	e.add(op{verb: VerbSet, target: targetOriginalAuthor, str: author})
 	return e.add(op{verb: VerbSet, target: targetOriginalID, str: id})
+}
+
+// SetProviderID records the issue's number on a forge, a Provider-ID
+// ("forgejo:git.example.com/o/r#12"): on Create on the root; alone in an
+// Update, a "Record export to <forge> #12" commit. How a host numbers its
+// issues (PushPolicy.HostRepository, PushVerdict.NeedsNumber).
+func (e *Edit) SetProviderID(id string) *Edit {
+	return e.add(op{verb: VerbSet, target: targetProviderID, str: id})
 }
 
 // ValidateCreate checks the format alone, without a repository, by the

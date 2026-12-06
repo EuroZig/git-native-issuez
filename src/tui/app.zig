@@ -787,6 +787,8 @@ pub fn App(comptime B: type) type {
                 .tree = v.tree,
             }) catch return s.fail("out of memory", .{});
             _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
+            // Its mirrors, for the issues' forge IDs.
+            s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
         }
 
         fn shareView(self: *Self, slot: u8) void {
@@ -1359,6 +1361,14 @@ pub fn App(comptime B: type) type {
                 .trust => |x| self.mirrorTrust(x.name, x.on),
                 .remove => |name| self.mirrorRemove(name),
                 .url => |x| self.mirrorUrl(x.name, x.input),
+                .alias => |x| self.mirrorAlias(x.name, x.value),
+                .show_ids => |x| {
+                    const name = self.state.fmtInput("{s}", .{x.name});
+                    self.state.showForge(name, x.show);
+                    const said = self.state.fmtInput("{s}", .{self.state.status()});
+                    self.openMirrorSetup(.{ .mirror = name });
+                    self.state.info("{s}", .{said});
+                },
                 .add_people => self.addPeople(false),
                 .add_people_now => self.addPeople(true),
                 .send => |x| self.mirrorSend(x.remote, x.value),
@@ -1426,13 +1436,18 @@ pub fn App(comptime B: type) type {
                         .{ ago(a, s.now_s, info.last_run), info.linked, st.snap.issues.len },
                     ) catch "";
                 };
-                rows.append(a, .{ .mirror = .{
-                    .name = m.name,
-                    .url = m.url,
-                    .primary = m.primary,
-                    .trusted = trusted,
-                    .detail = detail,
-                } }) catch {};
+                rows.append(a, .{
+                    .mirror = .{
+                        .name = m.name,
+                        .url = m.url,
+                        // Shown only when there is a choice.
+                        .is_default = cfg.mirrors.len > 1 and m.is_default,
+                        .trusted = trusted,
+                        .alias = m.alias,
+                        .shown = !s.forgeHidden(m.name),
+                        .detail = detail,
+                    },
+                }) catch {};
             }
             if (cfg.mirrors.len == 0) rows.append(a, .{
                 .empty = "none yet: add one, and its issues come here and go there",
@@ -1602,7 +1617,9 @@ pub fn App(comptime B: type) type {
                 mirror_setup.openNamePrompt(s, url, name);
                 return s.fail("a forge is named {s} already", .{name});
             }
-            if (!self.editRepoConfig(ia, &.{rc.addMirror(name, url)})) return;
+            const adds = rc.addMirrorEdits(ia, self.repoConfig(ia), name, url, null, false) catch
+                return s.fail("out of memory", .{});
+            if (!self.editRepoConfig(ia, adds)) return;
             const cfg = self.repoConfig(ia);
             // Added here by you: trusted here.
             if (cfg.mirror(name)) |m| _ = rc.trust(B, ia, self.store.backend, m) catch {};
@@ -1621,19 +1638,19 @@ pub fn App(comptime B: type) type {
             } else false;
             const ia = s.input_arena.allocator();
             const value = s.fmtInput("{s}", .{value_in});
-            const edit = rc.settingEdit(self.repoConfig(ia), setting, value) catch {
+            const edits = rc.settingEdits(ia, self.repoConfig(ia), setting, value) catch {
                 self.openMirrorSetup(.{ .setting = setting });
                 return s.fail("{s}: {s}", .{ mirror_setup.label(setting), switch (setting) {
-                    .primary, .commit_numbers => "one of the forges, or none",
+                    .default_mirror, .commit_numbers => "one of the forges, or none",
                     .deletions => "mirror or hub",
                     .max_deletes => "a whole number",
                     .max_writes => "a whole number, 1 or more",
                     .priority_label, .workflow_label => "one word, like priority:",
                 } });
             };
-            if (!self.editRepoConfig(ia, &.{edit})) return;
+            if (!self.editRepoConfig(ia, edits)) return;
             // p on a forge: that forge stays selected.
-            if (setting == .primary and value.len > 0 and from_mirror) {
+            if (setting == .default_mirror and value.len > 0 and from_mirror) {
                 self.openMirrorSetup(.{ .mirror = value });
             } else self.openMirrorSetup(.{ .setting = setting });
             const shown = if (value.len > 0) value else "none";
@@ -1672,6 +1689,23 @@ pub fn App(comptime B: type) type {
                 self.openMirrorSetup(.{ .mirror = name });
                 s.info("{s} isn't trusted in this clone now: it doesn't run here", .{name});
             }
+        }
+
+        fn mirrorAlias(self: *Self, name_in: []const u8, value_in: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            const value = s.fmtInput("{s}", .{value_in});
+            const cfg = self.repoConfig(ia);
+            if (cfg.mirror(name) == null) return s.fail("no forge {s}", .{name});
+            if (!rc.aliasFree(cfg, name, value) or std.ascii.eqlIgnoreCase(value, name))
+                return s.fail("{s} names another forge already, or is its name", .{value});
+            if (!self.editRepoConfig(ia, &.{rc.aliasEdit(name, value)})) return;
+            // Its IDs show with it from now on.
+            self.loadTeamViews();
+            self.openMirrorSetup(.{ .mirror = name });
+            if (value.len == 0) return s.info("{s}'s IDs show with its name", .{name});
+            s.info("{s}'s IDs show as {s}#n; commit .gitissuez to share that", .{ name, value });
         }
 
         fn mirrorRemove(self: *Self, name_in: []const u8) void {

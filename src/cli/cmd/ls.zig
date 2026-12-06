@@ -125,7 +125,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .reverse = reverse,
         .done_states = repo.doneStates(),
     }) catch return common.exit_error;
-    const proj = if (only_problems or as_json)
+    // `--format full` names milestones as they are now called (GH #61).
+    const proj = if (only_problems or as_json or format == .full)
         ext_flags.projectIssues(B, ctx, repo, all) orelse return common.exit_error
     else
         null;
@@ -143,7 +144,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     const waiting = common.waiting(B, ctx, repo);
     if (as_json) {
         var s = json.begin(ctx.out);
-        writeJson(&s, arena, listed, proj.?, waiting) catch |e| return json.failed(ctx.err, e);
+        writeJson(&s, arena, listed, proj.?, waiting, ctx.mirrors()) catch |e|
+            return json.failed(ctx.err, e);
         json.end(&s) catch |e| return json.failed(ctx.err, e);
         return common.exit_ok;
     }
@@ -180,7 +182,11 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                     " priority:{s}",
                     .{v},
                 ) catch {};
-                if (issue.milestone) |v| detail.writer.print(
+                const milestone = if (proj.?.find(issue.id)) |i|
+                    proj.?.milestoneName(i)
+                else
+                    issue.milestone;
+                if (milestone) |v| detail.writer.print(
                     " milestone:{s}",
                     .{v},
                 ) catch {};
@@ -211,10 +217,12 @@ fn writeJson(
     listed: []const issuez.engine.Issue,
     proj: issuez.projection.Projection,
     waiting: ?common.Waiting,
+    mirrors: []const issuez.repo_config.Mirror,
 ) json.Error!void {
     try s.beginArray();
     for (listed) |issue| try json.issue(s, arena, issue, .{
         .projection = proj,
+        .mirrors = mirrors,
         .waiting = if (waiting) |w|
             .{ .site = if (w.of(issue.id) != null) w.site else null }
         else

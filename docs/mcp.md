@@ -94,9 +94,14 @@ also have:
 Milestones follow the command line's rules: `milestone` is a name, which
 links the one open catalog milestone with exactly that name and is otherwise
 written as plain text; `milestone_id` takes a catalog milestone by ID prefix
-or name; `milestone_mode` is `inherit`, `none` or `explicit`.
+or name; `milestone_mode` is `inherit`, `none` or `explicit`. An issue's
+`forge_ids` are its IDs on `.gitissuez`'s mirrors (`gh#40`), and its
+`milestone` is the linked milestone's name as it is now, `effective_milestone`
+the name of the one it is in, inherited ones included.
 
-Issues are named by their UUID or a unique prefix, like on the command line.
+Issues are named by their UUID or a unique prefix, like on the command line,
+or by a forge ID: `gh#40` (a mirror's alias or name in `.gitissuez`), `#40`
+(the default mirror's) or a `Provider-ID` (`github:owner/repo#40`).
 Errors (an ambiguous prefix, closing an issue with open sub-issues, an
 unknown workflow state, ...) come back as tool errors with a message saying
 what to do.

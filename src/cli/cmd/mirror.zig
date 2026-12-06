@@ -43,7 +43,9 @@ pub const help =
     \\
     \\Options:
     \\   --name <name>     add: the mirror's name (default: from the host, like codeberg)
-    \\   --primary         add: the primary, whose numbers this repository's #n follow
+    \\   --alias <alias>   add: a short name its issue IDs show with (gh: gh#40)
+    \\   --default         add: where issues go when there are several mirrors
+    \\                     (adding the second makes the first the default)
     \\   --forge <forge>   add: github, gitea or forgejo, for a host git issue can't tell
     \\   --off             trust: stop trusting them
     \\   --all             trust: every forge .gitissuez names, without asking
@@ -80,9 +82,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     };
 }
 
-/// The mirror `.gitissuez` names `name`; null after saying which it names.
+/// The mirror `.gitissuez` names `name` (or its alias); null after saying
+/// which it names.
 pub fn named(ctx: anytype, cfg: repo_config.RepoConfig, name: []const u8) ?repo_config.Mirror {
-    if (cfg.mirror(name)) |m| return m;
+    if (cfg.byNameOrAlias(name)) |m| return m;
     ctx.err.print("error: .gitissuez names no mirror '{s}'; ", .{name}) catch {};
     if (cfg.mirrors.len == 0) ctx.err.writeAll("it names none") catch {};
     for (cfg.mirrors, 0..) |m, i| {
@@ -229,7 +232,7 @@ fn onlyOf(
             ctx.err.print("error: --issue {s}: <mirror>#<n> takes a number\n", .{text}) catch {};
             return null;
         };
-        for (mirrors) |m| if (std.mem.eql(u8, m.name, name))
+        for (mirrors) |m| if (m.isNamed(name))
             return .{ .forge = .{ .target = m.name, .number = number } };
         ctx.err.print("error: --issue {s}: no mirror of this run is named '{s}'\n", .{
             text, name,
@@ -295,13 +298,19 @@ pub fn run(
     var conns = arena.alloc(forge_mod.Connection, mirrors.len) catch return common.oom(ctx.err);
     var opened: usize = 0;
     defer for (conns[0..opened]) |*c| c.deinit();
+    // The default: the only mirror of the file, or the one it names.
+    const default_name: ?[]const u8 = if (cfg) |c|
+        (if (c.defaultMirror()) |d| d.name else null)
+    else if (mirrors.len == 1) mirrors[0].name else null;
     for (mirrors, 0..) |m, i| {
         conns[i] = forgeOf(B, ctx, m, flags.transport) orelse
             return setupFailed(ctx, flags, m.name, error.InvalidProvider, "");
         opened += 1;
         forges[i] = conns[i].forge;
-        targets.append(arena, .{ .name = m.name, .forge = &forges[i], .primary = m.primary }) catch
-            return common.oom(ctx.err);
+        const is_default = m.is_default or
+            if (default_name) |d| std.mem.eql(u8, d, m.name) else false;
+        const t: M.Target = .{ .name = m.name, .forge = &forges[i], .is_default = is_default };
+        targets.append(arena, t) catch return common.oom(ctx.err);
     }
     var lock: cmd_export.Lock = .{};
     if (!flags.dry_run) lock = cmd_export.Lock.take(B, ctx) orelse return common.exit_tempfail;
@@ -443,7 +452,7 @@ fn failed(
 
 /// The same visibility gate for a single-destination export. Sending
 /// (`send.zig`) has none: what goes there is only yours, and only to the
-/// primary mirror the project named, or the remote's own forge.
+/// default mirror the project named, or the remote's own forge.
 pub fn canPublish(comptime B: type, ctx: *context.Context(B), forge: *AnyForge) bool {
     const cfg = if (ctx.repo_config) |*c| c else return true;
     if (cfg.mirrors.len == 0) return true;
@@ -746,8 +755,14 @@ fn status(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) 
     defer zone.deinit(ctx.gpa);
     for (mirrors) |m| {
         const trusted = repo_config.trusted(B, ctx.arena, repo.backend, m) catch false;
-        w.print("{s}: {s}{s}\n", .{
-            m.name, m.url, if (m.primary) " (primary)" else "",
+        const is_default = if (cfg.defaultMirror()) |d| std.mem.eql(u8, d.name, m.name) else false;
+        w.print("{s}{s}{s}{s}: {s}{s}\n", .{
+            m.name,
+            if (m.alias != null) " (" else "",
+            m.alias orelse "",
+            if (m.alias != null) ")" else "",
+            m.url,
+            if (is_default and cfg.mirrors.len > 1) " (default)" else "",
         }) catch {};
         if (!trusted)
             w.print("  not trusted here: git issue mirror trust {s}\n", .{m.name}) catch {};
@@ -794,7 +809,7 @@ fn pick(
     for (names) |n| _ = named(ctx, cfg, n) orelse return null;
     var out: std.ArrayList(repo_config.Mirror) = .empty;
     for (cfg.mirrors) |m| for (names) |n| {
-        if (!std.mem.eql(u8, n, m.name)) continue;
+        if (!m.isNamed(n)) continue;
         out.append(ctx.arena, m) catch {
             _ = common.oom(ctx.err);
             return null;
@@ -863,6 +878,8 @@ fn add(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 
     var address: ?[]const u8 = null;
     var name_flag: ?[]const u8 = null;
     var forge_text: ?[]const u8 = null;
+    var alias: ?[]const u8 = null;
+    var make_default = false;
     var primary = false;
     if (common.parseArgs(ctx, argv, .{
         .command = "mirror add",
@@ -870,10 +887,14 @@ fn add(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 
         .positionals = .{ .only = .{ &address, "one address only" } },
         .flags = &.{
             .{ "--name", .{ .text = &name_flag } },
+            .{ "--alias", .{ .text = &alias } },
             .{ "--forge", .{ .text = &forge_text } },
+            .{ "--default", .{ .on = &make_default } },
+            // The old name of --default.
             .{ "--primary", .{ .on = &primary } },
         },
     })) |exit| return exit;
+    make_default = make_default or primary;
     const text = address orelse
         return common.missing(ctx.err, "mirror", "the forge's address is required");
     const given: ?contract.Forge = if (forge_text) |f| contract.Forge.parse(f) orelse
@@ -910,33 +931,38 @@ fn add(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 
     const m: repo_config.Mirror = .{
         .name = name_flag orelse proposed.name,
         .url = proposed.url,
-        .primary = primary,
+        .alias = alias,
     };
     if (!repo_config.validMirrorName(m.name)) return common.fail(
         ctx.err,
         "error: --name: a letter, then letters, digits and -, at most 64\n",
     );
-    if (cfg.mirror(m.name) != null) {
+    if (alias) |a| if (!repo_config.aliasFree(cfg, m.name, a) or std.ascii.eqlIgnoreCase(a, m.name))
+        return common.fail(ctx.err, "error: --alias: a letter, then letters, digits and -, " ++
+            "and no other mirror's name or alias\n");
+    if (cfg.byNameOrAlias(m.name) != null) {
         ctx.err.print("error: .gitissuez names a mirror '{s}' already; --name another\n", .{
             m.name,
         }) catch {};
         return exit_setup;
     }
-    // The primary first: a new file then starts with [mirrors].
-    var edits: std.ArrayList(repo_config.Edit) = .empty;
-    if (primary) edits.append(arena, .{ .set = .{
-        .section = "mirrors",
-        .key = repo_config.Setting.primary.key(),
-        .value = m.name,
-    } }) catch return common.oom(ctx.err);
-    edits.append(arena, repo_config.addMirror(m.name, m.url)) catch return common.oom(ctx.err);
-    if (!editConfig(B, ctx, repo, edits.items)) return common.exit_error;
+    const edits = repo_config.addMirrorEdits(arena, cfg, m.name, m.url, alias, make_default) catch
+        return common.oom(ctx.err);
+    if (!editConfig(B, ctx, repo, edits)) return common.exit_error;
+    // The second mirror: the first stays where issues go.
+    const kept_default: ?[]const u8 = if (!make_default and cfg.mirrors.len == 1 and
+        cfg.settings.default == null) cfg.mirrors[0].name else null;
     // Added here by you: trusted here.
     _ = repo_config.trust(B, arena, repo.backend, m) catch |e| return common.repoFailed(B, ctx, e);
     const w = ctx.out;
-    w.print("Added {s} ({s}) to .gitissuez{s}, trusted in this clone. Next:\n", .{
-        m.name, m.url, if (primary) " as the primary" else "",
+    w.print("Added {s} ({s}) to .gitissuez{s}, trusted in this clone.", .{
+        m.name, m.url, if (make_default) " as the default" else "",
     }) catch {};
+    if (kept_default) |d| w.print(
+        " {s} is the default: issues go there with several mirrors.",
+        .{d},
+    ) catch {};
+    w.writeAll(" Next:\n") catch {};
     const r = m.repository() catch unreachable;
     const step = "  {s: <46} {s}\n";
     if (!hasToken(B, ctx, r, m.name)) w.print(step, .{
@@ -1112,7 +1138,7 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
         std.fmt.allocPrint(ctx.arena, "{f}", .{r})
     else
         r.canonical(ctx.arena)) catch return common.oom(ctx.err);
-    const m: repo_config.Mirror = .{ .name = name, .url = url, .primary = true };
+    const m: repo_config.Mirror = .{ .name = name, .url = url, .is_default = true };
     // Upstream's provider sync: the forge only, no git remote.
     return run(B, ctx, repo, ctx.repoConfig(), &.{m}, .{
         .dry_run = dry_run,

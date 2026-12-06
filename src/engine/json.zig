@@ -141,6 +141,8 @@ pub const IssueOptions = struct {
     /// repository when what was sent isn't back yet, else null. Left out
     /// (no key) elsewhere.
     waiting: ?struct { site: ?[]const u8 } = null,
+    /// `.gitissuez`'s mirrors, for `"forge_ids"`; none: an empty list.
+    mirrors: []const issuez.repo_config.Mirror = &.{},
 };
 
 /// `"closed"`: who closed a done issue and when (`view.closure`), null
@@ -165,8 +167,21 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     try s.beginObject();
     try field(s, "id", i.id);
     try field(s, "short_id", issuez.format.uuid.shortId(i.id));
+    // The default mirror's number, as `#n` names it; `forge_ids` has all.
     try s.objectField("number");
-    try s.write(i.number);
+    try s.write(issuez.forge_ids.numberOnDefault(options.mirrors, i.provider_ids));
+    try s.objectField("forge_ids");
+    try s.beginArray();
+    for (try issuez.forge_ids.of(arena, options.mirrors, i.provider_ids)) |f| {
+        try s.beginObject();
+        try field(s, "mirror", f.mirror);
+        try field(s, "label", f.label);
+        try field(s, "id", try std.fmt.allocPrint(arena, "{f}", .{f}));
+        try field(s, "number", f.number);
+        try field(s, "url", f.url);
+        try s.endObject();
+    }
+    try s.endArray();
     try field(s, "title", i.title);
     try field(s, "state", i.state.text());
     try field(s, "deleted", i.deleted);
@@ -177,7 +192,10 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     for (i.assignees) |a| try string(s, a.email);
     try s.endArray();
     try optional(s, "priority", i.field("Priority"));
-    try optional(s, "milestone", i.milestone);
+    // The linked milestone's current name; the copy in `fields` is as written.
+    const at = if (options.projection) |p| p.find(i.id) else null;
+    const milestone_name = if (at) |x| options.projection.?.ownMilestoneName(x) else i.milestone;
+    try optional(s, "milestone", milestone_name);
     try optional(s, "milestone_id", i.milestone_id);
     try optional(s, "parent", i.parent);
     try field(s, "blocked_by", i.blocked_by);
@@ -222,6 +240,7 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     if (options.waiting) |w| try optional(s, "waiting", w.site);
     if (options.projection) |p| if (p.find(i.id)) |idx| {
         try optional(s, "effective_milestone_id", p.milestone[idx]);
+        try optional(s, "effective_milestone", p.milestoneName(idx));
         try optional(s, "effective_workflow", p.workflow(idx));
         try s.objectField("progress");
         if (p.progress(idx)) |pr| {
@@ -426,14 +445,16 @@ test "the documented keys, in order" {
     // docs/json.md promises these. Adding a key means adding it here and
     // there; renaming or removing one breaks scripts.
     const issue_keys = [_][]const u8{
-        "id",      "short_id",   "number",      "title",       "state",            "deleted",
-        "labels",  "assignee",   "assignees",   "priority",    "milestone",        "milestone_id",
-        "parent",  "blocked_by", "start",       "due",         "estimate_minutes", "workflow",
-        "rank",    "locked",     "lock_reason", "ref",         "author",           "created",
-        "updated", "fields",     "conflicts",   "attachments", "reactions",        "closed",
+        "id",           "short_id", "number",     "forge_ids",   "title",       "state",
+        "deleted",      "labels",   "assignee",   "assignees",   "priority",    "milestone",
+        "milestone_id", "parent",   "blocked_by", "start",       "due",         "estimate_minutes",
+        "workflow",     "rank",     "locked",     "lock_reason", "ref",         "author",
+        "created",      "updated",  "fields",     "conflicts",   "attachments", "reactions",
+        "closed",
     };
     const projection_keys = [_][]const u8{
-        "effective_milestone_id", "effective_workflow", "progress", "blocked", "problems",
+        "effective_milestone_id", "effective_milestone", "effective_workflow", "progress",
+        "blocked",                "problems",
     };
     const full_keys = [_][]const u8{
         "original_author",     "original_id",     "description",

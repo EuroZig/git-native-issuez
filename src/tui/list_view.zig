@@ -50,15 +50,28 @@ pub const State = struct {
     }
 };
 
-const Column = enum { marker, id, title, labels, priority, workflow, assignee, due, updated };
+const Column = enum {
+    marker,
+    id,
+    forge,
+    title,
+    labels,
+    priority,
+    workflow,
+    assignee,
+    due,
+    updated,
+};
 
 const Layout = struct {
     widths: std.EnumArray(Column, u16),
 
-    fn of(total: u16) Layout {
+    /// `forge`: the forge IDs' width, 0 without any shown.
+    fn of(total: u16, forge: u16) Layout {
         var w: std.EnumArray(Column, u16) = .initFill(0);
         w.set(.marker, 3);
         w.set(.id, 8);
+        if (total >= 64) w.set(.forge, forge);
         if (total >= 60) w.set(.updated, 6);
         if (total >= 72) w.set(.priority, 11);
         if (total >= 88) w.set(.workflow, 12);
@@ -153,7 +166,7 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
     if (l.rows.len > 0) l.selected_id = .of(snap.issues[l.rows[l.selected].issue].id);
 
     const head = win.child(.{ .height = 1 });
-    const lay = Layout.of(win.width);
+    const lay = Layout.of(win.width, forgeWidth(s));
     try drawHeader(f, head, lay, t.query);
     var q = t.query;
     q.utc_offset_s = s.utc_offset_s;
@@ -275,6 +288,7 @@ fn drawHeader(f: ui.Frame, head: ui.Window, lay: Layout, q: filter.Query) Alloca
         const name: []const u8 = switch (c) {
             .marker => "",
             .id => "ID",
+            .forge => "Forge",
             .title => "Title",
             .labels => "Labels",
             .priority => "Priority",
@@ -312,6 +326,17 @@ fn drawHeader(f: ui.Frame, head: ui.Window, lay: Layout, q: filter.Query) Alloca
         }
         x += w;
     }
+}
+
+/// Room for `gh#12345 cb#123` of the mirrors shown here: each label with a
+/// number of up to five digits, at most 24 columns.
+fn forgeWidth(s: *const AppState) u16 {
+    var w: usize = 0;
+    for (s.forges) |m| {
+        if (s.forgeHidden(m.name)) continue;
+        w += m.label().len + "#12345 ".len;
+    }
+    return @intCast(@min(w, 24));
 }
 
 /// The first row shown of its group: a divider above it.
@@ -427,6 +452,13 @@ fn drawRow(
                 0,
                 issuez.format.uuid.shortId(issue.id),
                 .{ .fg = palette.id, .bg = bg, .dim = dim },
+            ),
+            .forge => _ = ui.text(
+                cell,
+                0,
+                0,
+                s.forgeIdText(f.arena, i) catch "",
+                .{ .fg = palette.medium, .bg = bg, .dim = dim },
             ),
             .title => {
                 var l: ui.Line = .{ .f = f, .win = cell };

@@ -16,11 +16,12 @@ are; nothing on the forges needs changing.
 Add the forges with `git issue mirror add`, which takes a repository's
 web URL as you'd open it (or `forgejo:owner/repo`,
 `forgejo:git.example.com/owner/repo`), trusts it in this clone and says
-what's next. The primary is the forge whose issue numbers this repository
-follows:
+what's next. `--alias` gives a forge a short name its issues' IDs show
+with (`gh#40`). With several forges, the default is where issues go when
+one has to be picked; adding the second makes the first the default:
 
 ```console
-$ git issue mirror add https://github.com/acme/app --primary
+$ git issue mirror add https://github.com/acme/app --alias gh
 $ git issue mirror add https://codeberg.org/acme/app
 $ git add .gitissuez && git commit -m "Mirror the issues to GitHub and Codeberg"
 ```
@@ -29,9 +30,10 @@ They go into a `.gitissuez` file, committed with the code:
 
 ```ini
 [mirrors]
-	primary = github
+	default = github
 [mirror "github"]
 	url = github:acme/app
+	alias = gh
 [mirror "codeberg"]
 	url = forgejo:acme/app
 ```
@@ -39,7 +41,7 @@ They go into a `.gitissuez` file, committed with the code:
 Then, in the clone that runs the mirrors:
 
 ```console
-$ git issue auth login                       # the primary's forge, github.com
+$ git issue auth login                       # the default's forge, github.com
 $ git issue auth login --host codeberg.org
 $ git issue mirror trust                     # check the URLs, trust them here
 $ git issue sync --no-remote --dry-run       # what would change on the forges
@@ -212,11 +214,9 @@ git-native-issuez pinned to their latest releases (`@v1` and
 ```ini
 # The forges this repository's issues are mirrored to (docs/config.md).
 # .github/workflows/issuez.yml keeps them the same with issuez-sync.
-[mirrors]
-	primary = github
-
 [mirror "github"]
 	url = github:EuroZig/git-native-issuez
+	alias = gh
 ```
 
 [`.github/workflows/issuez.yml`](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml):
@@ -408,12 +408,16 @@ covers the forge the workflow runs on.
 
 ## [GitHub and Codeberg]($heading.id('github-and-codeberg'))
 
-The reference setup runs on GitHub, with GitHub as the primary. Codeberg
+The reference setup runs on GitHub, with GitHub as the default. Codeberg
 (or another Forgejo or Gitea) joins it with three changes:
 
-1. Name it in `.gitissuez`:
+1. Name it in `.gitissuez`, GitHub staying the default
+   (`git issue mirror add https://codeberg.org/acme/app` writes both):
 
    ```ini
+   [mirrors]
+   	default = github
+
    [mirror "codeberg"]
    	url = forgejo:acme/app
    ```
@@ -465,7 +469,7 @@ The reference setup runs on GitHub, with GitHub as the primary. Codeberg
 
 Without GitHub Actions, the same action runs in Forgejo Actions, from its
 copy on Codeberg (the same tags). In `.forgejo/workflows/issuez.yml` of
-the Codeberg repository, with Codeberg as the primary in `.gitissuez`,
+the Codeberg repository, with Codeberg as the default in `.gitissuez`,
 `CODEBERG_TOKEN` the mirror account's token there and, for a GitHub
 mirror, `GH_MIRROR_TOKEN` a token of a GitHub mirror account with
 *Issues: read and write* on that repository:
@@ -505,7 +509,8 @@ a run by hand with `dry-run: true` added.
 
 Someone who can't push to the repository works in their clone as usual.
 When their push is refused, `git issue sync` asks once whether to send
-their own issues, comments and reactions to the primary forge instead, as
+their own issues, comments and reactions to the forge instead (the
+mirror's; with several, the default), as
 them, with their token. The mirror brings them in under the same IDs, and
 the next sync takes its copy in place of theirs. What the forge wouldn't
 take from them (labels, others' issues) fails at once; `--local` keeps it
@@ -514,8 +519,8 @@ with `true`, sync sends instead of pushing.
 
 # [As yourself, with push access]($heading.id('as-yourself'))
 
-Someone who can push, has saved a token for the primary forge and trusts
-its mirror posts their own new issues and comments there as themselves,
+Someone who can push, has saved a token for the mirror's forge (the
+default with several) and trusts it posts their own new issues and comments there as themselves,
 before each push, outside CI. The mirror links those posts instead of
 posting copies. `git config issue.<remote>.send false` turns it off.
 `--no-send` skips it once, and `--dry-run` says what would go.

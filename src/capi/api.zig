@@ -167,7 +167,7 @@ pub const ProblemKind = enum(u32) {
     /// text whose last paragraph would read as trailers
     trailer_body,
     unknown_workflow_state,
-    /// e.g. a number that is already set
+    /// e.g. NUMBER: X-Number isn't written any more
     read_only_field,
     /// target not valid in this op list
     unknown_target,
@@ -190,6 +190,7 @@ pub const ProblemKind = enum(u32) {
     /// completed or retired
     milestone_closed,
     milestone_open_work,
+    /// no longer reported (X-Number isn't written any more)
     duplicate_number,
     /// concurrent setters disagree (reads)
     conflict,
@@ -356,6 +357,10 @@ pub const Opt = enum(u32) {
     rank_before,
     /// update: str. As RANK_BEFORE, right after that issue
     rank_after,
+    /// writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that
+    /// forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit.
+    /// How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY)
+    provider_id,
 
     /// query: num 0 not done (default), 1 done, -1 any
     q_done = 0x200,
@@ -438,6 +443,10 @@ pub const Opt = enum(u32) {
     /// push check: ADD str, the pusher's UUIDs: under the author policy, a new commit's X-Author-Id
     /// must be one
     pusher_user_id,
+    /// push check: str, the host's own repository as a forge ("forgejo:git.example.com/o/r"):
+    /// its issue numbers are Provider-IDs naming it, which only the host writes unless
+    /// ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet
+    host_repository,
     _,
 
     pub const c_name = "issuez_opt";
@@ -522,6 +531,7 @@ pub const Sort = enum(u32) {
     unknown = 0,
     created,
     updated,
+    /// the number on the default mirror's forge (issuez_issue_info.number)
     number,
     priority,
     due_date,
@@ -702,7 +712,8 @@ pub const IssueInfo = extern struct {
     id: Str,
     /// pass as expect
     tip: Oid,
-    /// false: no number yet, and number is 0
+    /// its number on the default mirror's forge (.gitissuez: the only mirror,
+    /// or [mirrors] default), what #n names; false and 0 when it isn't there
     has_number: bool,
     number: u64,
     format_version: Str,
@@ -753,6 +764,20 @@ pub const IssueInfo = extern struct {
     rank: Str,
 
     pub const c_name = "issuez_issue_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ForgeId = extern struct {
+    /// the mirror's name in .gitissuez
+    mirror: Str,
+    /// what it is shown with: the mirror's alias, else its name (gh in gh#40)
+    label: Str,
+    /// the issue's number on that forge
+    number: u64,
+    /// the issue's page there
+    url: Str,
+
+    pub const c_name = "issuez_forge_id";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -974,7 +999,8 @@ pub const PushVerdict = extern struct {
     accept: bool,
     /// why not, or what to flag (author mismatch under WARN)
     problems: ?*const Problems,
-    /// a new issue without one
+    /// with HOST_REPOSITORY: an issue without a Provider-ID naming it after the push, to give
+    /// a number (SET PROVIDER_ID) once the push is in; false without HOST_REPOSITORY
     needs_number: bool,
     /// adds commits to a locked issue
     touches_locked: bool,
@@ -1359,7 +1385,7 @@ pub const items = [_]Item{
             "  ESTIMATE                   SET num (minutes), CLEAR\n" ++
             "  LOCKED                     SET num (0/1), str (reason)\n" ++
             "  DELETED                    SET num (0/1): soft delete and restore\n" ++
-            "  NUMBER                     SET num, write-once\n" ++
+            "  NUMBER                     refused: forges number issues (forge IDs)\n" ++
             "  MILESTONE_STATUS           SET num (issuez_milestone_status)\n" ++
             "  EXTRA                      SET name, str (\"\" clears)\n" ++
             "DESCRIPTION on create is the body; on update a description-edit event,\n" ++
@@ -1467,8 +1493,9 @@ pub const items = [_]Item{
         "issuez_resolve_one",
         fn (?*Repo, Kind, Str, Can, ?[*]u8, Err) callconv(.c) Code,
         &.{ "repo", "kind", "input", "cancel", "buf", "err" },
-        "User input to a UUID: a full UUID, a unique prefix (\"a7f3\"), a number " ++
-            "(\"#12\"), or for milestones a name. Exactly one, or NOT_FOUND / AMBIGUOUS. " ++
+        "User input to a UUID: a full UUID, a unique prefix (\"a7f3\"), a forge ID " ++
+            "(\"gh#40\", \"#40\" on the default mirror, \"github:owner/repo#40\"), or for " ++
+            "milestones a name. Exactly one, or NOT_FOUND / AMBIGUOUS. " ++
             "Writes the UUID and a NUL into buf (ISSUEZ_UUID_BUFSIZE bytes).",
     ),
     .{ .prose = "Snapshot: every issue and milestone ref with its tip. Cheap (no issue is " ++
@@ -1549,6 +1576,17 @@ pub const items = [_]Item{
     ),
     f("issuez_issue_blocker_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f("issuez_issue_blocker_at", fn (?*const Issue, usize) callconv(.c) Str, &.{ "i", "k" }, ""),
+    .{ .prose = "An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its " ++
+        "Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors are read " ++
+        "when the repo is opened." },
+    .{ .type = ForgeId },
+    f("issuez_issue_forge_id_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_forge_id_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const ForgeId,
+        &.{ "i", "k" },
+        "Borrowed from i. NULL out of range.",
+    ),
     f(
         "issuez_issue_extra_count",
         fn (?*const Issue) callconv(.c) usize,
@@ -2037,6 +2075,7 @@ pub const helpers = [_]Helper{
     h(.set, "allow_numbers", .num, .{ .num_type = "bool", .param = "allow" }),
     h(.set, "allow_purge", .num, .{ .num_type = "bool", .param = "allow" }),
     h(.add, "pusher_user_id", .str, .{}),
+    h(.set, "host_repository", .str, .{}),
     h(.set, "object_dir", .str, .{}),
     h(.set, "alternate_object_dirs", .str, .{}),
     h(.set, "ref", .str, .{}),
@@ -2050,6 +2089,7 @@ pub const helpers = [_]Helper{
     h(.remove, "attachments", .str, .{}),
     h(.set, "original_author", .str, .{ .name = "issuez_set_original_author" }),
     h(.set, "original_id", .str, .{ .name = "issuez_set_original_id" }),
+    h(.set, "provider_id", .str, .{ .name = "issuez_set_provider_id" }),
     h(.set, "edit_comment", .oid, .{ .name = "issuez_edit_comment" }),
     h(.set, "expect_edits", .num, .{ .name = "issuez_expect_edits" }),
     h(.set, "delete_comment", .oid, .{ .name = "issuez_delete_comment" }),

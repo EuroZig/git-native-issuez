@@ -21,7 +21,6 @@ pub const help =
     \\   -a, --assignee <email>    Change the assignee ("" unassigns everyone)
     \\   --add-assignee <email>    Assign to someone more (repeatable)
     \\   --unassign <email>        Unassign someone (repeatable)
-    \\   --number <n>              Give the issue its number (#n), once; unique here
     \\   --lock                    Lock the conversation
     \\   --lock-reason <text>      With --lock: why
     \\   --unlock                  Unlock it
@@ -124,9 +123,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             if (v.len > 0 and !issuez.format.fields.isRefName(v))
                 return common.fail(ctx.err, "error: --ref takes a branch or tag name\n");
             spec.ref = .fromInput(v);
-        } else if (common.isFlag(arg, "--number")) {
-            const v = parser.value(arg) orelse return common.exit_error;
-            spec.number = common.numberOf(ctx.err, v) orelse return common.exit_error;
         } else if (common.isFlag(arg, "--add-assignee")) {
             const v = parser.value(arg) orelse return common.exit_error;
             if (!common.validateAssigneeLine(ctx.err, v)) return common.exit_error;

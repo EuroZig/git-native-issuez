@@ -29,7 +29,16 @@ const Row = struct {
     want: Want,
     /// An op the call needs beside it.
     with: ?c.issuez_op = null,
+    /// Kept for the ABI, refused by every call (NUMBER: forges number
+    /// issues).
+    refused: bool = false,
 };
+
+fn refused(r: Row) Row {
+    var out = r;
+    out.refused = true;
+    return out;
+}
 
 const set: c_uint = c.ISSUEZ_OP_SET;
 const add: c_uint = c.ISSUEZ_OP_ADD;
@@ -114,6 +123,7 @@ var sample_oid: c.issuez_oid = blk: {
 // covers: issuez_opt_done_state, issuez_opt_workflow_state, issuez_opt_exclusive_scope
 // covers: issuez_opt_extra_prefix, issuez_opt_timeout_local_ms
 // covers: issuez_opt_limit, issuez_opt_cache_issues, issuez_opt_attachment_store
+// covers: issuez_opt_host_repository, issuez_set_provider_id
 test "issuez_set_title: each builds its op, and its call accepts it" {
     fixture.ensureInit();
     const leaks = fixture.Leaks.start();
@@ -178,7 +188,7 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         row("set_estimate", .{30}, set, "FIELD_ESTIMATE", update, .{ .num = 30 }),
         row("clear_estimate", .{}, clear, "FIELD_ESTIMATE", update, .{}),
         row("set_deleted", .{true}, set, "FIELD_DELETED", update, .{ .num = 1 }),
-        row("set_number", .{7}, set, "FIELD_NUMBER", update, .{ .num = 7 }),
+        refused(row("set_number", .{7}, set, "FIELD_NUMBER", update, .{ .num = 7 })),
         strRow("set_name", "text", set, "FIELD_NAME", milestone),
         .{
             .name = "issuez_set_milestone_status",
@@ -238,6 +248,13 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
             .list = c.ISSUEZ_LIST_PUSH_CHECK,
             .want = .{ .str = "0c8d7a52-3f1e-4b6a-9d2c-5e4f3a2b1c0d" },
         },
+        strRow(
+            "opt_host_repository",
+            "forgejo:git.example.com/o/r",
+            set,
+            "OPT_HOST_REPOSITORY",
+            push,
+        ),
         strRow("opt_object_dir", "/tmp/objects", set, "OPT_OBJECT_DIR", push),
         .{
             .name = "issuez_opt_alternate_object_dirs",
@@ -276,6 +293,7 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         strRow("remove_attachment", uuid, remove, "FIELD_ATTACHMENTS", update),
         strRow("set_original_author", "octo@github", set, "OPT_ORIGINAL_AUTHOR", update),
         strRow("set_original_id", "gh-1", set, "OPT_ORIGINAL_ID", update),
+        strRow("set_provider_id", "forgejo:git.example.com/o/r#3", set, "OPT_PROVIDER_ID", update),
         .{
             .name = "issuez_edit_comment",
             .op = c.issuez_edit_comment(sample_oid),
@@ -377,6 +395,12 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         const n: usize = if (r.with != null) 2 else 1;
         try expect.code(c.ISSUEZ_OK, c.issuez_ops_validate(r.list, &ops, n, &ps, null), null);
         defer c.issuez_problems_free(ps);
+        if (r.refused) {
+            try testing.expectEqual(@as(usize, 1), c.issuez_problems_len(ps));
+            const kind = c.issuez_problems_at(ps, 0).*.kind;
+            try testing.expectEqual(@as(c_uint, c.ISSUEZ_PROBLEM_READ_ONLY_FIELD), kind);
+            continue;
+        }
         if (c.issuez_problems_len(ps) > 0) {
             std.debug.print(
                 "{s}: {s}\n",

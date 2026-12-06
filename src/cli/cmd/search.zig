@@ -66,7 +66,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         }) catch return common.oom(ctx.err);
         if (lines.len == 0) continue;
         if (as_json) {
-            writeMatch(&s, arena, issue, lines, repo.doneStates()) catch |e|
+            writeMatch(&s, arena, issue, lines, repo.doneStates(), ctx.mirrors()) catch |e|
                 return json.failed(ctx.err, e);
             continue;
         }
@@ -96,10 +96,11 @@ fn writeMatch(
     issue: issuez.engine.Issue,
     lines: []const []const u8,
     done_states: []const []const u8,
+    mirrors: []const issuez.repo_config.Mirror,
 ) json.Error!void {
     try s.beginObject();
     try s.objectField("issue");
-    try json.issue(s, arena, issue, .{ .done_states = done_states });
+    try json.issue(s, arena, issue, .{ .done_states = done_states, .mirrors = mirrors });
     try json.field(s, "matches", lines);
     try s.endObject();
 }

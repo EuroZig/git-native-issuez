@@ -104,16 +104,16 @@ pub const Options = struct {
     budget: ?*ic.WriteBudget = null,
     /// Issues deleted here are deleted (or closed) there.
     deletions: bool = true,
-    /// `@login` from this repository's logins (the primary mirror's) to
+    /// `@login` from this repository's logins (the default mirror's) to
     /// this forge's; null leaves mentions as they are.
     mentions: ?refs.Mentions = null,
     /// `attachment:<uuid>` links as this forge's URLs; null leaves them.
     images: ?images_mod.Out = null,
     /// Priority and workflow state as prefixed labels; null: not sent.
     labels: ?labels_mod.Map = null,
-    /// Where `#n` of an issue not on this forge points: the primary
+    /// Where `#n` of an issue not on this forge points: the default
     /// mirror's copy. Null leaves such references as they are.
-    primary: ?ic.Repository = null,
+    default_mirror: ?ic.Repository = null,
     /// The mirrors' repositories: a `Provider-ID` without an instance
     /// (upstream's) links to the one whose IDs it matches.
     repositories: []const ic.Repository = &.{},
@@ -376,15 +376,22 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 n: u64,
             ) Allocator.Error!?refs.Target {
                 const ctx: *const Run = @ptrCast(@alignCast(context.?));
+                // `#n` here is the default mirror's number (forge IDs).
+                const p = ctx.options.default_mirror orelse return null;
                 const issue = for (ctx.issues) |i| {
-                    if (i.number == n and !i.deleted) break i;
-                } else return null;
-                if (ctx.numberOf(issue)) |m| return .{ .number = m };
-                const p = ctx.options.primary orelse return null;
-                for (issue.provider_ids) |pid| if (p.numberOf(pid)) |m| {
-                    return .{ .text = try issueUrl(arena, p, m) };
+                    if (i.deleted) continue;
+                    if (hasNumber(i, p, n)) break i;
+                } else {
+                    if (ctx.r.eql(p)) return null;
+                    return .{ .text = try issueUrl(arena, p, n) };
                 };
-                return null;
+                if (ctx.numberOf(issue)) |m| return .{ .number = m };
+                return .{ .text = try issueUrl(arena, p, n) };
+            }
+
+            fn hasNumber(issue: HubIssue, p: ic.Repository, n: u64) bool {
+                for (issue.provider_ids) |pid| if (p.numberOf(pid) == n) return true;
+                return false;
             }
 
             fn desiredLabels(ctx: *Run, issue: HubIssue) Allocator.Error![]const []const u8 {
@@ -1496,13 +1503,11 @@ test "export, then import from that forge: nothing new" {
     var im = Importer(GitSim, FakeForge).init(t.repo, &t.forge);
     const p = try im.plan(t.arena, .{ .state = .all });
     try testing.expectEqual(@as(usize, 1), p.items.len);
-    // Linked, not imported again: no comment to add; only the number
-    // the import gives to an issue without one.
+    // Linked, not imported again: nothing to add.
     const it = p.items[0];
-    try testing.expectEqual(@import("../import/Importer.zig").Action.update, it.action);
+    try testing.expectEqual(@import("../import/Importer.zig").Action.unchanged, it.action);
     try testing.expectEqual(@as(?u32, 0), it.new_comments);
     try testing.expect(it.state == null);
-    try testing.expectEqual(@as(?u64, 1), it.number);
 }
 
 test noreplyLogin {

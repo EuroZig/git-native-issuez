@@ -70,8 +70,6 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.EmptyText => "the title or text must not be empty",
         error.BodyLooksLikeTrailers => "the last paragraph of the text would be read as issue " ++
             "metadata (lines like 'Key: value'); reword it or add a sentence after it",
-        error.NumberAlreadySet => "the issue has another number already; numbers are written once",
-        error.NumberTaken => "another issue here has that number",
         error.CommentNotAlone => "a comment can't go with a new description or a commit message",
         error.MessageHasBody => "with a new description, the message is only the subject (no " ++
             "blank lines)",

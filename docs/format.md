@@ -125,7 +125,7 @@ Format-Version: 1
 | `Title` | scalar | overrides the root subject |
 | `Labels` | set | `a, b, c` (comma-separated) |
 | `Assignee` | scalar | `<email>` or `<uuid> <email>` |
-| `X-Number` | scalar | the issue's number in its host (`#12`): decimal from 1, no leading zeros, at most 2^53 |
+| `X-Number` | scalar | legacy, no longer written: the number clients before 0.8.0 gave (decimal from 1, no leading zeros, at most 2^53); an issue's numbers are its forge IDs (`Provider-ID`, §9) |
 | `X-Locked` | scalar | `true` or `false` |
 | `X-Lock-Reason` | scalar | text, why it is locked; cleared when unlocking |
 | `X-Ref` | scalar | the branch or tag the issue is about (`main`, `refs/tags/v1`): a ref name `git check-ref-format --allow-onelevel` accepts, not starting with `-` |
@@ -166,11 +166,17 @@ Format-Version: 1
   address; upstream shows the whole value.
 - A lock is information for hosts, which decide who may still comment;
   this tool doesn't refuse writes to a locked issue.
-- `X-Number` is written once: writers refuse to change it, and to give a
-  number another issue in the clone has. Two clones can still give the
-  same number (or two numbers to one issue, which §4 resolves); readers
-  report duplicates (`ls --problems`). `#12` names an issue by number
-  wherever an ID is taken.
+- `X-Number` is no longer written, and isn't an issue's number: issues are
+  numbered by the forges they are on, their `Provider-ID`s (§9). Readers
+  keep an old `X-Number` out of the host fields; merges and purges still
+  restate it as below (§4, §10), so clones of every version write the same
+  commits, and hosts still check it (§11).
+- Wherever an ID is taken, a forge ID names an issue too: `gh#40` by the
+  `Provider-ID`s (§9) on a mirror `.gitissuez` names, by its alias or
+  name; `github:owner/repo#40` by a `Provider-ID` itself; `#40` on the
+  default mirror (the only one, or `[mirrors] default`). Several issues
+  can carry one forge ID (two imports of one remote issue): it names them
+  all.
 - References (`X-Parent`, `X-Blocked-By`, `X-Milestone-Id`) are full UUIDs.
   Whether the target exists, cycles and depth are questions across issues,
   answered when reading (the projection, `ls --problems`, `tree`), never by
@@ -218,9 +224,10 @@ data, are never pushed, and can be deleted at any time.
 
 To find an issue's sub-issues without reading every issue, guards use
 `refs/issuez-cache/parents`: a blob with a header line
-`issuez-parents 2`, then one line per issue,
-`<uuid> <tip> -|=<parent> #-|#<number>` (no parent or its parent, no
-number or its `X-Number`). Guards and `#12` lookups read it. A line counts
+`issuez-parents 3`, then one line per issue,
+`<uuid> <tip> -|=<parent> #-|#<number> -|<provider-ids>` (no parent or
+its parent, no number or its `X-Number`, no `Provider-ID` or them
+comma-separated). Guards and forge ID lookups (`gh#40`) read it. A line counts
 only while `<tip>` is still the issue's tip; other issues are read. A write
 that read it rewrites it after succeeding, once enough lines are stale, and
 `show` rewrites it when it is missing or stale. It is local, never pushed,
@@ -275,9 +282,9 @@ pair write the identical commit:
   `X-Due-Date`, `X-Estimate-Minutes`, `X-Workflow-State`, `X-Rank`,
   `X-Milestone-Id`, `X-Milestone-Mode`, `X-Deleted`, `X-Blocked-By`. Other fields,
   attachments and events follow from the parents;
-- when the remote's tip has a number and the parents resolve to another
-  (or to none readable), `X-Number` follows with the remote's: a host keeps
-  the number it gave out, and refuses a push that changes it (§11).
+- when the remote's tip has an `X-Number` (written before 0.8.0) and the
+  parents resolve to another (or to none readable), `X-Number` follows
+  with the remote's: a host kept the number it gave out.
 
 Restating the values lets upstream, which reads the newest trailer it
 finds, show the merged state, extension fields included. For this tool
@@ -360,8 +367,13 @@ doesn't exist, or a retired milestone, gives no effective milestone and is
 reported (`ls --problems`).
 
 Writers that link a milestone also write `Milestone: <name>`, so upstream,
-which only knows `Milestone`, shows the name. It is the name when the link
-was written: renaming the milestone doesn't rewrite its issues. Clearing it
+which only knows `Milestone`, shows the name. Renaming the milestone
+restates it on every issue that links it with `X-Milestone-Id` and has
+another name written: a `Rename milestone` commit with `Milestone: <new
+name>`, in the same transaction as the milestone's. Issues that inherit
+have none to restate. Readers name a linked milestone by its catalog
+name either way, and use the `Milestone` text only where there is no
+link or it doesn't resolve. Clearing it
 (`none`, or `inherit` without an ID) writes `Milestone: ` empty. A plain
 `Milestone` written by upstream or by hand stays text and links nothing.
 
@@ -693,12 +705,18 @@ An issue or milestone update is rejected when the new tip fails `fsck`
 `Format-Version`), when the history can't be read within the limits, or
 when the root's `Format-Version` isn't `1`. Then, for the *new* commits,
 those the old tip doesn't have:
-- **Numbers.** `X-Number` is the host's to give: a new commit that carries
-  it (other than restating the issue's number) is rejected, unless the
-  host lets clients number. Then a number may not differ from one the
-  issue had, nor be another issue's in the repo, nor be given to two
-  issues in the same push. The verdict says when an issue has no number,
-  so the host can give it one once the push is in.
+- **Numbers.** A host that numbers its issues names its own repository as
+  a forge (`forgejo:git.example.com/owner/repo`): its numbers are
+  `Provider-ID`s naming it (§9), written by the host (on the root of an
+  issue created there, or in a `Record export to Forgejo #12` commit once
+  a pushed one is in). A new commit with a `Provider-ID` naming the host's
+  repository, other than restating the issue's own, is rejected unless
+  the host lets clients number; then the number may not be another
+  issue's in the repo. The verdict says when an issue has no number on the
+  host, so the host can give it one once the push is in. `X-Number`,
+  which clients before 0.8.0 wrote, is checked as before: a new one is
+  rejected unless the host lets clients number, and then may not change
+  or be taken.
 - **Authors.** Under the host's author policy `warn` a new commit whose
   author email isn't one of the pusher's (compared ignoring case) is
   flagged, under `enforce` rejected; `any` checks nothing. So is a new

@@ -36,6 +36,10 @@ pub const Op = union(enum) {
     trust: struct { name: []const u8, on: bool },
     remove: []const u8,
     url: struct { name: []const u8, input: []const u8 },
+    /// The mirror's alias, `.gitissuez`'s; "" removes it.
+    alias: struct { name: []const u8, value: []const u8 },
+    /// Its issues' IDs shown here or not: this user's, in tui.zon.
+    show_ids: struct { name: []const u8, show: bool },
     /// The people the forges saw that no `[person]` names: asked, then
     /// `add_people_now` adds them.
     add_people,
@@ -64,6 +68,8 @@ pub const Purpose = union(enum) {
     actions: []const u8,
     /// A new URL for the mirror of this name.
     url: []const u8,
+    /// A new alias for the mirror of this name.
+    alias: []const u8,
     /// The name of a person to add.
     person_new,
     /// What to change of the person of this key.
@@ -119,8 +125,13 @@ pub const MirrorSetup = struct {
     pub const Mirror = struct {
         name: []const u8,
         url: []const u8,
-        primary: bool,
+        /// Where issues go with several forges (`[mirrors] default`).
+        is_default: bool,
         trusted: bool,
+        /// What its issues' IDs show with (`gh#40`), when not its name.
+        alias: ?[]const u8 = null,
+        /// Its issues' IDs show in the list and on cards here.
+        shown: bool = true,
         /// Its last change and how much is there.
         detail: []const u8,
     };
@@ -201,6 +212,14 @@ pub const MirrorSetup = struct {
         return out.items;
     }
 
+    fn mirrorCount(p: *const MirrorSetup) usize {
+        var n: usize = 0;
+        for (p.rows) |r| if (r == .mirror) {
+            n += 1;
+        };
+        return n;
+    }
+
     fn mirror(p: *const MirrorSetup) ?Mirror {
         if (p.selected >= p.rows.len) return null;
         return switch (p.rows[p.selected]) {
@@ -212,7 +231,7 @@ pub const MirrorSetup = struct {
 
 pub fn label(s: rc.Setting) []const u8 {
     return switch (s) {
-        .primary => "Primary",
+        .default_mirror => "Default",
         .commit_numbers => "Commit numbers",
         .deletions => "Deletions",
         .max_deletes => "Max deletes",
@@ -225,7 +244,7 @@ pub fn label(s: rc.Setting) []const u8 {
 /// What a setting does, and what an empty value means.
 fn explain(s: rc.Setting) []const u8 {
     return switch (s) {
-        .primary => "the forge whose issue numbers this repository's #n follow",
+        .default_mirror => "where issues go with several forges: #n, sending without push access",
         .commit_numbers => "the forge whose numbers commit messages use (Fixes #12)",
         .deletions => "mirror: a delete goes everywhere; hub: deleted here only",
         .max_deletes => "more deletes than this in one run wait for --confirm",
@@ -239,7 +258,7 @@ fn explain(s: rc.Setting) []const u8 {
 fn shown(st: MirrorSetup.Setting) []const u8 {
     if (st.value.len > 0) return st.value;
     return switch (st.setting) {
-        .commit_numbers => "the primary's",
+        .commit_numbers => "the default's",
         else => "none",
     };
 }
@@ -261,11 +280,16 @@ pub fn key(s: *AppState, p: *MirrorSetup, k: vaxis.Key) Action {
         return .{ .mirror_setup = .add_start };
     } else if (k.matches('p', .{})) {
         const m = p.mirror() orelse return s.noted("select a forge first", .{});
-        if (m.primary) return s.noted("{s} is the primary", .{m.name});
-        return .{ .mirror_setup = .{ .set = .{ .setting = .primary, .value = m.name } } };
+        if (p.mirrorCount() < 2)
+            return s.noted("{s} is the only forge: issues go there", .{m.name});
+        if (m.is_default) return s.noted("{s} is the default", .{m.name});
+        return .{ .mirror_setup = .{ .set = .{ .setting = .default_mirror, .value = m.name } } };
     } else if (k.matches('t', .{})) {
         const m = p.mirror() orelse return s.noted("select a forge first", .{});
         return .{ .mirror_setup = .{ .trust = .{ .name = m.name, .on = !m.trusted } } };
+    } else if (k.matches('v', .{})) {
+        const m = p.mirror() orelse return s.noted("select a forge first", .{});
+        return .{ .mirror_setup = .{ .show_ids = .{ .name = m.name, .show = !m.shown } } };
     } else if (k.matches('d', .{})) {
         if (p.person()) |x| {
             confirmRemovePerson(s, x.key);
@@ -339,11 +363,26 @@ fn openSend(s: *AppState, x: MirrorSetup.Send) void {
     } });
 }
 
-/// A click on the bar: add, primary, trust, remove.
+/// A click on the bar: add, default, trust, show IDs, remove.
 pub fn button(s: *AppState, p: *MirrorSetup, n: u16) Action {
-    const keys = [_]u21{ 'a', 'p', 't', 'd' };
+    const keys = [_]u21{ 'a', 'p', 't', 'v', 'd' };
     if (n >= keys.len) return .none;
     return key(s, p, .{ .codepoint = keys[n] });
+}
+
+/// The `option` field of a mirror row's "show IDs" box.
+pub const checkbox_field = 2;
+
+/// A click on the "show IDs" box of row `n`: toggled, that row selected.
+pub fn toggleIds(s: *AppState, p: *MirrorSetup, n: u16) Action {
+    _ = s;
+    if (n >= p.rows.len) return .none;
+    const m = switch (p.rows[n]) {
+        .mirror => |m| m,
+        else => return .none,
+    };
+    p.selected = n;
+    return .{ .mirror_setup = .{ .show_ids = .{ .name = m.name, .show = !m.shown } } };
 }
 
 fn confirmRemove(s: *AppState, name: []const u8) void {
@@ -421,22 +460,28 @@ fn issueDefault(st: rc.IssueSetting) []const u8 {
 
 fn openActions(s: *AppState, m: MirrorSetup.Mirror) void {
     const name = s.fmtInput("{s}", .{m.name});
-    const primary = m.primary;
+    const is_default = m.is_default;
     const trusted = m.trusted;
+    const ids_shown = m.shown;
     s.closeModal();
     const a = s.modalArena();
-    const options = a.alloc(modal.Menu.Option, 4) catch return s.fail("out of memory", .{});
+    const options = a.alloc(modal.Menu.Option, 6) catch return s.fail("out of memory", .{});
     options[0] = .{
-        .label = if (primary) "The primary: #n follow its numbers" else "Make it the primary",
-        .value = "primary",
-        .current = primary,
+        .label = if (is_default) "The default: issues go there" else "Make it the default",
+        .value = "default",
+        .current = is_default,
     };
     options[1] = if (trusted)
         .{ .label = "Stop trusting it in this clone", .value = "untrust" }
     else
         .{ .label = "Trust it in this clone", .value = "trust" };
     options[2] = .{ .label = "Change its URL…", .value = "url" };
-    options[3] = .{ .label = "Remove it…", .value = "remove" };
+    options[3] = .{ .label = "Its alias (gh in gh#40)…", .value = "alias" };
+    options[4] = if (ids_shown)
+        .{ .label = "Hide its issue IDs here (v)", .value = "hide" }
+    else
+        .{ .label = "Show its issue IDs here (v)", .value = "show" };
+    options[5] = .{ .label = "Remove it…", .value = "remove" };
     s.openModal(.{ .menu = .{
         .title = std.fmt.allocPrint(a, "Forge {s}", .{name}) catch "",
         .options = options,
@@ -446,7 +491,7 @@ fn openActions(s: *AppState, m: MirrorSetup.Mirror) void {
 
 fn openSetting(s: *AppState, p: *const MirrorSetup, st: MirrorSetup.Setting) void {
     switch (st.setting) {
-        .primary, .commit_numbers, .deletions => {
+        .default_mirror, .commit_numbers, .deletions => {
             // The choices: the forges, or the two ways.
             const names = p.mirrorNames(s.input_arena.allocator());
             const value = s.fmtInput("{s}", .{st.value});
@@ -460,7 +505,10 @@ fn openSetting(s: *AppState, p: *const MirrorSetup, st: MirrorSetup.Setting) voi
                 };
                 options.appendSlice(a, &ways) catch {};
             } else {
-                const none = if (st.setting == .primary) "none: no #n numbers" else "the primary's";
+                const none = if (st.setting == .default_mirror)
+                    "none: the only forge, if there is one"
+                else
+                    "the default's";
                 options.append(a, .{ .label = none, .value = "" }) catch {};
                 for (names) |n| {
                     const kept = a.dupe(u8, n) catch "";
@@ -561,6 +609,14 @@ pub fn promptSubmit(s: *AppState, purpose: Purpose, t: []const u8) Action {
             if (t.len == 0) return s.failed("a URL, or esc", .{});
             return .{ .mirror_setup = .{ .url = .{ .name = name, .input = t } } };
         },
+        .alias => |name| {
+            const value = std.mem.trim(u8, t, " \t");
+            if (value.len > 0 and !rc.validMirrorName(value)) return s.failed(
+                "an alias is a letter, then letters, digits and -; empty: none",
+                .{},
+            );
+            return .{ .mirror_setup = .{ .alias = .{ .name = name, .value = value } } };
+        },
         .setting => |st| return .{ .mirror_setup = .{
             .set = .{ .setting = st, .value = if (t.len == 0) st.default() else t },
         } },
@@ -605,9 +661,11 @@ pub fn menuSubmit(s: *AppState, purpose: Purpose, o: modal.Menu.Option) Action {
             return .{ .mirror_setup = .{ .set = .{ .setting = st, .value = o.value } } };
         },
         .actions => |name| {
-            if (std.mem.eql(u8, o.value, "primary")) {
+            if (std.mem.eql(u8, o.value, "default")) {
                 if (o.current) return .{ .mirror_setup = .open };
-                return .{ .mirror_setup = .{ .set = .{ .setting = .primary, .value = name } } };
+                return .{ .mirror_setup = .{
+                    .set = .{ .setting = .default_mirror, .value = name },
+                } };
             }
             if (std.mem.eql(u8, o.value, "trust") or std.mem.eql(u8, o.value, "untrust")) {
                 return .{ .mirror_setup = .{
@@ -616,6 +674,27 @@ pub fn menuSubmit(s: *AppState, purpose: Purpose, o: modal.Menu.Option) Action {
             }
             if (std.mem.eql(u8, o.value, "remove")) {
                 confirmRemove(s, name);
+                return .none;
+            }
+            if (std.mem.eql(u8, o.value, "show") or std.mem.eql(u8, o.value, "hide")) {
+                return .{ .mirror_setup = .{
+                    .show_ids = .{ .name = name, .show = o.value[0] == 's' },
+                } };
+            }
+            if (std.mem.eql(u8, o.value, "alias")) {
+                const kept_name = s.fmtInput("{s}", .{name});
+                modal.openPrompt(
+                    s,
+                    s.fmtInput("Alias of {s}", .{kept_name}),
+                    "what its issues' IDs show with, gh for gh#40, and a name for it; " ++
+                        "empty: its name",
+                    "",
+                    .{ .mirror = .input },
+                    true,
+                );
+                if (s.modal) |*md| if (md.* == .prompt) {
+                    md.prompt.purpose = .{ .mirror = .{ .alias = forModal(s, kept_name) } };
+                };
                 return .none;
             }
             // url: the prompt, with what it is.
@@ -683,7 +762,7 @@ pub fn menuSubmit(s: *AppState, purpose: Purpose, o: modal.Menu.Option) Action {
             } else null;
             return .{ .mirror_setup = .{ .send = .{ .remote = remote, .value = value } } };
         },
-        .input, .name, .url, .person_new, .person_name, .person_email => return .none,
+        .input, .name, .url, .alias, .person_new, .person_name, .person_email => return .none,
         .person_logins, .issue_setting => return .none,
     }
 }
@@ -712,6 +791,14 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
     top += 1;
     const rows_h: u16 = inner.height -| (top + 3);
     ui.keepInView(&p.scroll, p.selected, rows_h);
+    // The forges' boxes in one column: after the longest name and alias.
+    var names_w: u16 = 0;
+    for (p.rows) |r| if (r == .mirror) {
+        const m = r.mirror;
+        var w = inner.gwidth(m.name);
+        if (m.alias) |x| w += inner.gwidth(x) + 3;
+        names_w = @max(names_w, w);
+    };
     var y: u16 = 0;
     while (y < rows_h and p.scroll + y < p.rows.len) : (y += 1) {
         const n = p.scroll + y;
@@ -719,6 +806,8 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
         const sel = n == p.selected;
         const rbg: vaxis.Color = if (sel) palette.accent_bg else bg;
         if (sel) row.fill(.{ .style = .{ .bg = rbg } });
+        // A mirror's "show its IDs" box: a click toggles it.
+        var checkbox: ?ui.Window = null;
         switch (p.rows[n]) {
             .heading => |h| {
                 _ = ui.text(row, 1, 0, h, .{ .fg = palette.accent, .bg = bg, .bold = true });
@@ -732,13 +821,26 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
             },
             .mirror => |m| {
                 var cells: ui.Line = .{ .f = f, .win = row, .x = 3 };
-                cells.text(if (m.primary) "★ " else "  ", .{ .fg = palette.accent, .bg = rbg });
+                cells.text(if (m.is_default) "★ " else "  ", .{ .fg = palette.accent, .bg = rbg });
                 cells.text(m.name, .{ .bg = rbg, .bold = true });
+                const id_style: ui.Style = .{ .fg = palette.id, .bg = rbg };
+                if (m.alias) |x| cells.text(f.fmt(" ({s})", .{x}), id_style);
+                // "★ " and the longest name, then two spaces.
+                cells.x = @max(cells.x, 3 + 2 + names_w) + 2;
+                // Its issues' IDs in the list and on cards, for you here.
+                const box_x = cells.x;
+                cells.text(if (m.shown) "[x] " else "[ ] ", .{
+                    .fg = if (m.shown) palette.ok else palette.muted,
+                    .bg = rbg,
+                    .bold = true,
+                });
+                cells.text("show IDs", .{ .fg = palette.muted, .bg = rbg });
+                checkbox = row.child(.{ .x_off = box_x, .width = cells.x -| box_x, .height = 1 });
                 cells.x += 2;
                 cells.text(m.url, .{ .fg = palette.medium, .bg = rbg });
                 cells.x += 2;
-                if (m.primary) {
-                    cells.text("primary · ", .{ .fg = palette.muted, .bg = rbg });
+                if (m.is_default) {
+                    cells.text("default · ", .{ .fg = palette.muted, .bg = rbg });
                 }
                 if (m.trusted) {
                     cells.text("trusted here", .{ .fg = palette.ok, .bg = rbg });
@@ -747,6 +849,14 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
                 }
                 cells.x += 2;
                 cells.text(m.detail, .{ .fg = palette.faint, .bg = rbg });
+                if (sel) {
+                    cells.x += 3;
+                    cells.text(
+                        "show IDs (v): its issues' IDs, like gh#40, in the list and on cards, " ++
+                            "for you here",
+                        .{ .fg = palette.muted, .bg = rbg },
+                    );
+                }
             },
             .add_people => {
                 const st: ui.Style = .{ .fg = palette.accent, .bg = rbg, .bold = sel };
@@ -817,10 +927,19 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
             },
         }
         try f.hit(row, .{ .modal = .{ .choice = @intCast(n) } });
+        // Over the row's: the box toggles, the rest of the row selects.
+        if (checkbox) |w| if (n <= std.math.maxInt(u8))
+            try f.hit(w, .option(checkbox_field, @intCast(n)));
     }
     const bar = inner.height -| 1;
     var acts: ui.Line = .{ .f = f, .win = inner, .x = 1, .y = bar };
-    const labels = [_][]const u8{ "Add a forge  a", "Primary  p", "Trust  t", "Remove  d" };
+    const labels = [_][]const u8{
+        "Add a forge  a",
+        "Default  p",
+        "Trust  t",
+        "Show IDs  v",
+        "Remove  d",
+    };
     for (labels, 0..) |l, i| {
         try acts.button(l, .option(1, @intCast(i)), ui.buttonStyle(i == 0));
         acts.x += 1;

@@ -30,10 +30,10 @@ pub const push_help =
     \\
     \\Push local issue changes to a remote. If the remote has newer changes,
     \\they are merged first and the push is retried. Your new issues and
-    \\comments go to the primary mirror's forge as you first, where this
-    \\clone trusts it and you saved a token for it (not in CI). With git
-    \\config issue.<remote>.send true they go there in place of the push
-    \\(see git issue sync --help).
+    \\comments go to the mirror's forge as you first (the default with
+    \\several), where this clone trusts it and you saved a token for it
+    \\(not in CI). With git config issue.<remote>.send true they go there
+    \\in place of the push (see git issue sync --help).
     \\
     \\Options:
     \\   --no-send     Send nothing to the forge as you: push
@@ -60,16 +60,18 @@ pub const sync_help =
     \\git config issue.mirrorOnSync true (false: not in CI either).
     \\
     \\Without push access, your own issues, comments and reactions can go
-    \\to the forge as you instead (its primary mirror, else the remote's
-    \\forge, with your token): asked once when a push is refused, or set
-    \\with git config issue.<remote>.send true. Once the repository's
-    \\mirror has brought them in, the next sync takes its copy.
+    \\to the forge as you instead (.gitissuez's mirror, the default with
+    \\several, else the remote's forge, with your token): asked once when
+    \\a push is refused, or set with git config issue.<remote>.send true.
+    \\Once the repository's mirror has brought them in, the next sync
+    \\takes its copy.
     \\
     \\With push access, your new issues and comments, and edits of what
-    \\you posted, go to the primary mirror's forge as you before the push
-    \\when this clone trusts it and you saved a token for it (not in CI);
-    \\the repository's mirror links them instead of posting copies. git
-    \\config issue.<remote>.send false sends nothing, ever.
+    \\you posted, go to the mirror's forge (the default with several) as
+    \\you before the push when this clone trusts it and you saved a token
+    \\for it (not in CI); the repository's mirror links them instead of
+    \\posting copies. git config issue.<remote>.send false sends nothing,
+    \\ever.
     \\
     \\Options:
     \\   --mirror <name>     Only this mirror (repeatable); it must be trusted

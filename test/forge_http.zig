@@ -722,14 +722,21 @@ test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {
         }
     }.f;
 
-    var out = try sb.run(&.{ exe, "mirror", "add", "https://github.com/octo/demo", "--primary" });
+    // The only mirror is the default without saying so; --primary is
+    // --default's old name.
+    var out = try sb.run(&.{
+        exe, "mirror", "add", "https://github.com/octo/demo", "--primary", "--alias", "gh",
+    });
     try Sandbox.expectSuccess(out);
     try testing.expect(std.mem.find(u8, out.stdout, "auth login --host github.com") != null);
     try testing.expect(std.mem.find(u8, out.stdout, "sync --mirror github --dry-run") != null);
     try testing.expectEqualStrings(
-        "[mirrors]\n\tprimary = github\n\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+        "[mirror \"github\"]\n\turl = github:octo/demo\n\talias = gh\n",
         try read(cfg, a),
     );
+    out = try sb.run(&.{ exe, "mirror", "add", "https://codeberg.org/octo/x", "--alias", "GH" });
+    try testing.expectEqual(@as(u8, 1), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "--alias") != null);
     out = try sb.run(&.{ "git", "config", "issue.mirror.github.trusted" });
     try testing.expectEqualStrings("github:github.com/octo/demo\n", out.stdout);
 
@@ -742,6 +749,12 @@ test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {
     });
     try Sandbox.expectSuccess(out);
     try testing.expect(std.mem.find(u8, out.stdout, "auth login --host git.example.com") != null);
+    // The second: the first stays where issues go.
+    try testing.expect(std.mem.find(u8, out.stdout, "github is the default") != null);
+    try testing.expect(std.mem.find(u8, try read(cfg, a), "default = github") != null);
+    out = try sb.run(&.{ exe, "mirror", "status", "gh" });
+    const line = "github (gh): github:octo/demo (default)\n";
+    try testing.expect(std.mem.startsWith(u8, out.stdout, line));
     out = try sb.run(&.{ exe, "mirror", "add", "forgejo:git.example.com/octo/demo" });
     try testing.expectEqual(@as(u8, 2), out.code);
     try testing.expect(std.mem.find(u8, out.stderr, "already: 'example'") != null);

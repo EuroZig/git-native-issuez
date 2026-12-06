@@ -214,7 +214,10 @@ background, and sends your issues to the forge as you or runs the
 mirrors where that's on; `Y` opens the sync panel, where quarantines are
 resolved, conflicts opened and `m` runs the mirrors. `F` sets up the
 forges the issues are mirrored to (see [docs/mirror.md](docs/mirror.md))
-and this clone's Send as you; `I` imports issues from GitHub, Gitea or
+and this clone's Send as you; the list, the cards and an issue show its
+IDs there (`gh#40`, a forge's alias or name), and each forge's
+`show IDs` box in `F` (a click, or `v`) hides them from the list and
+cards for you; `I` imports issues from GitHub, Gitea or
 Forgejo, and whatever wants a token asks for one. `git config issue.remote` picks the remote, and `git
 config issue.autoSync 10` fetches and merges every 10 minutes (it never
 pushes on its own). git never prompts: it runs without a terminal, ssh in

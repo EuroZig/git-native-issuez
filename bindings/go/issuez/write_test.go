@@ -114,15 +114,6 @@ func TestRepo_Create(t *testing.T) {
 	if _, err := r.Create(ctx, new(issuez.Edit).SetTitle("Bad UUID"), grace); err == nil {
 		t.Error("a UserID that isn't a UUID")
 	}
-	// Taken numbers are refused.
-	if _, err := r.Create(ctx, new(issuez.Edit).SetTitle("One").SetNumber(1), ada); err != nil {
-		t.Fatal(err)
-	}
-	_, err = r.Create(ctx, new(issuez.Edit).SetTitle("Also one").SetNumber(1), ada)
-	var ie *issuez.Error
-	if !errors.Is(err, issuez.ErrGuard) || !errors.As(err, &ie) || ie.Problems[0].Kind != issuez.ProblemDuplicateNumber {
-		t.Errorf("duplicate number: %v", err)
-	}
 }
 
 func TestRepo_Update(t *testing.T) {

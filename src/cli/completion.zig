@@ -76,11 +76,14 @@ fn printWorkflowStates(comptime B: type, ctx: *context.Context(B)) u8 {
     return common.exit_ok;
 }
 
-/// What `--mirror` and `mirror` take here: `.gitissuez`'s mirrors.
+/// What `--mirror` and `mirror` take here: `.gitissuez`'s mirrors, by
+/// name and by alias.
 fn printMirrors(comptime B: type, ctx: *context.Context(B)) u8 {
     _ = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const cfg = ctx.repo_config orelse return common.exit_ok;
     for (cfg.mirrors) |m| ctx.out.print("{s}\n", .{m.name}) catch return common.exit_error;
+    for (cfg.mirrors) |m| if (m.alias) |a|
+        ctx.out.print("{s}\n", .{a}) catch return common.exit_error;
     return common.exit_ok;
 }
 
