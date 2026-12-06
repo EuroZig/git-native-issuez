@@ -29,21 +29,54 @@ a call is for, so the agent passes `repo` there too.
 
 ## Clients
 
-For Claude Code, once for every project:
+Choose your client (user-wide by default):
 
 ```sh
-git issue mcp install
+git issue mcp install --client claude
+git issue mcp install --client codex
+git issue mcp install --client opencode
 ```
 
-That runs `claude mcp add --scope user git-issue -- /abs/path/git-issue mcp`:
-the absolute path, since a client started from a desktop often has a
-shorter PATH than a terminal. `--scope local` registers it for the current
-project only; `--scope project` writes `git issue mcp` to the repository's
-`.mcp.json`, to commit, so everyone working on it gets the server.
-`--name` changes the server's name.
+Each runs the client's own `mcp add` command, preserving its other
+settings. The default is `--client claude --scope user`, so the existing
+`git issue mcp install` command still registers with Claude Code.
+OpenCode's automatic installer and printed configuration target OpenCode 2.
+The client must be installed and on PATH for automatic registration;
+`--print` needs no client executable and changes nothing.
 
-`git issue mcp install --print` prints the configuration that clients
-configured with JSON take (Claude Desktop, Cursor, ...):
+User registrations use this binary's stable absolute path, since a client
+started from a desktop often has a shorter PATH than a terminal. `--name`
+changes the server's name (default `git-issue`).
+
+| Client | Automatic scopes | Shared project configuration |
+| --- | --- | --- |
+| Claude Code | `user`, `local`, `project` | `.mcp.json` |
+| Codex | `user` | `.codex/config.toml`, using `--print` below |
+| OpenCode 2 | `user`, `project` | `opencode.json(c)` |
+
+`user` makes the server available in every project. Claude's `local`
+registers it just for you in the current project. `project` registers it
+in the shared configuration at the top of the work tree, even when run
+from a subdirectory:
+
+```sh
+git issue mcp install --client claude --scope project
+git issue mcp install --client opencode --scope project
+```
+
+These shared registrations use `git issue mcp`, so they work on another
+machine too. Unsupported automatic scopes fail explicitly; they never
+fall back to a different scope.
+
+### Manual configuration
+
+`--print` emits the selected client's configuration to merge into its
+existing config file. The default JSON is also suitable for Claude
+Desktop, Cursor and other clients using `mcpServers`:
+
+```sh
+git issue mcp install --print
+```
 
 ```json
 {
@@ -55,6 +88,43 @@ configured with JSON take (Claude Desktop, Cursor, ...):
   }
 }
 ```
+
+For Codex, `--client codex --print` emits TOML for the user config. Its
+CLI registers only at user scope; to configure a project, merge the output
+of this command into `.codex/config.toml`:
+
+```sh
+git issue mcp install --client codex --scope project --print
+```
+
+```toml
+[mcp_servers."git-issue"]
+command = "git"
+args = ["issue", "mcp"]
+```
+
+Codex loads project config only for trusted projects. See
+[Codex configuration](https://developers.openai.com/codex/config-basic/).
+
+For OpenCode 2, `--client opencode --print` emits JSON with a local server
+under `mcp.servers`, and its command and arguments in one array. With
+`--scope project --print`, that entry is:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "git-issue": {
+        "type": "local",
+        "command": ["git", "issue", "mcp"]
+      }
+    }
+  }
+}
+```
+
+See [OpenCode MCP servers](https://opencode.ai/docs/mcp-servers/) and its
+[CLI commands](https://opencode.ai/docs/cli/commands/#mcp).
 
 A client without a working directory (Claude Desktop) needs `"--repo",
 "/path/to/repo"` in `args`, or tools called with `repo`.

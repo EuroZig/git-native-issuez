@@ -260,9 +260,18 @@ in place of another repository's.
 `git issue mcp` serves the issues over the
 [Model Context Protocol](https://modelcontextprotocol.io) on stdio: tools to
 list, show, search, create, comment on, edit and close issues, and resources
-that notify subscribers of changes. For Claude Code, run
-`git issue mcp install` once; [docs/mcp.md](docs/mcp.md) has the tools and
-other clients.
+that notify subscribers of changes. Choose your client (user-wide by
+default):
+
+```sh
+git issue mcp install --client claude
+git issue mcp install --client codex
+git issue mcp install --client opencode
+```
+
+Claude is the default; OpenCode support targets OpenCode 2. `--print`
+emits the client's configuration (JSON, or TOML for Codex).
+[docs/mcp.md](docs/mcp.md) has the tools, scopes and manual project setup.
 
 To make agents track their work with git issue, put this in your
 project's `AGENTS.md` (or `CLAUDE.md`):
@@ -292,8 +301,8 @@ forge's issues.
 - Don't sync: `git issue sync origin` shares the issues, only when asked,
   like a push.
 
-Setup, with `git-issue` on the PATH: `git issue mcp install`, or
-`git issue mcp install --scope project` for a `.mcp.json` to commit.
+Setup: `git issue mcp install --client <client>` (`claude`, `codex`
+or `opencode`). See `git issue mcp --help` for shared project setup.
 ```
 
 ### Scripts and other tools

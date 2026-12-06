@@ -310,6 +310,15 @@ fn installMain(
             options.print = true;
         } else if (std.mem.eql(u8, arg, "--name")) {
             options.name = value(args, &i, err) orelse return 1;
+        } else if (std.mem.eql(u8, arg, "--client")) {
+            const v = value(args, &i, err) orelse return 1;
+            options.client = std.meta.stringToEnum(install.Client, v) orelse {
+                err.print(
+                    "error: --client must be claude, codex or opencode, not '{s}'\n",
+                    .{v},
+                ) catch {};
+                return 1;
+            };
         } else if (std.mem.eql(u8, arg, "--scope")) {
             const v = value(args, &i, err) orelse return 1;
             options.scope = std.meta.stringToEnum(install.Scope, v) orelse {

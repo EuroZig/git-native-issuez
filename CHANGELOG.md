@@ -15,6 +15,11 @@ minor release.
 
 ### Added
 
+- `git issue mcp install --client claude|codex|opencode` registers the
+  server through the selected client's CLI (Claude remains the default).
+  OpenCode 2 supports user and project registration; Codex supports user
+  registration. `--print` emits each client's format: Claude JSON,
+  Codex TOML (also for manual project setup), or OpenCode 2 JSON.
 - Nix: the flake [EuroZig/nix-git-native-issuez](https://github.com/EuroZig/nix-git-native-issuez)
   installs the release archives (`nix profile install
   github:EuroZig/nix-git-native-issuez`, `#minimal` for the CLI only) on

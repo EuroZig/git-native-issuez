@@ -41,6 +41,9 @@ only ever grows.
   writes nothing back; people an import knew by their profile's email
   stay assigned there.
 - **Hosts can number issues** with their own forge ID, checked on push.
+- **MCP setup:** `git issue mcp install --client claude|codex|opencode`
+  registers with the selected client. `--print` emits its JSON or TOML
+  configuration; project setup stays portable across machines.
 - **Nix:** `nix profile install github:EuroZig/nix-git-native-issuez`
   installs the release on Linux and Apple silicon; each release updates
   the flake.

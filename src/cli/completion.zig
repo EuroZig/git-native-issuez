@@ -303,6 +303,10 @@ fn optionKind(command: []const u8, o: Option) Kind {
     const long = o.long orelse "";
     if (std.mem.eql(u8, long, "--workflow")) return .workflow;
     if (std.mem.eql(u8, long, "--mirror")) return .mirror;
+    if (std.mem.eql(u8, long, "--client") and std.mem.eql(u8, command, "mcp"))
+        return .{ .words = "claude codex opencode" };
+    if (std.mem.eql(u8, long, "--scope") and std.mem.eql(u8, command, "mcp"))
+        return .{ .words = "user local project" };
     if (std.mem.eql(u8, long, "--transport")) return .{ .words = "auto http cli" };
     // What edit sets: `all` only lists.
     if (std.mem.eql(u8, long, "--state") and std.mem.eql(u8, command, "edit"))
@@ -961,6 +965,14 @@ test "scripts generate for every shell" {
     try testing.expectEqual(Kind.mirror, optionKind("sync", find.opt(spec, "sync", "--mirror")));
     const transport = optionKind("import", find.opt(spec, "import", "--transport"));
     try testing.expectEqualStrings("auto http cli", transport.words);
+    // The minimal build doesn't list mcp as an available command.
+    for (spec.commands) |c| if (std.mem.eql(u8, c.name, "mcp")) {
+        const client = optionKind("mcp", find.opt(spec, "mcp", "--client"));
+        try testing.expectEqualStrings("claude codex opencode", client.words);
+        const scope = optionKind("mcp", find.opt(spec, "mcp", "--scope"));
+        try testing.expectEqualStrings("user local project", scope.words);
+        break;
+    };
     const forge = optionKind("auth", find.opt(spec, "auth", "--forge"));
     try testing.expectEqualStrings("github gitea forgejo", forge.words);
 }
