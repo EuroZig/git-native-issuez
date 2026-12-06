@@ -161,6 +161,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// logins are this repository's, `#n` of an issue not on a forge
             /// links to its copy, and commits' numbers are its by default.
             is_default: bool = false,
+            /// Logins on it by email that the hub learnt outside a mirror
+            /// run: `git issue import`'s user cache
+            /// (`.git/issue-user-cache.<platform>`), for people it knew
+            /// by their profile's email. Null: none.
+            logins: ?exporter.Logins = null,
         };
 
         repo: Repo,
@@ -1558,26 +1563,43 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         };
 
         /// The login on target `t` whose profile gave the hub `email`: as
-        /// the mirror state notes it, or this run's import read it.
+        /// the mirror state notes it, this run's import read it, or an
+        /// import before the mirror did (`Target.logins`).
         fn profileLogin(ctx: *const Ctx, t: usize, email: []const u8) ?[]const u8 {
             if (ctx.states[t].loginOf(email)) |l| return l;
             var it = ctx.imports[t].users.valueIterator();
             while (it.next()) |u| if (std.ascii.eqlIgnoreCase(u.email, email)) return u.login;
-            return null;
+            const l = ctx.self.targets[t].logins orelse return null;
+            return l.call(l.context, email);
         }
 
         /// The people this run's import of target `i` read from profiles,
-        /// into its state: later runs assign them by login there.
+        /// and assignees `Target.logins` knows, into its state: later runs
+        /// assign them by login there.
         fn notePeople(ctx: *Ctx, i: usize) Allocator.Error!void {
             const r = ctx.self.targets[i].forge.repository();
             var it = ctx.imports[i].users.valueIterator();
-            while (it.next()) |u| {
-                if (exporter.noreplyLogin(r, u.email) != null) continue;
-                if (ctx.states[i].loginOf(u.email)) |known| {
-                    if (std.mem.eql(u8, known, u.login)) continue;
-                }
-                try ctx.states[i].putPerson(ctx.arena, .{ .login = u.login, .email = u.email });
+            while (it.next()) |u| try notePerson(ctx, i, r, u.login, u.email);
+            const l = ctx.self.targets[i].logins orelse return;
+            for (ctx.hub) |h| for (h.assignees) |a| {
+                if (ctx.states[i].loginOf(a.email) != null) continue;
+                const login = l.call(l.context, a.email) orelse continue;
+                try notePerson(ctx, i, r, login, a.email);
+            };
+        }
+
+        fn notePerson(
+            ctx: *Ctx,
+            i: usize,
+            r: ic.Repository,
+            login: []const u8,
+            email: []const u8,
+        ) Allocator.Error!void {
+            if (exporter.noreplyLogin(r, email) != null) return;
+            if (ctx.states[i].loginOf(email)) |known| {
+                if (std.mem.eql(u8, known, login)) return;
             }
+            try ctx.states[i].putPerson(ctx.arena, .{ .login = login, .email = email });
         }
 
         /// Someone's login on target `t`, for assigning them there, from
@@ -4131,4 +4153,36 @@ test "mirror: #n on a forge that isn't the default stays its author's there" {
     _ = try w.run(.{});
     try testing.expectEqualStrings("Fixed by #1.", text.strip(w.cb.get(c).?.body).text);
     try w.quiet();
+}
+
+test "mirror: after an import, a first run keeps its profile-email assignees" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(95);
+    w.gh.emails = &.{.{ "ada", "ada@example.org" }};
+    const n = try w.gh.openBy("ada", "Crash", "x");
+    w.gh.get(n).?.assignees = &.{"ada"};
+    var im = importer.Importer(GitSim, FakeForge).init(w.repo, &w.gh);
+    const p = try im.plan(w.arena, .{ .state = .all });
+    _ = try im.apply(w.arena, p, null, .{ .state = .all });
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqualStrings("ada@example.org", hub.assignees[0].email);
+    // The import's user cache, as `git issue mirror` reads it.
+    const Cache = struct {
+        fn loginOf(_: ?*anyopaque, email: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, email, "ada@example.org")) "ada" else null;
+        }
+    };
+    w.targets[0].logins = .{ .call = Cache.loginOf };
+    const before = w.gh.writes;
+    var m = Mirror(GitSim, FakeForge).init(w.repo, w.targets[0..1]);
+    _ = try m.run(w.arena, .{});
+    try testing.expectEqual(before, w.gh.writes);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
+    // Noted in the state: later runs know her without the cache.
+    w.targets[0].logins = null;
+    var again = Mirror(GitSim, FakeForge).init(w.repo, w.targets[0..1]);
+    _ = try again.run(w.arena, .{ .full = true });
+    try testing.expectEqual(before, w.gh.writes);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
 }

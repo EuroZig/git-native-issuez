@@ -295,6 +295,9 @@ pub fn run(
     const M = issuez.mirror.Mirror(B, AnyForge);
     var targets: std.ArrayList(M.Target) = .empty;
     var forges = arena.alloc(AnyForge, mirrors.len) catch return common.oom(ctx.err);
+    // Logins an import before the mirror learnt from profiles' emails.
+    const caches = arena.alloc(cmd_export.UserCache, mirrors.len) catch
+        return common.oom(ctx.err);
     var conns = arena.alloc(forge_mod.Connection, mirrors.len) catch return common.oom(ctx.err);
     var opened: usize = 0;
     defer for (conns[0..opened]) |*c| c.deinit();
@@ -309,7 +312,14 @@ pub fn run(
         forges[i] = conns[i].forge;
         const is_default = m.is_default or
             if (default_name) |d| std.mem.eql(u8, d, m.name) else false;
-        const t: M.Target = .{ .name = m.name, .forge = &forges[i], .is_default = is_default };
+        caches[i] = .{};
+        caches[i].load(B, ctx, local_repo, forges[i].repository().forge);
+        const t: M.Target = .{
+            .name = m.name,
+            .forge = &forges[i],
+            .is_default = is_default,
+            .logins = .{ .context = &caches[i], .call = cmd_export.UserCache.loginOf },
+        };
         targets.append(arena, t) catch return common.oom(ctx.err);
     }
     var lock: cmd_export.Lock = .{};
