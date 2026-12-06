@@ -2294,7 +2294,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .actor = rc.author,
                     .what = .{ .comment_new = copy },
                     .sent = sent,
-                    .observed_body = fingerprint(stripped.text),
+                    // As `Exporter.content`: `\r\n` as git keeps it.
+                    .observed_body = state_mod.textPrint(stripped.text),
                 });
             }
             observed.comments = comments.items;
@@ -4090,4 +4091,44 @@ test "mirror: a commit close without default numbering is not undone" {
     try testing.expectEqual(@as(u32, 0), r.pulled[1].wrong_closes);
     try testing.expectEqual(ic.State.closed, cb.state);
     try testing.expectEqualStrings("closed", (try w.repo.find(w.arena, h.id)).?.state.text());
+}
+
+test "mirror: a CRLF comment on a linked issue isn't written back" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(94);
+    const n = try w.gh.openBy("ada", "Crash", "x");
+    _ = try w.run(.{});
+    try w.quiet();
+    _ = try w.gh.commentBy(n, "bob", "line one\r\nline two\r\n");
+    const before = w.gh.writes;
+    _ = try w.run(.{});
+    try testing.expectEqual(before, w.gh.writes);
+    try testing.expectEqualStrings(
+        "line one\r\nline two\r\n",
+        w.gh.get(n).?.comments.items[0].body,
+    );
+    try w.quiet();
+}
+
+test "mirror: #n on a forge that isn't the default stays its author's there" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(98);
+    // A first run: Codeberg's issues name each other and a pull request.
+    const pr = try w.cb.addPull("pr");
+    const a = try w.cb.openBy("bob", "A", "See #3.");
+    const b = try w.cb.openBy("bob", "B", "See #2. Fixed by #1.");
+    try testing.expectEqual(@as(u64, 1), pr);
+    const before = w.cb.writes;
+    _ = try w.run(.{});
+    try testing.expectEqual(before, w.cb.writes);
+    try testing.expectEqualStrings("See #3.", text.strip(w.cb.get(a).?.body).text);
+    try testing.expectEqualStrings("See #2. Fixed by #1.", text.strip(w.cb.get(b).?.body).text);
+    try w.quiet();
+    // Later: a new issue there naming its pull request.
+    const c = try w.cb.openBy("bob", "C", "Fixed by #1.");
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Fixed by #1.", text.strip(w.cb.get(c).?.body).text);
+    try w.quiet();
 }
