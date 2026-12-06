@@ -455,7 +455,8 @@ another run). `--json` gives the result as one JSON object, also when it
 fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 `merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came
 in (`pulled`) and what went out (`pushed`, with each issue that failed),
-deletes held (`held`), forges that failed or couldn't run (`failures`:
+issues linked to the catalog milestone their milestone names
+(`milestones_linked`), deletes held (`held`), forges that failed or couldn't run (`failures`:
 `target`, `error` such as `NotTrusted` or `Network`, `problem`), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
@@ -567,7 +568,7 @@ jobs:
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.1'
+          version: '0.8.0'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -579,7 +580,7 @@ jobs:
         if: github.event_name == 'repository_dispatch'
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.1'
+          version: '0.8.0'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
@@ -588,7 +589,7 @@ jobs:
         if: github.event.schedule == '17 * * * *'
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.1'
+          version: '0.8.0'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
@@ -597,7 +598,7 @@ jobs:
         if: github.event.schedule == '41 3 * * *'
         uses: EuroZig/issuez-sync@v1.1.2
         with:
-          version: '0.7.1'
+          version: '0.8.0'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -609,7 +610,7 @@ jobs:
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.7.1'
+          version: '0.8.0'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -660,7 +661,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.7.1`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.8.0`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |

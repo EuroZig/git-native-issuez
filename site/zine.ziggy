@@ -30,7 +30,7 @@
     "license": "MIT",
     // The latest release, shown in the hero. pages.yml sets it to the
     // latest published release when it builds the site.
-    "release": "v0.7.1",
+    "release": "v0.8.0",
     "eurozig_name": "EuroZig e.V. (in founding)",
     "eurozig_url": "https://eurozig.eu",
     "eurozig_domain": "eurozig.eu",

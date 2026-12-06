@@ -8,7 +8,17 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-06
+
+The C API and the Go binding change (forge IDs replace `X-Number`): a
+minor release.
+
 ### Added
+
+- Nix: the flake [EuroZig/nix-git-native-issuez](https://github.com/EuroZig/nix-git-native-issuez)
+  installs the release archives (`nix profile install
+  github:EuroZig/nix-git-native-issuez`, `#minimal` for the CLI only) on
+  Linux and Apple silicon. The release workflow updates and tags it.
 
 - `.gitissuez`: a mirror's `alias` (`[mirror "github"] alias = gh`), a
   short name its issues' IDs will show with (`gh#40`) that names the
@@ -52,7 +62,9 @@ versions may change the library API; the on-disk format only ever grows (see
   in, where `#n` of an issue not on a forge links, the numbers commit
   messages use without `commitNumbers`, the key `mirror people`
   suggests, `auth login`'s default host) is now the default mirror's,
-  which with one mirror is that one.
+  which with one mirror is that one. Clones before 0.8.0 don't read
+  `default` or `alias`: a `.gitissuez` they share keeps `primary` until
+  they update.
 - Without push access, your own go to `.gitissuez`'s mirror, the default
   when there are several, else the one on the remote's forge; only with
   no mirror to the remote's forge. Before, a repository with one mirror
@@ -64,6 +76,10 @@ versions may change the library API; the on-disk format only ever grows (see
   also writes the new name into each issue that links it, in the same
   transaction, so upstream git-native-issue, which only reads that
   `Milestone` text, shows the new name too (format.md §6).
+- The terminal UI's help (`?`) is a table: one key per line in its own
+  column, what it does beside it, a section per view (the forge setup,
+  the sync panel and the milestones' filter have their own), notes set
+  apart.
 
 ### Removed
 
@@ -83,6 +99,21 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Fixed
 
+- Imports link an issue's milestone to the open catalog milestone with its
+  name, as `--milestone` does, instead of keeping the name only (GitHub,
+  Gitea and Forgejo; `git issue import` and mirror runs). A mirror run
+  links issues an earlier import left with the name only, once the catalog
+  has the milestone (`milestones_linked` in `--json`).
+- A milestone changed on a forge moves the catalog link here too; it kept
+  the old link, so the change didn't stick and went back out.
+- A mirror's first run no longer writes imported text back to the forge:
+  a body or comment with CRLF line ends (git keeps LF) counted as changed
+  here.
+- A mirror keeps assigning people an import knew by their profile's email
+  (not a noreply address): the login goes into the mirror state
+  (`person`), so the next run doesn't unassign them there.
+- A mirror's dry run says that it can't preview what follows from the
+  issues it would import.
 - The terminal UI links an issue's copy on a forge instance off the
   default one (`forgejo:git.example.com/acme/app#3`) too.
 - `show`, `ls --format full`, `--json` and the MCP tools name a linked

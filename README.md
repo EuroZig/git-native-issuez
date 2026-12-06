@@ -54,6 +54,7 @@ It reads and writes the format of
   - [Flavors and archives](#flavors-and-archives)
   - [install.sh](#installsh)
   - [Homebrew](#homebrew)
+  - [Nix](#nix)
   - [mise](#mise)
   - [From source](#from-source)
 - [Development](#development)
@@ -69,6 +70,9 @@ curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/inst
 brew tap eurozig/tap
 brew trust eurozig/tap
 brew install git-native-issuez
+
+# Nix (Linux, Apple silicon)
+nix profile install github:EuroZig/nix-git-native-issuez
 ```
 
 Windows archives, the CLI-only flavor, the installer's options, [mise](#mise)
@@ -455,8 +459,8 @@ docs under `share/`. The Windows archive has `git-issue.exe` only: run
 one by hand, unpack it into a prefix with `bin/` on your `PATH`:
 
 ```sh
-gh release download v0.7.1 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
-tar -xzf git-native-issuez-0.7.1-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+gh release download v0.8.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+tar -xzf git-native-issuez-0.8.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
 ```
 
 On macOS, an archive downloaded with a browser is quarantined and
@@ -468,7 +472,7 @@ On macOS, an archive downloaded with a browser is quarantined and
 It downloads the latest release for your machine, checks it against
 `SHA256SUMS` and unpacks it into `~/.local`.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.1`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.8.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - It doesn't touch your shell configuration: if `~/.local/bin` isn't on
@@ -490,6 +494,23 @@ only loads formulae from taps outside its own once you trust them, so
 `brew trust eurozig/tap` is needed once; after that, `brew upgrade` keeps
 git-native-issuez up to date with your other packages. A Homebrew without
 `brew trust` doesn't need that line.
+
+### Nix
+
+The [EuroZig flake](https://github.com/EuroZig/nix-git-native-issuez)
+installs the release archives, both flavors, for Linux (NixOS included)
+and Apple silicon, with the entry points, the man pages and the bash, zsh
+and fish completions. Each release updates it and tags it `vX.Y.Z` there:
+
+```sh
+nix run github:EuroZig/nix-git-native-issuez -- version
+nix profile install github:EuroZig/nix-git-native-issuez           # full
+nix profile install github:EuroZig/nix-git-native-issuez#minimal   # the CLI only
+```
+
+In a flake, pin a release as an input
+(`github:EuroZig/nix-git-native-issuez/v0.8.0`) and take its
+`packages.<system>.default`, or its overlay for `pkgs.git-native-issuez`.
 
 ### mise
 

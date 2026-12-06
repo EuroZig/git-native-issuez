@@ -16,6 +16,34 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.8.0]($section.id('v0.8.0').data('date','2026-12-06'))
+
+- **Forge IDs:** an issue shows its number on each forge it is mirrored
+  to, with the mirror's alias or name (`gh#40`): in `show`, `--json`, the
+  MCP tools, the C API, the Go binding and the terminal UI (a Forge
+  column, on cards and in the issue; per forge you can hide them). `gh#40`
+  and `#40` (the default mirror's) name an issue wherever an ID is taken.
+- **Aliases:** `[mirror "github"] alias = gh` gives a mirror a short name
+  for its IDs and for `--mirror`, `sync --issue` and `default`.
+- **The default mirror:** `[mirrors] default` replaces `primary` (still
+  read), and is only needed with several mirrors. Without push access,
+  your issues go to the only mirror, else the default.
+- **No more `X-Number`:** an issue's numbers are its forge IDs. `--number`
+  is gone, and JSON's, MCP's and the C API's `number` is the default
+  mirror's. Old `X-Number` trailers stay in the history.
+- **Milestones:** a linked milestone shows its current name everywhere,
+  also when inherited from the parent (#61, reported by Julian Dax); a
+  rename writes the new name into the issues for upstream too. Imports
+  link the catalog milestone with the issue's milestone name, and a
+  forge's milestone change moves the link.
+- **Mirroring a forge for the first time:** nothing is written back to
+  it (text with CRLF line ends counted as changed), and people the
+  import knew by their profile's email stay assigned there.
+- **Hosts can number issues** with their own forge ID, checked on push.
+- **Nix:** `nix profile install github:EuroZig/nix-git-native-issuez`
+  installs the release on Linux and Apple silicon; each release updates
+  the flake.
+
 # [v0.7.1]($section.id('v0.7.1').data('date','2026-12-03'))
 
 - **Images in the terminal UI:** image attachments a description or

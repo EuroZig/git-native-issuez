@@ -3,8 +3,8 @@
 # `zig build release` cross-compile both flavors (full and minimal) and
 # libissuez for every target, signs them for mise (packslip) and publishes
 # the GitHub release with the CHANGELOG.md entry as its notes. After that it
-# installs the release with mise, and updates the Homebrew tap, the Go
-# module and the Codeberg copy. See CONTRIBUTING.md, "Releasing".
+# installs the release with mise, and updates the Homebrew tap, the Nix
+# flake, the Go module and the Codeberg copy. See CONTRIBUTING.md, "Releasing".
 
 name: release
 
@@ -378,6 +378,47 @@ jobs:
 
       - name: Push
         run: git push
+
+  # Points the Nix flake (EuroZig/nix-git-native-issuez) at the new release
+  # and tags it vX.Y.Z there. Pushes straight to its main with a deploy key,
+  # after both flavors build and pass the flake's checks on Linux. A rerun
+  # finds the update already pushed and only checks it.
+  nix:
+    needs: [check, release]
+    if: ${{ !contains(needs.check.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: EuroZig/nix-git-native-issuez
+          ssh-key: ${{ secrets.NIX_DEPLOY_KEY }}
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Update sources.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$RUNNER_TEMP"
+          scripts/update.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS"
+          git diff
+
+      - name: Check the flake
+        run: |
+          nix flake check
+          nix run .#minimal -- version | grep -Fx "git-issue version $VERSION"
+          nix run . -- version | grep -Fx "git-issue version $VERSION"
+
+      - name: Commit, tag and push
+        run: |
+          if ! git diff --quiet; then
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+              commit -am "git-native-issuez $VERSION"
+          fi
+          git tag -f "v$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
 
   # mise as users run it, on what was published: it verifies the packslip
   # bundle (signed by this workflow, on this tag) and installs both flavors,
