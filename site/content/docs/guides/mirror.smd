@@ -416,10 +416,10 @@ The reference setup runs on GitHub, with GitHub as the default. Codeberg
 
    ```ini
    [mirrors]
-   	default = github
+       default = github
 
    [mirror "codeberg"]
-   	url = forgejo:acme/app
+       url = forgejo:acme/app
    ```
 
 2. Give the workflow a token for it, of a dedicated mirror account with

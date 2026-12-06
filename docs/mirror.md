@@ -134,6 +134,10 @@ they go when one has to be picked (sending without push access, `#n`):
 adding the second makes the first the default, unless `--default` says
 otherwise. `primary`, its old name, is still read.
 
+With several mirrors and no default, references imported from a forge
+keep their source URL. Selecting only another mirror for a run still
+uses the configured default's numbers for references.
+
 ```
 git issue mirror add https://github.com/acme/app --alias gh
 git issue mirror add https://git.example.com/acme/app --forge forgejo --name example
@@ -694,10 +698,10 @@ The reference setup runs on GitHub, with GitHub as the default. Codeberg
 
    ```ini
    [mirrors]
-   	default = github
+       default = github
 
    [mirror "codeberg"]
-   	url = forgejo:acme/app
+       url = forgejo:acme/app
    ```
 
 2. Give the workflow a token for it, of a dedicated mirror account with

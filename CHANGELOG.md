@@ -99,6 +99,12 @@ minor release.
 
 ### Fixed
 
+- Mirror references keep their source URL when several mirrors have no
+  default. A run selecting only another mirror still translates references
+  through the configured default's numbers.
+- Push checks with `allow_numbers` reject duplicate host `Provider-ID`
+  numbers in one push, and a different host number for an already numbered
+  issue, including two assignments in a newly pushed history.
 - Imports link an issue's milestone to the open catalog milestone with its
   name, as `--milestone` does, instead of keeping the name only (GitHub,
   Gitea and Forgejo; `git issue import` and mirror runs). A mirror run

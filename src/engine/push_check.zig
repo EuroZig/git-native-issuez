@@ -943,6 +943,7 @@ pub fn PushCheck(comptime B: type) type {
             problems: anytype,
         ) Error!void {
             const a = r.arena;
+            var assigned = if (old_issue) |o| numberOn(host, o) else null;
             for (fresh) |c| {
                 const block = try trailers.parse(a, c.message, .{});
                 for (block.trailers) |t| {
@@ -953,6 +954,11 @@ pub fn PushCheck(comptime B: type) type {
                         try problems.at(.number_set, c.oid, "the host gives its numbers");
                         continue;
                     }
+                    if (assigned) |had| if (had != n) {
+                        try problems.at(.number_changed, c.oid, "the issue had another number");
+                        continue;
+                    };
+                    assigned = n;
                     for (try r.check.repo.forgeOwners(a, host, n)) |owner| {
                         if (std.mem.eql(u8, owner.id(), id)) continue;
                         try problems.list.append(a, .{
@@ -975,6 +981,7 @@ pub fn PushCheck(comptime B: type) type {
         /// Numbers given in this push, two issues to one.
         fn pushedNumbers(r: *Run, verdicts: []Verdict) Error!void {
             if (!r.policy.allow_numbers) return;
+            try pushedHostNumbers(r, verdicts);
             for (verdicts, 0..) |*v, i| {
                 if (!v.gives_number) continue;
                 const n = (v.issue orelse continue).number orelse continue;
@@ -986,6 +993,26 @@ pub fn PushCheck(comptime B: type) type {
                         .kind = .number_taken,
                         .subject = w.id,
                         .message = "another issue in this push has this number",
+                    }} });
+                    break;
+                }
+            }
+        }
+
+        /// Host Provider-IDs in the proposed refs, not just numbers that
+        /// existing refs already own. Legacy X-Number is checked separately.
+        fn pushedHostNumbers(r: *Run, verdicts: []Verdict) Error!void {
+            const host = r.policy.host_repository orelse return;
+            for (verdicts, 0..) |*v, i| {
+                if (v.kind != .issue) continue;
+                const n = numberOn(host, v.issue orelse continue) orelse continue;
+                for (verdicts, 0..) |w, j| {
+                    if (i == j or w.kind != .issue or std.mem.eql(u8, w.id, v.id)) continue;
+                    if (numberOn(host, w.issue orelse continue) != n) continue;
+                    v.problems = try std.mem.concat(r.arena, Problem, &.{ v.problems, &.{.{
+                        .kind = .number_taken,
+                        .subject = w.id,
+                        .message = "another issue in this push has this host number",
                     }} });
                     break;
                 }
@@ -1845,3 +1872,100 @@ test "attachments refs must be derived" {
 }
 
 const legacyNumber = @import("repo.zig").legacyNumberForTests;
+
+test "host numbers: duplicates in a push are refused, distinct numbers pass" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const s = try TestServer.init(a, 222);
+    const host = try ic.Repository.parseUrl("forgejo:git.example.com/acme/app");
+    const policy: Policy = .{ .host_repository = host, .allow_numbers = true };
+    const one = try s.repo.create(a, .{ .title = "One", .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#42",
+    } }, .{});
+    const two = try s.repo.create(a, .{ .title = "Two", .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#42",
+    } }, .{});
+    const r1 = try s.issueRef(one.id);
+    const r2 = try s.issueRef(two.id);
+    try s.set(r1, null);
+    try s.set(r2, null);
+    const duplicates = try s.check(&.{
+        .{ .ref = r1, .old = null, .new = one.tip },
+        .{ .ref = r2, .old = null, .new = two.tip },
+    }, policy);
+    for (duplicates) |v| try testing.expect(!v.accept and hasProblem(v, .number_taken));
+    try testing.expectEqualStrings(two.id, duplicates[0].problems[0].subject);
+    try testing.expectEqualStrings(one.id, duplicates[1].problems[0].subject);
+
+    const three = try s.repo.create(a, .{ .title = "Three", .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#43",
+    } }, .{});
+    const r3 = try s.issueRef(three.id);
+    try s.set(r3, null);
+    const distinct = try s.check(&.{
+        .{ .ref = r1, .old = null, .new = one.tip },
+        .{ .ref = r3, .old = null, .new = three.tip },
+    }, policy);
+    for (distinct) |v| try testing.expect(v.accept and !v.needs_number);
+
+    // The same collision through two existing issues' fast-forwards.
+    const first = try s.repo.create(a, .{ .title = "First" }, .{});
+    const second = try s.repo.create(a, .{ .title = "Second" }, .{});
+    const fref = try s.issueRef(first.id);
+    const sref = try s.issueRef(second.id);
+    const ftip = try s.repo.edit(a, fref, .{ .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#44",
+    } }, .{});
+    const stip = try s.repo.edit(a, sref, .{ .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#44",
+    } }, .{});
+    try s.set(fref, first.tip);
+    try s.set(sref, second.tip);
+    const updates = try s.check(&.{
+        .{ .ref = fref, .old = first.tip, .new = ftip.tip },
+        .{ .ref = sref, .old = second.tip, .new = stip.tip },
+    }, policy);
+    for (updates) |v| try testing.expect(!v.accept and hasProblem(v, .number_taken));
+}
+
+test "host numbers: a number is immutable within and across pushes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const s = try TestServer.init(a, 224);
+    const host = try ic.Repository.parseUrl("forgejo:git.example.com/acme/app");
+    const policy: Policy = .{ .host_repository = host, .allow_numbers = true };
+    const one = try s.repo.create(a, .{ .title = "One", .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#42",
+    } }, .{});
+    const ref = try s.issueRef(one.id);
+    const changed = try s.repo.edit(a, ref, .{ .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#43",
+    } }, .{});
+    try s.set(ref, one.tip);
+    const update = try s.check(&.{
+        .{ .ref = ref, .old = one.tip, .new = changed.tip },
+    }, policy);
+    try testing.expect(!update[0].accept and hasProblem(update[0], .number_changed));
+    // Both assignments in one newly pushed history are also refused.
+    try s.set(ref, null);
+    const create = try s.check(&.{.{ .ref = ref, .old = null, .new = changed.tip }}, policy);
+    try testing.expect(!create[0].accept and hasProblem(create[0], .number_changed));
+
+    // Restating the same number is fine, even when clients cannot number.
+    try s.set(ref, one.tip);
+    const same = try s.repo.edit(a, ref, .{ .original = .{
+        .provider_id = "forgejo:git.example.com/acme/app#42",
+    } }, .{});
+    try s.set(ref, one.tip);
+    const restated = try s.check(&.{
+        .{ .ref = ref, .old = one.tip, .new = same.tip },
+    }, .{ .host_repository = host });
+    try testing.expect(restated[0].accept and !restated[0].needs_number);
+    try s.set(ref, null);
+    const same_history = try s.check(&.{
+        .{ .ref = ref, .old = null, .new = same.tip },
+    }, policy);
+    try testing.expect(same_history[0].accept and !same_history[0].needs_number);
+}

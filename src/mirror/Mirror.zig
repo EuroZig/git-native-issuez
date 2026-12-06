@@ -282,11 +282,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 const r: *const RefIn = @ptrCast(@alignCast(context.?));
                 const forge = r.ctx.self.targets[r.target].forge.repository();
                 // `#n` here is the default mirror's number (forge IDs).
-                if (r.ctx.self.targets[r.target].is_default) return .{ .number = n };
-                const default = defaultOf(r.ctx.self);
+                const default = defaultRepository(r.ctx.self) orelse
+                    return .{ .text = try exporter.issueUrl(arena, forge, n) };
+                if (default.eql(forge)) return .{ .number = n };
                 for (r.ctx.hub) |h| if (numberOn(r.ctx, r.target, h) == n) {
-                    if (default) |d| if (numberOn(r.ctx, d, h)) |num| return .{ .number = num };
-                    return .{ .text = @import("../format/uuid.zig").shortId(h.id) };
+                    for (h.provider_ids) |pid| if (default.numberOf(pid)) |num|
+                        return .{ .number = num };
+                    break;
                 };
                 return .{ .text = try exporter.issueUrl(arena, forge, n) };
             }
@@ -311,7 +313,18 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         fn defaultOf(self: *const Self) ?usize {
             for (self.targets, 0..) |t, n| if (t.is_default) return n;
-            return if (self.targets.len > 0) 0 else null;
+            return null;
+        }
+
+        /// The configured default also supplies the hub's numbers when a
+        /// run selects only other mirrors. No default: keep source URLs.
+        fn defaultRepository(self: *const Self) ?ic.Repository {
+            if (self.config) |cfg| {
+                const m = cfg.defaultMirror() orelse return null;
+                return m.repository() catch null;
+            }
+            const i = defaultOf(self) orelse return null;
+            return self.targets[i].forge.repository();
         }
 
         /// `@login` of `from`'s forge, for `to`'s: the person's login there,
@@ -1479,9 +1492,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (self.targets, pushed, 0..) |t, *report, idx| {
                 if (ctx.export_stopped[idx]) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
-                const default_mirror: ?ic.Repository = for (self.targets) |x| {
-                    if (x.is_default) break x.forge.repository();
-                } else null;
+                const default_mirror = defaultRepository(self);
                 const mo = try arena.create(MentionOut);
                 mo.* = .{ .ctx = ctx, .target = idx };
                 const io = try arena.create(ImageOut);
@@ -2141,14 +2152,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var buf: [8]u64 = undefined;
             const named = closingRefs(message, &buf);
             if (named.len == 0) return false;
-            const by_name = if (ctx.self.config) |c| c.settings.commit_numbers else null;
-            var which: usize = 0;
-            for (ctx.self.targets, 0..) |t, n| {
-                if (by_name) |want| {
-                    if (std.mem.eql(u8, t.name, want)) which = n;
-                } else if (t.is_default) which = n;
-            }
-            for (named) |n| if (numberOn(ctx, which, h.*) == n) return false;
+            const numbers = if (ctx.self.config) |cfg| blk: {
+                const m = cfg.commitNumbersMirror() orelse return false;
+                break :blk m.repository() catch return false;
+            } else defaultRepository(ctx.self) orelse return false;
+            for (named) |n| for (h.provider_ids) |pid| {
+                if (numbers.numberOf(pid) == n) return false;
+            };
             return true;
         }
 
@@ -3974,4 +3984,110 @@ test "mirror: an issue whose milestone is a name only is linked once the catalog
     try testing.expect(hub.milestone_id != null);
     try testing.expectEqualStrings("v1", hub.milestone.?);
     try w.quiet();
+}
+
+test "mirror: references keep their source without a default" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(223);
+    w.targets[0].is_default = false;
+    _ = try w.gh.addPull("pull one");
+    _ = try w.gh.addPull("pull two");
+    const first = try w.gh.openBy("ada", "First", "First body.");
+    const second = try w.gh.openBy("bob", "Second", "Original.");
+    _ = try w.run(.{});
+    try w.quiet();
+    const g = try w.gh.by(second, "bob", .body);
+    g.body = "See #3 for details.";
+    _ = try w.gh.commentBy(second, "bob", "Same as #3");
+    _ = try w.run(.{});
+    const hub = try w.repo.loadAll(w.arena);
+    const h1 = for (hub) |h| {
+        if (World.numberOn(&w.gh, h) == first) break h;
+    } else return error.Missing;
+    const h2 = for (hub) |h| {
+        if (World.numberOn(&w.gh, h) == second) break h;
+    } else return error.Missing;
+    const cb1 = try w.copy(&w.cb, h1.id);
+    const cb2 = try w.copy(&w.cb, h2.id);
+    try testing.expectEqual(@as(u64, 1), cb1.number);
+    try testing.expectEqualStrings(
+        "See https://github.com/acme/app/issues/3 for details.",
+        text.strip(cb2.body).text,
+    );
+    try testing.expectEqualStrings(
+        "Same as https://github.com/acme/app/issues/3",
+        text.strip(cb2.comments.items[cb2.comments.items.len - 1].body).text,
+    );
+    try w.quiet();
+    // The other direction preserves Codeberg's identity as well.
+    _ = try w.cb.commentBy(cb2.number, "carol", "See #1");
+    _ = try w.run(.{});
+    const gh2 = w.gh.get(second).?;
+    try testing.expectEqualStrings(
+        "See https://codeberg.org/acme/app/issues/1",
+        text.strip(gh2.comments.items[gh2.comments.items.len - 1].body).text,
+    );
+    try w.quiet();
+}
+
+test "mirror: a selected mirror uses the configured default's numbers" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(225);
+    _ = try w.gh.addPull("pull one");
+    _ = try w.gh.addPull("pull two");
+    _ = try w.gh.openBy("ada", "First", "First body.");
+    const second = try w.gh.openBy("bob", "Second", "Original.");
+    _ = try w.run(.{});
+    try w.quiet();
+    const h = for (try w.repo.loadAll(w.arena)) |h| {
+        if (World.numberOn(&w.gh, h) == second) break h;
+    } else return error.Missing;
+    const cb = try w.copy(&w.cb, h.id);
+    const cfg = try repo_config.parse(w.arena,
+        \\[mirrors]
+        \\    default = github
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+    );
+    // Only Codeberg is selected; GitHub still defines the hub's #n.
+    var m = Mirror(GitSim, FakeForge).init(w.repo, w.targets[1..]);
+    m.config = &cfg;
+    _ = try w.repo.edit(w.arena, h.id, .{ .description = "See #3 here." }, .{});
+    _ = try m.run(w.arena, .{});
+    try testing.expectEqualStrings("See #1 here.", text.strip(cb.body).text);
+    const g = try w.cb.by(cb.number, "bob", .body);
+    g.body = "Same as #1.";
+    _ = try m.run(w.arena, .{});
+    const changed = (try w.repo.find(w.arena, h.id)).?;
+    try testing.expectEqualStrings("Same as #3.", changed.description);
+    try testing.expectEqualStrings("Same as #1.", text.strip(cb.body).text);
+}
+
+test "mirror: a commit close without default numbering is not undone" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(226);
+    w.targets[0].is_default = false;
+    _ = try w.gh.addPull("a pull request");
+    const n = try w.gh.openBy("ada", "First", "");
+    _ = try w.run(.{});
+    try w.quiet();
+    const h = for (try w.repo.loadAll(w.arena)) |h| {
+        if (World.numberOn(&w.gh, h) == n) break h;
+    } else return error.Missing;
+    const cb = try w.copy(&w.cb, h.id);
+    try testing.expectEqual(@as(u64, 1), cb.number);
+    w.cb.commits = &.{.{ "abc123", "Fixes #1" }};
+    const e = try w.cb.by(cb.number, "ada", .state);
+    e.state = .closed;
+    e.closed = e.updated;
+    e.events.items[e.events.items.len - 1].commit = "abc123";
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 0), r.pulled[1].wrong_closes);
+    try testing.expectEqual(ic.State.closed, cb.state);
+    try testing.expectEqualStrings("closed", (try w.repo.find(w.arena, h.id)).?.state.text());
 }
