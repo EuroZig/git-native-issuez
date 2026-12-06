@@ -8,27 +8,25 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its run; main runs every push.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # The docs' copies of the issuez-sync reference setup are still the files.
       - run: sh tools/check-reference-setup.sh
-      - uses: EuroZig/setup-zig@v3
+      - uses: ./.github/actions/setup
         with:
-          version: 0.17.1
-      # The Go binding's tests (zig build test-bindings, part of ci).
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26'
-          cache: false
-
-      # gawk: upstream's fsck needs awk interval regexes, which mawk lacks.
-      # uuid-runtime: upstream's test-merge.sh uses uuidgen.
-      # git-lfs: the attachment test in test/cli_git.zig (skipped without it).
-      # zsh, fish, mandoc: the completion and man page tests.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq gawk uuid-runtime git-lfs zsh fish mandoc
+          go: true
+          packages: true
 
       # `zig build ci -Dseed=<run id>` reproduces a run locally.
       - run: zig build ci -Dseed=${{ github.run_id }} --summary all

@@ -1,9 +1,10 @@
-# On a `vX.Y.Z` tag: checks the version, runs the tests natively on Linux
-# and macOS (x86_64 and aarch64), and only then has `zig build release`
-# cross-compile git-issue in both flavors (default, with the terminal UI and
-# the MCP server, and -Dminimal, the CLI only) for Linux, macOS and Windows and publishes a
-# GitHub release with the archives (libissuez, the C library, too), SHA256SUMS and the CHANGELOG.md entry
-# as notes; then copies the minimal builds to Codeberg for issuez-sync. See CONTRIBUTING.md, "Releasing".
+# On a `vX.Y.Z` tag: checks the version and its dated entries, runs the
+# tests natively on Linux and macOS (x86_64 and aarch64), and only then has
+# `zig build release` cross-compile both flavors (full and minimal) and
+# libissuez for every target, signs them for mise (packslip) and publishes
+# the GitHub release with the CHANGELOG.md entry as its notes. After that it
+# installs the release with mise, and updates the Homebrew tap, the Go
+# module and the Codeberg copy. See CONTRIBUTING.md, "Releasing".
 
 name: release
 
@@ -15,9 +16,6 @@ on:
 permissions:
   contents: read
 
-env:
-  ZIG_VERSION: 0.17.1
-
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -26,17 +24,16 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      # The tag must match build.zig.zon, and CHANGELOG.md must have the
-      # version.
+      # build.zig.zon has the tag's version, and CHANGELOG.md and the
+      # site's log have it, dated the day of the tagged commit.
       - name: Check the version
         id: version
         run: |
-          version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match the version in build.zig.zon ($version)."
-            exit 1
-          fi
+          version=${GITHUB_REF_NAME#v}
+          sh tools/check-release.sh "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Extract the release notes
@@ -73,29 +70,20 @@ jobs:
       fail-fast: true
       matrix:
         platform:
-          # Also interop, upstream's suite, perf and long fuzz runs, like ci.yml.
-          - { name: x86_64-linux, runner: ubuntu-24.04, apt: true, step: ci }
-          - { name: aarch64-linux, runner: ubuntu-24.04-arm, apt: true, step: test }
-          - { name: x86_64-macos, runner: macos-15-intel, apt: false, step: test }
-          - { name: aarch64-macos, runner: macos-15, apt: false, step: test }
+          # Also interop, upstream's suite, perf, long fuzz runs and the Go
+          # binding, like ci.yml.
+          - { name: x86_64-linux, runner: ubuntu-24.04, step: ci }
+          - { name: aarch64-linux, runner: ubuntu-24.04-arm, step: test }
+          - { name: x86_64-macos, runner: macos-15-intel, step: test }
+          - { name: aarch64-macos, runner: macos-15, step: test }
     steps:
       - uses: actions/checkout@v7
-      - uses: EuroZig/setup-zig@v3
         with:
-          version: ${{ env.ZIG_VERSION }}
-
-      # The same tools as ci.yml. macOS has zsh and mandoc; the tests that
-      # need a missing tool are skipped.
-      - if: matrix.platform.apt
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gawk uuid-runtime git-lfs zsh fish mandoc
-
-      # The Go binding's tests (zig build test-bindings, part of ci).
-      - if: matrix.platform.step == 'ci'
-        uses: actions/setup-go@v6
+          persist-credentials: false
+      - uses: ./.github/actions/setup
         with:
-          go-version: '1.26'
-          cache: false
-
+          go: ${{ matrix.platform.step == 'ci' }}
+          packages: true
       - run: zig build ${{ matrix.platform.step }} -Dseed=${{ github.run_id }} --summary line
       - run: zig build test -Dminimal --summary line
 
@@ -116,9 +104,12 @@ jobs:
         with:
           name: notes
 
-      - uses: EuroZig/setup-zig@v3
+      # Go for its smoke test. No Zig cache: nothing built elsewhere goes
+      # into what gets signed.
+      - uses: ./.github/actions/setup
         with:
-          version: ${{ env.ZIG_VERSION }}
+          go: true
+          cache: false
 
       - name: Build
         run: zig build release --summary line
@@ -164,10 +155,6 @@ jobs:
           test "$(./version)" = "$VERSION"
 
       # The Go binding as a user builds it: no archives in the module.
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26'
-          cache: false
       - name: Smoke test the Go binding
         working-directory: bindings/go
         env:
@@ -288,6 +275,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Copy the minimal builds to Codeberg
         env:
           GH_TOKEN: ${{ github.token }}
@@ -309,6 +298,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: source
+          persist-credentials: false
       # Cloned by hand: git clones an empty repository, as the module's is
       # before its first release, where actions/checkout may fail.
       - name: Clone the module
@@ -325,7 +315,7 @@ jobs:
           git -C module config core.sshCommand "$ssh"
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26'
+          go-version-file: source/bindings/go/go.mod
           cache: false
 
       - name: Download the archives
@@ -400,9 +390,11 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
       GITHUB_TOKEN: ${{ github.token }}
     steps:
+      # No cache: the job installs what was just published.
       - uses: jdx/mise-action@v5
         with:
           install: false
+          cache: false
 
       - name: Install with mise
         working-directory: ${{ runner.temp }}
