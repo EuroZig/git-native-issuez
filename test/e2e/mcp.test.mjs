@@ -9,8 +9,8 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -327,4 +327,96 @@ test("outside a repository, the server starts and each call says so", async () =
   } finally {
     await away.close();
   }
+});
+
+test("mcp install: client selection, scopes, print, and failures", {
+  skip: process.platform === "win32",
+}, () => {
+  const bin = join(root, "recording-clients");
+  const nested = join(repo, "nested");
+  mkdirSync(bin);
+  mkdirSync(nested);
+  // The actual CLI process gets this PATH, so its children can only start
+  // these stubs. No real client or user configuration is touched.
+  const script = `#!/bin/sh
+printf '%s\\n' "$PWD" "$@"
+if [ "\${ISSUEZ_TEST_EXIT:-0}" != 0 ]; then echo native-failure >&2; fi
+exit "\${ISSUEZ_TEST_EXIT:-0}"
+`;
+  for (const name of ["claude", "codex", "opencode"])
+    writeFileSync(join(bin, name), script, { mode: 0o755 });
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+if [ "\${ISSUEZ_TEST_NOT_REPO:-0}" = 1 ]; then exit 128; fi
+printf '%s\\n' "$ISSUEZ_TEST_TOP"
+`, { mode: 0o755 });
+  const install = (args, extra = {}) => spawnSync(gitIssue, ["mcp", "install", ...args], {
+    cwd: nested,
+    env: { ...env, PATH: bin, ISSUEZ_TEST_TOP: repo, ...extra },
+    encoding: "utf8",
+  });
+  const recorded = (args) => {
+    const result = install(args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trimEnd().split("\n");
+  };
+  const native = realpathSync(gitIssue);
+  assert.deepEqual(recorded([]), [
+    realpathSync(nested), "mcp", "add", "--scope", "user", "git-issue", "--", native, "mcp",
+  ]);
+  assert.deepEqual(recorded(["--client", "claude", "--scope", "local"]), [
+    realpathSync(nested), "mcp", "add", "--scope", "local", "git-issue", "--", native, "mcp",
+  ]);
+  assert.deepEqual(recorded(["--client", "codex", "--name", "custom-issues"]), [
+    realpathSync(nested), "mcp", "add", "custom-issues", "--", native, "mcp",
+  ]);
+  assert.deepEqual(recorded(["--client", "opencode"]), [
+    realpathSync(nested), "mcp", "add", "git-issue", "--global", "--", native, "mcp",
+  ]);
+  for (const client of ["claude", "opencode"]) {
+    const scope = client === "claude" ? ["--scope", "project"] : [];
+    assert.deepEqual(recorded(["--client", client, "--scope", "project"]), [
+      realpathSync(repo), "mcp", "add", ...scope, "git-issue", "--", "git", "issue", "mcp",
+    ]);
+    const outside = install(["--client", client, "--scope", "project"], {
+      ISSUEZ_TEST_NOT_REPO: "1",
+    });
+    assert.equal(outside.status, 128);
+    assert.match(outside.stderr, /needs a work tree/);
+  }
+  for (const [client, scope] of [["codex", "project"], ["codex", "local"], ["opencode", "local"]]) {
+    const bad = install(["--client", client, "--scope", scope]);
+    assert.equal(bad.status, 1);
+    assert.equal(bad.stdout, "");
+    assert.match(bad.stderr, /does not support automatic/);
+  }
+  const failed = install(["--client", "opencode"], { ISSUEZ_TEST_EXIT: "7" });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /native-failure/);
+  for (const client of ["claude", "codex", "opencode"]) {
+    unlinkSync(join(bin, client));
+    const missing = install(["--client", client]);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, new RegExp(`--client ${client} --print`));
+    // Print works without the client, Git, or a work tree.
+    const printed = install(["--client", client, "--scope", "project", "--print"], {
+      ISSUEZ_TEST_NOT_REPO: "1",
+    });
+    assert.equal(printed.status, 0, printed.stderr);
+    if (client === "codex") {
+      assert.equal(printed.stdout,
+        '[mcp_servers."git-issue"]\ncommand = "git"\nargs = ["issue", "mcp"]\n');
+    } else {
+      const config = JSON.parse(printed.stdout);
+      if (client === "claude")
+        assert.deepEqual(config.mcpServers["git-issue"], { command: "git", args: ["issue", "mcp"] });
+      else
+        assert.deepEqual(config.mcp.servers["git-issue"], {
+          type: "local", command: ["git", "issue", "mcp"],
+        });
+    }
+  }
+  const badClient = install(["--client", "other", "--print"]);
+  assert.equal(badClient.status, 1);
+  assert.match(badClient.stderr, /--client must be claude, codex or opencode/);
+  assert.equal(install(["--client"]).status, 1);
 });

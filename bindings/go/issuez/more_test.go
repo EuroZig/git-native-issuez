@@ -231,10 +231,9 @@ func TestRepo_PushCheck(t *testing.T) {
 		{
 			name: "client number",
 			setup: func(t *testing.T, f *pushFix) ([]issuez.RefUpdate, issuez.PushPolicy) {
-				w, err := f.client.Create(ctx, new(issuez.Edit).SetTitle("Numbered").SetNumber(5), ada)
-				if err != nil {
-					t.Fatal(err)
-				}
+				// X-Number, as clients before 0.8.0 wrote it.
+				w := create(t, f.client, "Numbered")
+				trailerCommit(t, f.clientDir, w.ID, "Number\n\nX-Number: 5")
 				return []issuez.RefUpdate{f.update(t, issueRef(w.ID))}, f.policy()
 			},
 			want: []verdict{{Action: issuez.PushCreate, Kind: issuez.KindIssue, Problem: issuez.ProblemReadOnlyField}},
@@ -311,7 +310,9 @@ func TestRepo_PushCheck(t *testing.T) {
 		f := newPushFix(t)
 		w := create(t, f.client, "Heated")
 		write(t, f.client, w.ID, new(issuez.Edit).SetLocked(true, "heated"), ada)
-		vs, err := f.server.PushCheck(ctx, []issuez.RefUpdate{f.update(t, issueRef(w.ID))}, f.policy())
+		hosted := f.policy()
+		hosted.HostRepository = "forgejo:git.example.com/acme/app"
+		vs, err := f.server.PushCheck(ctx, []issuez.RefUpdate{f.update(t, issueRef(w.ID))}, hosted)
 		if err != nil || !vs[0].NeedsNumber || vs[0].CommitCount != 2 || len(vs[0].Entries) != 2 ||
 			vs[0].Entries[0].Kind != issuez.EntryCreated || vs[0].ID != w.ID {
 			t.Errorf("new issue: %v %+v", err, vs)
@@ -324,10 +325,8 @@ func TestRepo_PushCheck(t *testing.T) {
 		}
 		p := f.policy()
 		p.AllowNumbers = true
-		n, err := f.client.Create(ctx, new(issuez.Edit).SetTitle("Numbered").SetNumber(7), ada)
-		if err != nil {
-			t.Fatal(err)
-		}
+		n := create(t, f.client, "Numbered")
+		trailerCommit(t, f.clientDir, n.ID, "Number\n\nX-Number: 7")
 		vs, err = f.server.PushCheck(ctx, []issuez.RefUpdate{f.update(t, issueRef(n.ID))}, p)
 		if err != nil || vs[0].NeedsNumber {
 			t.Errorf("numbered by the client: %v %+v", err, vs)

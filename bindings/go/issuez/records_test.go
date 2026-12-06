@@ -57,6 +57,10 @@ var handWritten = map[string]map[string]string{
 		"ref": "Issue.Ref", "original_author": "Issue.OriginalAuthor", "original_id": "Issue.OriginalID",
 		"rewritten": "Issue.Rewritten",
 	},
+	"issuez_forge_id": {
+		"mirror": "ForgeID.Mirror", "label": "ForgeID.Label", "number": "ForgeID.Number",
+		"url": "ForgeID.URL",
+	},
 	"issuez_milestone_info": {
 		"id": "Milestone.ID", "tip": "Milestone.Tip", "name": "Milestone.Name",
 		"description": "Milestone.Description", "status": "Milestone.Status",

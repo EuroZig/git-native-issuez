@@ -29,6 +29,8 @@ me_refused: bool = false,
 delete_forbidden: bool = false,
 /// Who may be assigned.
 collaborators: []const []const u8 = &.{ "ada", "bob", "mirror-bot" },
+/// Profiles with a public email, by login: `user` gives it.
+emails: []const [2][]const u8 = &.{},
 /// Seconds; every write moves it on.
 clock: i64 = 1_700_000_000,
 next_number: u64 = 1,
@@ -343,7 +345,11 @@ pub fn comments(
 pub fn user(self: *FakeForge, arena: Allocator, login: []const u8) Error!?contract.User {
     _ = arena;
     _ = try self.before();
-    return named(login);
+    var u = named(login);
+    for (self.emails) |e| if (std.mem.eql(u8, e[0], login)) {
+        u.email = e[1];
+    };
+    return u;
 }
 
 // --- The forge contract.

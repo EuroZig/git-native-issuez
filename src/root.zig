@@ -55,6 +55,8 @@ pub const Attachments = attachments.Attachments;
 pub const settings = @import("engine/settings.zig");
 /// `.gitissuez`, the repository's own config.
 pub const repo_config = @import("engine/repo_config.zig");
+/// An issue's IDs on its mirrors' forges (`gh#40`).
+pub const forge_ids = @import("engine/forge_ids.zig");
 pub const errors = @import("engine/errors.zig");
 pub const changes = @import("engine/changes.zig");
 pub const purge = @import("engine/purge.zig");
@@ -178,6 +180,7 @@ test {
     _ = format.rank;
     _ = format.gitconfig;
     _ = repo_config;
+    _ = forge_ids;
     _ = model.issue;
     _ = import.contract;
     _ = import.FakeSource;

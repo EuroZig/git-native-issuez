@@ -54,6 +54,7 @@ It reads and writes the format of
   - [Flavors and archives](#flavors-and-archives)
   - [install.sh](#installsh)
   - [Homebrew](#homebrew)
+  - [Nix](#nix)
   - [mise](#mise)
   - [From source](#from-source)
 - [Development](#development)
@@ -69,6 +70,9 @@ curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/inst
 brew tap eurozig/tap
 brew trust eurozig/tap
 brew install git-native-issuez
+
+# Nix (Linux, Apple silicon)
+nix profile install github:EuroZig/nix-git-native-issuez
 ```
 
 Windows archives, the CLI-only flavor, the installer's options, [mise](#mise)
@@ -214,7 +218,10 @@ background, and sends your issues to the forge as you or runs the
 mirrors where that's on; `Y` opens the sync panel, where quarantines are
 resolved, conflicts opened and `m` runs the mirrors. `F` sets up the
 forges the issues are mirrored to (see [docs/mirror.md](docs/mirror.md))
-and this clone's Send as you; `I` imports issues from GitHub, Gitea or
+and this clone's Send as you; the list, the cards and an issue show its
+IDs there (`gh#40`, a forge's alias or name), and each forge's
+`show IDs` box in `F` (a click, or `v`) hides them from the list and
+cards for you; `I` imports issues from GitHub, Gitea or
 Forgejo, and whatever wants a token asks for one. `git config issue.remote` picks the remote, and `git
 config issue.autoSync 10` fetches and merges every 10 minutes (it never
 pushes on its own). git never prompts: it runs without a terminal, ssh in
@@ -253,9 +260,18 @@ in place of another repository's.
 `git issue mcp` serves the issues over the
 [Model Context Protocol](https://modelcontextprotocol.io) on stdio: tools to
 list, show, search, create, comment on, edit and close issues, and resources
-that notify subscribers of changes. For Claude Code, run
-`git issue mcp install` once; [docs/mcp.md](docs/mcp.md) has the tools and
-other clients.
+that notify subscribers of changes. Choose your client (user-wide by
+default):
+
+```sh
+git issue mcp install --client claude
+git issue mcp install --client codex
+git issue mcp install --client opencode
+```
+
+Claude is the default; OpenCode support targets OpenCode 2. `--print`
+emits the client's configuration (JSON, or TOML for Codex).
+[docs/mcp.md](docs/mcp.md) has the tools, scopes and manual project setup.
 
 To make agents track their work with git issue, put this in your
 project's `AGENTS.md` (or `CLAUDE.md`):
@@ -285,8 +301,8 @@ forge's issues.
 - Don't sync: `git issue sync origin` shares the issues, only when asked,
   like a push.
 
-Setup, with `git-issue` on the PATH: `git issue mcp install`, or
-`git issue mcp install --scope project` for a `.mcp.json` to commit.
+Setup: `git issue mcp install --client <client>` (`claude`, `codex`
+or `opencode`). See `git issue mcp --help` for shared project setup.
 ```
 
 ### Scripts and other tools
@@ -452,8 +468,8 @@ docs under `share/`. The Windows archive has `git-issue.exe` only: run
 one by hand, unpack it into a prefix with `bin/` on your `PATH`:
 
 ```sh
-gh release download v0.7.1 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
-tar -xzf git-native-issuez-0.7.1-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+gh release download v0.8.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+tar -xzf git-native-issuez-0.8.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
 ```
 
 On macOS, an archive downloaded with a browser is quarantined and
@@ -465,7 +481,7 @@ On macOS, an archive downloaded with a browser is quarantined and
 It downloads the latest release for your machine, checks it against
 `SHA256SUMS` and unpacks it into `~/.local`.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.1`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.8.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - It doesn't touch your shell configuration: if `~/.local/bin` isn't on
@@ -487,6 +503,23 @@ only loads formulae from taps outside its own once you trust them, so
 `brew trust eurozig/tap` is needed once; after that, `brew upgrade` keeps
 git-native-issuez up to date with your other packages. A Homebrew without
 `brew trust` doesn't need that line.
+
+### Nix
+
+The [EuroZig flake](https://github.com/EuroZig/nix-git-native-issuez)
+installs the release archives, both flavors, for Linux (NixOS included)
+and Apple silicon, with the entry points, the man pages and the bash, zsh
+and fish completions. Each release updates it and tags it `vX.Y.Z` there:
+
+```sh
+nix run github:EuroZig/nix-git-native-issuez -- version
+nix profile install github:EuroZig/nix-git-native-issuez           # full
+nix profile install github:EuroZig/nix-git-native-issuez#minimal   # the CLI only
+```
+
+In a flake, pin a release as an input
+(`github:EuroZig/nix-git-native-issuez/v0.8.0`) and take its
+`packages.<system>.default`, or its overlay for `pkgs.git-native-issuez`.
 
 ### mise
 

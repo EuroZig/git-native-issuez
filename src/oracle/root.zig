@@ -1233,19 +1233,6 @@ fn checkCreate(
         try report.fail("create wrote message\n{s}\nexpected\n{s}", .{ c.message, expected });
     for (x.fields) |f| if (!commands.hostFieldOk(f))
         try report.fail("create succeeded with field '{s}'", .{f});
-    if (x.number) |n| if (try numberTaken(b, n, null))
-        try report.fail("create gave number {s}, which another issue here has", .{n});
-}
-
-/// Another issue in the clone reads as having number `n` (format.md §3).
-fn numberTaken(c: commands.Clone, n: []const u8, except: ?[]const u8) Allocator.Error!bool {
-    for (c.clone.refs) |r| {
-        if (!std.mem.startsWith(u8, r.name, "refs/issues/")) continue;
-        if (except) |e| if (std.mem.eql(u8, r.name["refs/issues/".len..], e)) continue;
-        const naive = c.naive(r.oid) catch continue;
-        if (commands.validNumber(naive.number) and std.mem.eql(u8, naive.number, n)) return true;
-    }
-    return false;
 }
 
 /// The one commit `cmd` must have added on top of issue `id`: a single
@@ -1404,14 +1391,6 @@ fn checkEdit(
     const c = (try appendCommit(arena, world, b, a, "edit", x.id, report)) orelse return;
     try expectCommentText(arena, report, "edit", x.comment, c.message);
     const previous = try b.naive(c.parents[0].hex().slice());
-    if (x.number) |n| {
-        const name = (try targetRef(b, x.id, report, "edit")) orelse return;
-        const id = name["refs/issues/".len..];
-        if (commands.validNumber(previous.number) and !std.mem.eql(u8, previous.number, n))
-            try report.fail("edit changed number {s} to {s}", .{ previous.number, n });
-        if (!commands.validNumber(previous.number) and try numberTaken(b, n, id))
-            try report.fail("edit gave number {s}, which another issue here has", .{n});
-    }
     const resolved = (try commands.resolveExt(
         arena,
         b,
@@ -1453,8 +1432,9 @@ fn afterSubject(message: []const u8) []const u8 {
     return message[at + 2 ..];
 }
 
-/// Reads change nothing. Writes only touch refs/milestones/*, with the
-/// exact root message on create and the status trailer otherwise.
+/// Reads change nothing. Writes touch refs/milestones/*, with the exact
+/// root message on create and the status trailer otherwise; a rename also
+/// restates `Milestone` on the issues that link it (format.md §6).
 fn checkMilestone(
     arena: Allocator,
     world: World,
@@ -1462,11 +1442,25 @@ fn checkMilestone(
     a: commands.Clone,
     x: command.Milestone,
     report: *Report,
-) Allocator.Error!void {
+) (Allocator.Error || error{NoRule})!void {
     const sub = @tagName(x.sub);
-    const changes = try refChanges(arena, b, a);
-    for (changes) |ch| if (!std.mem.startsWith(u8, ch.name, "refs/milestones/"))
-        try report.fail("milestone {s} changed {s}", .{ sub, ch.name });
+    const all = try refChanges(arena, b, a);
+    var list: std.ArrayList(RefChange) = .empty;
+    var issues: std.ArrayList(RefChange) = .empty;
+    for (all) |ch| {
+        if (std.mem.startsWith(u8, ch.name, "refs/milestones/")) {
+            try list.append(arena, ch);
+        } else if (x.sub == .edit and x.new_name != null and
+            std.mem.startsWith(u8, ch.name, "refs/issues/"))
+        {
+            try issues.append(arena, ch);
+        } else try report.fail("milestone {s} changed {s}", .{ sub, ch.name });
+    }
+    const changes = list.items;
+    if (x.new_name) |name| if (changes.len == 1) {
+        const id = changes[0].name["refs/milestones/".len..];
+        try checkRestated(arena, world, b, a, id, name, issues.items, report);
+    };
     if (changes.len != 1) {
         // A no-op ("already completed") writes nothing, anything else one ref.
         if (changes.len > 1)
@@ -1510,6 +1504,50 @@ fn checkMilestone(
         try expectBlock(report, "milestone", block, &want);
         if (c.parents.len != 1 or !std.mem.eql(u8, c.parents[0].hex().slice(), ch.old.?))
             try report.fail("milestone {s}: not one commit on the old tip", .{sub});
+    }
+}
+
+/// A rename's restatements: one `Rename milestone` commit with exactly
+/// `Milestone: <name>` on each issue that links milestone `id` and has
+/// another name written, and on no other.
+fn checkRestated(
+    arena: Allocator,
+    world: World,
+    b: commands.Clone,
+    a: commands.Clone,
+    id: []const u8,
+    name: []const u8,
+    changes: []const RefChange,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    for (changes) |ch| {
+        const old = ch.old orelse return report.fail("milestone rename created {s}", .{ch.name});
+        const new = ch.new orelse return report.fail("milestone rename deleted {s}", .{ch.name});
+        const before = b.naive(old) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NoRule,
+        };
+        if (!std.mem.eql(u8, before.milestone_id, id))
+            try report.fail("milestone rename wrote {s}, which doesn't link it", .{ch.name});
+        const c = a.commit(new) orelse return report.fail("rename: not a commit", .{});
+        try checkIdentity(world, c, report);
+        if (c.parents.len != 1 or !std.mem.eql(u8, c.parents[0].hex().slice(), old))
+            try report.fail("rename of {s}: not one commit on the old tip", .{ch.name});
+        const subject = try commands.subjectOf(arena, c.message);
+        if (!std.mem.eql(u8, subject, "Rename milestone"))
+            try report.fail("rename of {s}: subject '{s}'", .{ ch.name, subject });
+        const block = try commands.trailersOf(arena, c.message);
+        const want = [_]commands.Trailer{.{ .key = "Milestone", .value = name }};
+        try expectBlock(report, "rename", block, &want);
+    }
+    // Every issue that needed it.
+    for (b.clone.refs) |r| {
+        if (!std.mem.startsWith(u8, r.name, "refs/issues/")) continue;
+        const n = b.naive(r.oid) catch continue;
+        if (!std.mem.eql(u8, n.milestone_id, id) or std.mem.eql(u8, n.milestone, name)) continue;
+        for (changes) |ch| {
+            if (std.mem.eql(u8, ch.name, r.name)) break;
+        } else try report.fail("milestone rename left {s} with '{s}'", .{ r.name, n.milestone });
     }
 }
 

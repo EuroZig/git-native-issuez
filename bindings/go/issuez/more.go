@@ -163,8 +163,13 @@ type PushPolicy struct {
 	// UserID of the Actor that wrote it) must be one of them.
 	PusherUserIDs []string
 	Authors       AuthorPolicy
-	// Clients may give numbers; off, a new commit with X-Number is refused.
+	// Clients may give numbers; off, a new commit with X-Number, or with
+	// a Provider-ID naming HostRepository, is refused.
 	AllowNumbers bool
+	// The host's own repository as a forge ("forgejo:git.example.com/o/r"):
+	// its issue numbers are Provider-IDs naming it (Edit.SetProviderID),
+	// and NeedsNumber says which issues have none yet. "": none.
+	HostRepository string
 	// The pusher may push tombstones, and the rewrites and deletes they
 	// allow. Give it to admins only: a tombstone purges every clone.
 	AllowPurge bool
@@ -182,7 +187,8 @@ type PushVerdict struct {
 	Accept bool
 	// Why not, or what to flag (an author under AuthorWarn).
 	Problems []Problem
-	// A new issue without a number: give it one once the push is in.
+	// With HostRepository: an issue without a number there after the push.
+	// Give it one (Edit.SetProviderID) once the push is in.
 	NeedsNumber bool
 	// Adds commits to a locked issue: the host decides if the pusher may.
 	TouchesLocked bool
@@ -215,6 +221,9 @@ func (r *Repo) PushCheck(ctx context.Context, updates []RefUpdate, policy PushPo
 	ops = append(ops,
 		op{verb: VerbSet, target: C.ISSUEZ_OPT_ALLOW_NUMBERS, num: b2i(policy.AllowNumbers)},
 		op{verb: VerbSet, target: C.ISSUEZ_OPT_ALLOW_PURGE, num: b2i(policy.AllowPurge)})
+	if policy.HostRepository != "" {
+		ops = append(ops, op{verb: VerbSet, target: C.ISSUEZ_OPT_HOST_REPOSITORY, str: policy.HostRepository})
+	}
 	if policy.ObjectDir != "" {
 		ops = append(ops, op{verb: VerbSet, target: C.ISSUEZ_OPT_OBJECT_DIR, str: policy.ObjectDir})
 	}

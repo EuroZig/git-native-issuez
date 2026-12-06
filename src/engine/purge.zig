@@ -1185,7 +1185,8 @@ test "purging an issue deletes it and its refs" {
     var fx: TestRepo = .{};
     defer fx.deinit();
     const arena, const sim, const repo = try fx.open(3);
-    const created, const ref = try fx.issue(.{ .title = "Doxxing", .number = 7 });
+    const created, const ref = try fx.issue(.{ .title = "Doxxing" });
+    _ = try @import("repo.zig").legacyNumberForTests(repo, arena, created.id, 7);
     const purge = Purge(GitSim).fromRepo(repo);
     const r = try purge.issue(arena, ref, .{ .reason = "legal" }, .{});
     try std.testing.expect(r.tip == null);

@@ -54,10 +54,6 @@ test "issuez_issue_update: every guard refuses with its problem, nothing written
         h,
         &.{ c.issuez_set_title(fixture.str("Child")), c.issuez_set_parent(parent.idStr()) },
     );
-    _ = try fixture.create(
-        h,
-        &.{ c.issuez_set_title(fixture.str("Seven")), c.issuez_set_number(7) },
-    );
     const done = try fixture.milestone(h, "Done");
     const complete = [_]c.issuez_op{c.issuez_set_milestone_status(c.ISSUEZ_MILESTONE_COMPLETED)};
     var w: ?*c.issuez_write = null;
@@ -92,10 +88,11 @@ test "issuez_issue_update: every guard refuses with its problem, nothing written
             &.{ c.issuez_set_title(fixture.str("Late")), c.issuez_set_milestone(done.idStr()) },
             c.ISSUEZ_PROBLEM_MILESTONE_CLOSED,
         },
+        // X-Number isn't written any more: forges number issues.
         .{
             null,
-            &.{ c.issuez_set_title(fixture.str("Also seven")), c.issuez_set_number(7) },
-            c.ISSUEZ_PROBLEM_DUPLICATE_NUMBER,
+            &.{ c.issuez_set_title(fixture.str("Seven")), c.issuez_set_number(7) },
+            c.ISSUEZ_PROBLEM_READ_ONLY_FIELD,
         },
         .{
             null,

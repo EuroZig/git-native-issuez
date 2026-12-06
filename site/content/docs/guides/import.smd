@@ -34,8 +34,9 @@ $ git issue import gitea:owner/repo --dry-run
 ```
 
 Each issue lands with its comments, labels, assignees, milestone and
-close, written by their authors at their times. Imported issues keep the
-forge's number when it is free. Running it again adds what is new. In the
+close, written by their authors at their times. Each keeps its forge ID
+(`Provider-ID`): with the forge in `.gitissuez`, `gh#12` (`#12` on the
+default mirror) names it. Running it again adds what is new. In the
 terminal UI, `I` imports and lets you pick the issues.
 
 # [Export]($heading.id('export'))

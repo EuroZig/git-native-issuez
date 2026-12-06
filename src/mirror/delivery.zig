@@ -392,7 +392,7 @@ const Two = struct {
 
     fn mirror(t: *Two) !mirror_mod.Result {
         const repo = try t.open(0);
-        const targets = [_]Mirror.Target{.{ .name = "github", .forge = &t.gh, .primary = true }};
+        const targets = [_]Mirror.Target{.{ .name = "github", .forge = &t.gh, .is_default = true }};
         var m = Mirror.init(repo, &targets);
         const r = try m.run(t.arena, .{});
         try t.done();

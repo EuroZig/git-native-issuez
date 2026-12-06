@@ -333,11 +333,12 @@ const SyncWorker = struct {
         const sender = issuez.mirror.sender;
         const cfg = issuez.repo_config.load(GitProcess, a, git) catch null;
         const cfg_ptr: ?*const issuez.repo_config.RepoConfig = if (cfg) |*c| c else null;
-        const r = sender.targetOf(GitProcess, git, a, remote, cfg_ptr) orelse {
-            if (!quiet) out.fail(
-                "can't tell which forge to send to for {s}: trust the primary mirror (F)",
-                .{remote},
-            );
+        const pick = sender.pickTarget(GitProcess, git, a, remote, cfg_ptr);
+        const r = pick.repository() orelse {
+            if (!quiet) out.fail("can't tell which forge to send to for {s}: {s} (F)", .{
+                remote,
+                sender.whyNoTarget(a, pick) catch "",
+            });
             return null;
         };
         const conn = connect.open(w.io, w.gpa, a, w.environ_map, r, .{
@@ -513,6 +514,25 @@ const ViewsFile = struct {
             return s.fail("your views couldn't be read: {s} isn't as it should be", .{file});
         _ = custom_view.load(s, user_state.viewsOf(state, vf.project)) catch
             s.fail("out of memory", .{});
+        s.setForges(s.forges, user_state.hiddenForgesOf(state, vf.project)) catch
+            s.fail("out of memory", .{});
+    }
+
+    /// The mirrors whose IDs are hidden here, for the next session.
+    fn saveHiddenForges(vf: *ViewsFile, hidden: []const []const u8) bool {
+        var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const file = user_state.path(a, vf.environ_map) orelse return false;
+        return user_state.update(vf.io, a, file, .{ vf.project, hidden }, struct {
+            fn set(
+                c: struct { []const u8, []const []const u8 },
+                ar: std.mem.Allocator,
+                st: *user_state.State,
+            ) !void {
+                st.* = try user_state.withHiddenForges(ar, st.*, c[0], c[1]);
+            }
+        }.set);
     }
 
     fn save(context: *anyopaque, views: []const custom_view.Saved) bool {
@@ -1730,6 +1750,12 @@ fn run(
             };
         }
         // P's choice: used, and saved for the next session.
+        // Forge IDs shown or hidden (F): kept for the next session.
+        if (app.state.takeHiddenForges()) |hidden| {
+            if (!views_file.saveHiddenForges(hidden)) {
+                app.state.fail("which forges' IDs show couldn't be saved", .{});
+            }
+        }
         if (app.state.takeTheme()) |t| {
             applyTheme(t, terminal_theme);
             if (!saveTheme(io, gpa, environ_map, t)) {

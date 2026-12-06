@@ -397,7 +397,7 @@ pub const Modal = union(enum) {
             else
                 "y sync  f fetch & merge  p push  F forges  ←→ remote  ↑↓ choose  ⏎ open  " ++
                     "a accept remote  l keep local  esc close",
-            .mirror_setup => "a add a forge  ⏎ edit  p primary  t trust  d remove  " ++
+            .mirror_setup => "a add a forge  ⏎ edit  p default  v IDs  t trust  d remove  " ++
                 "↑↓ j k choose  esc close",
             .picker => |*p| if (p.multi) "type to filter  ↑↓ choose  tab mark several  ⏎ add  " ++
                 "esc cancel" else "type to filter  ↑↓ choose  ⏎ select  esc cancel",
@@ -536,7 +536,10 @@ pub const Modal = union(enum) {
                 else => {},
             },
             .option => |o| switch (m.*) {
-                .mirror_setup => |*p| return mirror_setup.button(s, p, o.option),
+                .mirror_setup => |*p| return if (o.field == mirror_setup.checkbox_field)
+                    mirror_setup.toggleIds(s, p, o.option)
+                else
+                    mirror_setup.button(s, p, o.option),
                 .sync_panel => |*p| {
                     if (o.field == 0) return nextRemote(s, p, if (o.option == 0) -1 else 1);
                     if (o.option == 4) return .{ .mirror_setup = .open };
@@ -2406,138 +2409,270 @@ pub const MilestoneForm = struct {
     }
 };
 
-const help_lines = [_][]const u8{
-    "Everywhere",
-    "  1 2 3 4 / tab   list, board, milestones, timeline",
-    "  5 … 9 0         your views: a filter and sort of one of the four",
-    "  V               save the filter and sort shown as a view; X deletes yours",
-    "  ctrl+t          templates: save your views under a name, load them elsewhere",
-    "  n               new issue",
-    "  /               filter                s / S    sort by… / reverse",
-    "  b / B           then by…: order within the sort's groups / reverse it",
-    "  f               open, done, all       ctrl+r   reload",
-    "  M               milestones            P        colors (not in an issue)",
-    "  F               forges: mirrors, people, settings (.gitissuez), and this",
-    "                  clone's Send as you: auto, on, off",
-    "  ?               this help             q        quit (back in an issue)",
-    "  C               copy from the selected issue; a click on a message copies it",
-    "  !               star git issue on GitHub, while the status bar asks",
-    "  in menus a letter jumps to an option; j k q still move and close",
-    "",
-    "List and board",
-    "  ↑↓ j k          move                  ⏎        open",
-    "  a               new sub-issue         x        close / reopen",
-    "  t               tree (list)           < >      move card (board)",
-    "  ←→ h l          column (board)        g G      first / last",
-    "  J K shift+↑↓    row or card down / up, in your order: s → rank; or drag it",
-    "                  within the sort's groups, b → rank",
-    "",
-    "Issue",
-    "  ↑↓ j k tab      select a part         ⏎ space  edit or open it",
-    "  t title  e description  c comment  x close/reopen",
-    "  a new sub-issue  A add existing issues as sub-issues",
-    "  s state  w workflow  p priority  u assignee  l labels  m milestone",
-    "  P parent  b blocked by  S start  d due  E estimate  o go to parent",
-    "  r               Markdown as written / rendered",
-    "  ctrl+o          the description, or a comment with Activity focused, in your",
-    "                  editor (editor integration: flow in a Flow Control terminal);",
-    "                  in the dialog, its text",
-    "  v               select text: j k extend, o other end, y copies it as written",
-    "  C               copy: ID, title, reference, branch name, description, link",
-    "                  (also in lists and on the board); ⧉ copies a description or",
-    "                  comment, a click on #ID the ID, on a link the link",
-    "  right click     copy what is there: a line as written, its links, the text,",
-    "                  the issue's ID, title, branch…; or select from that line",
-    "  esc ← h         back",
-    "",
-    "Milestones",
-    "  ⏎               its issues            n        new milestone",
-    "  e edit  r rename  d due date  c complete  R retire  o reopen",
-    "  s / S  sort / reverse   f  open, completed, retired, all",
-    "  w               progress bars show work in progress too",
-    "",
-    "A milestone's issues",
-    "  +               add existing issues   m        move to… (type to search)",
-    "  [ ]             previous / next milestone",
-    "  space * u       mark / all / unmark   n N      new here / quick add",
-    "  v               split: a second pane  p        pick its milestone",
-    "  tab             other pane            > <      move across",
-    "  esc             back                  drag rows between the panes",
-    "",
-    "Timeline",
-    "  ←→ h l ( )      scroll in time        shift / H L  a screen",
-    "  z Z             zoom in / out         .        today",
-    "  ↑↓ j k          rows                  [ ]      previous / next group",
-    "  space           fold a group          ⏎        open the issue or milestone",
-    "  D               blocker lines: selected, all, off    v  grouping",
-    "  ◀ ▶ in the gutter: what the selected issue waits for / blocks; ⚠ doesn't fit",
-    "",
-    "Sync (the ⇅ badge: ↑ unpushed, ! quarantined, ✕ in conflict)",
-    "  y               sync now, in the background: fetch and merge, send your",
-    "                  issues and comments to the forge as you (F), run the",
-    "                  mirrors where they're on (issue.mirrorOnSync, CI), push",
-    "  Y               the sync panel: what's unpushed, quarantined, in conflict",
-    "    in the panel  ⏎ open the field   a accept remote   l keep local",
-    "                  f fetch only   p push only   m run the mirrors",
-    "                  ←→ another remote   F forges",
-    "  a refused push asks whether to send as you instead (Send, Don't send);",
-    "  what wants a token asks for one, saves it as git issue auth login does,",
-    "  and runs again",
-    "  git config issue.remote <name> picks the remote; issue.autoSync <minutes>",
-    "  fetches and merges on its own (never pushes)",
-    "  I               import from GitHub, Gitea or Forgejo (over HTTP, or gh/gt):",
-    "                  pick them, tab marks, ⏎ imports; again later adds what's new",
-    "",
-    "Timeline edit mode (E): nothing is written until applied",
-    "  ←→ h l          move the bar a day    shift / H L  a week",
-    "  < >  { }        due date / start      d s e    type due, start, estimate",
-    "  alt+←→ alt+b f  start a day           ( ) ctrl+←→  scroll in time",
-    "  ⏎               schedule from today   m        milestone",
-    "  b               link a blocker        B        unlink one",
-    "  n a x           refused: they write at once; apply or leave first",
-    "  u U             undo / redo           ctrl+s   apply all, or none",
-    "  r X             keep / drop yours when it changed elsewhere",
-    "  esc             leave, discarding after asking; drag bars and their ends",
-    "",
-    "Dates",
-    "  2026-12-01  today  tomorrow  +3d  -1w  +2m  fri  eom  eow",
-    "",
-    "Mouse",
-    "  click selects, double-click opens; click any field to edit it;",
-    "  click column titles to sort, shift-click to sort then by them;",
-    "  drag cards between board columns;",
-    "  the wheel scrolls lists, columns, issues and text boxes.",
-    "",
-    "Filter",
-    "  words match title, ID or label; label:x  @who  p:high  s:closed",
-    "  w:review  m:1.0  parent:ID  is:blocked|child|root|parent|unassigned",
-    "  is:conflict|problem|unpushed|quarantined; - negates: -label:wontfix",
-    "  milestones: words, is:overdue|at-risk|on-track|empty|blocked,",
-    "  has:due  no:due  due:<2026-12-31  due:>2026-11-01",
+/// A line of the help: a section's title, a key and what it does (a key
+/// of "" continues the line above), a note, or a gap between sections.
+const HelpLine = union(enum) {
+    section: []const u8,
+    key: struct { []const u8, []const u8 },
+    note: []const u8,
+    gap,
+};
+
+fn helpSection(title: []const u8) HelpLine {
+    return .{ .section = title };
+}
+
+fn helpBinding(keys: []const u8, what: []const u8) HelpLine {
+    return .{ .key = .{ keys, what } };
+}
+
+fn helpNote(text: []const u8) HelpLine {
+    return .{ .note = text };
+}
+
+const help_box_width = 78;
+/// The keys' column, and where what they do starts.
+const help_key_col = 2;
+const help_what_col = 20;
+
+const help_lines = [_]HelpLine{
+    helpSection("Views"),
+    helpBinding("1 2 3 4  tab", "list, board, milestones, timeline"),
+    helpBinding("5 … 9 0", "your views: a saved filter and sort of one of the four"),
+    helpBinding("V", "save the filter and sort shown as a view"),
+    helpBinding("X", "delete one of your views"),
+    helpBinding("ctrl+t", "templates: save your views under a name, load them in"),
+    helpBinding("", "another repository"),
+    .gap,
+    helpSection("Everywhere"),
+    helpBinding("n", "new issue"),
+    helpBinding("/", "filter (the syntax is at the end)"),
+    helpBinding("s  S", "sort by… / reverse"),
+    helpBinding("b  B", "then by…: order within the sort's groups / reverse"),
+    helpBinding("f", "open, done, all"),
+    helpBinding("M", "milestones"),
+    helpBinding("F", "forges (below)"),
+    helpBinding("P", "colors (not in an issue)"),
+    helpBinding("C", "copy from the selected issue"),
+    helpBinding("ctrl+r", "reload"),
+    helpBinding("!", "star git issue on GitHub, while the status bar asks"),
+    helpBinding("?  F1", "this help"),
+    helpBinding("q", "quit (back, in an issue)"),
+    helpNote("In menus a letter jumps to an option; j k q still move and close."),
+    .gap,
+    helpSection("List and board"),
+    helpBinding("↑↓  j k", "move"),
+    helpBinding("g  G", "first / last"),
+    helpBinding("⏎", "open"),
+    helpBinding("a", "new sub-issue"),
+    helpBinding("x", "close / reopen"),
+    helpBinding("t", "tree (list)"),
+    helpBinding("←→  h l", "column (board)"),
+    helpBinding("< >", "move the card to the column before / after (board)"),
+    helpBinding("J K  shift+↑↓", "move a row or card down / up in your order (s → rank),"),
+    helpBinding("", "or within the sort's groups (b → rank); or drag it"),
+    .gap,
+    helpSection("Issue"),
+    helpBinding("↑↓  j k  tab", "select a part"),
+    helpBinding("⏎  space", "edit or open it"),
+    helpBinding("esc  ← h", "back"),
+    helpBinding("t", "title"),
+    helpBinding("e", "description"),
+    helpBinding("c", "comment"),
+    helpBinding("x", "close / reopen"),
+    helpBinding("a", "new sub-issue"),
+    helpBinding("A", "add existing issues as sub-issues"),
+    helpBinding("o", "go to the parent"),
+    helpBinding("s  w  p", "state, workflow, priority"),
+    helpBinding("u  l  m", "assignee, labels, milestone"),
+    helpBinding("P  b", "parent, blocked by"),
+    helpBinding("S  d  E", "start, due, estimate"),
+    helpBinding("r", "Markdown as written / rendered"),
+    helpBinding("ctrl+o", "the description in your editor; with Activity focused,"),
+    helpBinding("", "the comment; in a dialog, its text"),
+    helpBinding("v", "select text: j k extend, o other end, y copies it"),
+    helpBinding("C", "copy: ID, title, reference, branch name, description,"),
+    helpBinding("", "link (also in lists and on the board)"),
+    helpBinding("⧉", "copy a description or comment"),
+    helpBinding("click", "on #ID copies the ID, on a link the link"),
+    helpBinding("right click", "copy what is there: a line as written, its links, the"),
+    helpBinding("", "ID, title, branch…; or select text from that line"),
+    helpNote("Editor integration: flow in a Flow Control terminal."),
+    .gap,
+    helpSection("Forges (F)"),
+    helpNote("Mirrors, people, settings (.gitissuez) and this clone's Send as you."),
+    helpBinding("↑↓  j k  tab", "select a forge, person or setting"),
+    helpBinding("⏎", "its actions: alias, default, trust, show IDs, remove"),
+    helpBinding("a", "add a forge"),
+    helpBinding("p", "make the forge the default"),
+    helpBinding("t", "trust it in this clone"),
+    helpBinding("v", "show or hide its issue IDs (gh#40) for you"),
+    helpBinding("d", "remove it"),
+    helpBinding("esc  q  F", "close"),
+    .gap,
+    helpSection("Sync"),
+    helpNote("The ⇅ badge: ↑ unpushed, ! quarantined, ✕ in conflict."),
+    helpBinding("y", "sync now, in the background: fetch and merge, send"),
+    helpBinding("", "yours to the forge as you (F), run the mirrors where"),
+    helpBinding("", "they're on (issue.mirrorOnSync, CI), push"),
+    helpBinding("Y", "the sync panel: unpushed, quarantined, in conflict"),
+    helpBinding("I", "import from GitHub, Gitea or Forgejo (HTTP, or gh/gt):"),
+    helpBinding("", "pick them, tab marks, ⏎ imports; again adds what's new"),
+    helpNote("A refused push asks whether to send as you instead."),
+    helpNote("What wants a token asks for one, saves it as `auth login`, runs again."),
+    helpNote("git config issue.remote <name> picks the remote; issue.autoSync"),
+    helpNote("<minutes> fetches and merges on its own (never pushes)."),
+    .gap,
+    helpSection("Sync panel (Y)"),
+    helpBinding("⏎", "open the field"),
+    helpBinding("a  l", "accept remote / keep local"),
+    helpBinding("f  p", "fetch only / push only"),
+    helpBinding("m", "run the mirrors"),
+    helpBinding("←→", "another remote"),
+    helpBinding("F", "forges"),
+    .gap,
+    helpSection("Milestones"),
+    helpBinding("⏎", "its issues"),
+    helpBinding("n", "new milestone"),
+    helpBinding("e  r", "edit / rename"),
+    helpBinding("d", "due date"),
+    helpBinding("c  R  o", "complete / retire / reopen"),
+    helpBinding("s  S", "sort / reverse"),
+    helpBinding("f", "open, completed, retired, all"),
+    helpBinding("w", "progress bars show work in progress too"),
+    .gap,
+    helpSection("A milestone's issues"),
+    helpBinding("+", "add existing issues"),
+    helpBinding("m", "move to… (type to search)"),
+    helpBinding("[ ]", "previous / next milestone"),
+    helpBinding("space  *  u", "mark / mark all / unmark"),
+    helpBinding("n  N", "new issue here / quick add"),
+    helpBinding("v", "split: a second pane"),
+    helpBinding("p", "pick its milestone"),
+    helpBinding("tab", "other pane"),
+    helpBinding("> <", "move across; or drag rows between the panes"),
+    helpBinding("esc", "back"),
+    .gap,
+    helpSection("Timeline"),
+    helpBinding("←→  h l  ( )", "scroll in time"),
+    helpBinding("H L  shift+←→", "a screen"),
+    helpBinding("z  Z", "zoom in / out"),
+    helpBinding(".", "today"),
+    helpBinding("↑↓  j k", "rows"),
+    helpBinding("[ ]", "previous / next group"),
+    helpBinding("space", "fold a group"),
+    helpBinding("⏎", "open the issue or milestone"),
+    helpBinding("D", "blocker lines: selected, all, off"),
+    helpBinding("v", "grouping"),
+    helpBinding("E", "edit mode (below)"),
+    helpNote("◀ ▶ in the gutter: what the selected issue waits for / blocks."),
+    helpNote("⚠: it doesn't fit."),
+    .gap,
+    helpSection("Timeline edit mode (E)"),
+    helpNote("Nothing is written until applied."),
+    helpBinding("←→  h l", "move the bar a day"),
+    helpBinding("H L  shift+←→", "move it a week"),
+    helpBinding("< >", "due date"),
+    helpBinding("{ }", "start"),
+    helpBinding("alt+←→  alt+b f", "start a day"),
+    helpBinding("d  s  e", "type the due date, start, estimate"),
+    helpBinding("( )  ctrl+←→", "scroll in time"),
+    helpBinding("⏎", "schedule from today"),
+    helpBinding("m", "milestone"),
+    helpBinding("b  B", "link / unlink a blocker"),
+    helpBinding("u  U", "undo / redo"),
+    helpBinding("r  X", "keep / drop yours when it changed elsewhere"),
+    helpBinding("ctrl+s", "apply all, or none"),
+    helpBinding("esc", "leave, discarding after asking"),
+    helpNote("n a x are refused: they write at once; apply or leave first."),
+    helpNote("Drag bars and their ends."),
+    .gap,
+    helpSection("Mouse"),
+    helpBinding("click", "select; double-click opens"),
+    helpBinding("click a field", "edit it"),
+    helpBinding("click a title", "sort by the column; shift-click: then by it"),
+    helpBinding("drag", "cards between board columns"),
+    helpBinding("wheel", "scroll lists, columns, issues and text boxes"),
+    .gap,
+    helpSection("Dates"),
+    helpNote("2026-12-01  today  tomorrow  +3d  -1w  +2m  fri  eom  eow"),
+    .gap,
+    helpSection("Filter"),
+    helpBinding("words", "match title, ID or label"),
+    helpBinding("label:x  @who", "a label, an assignee"),
+    helpBinding("p:high  s:closed", "priority, state"),
+    helpBinding("w:review  m:1.0", "workflow, milestone"),
+    helpBinding("parent:ID", "the issue's sub-issues"),
+    helpBinding("is:", "blocked child root parent unassigned"),
+    helpBinding("", "conflict problem unpushed quarantined"),
+    helpBinding("-", "negates: -label:wontfix"),
+    .gap,
+    helpSection("Filter, milestones"),
+    helpBinding("words", "match the name"),
+    helpBinding("is:", "overdue at-risk on-track empty blocked"),
+    helpBinding("has:due  no:due", "with / without a due date"),
+    helpBinding("due:<2026-12-31", "due before, due:> after"),
 };
 
 fn drawHelp(f: ui.Frame, win: ui.Window, h: *Help) Allocator.Error!void {
-    const box = ui.centered(win, 78, @intCast(@min(help_lines.len + 2, win.height -| 2)));
+    const box = ui.centered(
+        win,
+        help_box_width,
+        @intCast(@min(help_lines.len + 2, win.height -| 2)),
+    );
     const inner = ui.panel(box, "Help", .{ .bg = palette.panel_bg });
     try f.hit(box, .{ .modal = .cancel });
     h.rows = inner.height;
     h.scroll = @min(h.scroll, @as(u16, @intCast(help_lines.len -| inner.height)));
+    const bg = palette.panel_bg;
     var y: u16 = 0;
     while (y < inner.height and h.scroll + y < help_lines.len) : (y += 1) {
-        const line = help_lines[h.scroll + y];
-        const heading = line.len > 0 and line[0] != ' ';
-        _ = ui.text(
-            inner,
-            1,
-            y,
-            line,
-            .{
-                .bg = palette.panel_bg,
-                .fg = if (heading) palette.accent else .default,
-                .bold = heading,
+        switch (help_lines[h.scroll + y]) {
+            .gap => {},
+            .section => |title| {
+                const x = 1 + ui.text(inner, 1, y, title, .{
+                    .bg = bg,
+                    .fg = palette.accent,
+                    .bold = true,
+                });
+                var c: u16 = x + 1;
+                while (c + 1 < inner.width) : (c += 1) {
+                    _ = ui.text(inner, c, y, "─", .{ .bg = bg, .fg = palette.faint });
+                }
             },
-        );
+            .key => |kw| {
+                _ = ui.text(inner, help_key_col, y, kw[0], .{
+                    .bg = bg,
+                    .fg = palette.id,
+                    .bold = true,
+                });
+                _ = ui.text(inner, help_what_col, y, kw[1], .{ .bg = bg });
+            },
+            .note => |text| _ = ui.text(inner, help_key_col, y, text, .{
+                .bg = bg,
+                .fg = palette.muted,
+            }),
+        }
     }
+}
+
+test "help: every line fits the box, keys their column" {
+    const inner = help_box_width - 2;
+    for (help_lines) |line| switch (line) {
+        .gap => {},
+        .section => |t| try std.testing.expect(1 + try std.unicode.utf8CountCodepoints(t) < inner),
+        .key => |kw| {
+            try std.testing.expect(
+                help_key_col + try std.unicode.utf8CountCodepoints(kw[0]) < help_what_col,
+            );
+            try std.testing.expect(
+                help_what_col + try std.unicode.utf8CountCodepoints(kw[1]) < inner,
+            );
+        },
+        .note => |t| try std.testing.expect(
+            help_key_col + try std.unicode.utf8CountCodepoints(t) < inner,
+        ),
+    };
 }
 
 /// Creating an issue, or a sub-issue of `parent`.

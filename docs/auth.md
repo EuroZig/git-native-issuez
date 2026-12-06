@@ -16,7 +16,7 @@ git issue sync
 Or save a token once, for every repository on this machine:
 
 ```
-git issue auth login                     # the primary mirror's forge, the remote's, or github.com
+git issue auth login                     # the default mirror's forge, the remote's, or github.com
 git issue auth login --host codeberg.org
 git issue auth status                    # who each token is, and its scopes
 ```
@@ -106,7 +106,8 @@ token is github-actions[bot].
   with `--with-token` from stdin, for scripts), asks the forge who it is
   (`GET /user`), and saves it. A GitHub classic token without `repo` or
   `public_repo` is refused. Without `--host` (here and for `logout` and
-  `token`), the primary mirror's forge when this clone trusts it, else the
+  `token`), the default mirror's forge (the only one, or `[mirrors] default`)
+  when this clone trusts it, else the
   forge of the remote that sync uses, else github.com; `--forge` names the kind of a host git issue
   can't tell (it asks `/api/v1/version`, else takes GitHub Enterprise).
 - `git issue auth status [--host <host>]`: every host with a saved token,

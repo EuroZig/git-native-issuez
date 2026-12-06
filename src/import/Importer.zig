@@ -25,11 +25,10 @@ const Signature = @import("../backend/object.zig").Signature;
 const Oid = @import("../backend/object.zig").Oid;
 const repo_config = @import("../engine/repo_config.zig");
 const labels_mod = @import("../mirror/labels.zig");
+const milestone_mod = @import("../engine/milestone.zig");
 
 pub const Options = struct {
     state: contract.StateFilter = .open,
-    /// The remote number as `X-Number` when no issue here has it.
-    numbers: bool = true,
     /// Called as the work goes, on the caller's thread.
     progress: ?Progress = null,
     /// Read between requests and writes: once true, `plan` fails with
@@ -95,13 +94,9 @@ pub const Item = struct {
     remote: contract.Issue,
     action: Action,
     local: ?Local = null,
-    /// The `X-Number` it gets: the remote number when free, else null
-    /// (`number_taken`).
-    number: ?u64 = null,
     /// The UUID it gets: one it had in the clone that sent it (61ed3eb);
     /// null: a new one.
     id: ?[]const u8 = null,
-    number_taken: bool = false,
     /// Comments to add on an update; for a create, those the forge
     /// counts (null: it doesn't say).
     new_comments: ?u32 = null,
@@ -138,9 +133,6 @@ pub const Done = struct {
     comments: u32 = 0,
     /// A close or reopen it wrote.
     state: ?contract.State = null,
-    /// The `X-Number` it got, if it got one now.
-    number_given: ?u64 = null,
-    number_taken: bool = false,
     labels_dropped: []const []const u8 = &.{},
     /// Blank or refused comments not written.
     comments_skipped: u32 = 0,
@@ -226,12 +218,10 @@ pub fn Importer(comptime B: type, comptime S: type) type {
         /// Every remote issue in `options.state` with what it would get.
         pub fn plan(self: *Self, arena: Allocator, options: Options) Error!Plan {
             const r = self.source.repository();
-            // What this repository has: imported issues by number, taken numbers.
+            // What this repository has: imported issues by number.
             const locals = try self.repo.loadAll(arena);
             var by_number: std.AutoHashMapUnmanaged(u64, Local) = .empty;
-            var taken: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (locals) |issue| {
-                if (issue.number) |n| try taken.put(arena, n, {});
                 if (issue.deleted) continue;
                 // Every forge it is on: imported from one, exported to others.
                 for (issue.provider_ids) |pid| {
@@ -272,12 +262,6 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                 const remote = it.remote;
                 const local = by_number.get(remote.number) orelse {
                     it.new_comments = remote.comments;
-                    if (options.numbers) {
-                        if (taken.contains(remote.number)) it.number_taken = true else {
-                            it.number = remote.number;
-                            try taken.put(arena, remote.number, {});
-                        }
-                    }
                     continue;
                 };
                 it.local = local;
@@ -300,13 +284,7 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                     else
                         it.state_diverged = true;
                 }
-                if (options.numbers and local.number == null) {
-                    if (taken.contains(remote.number)) it.number_taken = true else {
-                        it.number = remote.number;
-                        try taken.put(arena, remote.number, {});
-                    }
-                }
-                const anything = new > 0 or it.state != null or it.number != null;
+                const anything = new > 0 or it.state != null;
                 it.action = if (anything) .update else .unchanged;
             }
             return .{
@@ -404,9 +382,8 @@ pub fn Importer(comptime B: type, comptime S: type) type {
             r: contract.Repository,
             remote: contract.Issue,
             comments: ?[]const contract.Comment,
-            number: ?u64,
         ) Error!Done {
-            return self.importAs(arena, r, remote, comments, number, null);
+            return self.importAs(arena, r, remote, comments, null);
         }
 
         /// `importOne`, under the UUID `uuid` when given: an issue its
@@ -418,7 +395,6 @@ pub fn Importer(comptime B: type, comptime S: type) type {
             r: contract.Repository,
             remote: contract.Issue,
             comments: ?[]const contract.Comment,
-            number: ?u64,
             uuid: ?[]const u8,
         ) Error!Done {
             var id: ?[]const u8 = null;
@@ -426,7 +402,6 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                 .id = uuid,
                 .remote = remote,
                 .action = .create,
-                .number = number,
                 .comments = comments,
             }, &id);
         }
@@ -481,36 +456,20 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                 .body = try self.textIn(arena, remote.body),
                 .labels = labels.items,
                 .assignees = assignees.items,
-                .milestone = if (remote.milestone) |m| if (oneLineOrNull(m)) |t|
-                    .{ .text = t }
-                else
-                    null else null,
-                .number = it.number,
+                .milestone = if (remote.milestone) |m| try self.milestoneFor(arena, m) else null,
                 .id = it.id,
                 .priority = priority,
                 .workflow = workflow,
                 .original = .{ .provider_id = try r.providerId(arena, remote.number) },
                 .author = author,
             };
-            var number_given = it.number;
-            const created = self.repo.create(arena, spec, .{}) catch |err| switch (err) {
-                // Taken meanwhile: without a number then.
-                error.NumberTaken => blk: {
-                    var again = spec;
-                    again.number = null;
-                    number_given = null;
-                    break :blk try self.repo.create(arena, again, .{});
-                },
-                else => |e| return e,
-            };
+            const created = try self.repo.create(arena, spec, .{});
             id_out.* = created.id;
             var d: Done = .{
                 .number = remote.number,
                 .id = created.id,
                 .title = spec.title,
                 .action = .create,
-                .number_given = number_given,
-                .number_taken = it.number_taken or (it.number != null and number_given == null),
                 .labels_dropped = dropped.items,
             };
             const comments = it.comments orelse if (remote.comments == 0)
@@ -522,6 +481,22 @@ pub fn Importer(comptime B: type, comptime S: type) type {
             return d;
         }
 
+        /// A remote milestone as `--milestone` takes a name: the one open
+        /// catalog milestone with it, linked, else the name as text.
+        fn milestoneFor(
+            self: *Self,
+            arena: Allocator,
+            name: []const u8,
+        ) Error!?repo_mod.MilestoneEdit {
+            const t = oneLineOrNull(name) orelse return null;
+            const catalog = milestone_mod.Catalog(B).fromRepo(self.repo);
+            return switch (try catalog.choose(arena, .{ .name = t })) {
+                .ok => |c| c.edit(),
+                // A completed or retired one takes no new open issue.
+                .refused => .named(t),
+            };
+        }
+
         fn update(self: *Self, arena: Allocator, r: contract.Repository, it: Item) Error!Done {
             const remote = it.remote;
             const local = it.local.?;
@@ -530,7 +505,6 @@ pub fn Importer(comptime B: type, comptime S: type) type {
                 .id = local.id,
                 .title = local.title,
                 .action = .update,
-                .number_taken = it.number_taken,
             };
             const comments: []const contract.Comment = if ((it.new_comments orelse 1) > 0)
                 it.comments orelse try self.source.comments(arena, remote.number)
@@ -539,14 +513,6 @@ pub fn Importer(comptime B: type, comptime S: type) type {
             const have = local.comment_ids;
             const state = it.state != null;
             try self.writeTimeline(arena, r, local.id, remote, comments, have, state, &d);
-            if (it.number) |num| {
-                if (self.repo.edit(arena, local.id, .{ .number = num }, .{})) |_| {
-                    d.number_given = num;
-                } else |err| switch (err) {
-                    error.NumberTaken, error.NumberAlreadySet => d.number_taken = true,
-                    else => |e| return e,
-                }
-            }
             return d;
         }
 
@@ -882,6 +848,20 @@ fn fixture() FakeSource {
     };
 }
 
+test "import: a milestone the catalog has, open, is linked" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(22);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(repo);
+    const v1 = try cat.create(arena, .{ .name = "v1" }, .{});
+    var src = fixture();
+    var imp = Importer(GitSim, FakeSource).init(repo, &src);
+    const r = try imp.apply(arena, try imp.plan(arena, .{ .state = .all }), null, .{});
+    const one = (try repo.find(arena, r.done[0].id)).?;
+    try testing.expectEqualStrings(v1.id, one.milestone_id.?);
+    try testing.expectEqualStrings("v1", one.milestone.?);
+}
+
 test "import, then import again" {
     var fx: TestRepo = .{};
     defer fx.deinit();
@@ -893,7 +873,6 @@ test "import, then import again" {
     try testing.expectEqual(@as(usize, 2), p.items.len);
     try testing.expectEqual(@as(u32, 1), p.pull_requests);
     try testing.expectEqual(@as(usize, 2), p.count(.create));
-    try testing.expectEqual(@as(?u64, 1), p.items[0].number);
 
     const r = try imp.apply(arena, p, null, .{});
     try testing.expectEqual(@as(usize, 0), r.failures.len);
@@ -907,13 +886,14 @@ test "import, then import again" {
     try testing.expectEqualStrings("Crash on start", one.title);
     try testing.expectEqualStrings("It crashes.", one.description);
     try testing.expectEqualStrings("github:octo/demo#1", one.field("Provider-ID").?);
-    try testing.expectEqual(@as(?u64, 1), one.number);
     try testing.expectEqualStrings("The Octocat", one.author.name);
     try testing.expectEqualStrings("octocat@users.noreply.github.com", one.author.email);
     try testing.expectEqual(@as(i64, 1_000), one.author.time);
     try testing.expectEqualStrings("bug", one.labels[0]);
     try testing.expectEqualStrings("hubot@example.com", one.assignees[0].email);
     try testing.expectEqualStrings("v1", one.milestone.?);
+    // No catalog milestone with that name: the name only.
+    try testing.expect(one.milestone_id == null);
     const cid = one.comments[0].provider_comment_id.?;
     try testing.expectEqualStrings("github:octo/demo#comment-11", cid);
     try testing.expectEqualStrings("Hubot", one.comments[0].author.name);
@@ -964,16 +944,13 @@ test "import, then import again" {
     try testing.expectEqualStrings("github:octo/demo#comment-13", later);
 }
 
-test "a state changed here stays; numbers taken here aren't given" {
+test "a state changed here stays" {
     var fx: TestRepo = .{};
     defer fx.deinit();
     const arena, _, const repo = try fx.open(22);
-    _ = try repo.create(arena, .{ .title = "Mine", .number = 1 }, .{});
     var src = fixture();
     var imp = Importer(GitSim, FakeSource).init(repo, &src);
     const p = try imp.plan(arena, .{ .state = .all });
-    try testing.expect(p.items[0].number == null and p.items[0].number_taken);
-    try testing.expectEqual(@as(?u64, 2), p.items[1].number);
     const r = try imp.apply(arena, p, &.{ false, true }, .{});
     try testing.expectEqual(@as(usize, 1), r.done.len);
     try testing.expectEqual(@as(u64, 2), r.done[0].number);
@@ -985,7 +962,7 @@ test "a state changed here stays; numbers taken here aren't given" {
     try testing.expect(again.items[1].state_diverged);
 }
 
-test "an issue upstream imported gets its number and its comments" {
+test "an issue upstream imported is linked, not imported again" {
     var fx: TestRepo = .{};
     defer fx.deinit();
     const arena, _, const repo = try fx.open(23);
@@ -1002,14 +979,11 @@ test "an issue upstream imported gets its number and its comments" {
     src.issue_list = src.issue_list[0..1];
     var imp = Importer(GitSim, FakeSource).init(repo, &src);
     const p = try imp.plan(arena, .{});
-    try testing.expectEqual(Action.update, p.items[0].action);
+    // Nothing new: no comment to add, and no number given any more.
+    try testing.expectEqual(Action.unchanged, p.items[0].action);
     try testing.expectEqual(@as(?u32, 0), p.items[0].new_comments);
-    try testing.expectEqual(@as(?u64, 1), p.items[0].number);
-    const r = try imp.apply(arena, p, null, .{});
-    try testing.expectEqual(@as(?u64, 1), r.done[0].number_given);
     const issue = (try repo.find(arena, c.id)).?;
-    try testing.expectEqual(@as(?u64, 1), issue.number);
-    try testing.expectEqual(@as(usize, 2), issue.comments.len);
+    try testing.expectEqual(@as(usize, 1), issue.comments.len);
 }
 
 test "a source failure stops the run; the next run completes it" {

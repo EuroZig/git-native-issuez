@@ -26,7 +26,7 @@ pub const help =
     \\   retire <milestone>  Retire it: no new issues can be added
     \\
     \\Options:
-    \\   --name <name>         New name (edit)
+    \\   --name <name>         New name (edit); the issues that link it get it too
     \\   --due <date>          Due date: YYYY-MM-DD, today, +3d, fri, eom (create, edit)
     \\   --no-due              Clear the due date (edit)
     \\   --description <text>  The description (create), or replace it (edit)

@@ -87,14 +87,9 @@ pub fn rowsOf(arena: Allocator, plan: importer.Plan) Allocator.Error![]const Row
                     if (s == .closed) "closed" else "reopened",
                     forge,
                 }) catch return error.OutOfMemory;
-                if (it.number) |num| w.print("{s} gets #{d}", .{
-                    if (c > 0 or it.state != null) "," else "",
-                    num,
-                }) catch return error.OutOfMemory;
             },
             .unchanged => unreachable,
         }
-        if (it.number_taken) w.writeAll(", no number (taken here)") catch return error.OutOfMemory;
         try rows.append(arena, .{
             .index = @intCast(n),
             .number = it.remote.number,

@@ -32,8 +32,9 @@ than the one on `PATH`.
 For each remote issue (pull requests are skipped):
 
 - the root commit: title, body, `State: open`, `Labels`, the assignees,
-  `Milestone` (as text), `X-Number` with the remote number when no issue
-  here has it, and `Provider-ID: github:owner/repo#12`. Its author is the
+  `Milestone` (linked to the open catalog milestone with that name, as
+  `--milestone` does; else as text), and `Provider-ID: github:owner/repo#12`, which
+  is the issue's number there (`gh#12`, `#12` on the default mirror). Its author is the
   remote author (their profile's name and email, else
   `<login>@users.noreply.github.com` or `<login>@noreply.<host>`), at the
   issue's creation time;
@@ -51,8 +52,7 @@ Running it again finds imported issues by `Provider-ID` and comments by
 - new comments;
 - a remote close or reopen, when the state here was last set by an import
   (the root or a state change with `Provider-ID`). Changed here, it stays,
-  and the output says so;
-- the remote number, on issues imported without one (by upstream, say).
+  and the output says so.
 
 Title, body, labels and assignees are never changed by a re-import. Every
 write is an ordinary write: an import that stops (a rate limit, the network,
@@ -75,7 +75,6 @@ What differs:
   the first run too;
 - the close commit sits at its time, by `closed_by`, with `Reason`;
 - every assignee, not only the first;
-- the remote number as `X-Number` (`--no-numbers` to leave it out);
 - a remote close or reopen follows on re-import;
 - `--json` prints the plan (with `--dry-run`) or the result (docs/json.md).
 
@@ -111,7 +110,7 @@ sources of its own.
   `issue.transport` says (`auto`: HTTP when a token is found, else the
   CLI when installed, else HTTP without a token).
 - **`Importer(B, S)`**: `plan` reads every page and says per remote issue
-  `create`, `update` (new comments, a state change, a number) or
+  `create`, `update` (new comments, a state change) or
   `unchanged`; `apply` writes the items a selection marks, with progress
   callbacks and a cancel flag. Typed results, nothing printed.
 - **`FakeSource`**: issues, comments and users in memory, failures

@@ -125,7 +125,14 @@ comments to the forge as you where that's on, runs the
 (`issue.mirrorOnSync`, CI) and pushes. `Y` opens the sync panel; there
 `f` only fetches and merges, `p` only pushes, `m` runs the mirrors and
 `←` `→` pick another remote. `F` sets up the forges the issues are
-mirrored to, and this clone's Send as you: auto, on or off. `I` imports
+mirrored to, and this clone's Send as you: auto, on or off.
+
+An issue's IDs on those forges show in the list (the Forge column), on
+its card and in the issue: `gh#40`, with the forge's alias (set in `F`,
+⏎ on a forge) or its name. Each forge in `F` has a `[x] show IDs` box:
+`v` or a click on it hides that forge's IDs from the list and the cards,
+for you and this repository (kept in `tui.zon`); the issue itself still
+names them all. `I` imports
 issues from GitHub, Gitea or Forgejo.
 
 A refused push asks whether to send your issues and comments to the

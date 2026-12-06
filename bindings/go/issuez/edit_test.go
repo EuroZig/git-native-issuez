@@ -65,7 +65,7 @@ func validateTable(t *testing.T, create bool) {
 // covers: Edit_RemoveLabel, Edit_SetAssignees, Edit_AddAssignee, Edit_RemoveAssignee
 // covers: Edit_SetPriority, Edit_SetMilestone, Edit_SetParent, Edit_SetBlockers, Edit_AddBlocker
 // covers: Edit_RemoveBlocker, Edit_SetStartDate, Edit_SetDueDate, Edit_SetLocked, Edit_SetRef
-// covers: Edit_SetDeleted, Edit_SetNumber, Edit_SetExtra, Edit_SetSubject, Edit_SetOriginal
+// covers: Edit_SetDeleted, Edit_SetExtra, Edit_SetSubject, Edit_SetOriginal
 func TestEditAppliesEveryBuilder(t *testing.T) {
 	ctx := t.Context()
 	r := newRepo(t)
@@ -90,7 +90,6 @@ func TestEditAppliesEveryBuilder(t *testing.T) {
 		SetStartDate(day).
 		SetDueDate(day).
 		SetEstimate(90*time.Minute).
-		SetNumber(7).
 		SetExtra("X-Forgejo-Project", "3").
 		SetOriginal("octo@github", "gh-1"), ada, issuez.Reload())
 	if err != nil {
@@ -101,7 +100,7 @@ func TestEditAppliesEveryBuilder(t *testing.T) {
 		len(i.Labels) != 2 || len(i.Assignees) != 1 || i.Assignees[0].UserID != grace.UserID ||
 		i.Priority != issuez.PriorityHigh || i.MilestoneID != m.ID || i.ParentID != parent.ID ||
 		len(i.BlockedBy) != 1 || i.StartDate == nil || *i.StartDate != day || *i.DueDate != day || i.Estimate != 90*time.Minute ||
-		i.Number != 7 || i.Extra["X-Forgejo-Project"] != "3" || i.OriginalAuthor != "octo@github" || i.OriginalID != "gh-1" {
+		i.Number != 0 || i.Extra["X-Forgejo-Project"] != "3" || i.OriginalAuthor != "octo@github" || i.OriginalID != "gh-1" {
 		t.Fatalf("after create: %+v", i)
 	}
 	w, err = r.Update(ctx, w.ID, new(issuez.Edit).

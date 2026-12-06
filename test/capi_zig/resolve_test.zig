@@ -6,21 +6,22 @@ const fixture = @import("fixture.zig");
 const expect = @import("expect.zig");
 const c = fixture.c;
 
-test "issuez_resolve_one: UUIDs, prefixes, numbers, names" {
+test "issuez_resolve_one: UUIDs, prefixes, forge IDs, names" {
     var r = try fixture.Repo.init(.{});
     defer r.deinit();
-    const one = try fixture.create(
-        r.handle,
-        &.{ c.issuez_set_title(fixture.str("One")), c.issuez_set_number(12) },
-    );
+    const one = try fixture.titled(r.handle, "One");
+    const export_record = "Record export\n\nProvider-ID: github:acme/app#12\n";
+    try fixture.foreignCommit(&r, one.idSlice(), export_record);
     _ = try fixture.titled(r.handle, "Two");
     const m = try fixture.milestone(r.handle, "v1.0");
 
     const cases = [_]struct { c.issuez_kind, []const u8, ?[]const u8 }{
         .{ c.ISSUEZ_KIND_ISSUE, one.idSlice(), one.idSlice() },
         .{ c.ISSUEZ_KIND_ISSUE, one.idSlice()[0..8], one.idSlice() },
-        .{ c.ISSUEZ_KIND_ISSUE, "#12", one.idSlice() },
-        .{ c.ISSUEZ_KIND_ISSUE, "#13", null },
+        .{ c.ISSUEZ_KIND_ISSUE, "github:acme/app#12", one.idSlice() },
+        .{ c.ISSUEZ_KIND_ISSUE, "github:acme/app#13", null },
+        // No mirror in .gitissuez: no default for #12.
+        .{ c.ISSUEZ_KIND_ISSUE, "#12", null },
         .{ c.ISSUEZ_KIND_ISSUE, "ffffffff", null },
         .{ c.ISSUEZ_KIND_MILESTONE, "v1.0", m.idSlice() },
         .{ c.ISSUEZ_KIND_MILESTONE, m.idSlice()[0..6], m.idSlice() },
@@ -46,23 +47,19 @@ test "issuez_resolve_one: UUIDs, prefixes, numbers, names" {
     c.issuez_error_free(err);
 }
 
-test "issuez_resolve_one: a number two issues were given" {
+test "issuez_resolve_one: a forge ID two issues carry" {
     var r = try fixture.Repo.init(.{});
     defer r.deinit();
-    _ = try fixture.create(
-        r.handle,
-        &.{ c.issuez_set_title(fixture.str("A")), c.issuez_set_number(5) },
-    );
-    // Another clone gave #5 too: written with git, as a sync would bring it.
-    const b = try fixture.titled(r.handle, "B");
-    const ref = try std.fmt.allocPrint(r.arena(), "refs/issues/{s}", .{b.idSlice()});
-    const tree = try r.git(&.{ "hash-object", "-t", "tree", "-w", "/dev/null" });
-    const tip = try r.git(&.{ "commit-tree", tree, "-p", ref, "-m", "Number\n\nX-Number: 5" });
-    _ = try r.git(&.{ "update-ref", ref, tip });
+    // Two issues for one remote one, as two imports could leave them.
+    for ([_][]const u8{ "A", "B" }) |title| {
+        const x = try fixture.titled(r.handle, title);
+        try fixture.foreignCommit(&r, x.idSlice(), "Imported\n\nProvider-ID: github:acme/app#5\n");
+    }
     var buf: [37]u8 = undefined;
+    const input = fixture.str("github:acme/app#5");
     try expect.code(
         c.ISSUEZ_E_AMBIGUOUS,
-        c.issuez_resolve_one(r.handle, c.ISSUEZ_KIND_ISSUE, fixture.str("#5"), null, &buf, null),
+        c.issuez_resolve_one(r.handle, c.ISSUEZ_KIND_ISSUE, input, null, &buf, null),
         null,
     );
 }

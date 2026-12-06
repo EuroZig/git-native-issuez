@@ -1348,9 +1348,9 @@ test "import from GitHub: the same issues as upstream's import" {
     try ours.upstream("import github:octo/demo --state all", .{});
     try testing.expectEqualStrings(before, try ours.git("for-each-ref refs/issues/", .{}));
 
-    // Ours over upstream's: only the numbers upstream doesn't write.
+    // Ours over upstream's: nothing to add (no X-Number any more).
     const over = try theirs.read(.ours, "import github:octo/demo --state all", .{});
-    try expectContains(over, "Imported 0 issues, updated 2 issues (0 skipped)");
+    try expectContains(over, "Imported 0 issues (2 skipped)");
     const c = try importedIssues(arena, theirs);
     for (a.keys(), a.values()) |pid, want|
         try testing.expectEqualStrings(want.timeline, c.get(pid).?.timeline);

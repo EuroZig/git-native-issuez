@@ -186,8 +186,9 @@ pub const AsMe = struct {
 };
 
 /// Where to send as you before the push, with `issue.<remote>.send` unset:
-/// where `.gitissuez` names a primary mirror (`config`) this clone trusts,
-/// which posts everything there anyway, so only who posts it changes; not
+/// where `.gitissuez` names a mirror to send to (`pickTarget`) that this
+/// clone trusts, which posts everything there anyway, so only who posts it
+/// changes; not
 /// in CI (`ci`). Set, nowhere: true sends in place of the push instead.
 pub fn asMe(
     comptime B: type,
@@ -199,9 +200,10 @@ pub fn asMe(
 ) ?AsMe {
     if (configured(B, backend, arena, remote) != null) return null;
     if (ci) return null;
-    // Only to a primary mirror you trusted here (`targetOf`).
+    // Only to a mirror you trusted here (`pickTarget`): the mirror posts
+    // everything there anyway, so only who posts it changes.
     const cfg = config orelse return null;
-    if (cfg.primary() == null) return null;
+    if (cfg.mirrors.len == 0) return null;
     return .{ .repository = targetOf(B, backend, arena, remote, cfg) orelse return null };
 }
 
@@ -297,11 +299,67 @@ pub fn forget(
     }
 }
 
-/// Where sending goes: `.gitissuez`'s primary mirror (`config`) when this
-/// clone trusts it, else the forge the remote's URL names; null when
-/// neither says. An untrusted primary is null, not the remote's forge:
-/// `.gitissuez` is anyone's commit, and the hub's mirror brings back only
-/// what reaches the primary.
+/// Where sending goes, or why nowhere (`pickTarget`).
+pub const Pick = union(enum) {
+    forge: ic.Repository,
+    /// The mirror it would be, which this clone doesn't trust.
+    untrusted: []const u8,
+    /// Several mirrors, no `[mirrors] default`, and none is the remote's.
+    no_default,
+    /// No mirror, and the remote isn't on a forge it knows.
+    unknown,
+
+    pub fn repository(p: Pick) ?ic.Repository {
+        return switch (p) {
+            .forge => |r| r,
+            else => null,
+        };
+    }
+};
+
+/// Where sending goes:
+/// - no mirror in `.gitissuez` (`config`): the forge the remote's URL names;
+/// - one: that one;
+/// - several: `[mirrors] default`, else the one on the remote's forge.
+/// A mirror must be trusted here: `.gitissuez` is anyone's commit, so an
+/// untrusted one is `untrusted`, not the remote's forge, and the hub's
+/// mirror brings back only what reaches a mirror.
+pub fn pickTarget(
+    comptime B: type,
+    backend: *B,
+    arena: Allocator,
+    remote: []const u8,
+    config: ?*const repo_config.RepoConfig,
+) Pick {
+    const own = remoteRepository(B, backend, arena, remote);
+    const cfg = config orelse return if (own) |r| .{ .forge = r } else .unknown;
+    if (cfg.mirrors.len == 0) return if (own) |r| .{ .forge = r } else .unknown;
+    const m = cfg.defaultMirror() orelse for (cfg.mirrors) |m| {
+        const r = m.repository() catch continue;
+        if (own) |o| if (r.eql(o)) break m;
+    } else return .no_default;
+    if (!(repo_config.trusted(B, arena, backend, m) catch false)) return .{ .untrusted = m.name };
+    return .{ .forge = m.repository() catch return .unknown };
+}
+
+/// Why `p` sends nowhere, for a message: "can't tell which forge to send
+/// to: <this>".
+pub fn whyNoTarget(arena: Allocator, p: Pick) Allocator.Error![]const u8 {
+    return switch (p) {
+        .forge => "",
+        .untrusted => |name| std.fmt.allocPrint(
+            arena,
+            "the forge {s} isn't trusted in this clone (git issue mirror trust {s})",
+            .{ name, name },
+        ),
+        .no_default => "`.gitissuez` names several forges, none of them the remote's, " ++
+            "and no [mirrors] default",
+        .unknown => "the remote isn't on GitHub, Codeberg or another Forgejo or Gitea, " ++
+            "and `.gitissuez` names no forge",
+    };
+}
+
+/// `pickTarget`'s forge, null when there is none.
 pub fn targetOf(
     comptime B: type,
     backend: *B,
@@ -309,10 +367,16 @@ pub fn targetOf(
     remote: []const u8,
     config: ?*const repo_config.RepoConfig,
 ) ?ic.Repository {
-    if (config) |cfg| if (cfg.primary()) |m| {
-        if (!(repo_config.trusted(B, arena, backend, m) catch false)) return null;
-        return m.repository() catch null;
-    };
+    return pickTarget(B, backend, arena, remote, config).repository();
+}
+
+/// The repository the remote's URL names on a forge it knows.
+fn remoteRepository(
+    comptime B: type,
+    backend: *B,
+    arena: Allocator,
+    remote: []const u8,
+) ?ic.Repository {
     const url = if (contract.isRemoteUrl(remote))
         remote
     else
@@ -521,7 +585,6 @@ pub fn Policy(comptime B: type) type {
                     if (c.due_date != null) return no("X-Due-Date", field);
                     if (c.estimate_minutes != null) return no("X-Estimate", field);
                     if (c.workflow != null) return no("X-Workflow-State", field);
-                    if (c.number != null) return no("X-Number", field);
                     if (c.locked) return no("X-Locked", field);
                     if (c.ref != null) return no("X-Ref", field);
                     if (c.extra.len > 0) return no(c.extra[0].key, field);
@@ -588,7 +651,6 @@ fn firstField(e: repo_mod.EditSpec) []const u8 {
     if (e.estimate_minutes != null) return "X-Estimate";
     if (e.workflow != null) return "X-Workflow-State";
     if (e.rank != null) return "X-Rank";
-    if (e.number != null) return "X-Number";
     if (e.locked != null) return "X-Locked";
     if (e.ref != null) return "X-Ref";
     if (e.extra.len > 0) return e.extra[0].key;
@@ -1532,7 +1594,7 @@ test "waiting: what was sent and isn't back in the hub's copy" {
     try testing.expectEqual(@as(usize, 1), (try waiting(GitSim, t.repo, t.arena, "origin")).len);
 }
 
-test "as me: only to a trusted primary mirror, outside CI, with issue.<remote>.send unset" {
+test "as me: only to a trusted mirror, outside CI, with issue.<remote>.send unset" {
     var t: Fixture = .{};
     defer t.fx.deinit();
     try t.setUp(73);
@@ -1540,8 +1602,6 @@ test "as me: only to a trusted primary mirror, outside CI, with issue.<remote>.s
     const a = t.arena;
     try b.configAdd("remote.origin.url", "https://github.com/acme/app.git");
     const cfg = try repo_config.parse(a,
-        \\[mirrors]
-        \\    primary = codeberg
         \\[mirror "codeberg"]
         \\    url = forgejo:acme/app
     );
@@ -1549,7 +1609,7 @@ test "as me: only to a trusted primary mirror, outside CI, with issue.<remote>.s
     try testing.expect(asMe(GitSim, b, a, "origin", null, false) == null);
     // Named, not trusted here: nothing.
     try testing.expect(asMe(GitSim, b, a, "origin", &cfg, false) == null);
-    _ = try repo_config.trust(GitSim, a, b, cfg.primary().?);
+    _ = try repo_config.trust(GitSim, a, b, cfg.defaultMirror().?);
     const on = asMe(GitSim, b, a, "origin", &cfg, false).?;
     try testing.expectEqualStrings("codeberg.org", on.repository.host);
     try testing.expect(asMe(GitSim, b, a, "origin", &cfg, true) == null);
@@ -1600,7 +1660,7 @@ test "outgoing: what a run would send, counted without the forge" {
     try testing.expectEqual(@as(u32, 0), after.comments);
 }
 
-test "target: an untrusted primary mirror gets nothing, not even when sending is on" {
+test "target: an untrusted default mirror gets nothing, not even when sending is on" {
     var t: Fixture = .{};
     defer t.fx.deinit();
     try t.setUp(74);
@@ -1608,16 +1668,52 @@ test "target: an untrusted primary mirror gets nothing, not even when sending is
     const a = t.arena;
     try b.configAdd("remote.origin.url", "https://github.com/acme/app.git");
     const cfg = try repo_config.parse(a,
-        \\[mirrors]
-        \\    primary = evil
         \\[mirror "evil"]
         \\    url = github:evil.example.com/o/r
     );
     try testing.expect(targetOf(GitSim, b, a, "origin", &cfg) == null);
     try testing.expect(asMe(GitSim, b, a, "origin", &cfg, false) == null);
-    _ = try repo_config.trust(GitSim, a, b, cfg.primary().?);
+    _ = try repo_config.trust(GitSim, a, b, cfg.defaultMirror().?);
     try testing.expectEqualStrings(
         "evil.example.com",
         targetOf(GitSim, b, a, "origin", &cfg).?.host,
     );
+}
+
+test "target: no mirror, one, several with and without a default" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(75);
+    const b = t.repo.backend;
+    const a = t.arena;
+    try b.configAdd("remote.origin.url", "https://github.com/acme/app.git");
+    // None: the remote's forge.
+    const none = try repo_config.parse(a, "");
+    try testing.expectEqualStrings("github.com", targetOf(GitSim, b, a, "origin", &none).?.host);
+    try testing.expectEqualStrings("github.com", targetOf(GitSim, b, a, "origin", null).?.host);
+    // One: that one, not the remote's forge.
+    const one = try repo_config.parse(a, "[mirror \"cb\"]\n\turl = forgejo:acme/app\n");
+    try testing.expectEqualStrings("cb", pickTarget(GitSim, b, a, "origin", &one).untrusted);
+    _ = try repo_config.trust(GitSim, a, b, one.mirrors[0]);
+    try testing.expectEqualStrings("codeberg.org", targetOf(GitSim, b, a, "origin", &one).?.host);
+    // Several, no default: the one on the remote's forge.
+    const several = try repo_config.parse(a, "[mirror \"cb\"]\n\turl = forgejo:acme/app\n" ++
+        "[mirror \"gh\"]\n\turl = github:acme/app\n");
+    try testing.expectEqualStrings("gh", pickTarget(GitSim, b, a, "origin", &several).untrusted);
+    _ = try repo_config.trust(GitSim, a, b, several.mirrors[1]);
+    try testing.expectEqualStrings(
+        "github.com",
+        targetOf(GitSim, b, a, "origin", &several).?.host,
+    );
+    // Several, the remote on none of them: a default is needed.
+    try b.configAdd("remote.other.url", "https://example.com/x.git");
+    try testing.expect(pickTarget(GitSim, b, a, "other", &several) == .no_default);
+    // With a default: that one.
+    const chosen = try repo_config.parse(a, "[mirrors]\n\tdefault = cb\n" ++
+        "[mirror \"cb\"]\n\turl = forgejo:acme/app\n[mirror \"gh\"]\n\turl = github:acme/app\n");
+    try testing.expectEqualStrings(
+        "codeberg.org",
+        targetOf(GitSim, b, a, "origin", &chosen).?.host,
+    );
+    try testing.expectEqualStrings("codeberg.org", targetOf(GitSim, b, a, "other", &chosen).?.host);
 }

@@ -169,7 +169,13 @@ test "issuez_push_check: create, fast-forward, ignored" {
         .new_oid = x.tip,
         .reserved = .{ 0, 0 },
     };
-    var v = try p.check(&.{ try p.update(ref), branch }, &enforce_ada, c.ISSUEZ_OK);
+    // With the host's repository: a new issue needs a number there.
+    const hosted = [_]c.issuez_op{
+        enforce_ada[0],
+        enforce_ada[1],
+        c.issuez_opt_host_repository(fixture.str("forgejo:git.example.com/acme/app")),
+    };
+    var v = try p.check(&.{ try p.update(ref), branch }, &hosted, c.ISSUEZ_OK);
     try testing.expectEqual(@as(usize, 2), c.issuez_push_verdicts_len(v));
     const created = verdict(v, 0);
     try expect.str(ref, created.ref);
@@ -287,18 +293,24 @@ test "issuez_push_check: refused refs, rewinds, deletes, authors, numbers, forma
     );
     c.issuez_push_verdicts_free(v);
 
-    // A client number: refused unless clients may number; then a taken one.
-    const numbered = try fixture.create(
-        p.client,
-        &.{ c.issuez_set_title(fixture.str("Numbered")), c.issuez_set_number(5) },
-    );
+    // A client number (X-Number, as clients before 0.8.0 wrote it):
+    // refused unless clients may number; then a taken one.
+    const numbered = try fixture.titled(p.client, "Numbered");
     const nref = try std.fmt.allocPrint(a, "refs/issues/{s}", .{numbered.idSlice()});
+    const empty_tree = try fixture.runGit(a, p.client_path, &.{
+        "hash-object", "-t", "tree", "-w", "/dev/null",
+    });
+    const numbered_hex = try fixture.runGit(a, p.client_path, &.{
+        "commit-tree", empty_tree, "-p", nref, "-m", "Number\n\nX-Number: 5",
+    });
+    _ = try fixture.runGit(a, p.client_path, &.{ "update-ref", nref, numbered_hex });
+    const numbered_tip = try fixture.oidParse(numbered_hex);
     v = try p.check(&.{try p.update(nref)}, &.{}, c.ISSUEZ_E_REJECTED);
     try expectProblem(
         verdict(v, 0),
         c.ISSUEZ_PROBLEM_READ_ONLY_FIELD,
         c.ISSUEZ_FIELD_NUMBER,
-        numbered.tip,
+        numbered_tip,
         "",
     );
     c.issuez_push_verdicts_free(v);

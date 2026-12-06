@@ -55,6 +55,7 @@ pub const IssueObj = struct {
     labels: []const Str,
     assignees: []const api.Person,
     blockers: []const Str,
+    forge_ids: []const api.ForgeId,
     extra: []const ExtraField,
     problems: *rt.ProblemList,
     comments: []const CommentObj,
@@ -88,11 +89,14 @@ fn isKnown(key: []const u8) bool {
 pub const Context = struct {
     done_states: []const []const u8,
     workflow_states: []const []const u8,
+    /// `.gitissuez`'s, for the forge IDs.
+    mirrors: []const issuez.repo_config.Mirror = &.{},
 
     pub fn of(r: *const RepoObj) Context {
         return .{
             .done_states = r.settings.done_states,
             .workflow_states = r.settings.workflow_states,
+            .mirrors = r.mirrors,
         };
     }
 };
@@ -107,8 +111,9 @@ fn priorityOf(issue: Issue) api.Priority {
     return if (issue.priority) |p| rt.mirrored(api.Priority, p) else .unknown;
 }
 
-pub fn numberOf(issue: Issue) ?u64 {
-    return issue.number;
+/// Its number on the default mirror's forge (`forge_ids`), if it is there.
+pub fn numberOf(issue: Issue, ctx: Context) ?u64 {
+    return issuez.forge_ids.numberOnDefault(ctx.mirrors, issue.provider_ids);
 }
 
 pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj {
@@ -292,8 +297,8 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .info = .{
             .id = try rt.dupeZ(a, issue.id),
             .tip = rt.oidOf(issue.tip),
-            .has_number = issue.number != null,
-            .number = numberOf(issue) orelse 0,
+            .has_number = numberOf(issue, ctx) != null,
+            .number = numberOf(issue, ctx) orelse 0,
             .format_version = try rt.optZ(a, issue.format_version),
             .commit_count = @intCast(issue.commit_count),
             .title = try rt.dupeZ(a, issue.title),
@@ -333,6 +338,7 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .labels = try rt.strs(a, issue.labels),
         .assignees = assignees,
         .blockers = try rt.strs(a, issue.blocked_by),
+        .forge_ids = try forgeIdsOf(a, issue, ctx),
         .extra = extra.items,
         .problems = try rt.borrowedProblems(a, problems.items),
         .comments = comments.items,
@@ -341,6 +347,18 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .timeline = timeline.items,
         .reactions = reactions,
     };
+}
+
+fn forgeIdsOf(a: Allocator, issue: Issue, ctx: Context) Allocator.Error![]const api.ForgeId {
+    const ids = try issuez.forge_ids.of(a, ctx.mirrors, issue.provider_ids);
+    const out = try a.alloc(api.ForgeId, ids.len);
+    for (ids, out) |x, *o| o.* = .{
+        .mirror = try rt.dupeZ(a, x.mirror),
+        .label = try rt.dupeZ(a, x.label),
+        .number = x.number,
+        .url = try rt.dupeZ(a, x.url),
+    };
+    return out;
 }
 
 /// The API field a trailer key stands for.
@@ -438,6 +456,8 @@ pub const issuez_issue_assignee_count = IssueReads.count("assignees");
 pub const issuez_issue_assignee_at = IssueReads.refAt("assignees");
 pub const issuez_issue_blocker_count = IssueReads.count("blockers");
 pub const issuez_issue_blocker_at = IssueReads.at("blockers");
+pub const issuez_issue_forge_id_count = IssueReads.count("forge_ids");
+pub const issuez_issue_forge_id_at = IssueReads.refAt("forge_ids");
 pub const issuez_issue_extra_count = IssueReads.count("extra");
 pub fn issuez_issue_extra_at(
     i: ?*const api.Issue,
@@ -860,7 +880,7 @@ fn priorityRank(issue: Issue) i64 {
 fn sortKey(issue: Issue, order: api.Sort, ctx: Context) i64 {
     return switch (order) {
         .updated => issue.updated,
-        .number => @intCast(numberOf(issue) orelse 0),
+        .number => @intCast(numberOf(issue, ctx) orelse 0),
         .priority => priorityRank(issue),
         .due_date => if (issue.due_date) |d|
             @as(i64, d.year) * 10000 + @as(i64, d.month) * 100 + d.day

@@ -1,5 +1,5 @@
-//! `git issue mcp install`: registers the server with Claude Code (`claude
-//! mcp add`), or prints the configuration other clients take.
+//! `git issue mcp install`: register with a client through its own CLI,
+//! or print its configuration for a manual setup.
 
 const std = @import("std");
 
@@ -8,14 +8,37 @@ const Allocator = std.mem.Allocator;
 
 pub const Scope = enum { user, local, project };
 
+pub const Client = enum {
+    claude,
+    codex,
+    opencode,
+
+    pub fn supports(c: Client, scope: Scope) bool {
+        return switch (c) {
+            .claude => true,
+            .codex => scope == .user,
+            .opencode => scope != .local,
+        };
+    }
+
+    pub fn projectFile(c: Client) []const u8 {
+        return switch (c) {
+            .claude => ".mcp.json",
+            .codex => ".codex/config.toml",
+            .opencode => "opencode.json(c)",
+        };
+    }
+};
+
 pub const Options = struct {
+    client: Client = .claude,
     scope: Scope = .user,
     name: []const u8 = "git-issue",
-    /// Print the JSON configuration instead of running `claude`.
+    /// Print the client configuration instead of registering it.
     print: bool = false,
 };
 
-/// The command a client runs. In the repository's `.mcp.json` (project
+/// The command a client runs. In a repository's shared config (project
 /// scope), `git issue mcp`, which works on every machine; otherwise this
 /// binary by its absolute path, since clients started from a desktop
 /// often have a shorter PATH than a terminal.
@@ -31,24 +54,76 @@ pub fn command(scope: Scope, exe: []const u8) Command {
     };
 }
 
-/// `claude mcp add` for `cmd`.
-pub fn claudeArgv(arena: Allocator, options: Options, cmd: Command) ![]const []const u8 {
+/// The native client command; only supported automatic scopes are accepted.
+pub fn clientArgv(arena: Allocator, options: Options, cmd: Command) ![]const []const u8 {
+    if (!options.client.supports(options.scope)) return error.UnsupportedScope;
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(
-        arena,
-        &.{
-            "claude",
-            "mcp",
-            "add",
-            "--scope",
-            @tagName(options.scope),
-            options.name,
-            "--",
-            cmd.command,
-        },
-    );
+    try argv.appendSlice(arena, &.{ @tagName(options.client), "mcp", "add" });
+    switch (options.client) {
+        .claude => try argv.appendSlice(arena, &.{ "--scope", @tagName(options.scope) }),
+        .codex, .opencode => {},
+    }
+    try argv.append(arena, options.name);
+    if (options.client == .opencode and options.scope == .user)
+        try argv.append(arena, "--global");
+    try argv.appendSlice(arena, &.{ "--", cmd.command });
     try argv.appendSlice(arena, cmd.args);
     return argv.items;
+}
+
+/// The selected client's configuration, to merge into its config file.
+pub fn writeConfig(out: *Io.Writer, client: Client, name: []const u8, cmd: Command) !void {
+    switch (client) {
+        .claude => try writeJson(out, name, cmd),
+        .codex => {
+            try out.writeAll("[mcp_servers.");
+            try tomlString(out, name);
+            try out.writeAll("]\ncommand = ");
+            try tomlString(out, cmd.command);
+            try out.writeAll("\nargs = [");
+            for (cmd.args, 0..) |arg, i| {
+                if (i > 0) try out.writeAll(", ");
+                try tomlString(out, arg);
+            }
+            try out.writeAll("]\n");
+        },
+        .opencode => {
+            var s: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_2 } };
+            try s.beginObject();
+            try s.objectField("mcp");
+            try s.beginObject();
+            try s.objectField("servers");
+            try s.beginObject();
+            try s.objectField(name);
+            try s.beginObject();
+            try s.objectField("type");
+            try s.write("local");
+            try s.objectField("command");
+            try s.beginArray();
+            try s.write(cmd.command);
+            for (cmd.args) |arg| try s.write(arg);
+            try s.endArray();
+            try s.endObject();
+            try s.endObject();
+            try s.endObject();
+            try s.endObject();
+            try out.writeByte('\n');
+        },
+    }
+}
+
+/// TOML basic strings also escape DEL, which JSON allows literally.
+fn tomlString(out: *Io.Writer, value: []const u8) Io.Writer.Error!void {
+    try out.writeByte('"');
+    for (value) |c| switch (c) {
+        '"', '\\' => {
+            try out.writeByte('\\');
+            try out.writeByte(c);
+        },
+        0...0x1f, 0x7f => try out.print("\\u00{x:0>2}", .{c}),
+        else => try out.writeByte(c),
+    };
+    try out.writeByte('"');
 }
 
 /// The `mcpServers` entry that Claude Desktop, Cursor and others read.
@@ -80,7 +155,7 @@ fn exePath(io: Io, arena: Allocator, environ_map: *const std.process.Environ.Map
     return self;
 }
 
-/// The top of the work tree, where `claude` writes `.mcp.json`.
+/// The top of the work tree, where a client's project config goes.
 fn topLevel(io: Io, arena: Allocator, environ_map: *const std.process.Environ.Map) !?[]const u8 {
     const result = try std.process.run(arena, io, .{
         .argv = &.{ "git", "rev-parse", "--show-toplevel" },
@@ -100,31 +175,41 @@ pub fn run(
 ) !u8 {
     const cmd = command(options.scope, try exePath(io, arena, environ_map));
     if (options.print) {
-        try writeJson(out, options.name, cmd);
+        try writeConfig(out, options.client, options.name, cmd);
         return 0;
     }
 
+    if (!options.client.supports(options.scope)) {
+        try err.print(
+            "error: --client {s} does not support automatic --scope {s} registration\n",
+            .{ @tagName(options.client), @tagName(options.scope) },
+        );
+        try err.print("       use --scope user, or --print for manual configuration ({s})\n", .{
+            options.client.projectFile(),
+        });
+        return 1;
+    }
     var cwd: std.process.Child.Cwd = .inherit;
     if (options.scope == .project) {
         const top = try topLevel(io, arena, environ_map) orelse {
-            try err.writeAll(
-                "fatal: --scope project needs a work tree: it writes .mcp.json at its top\n",
-            );
+            try err.print("fatal: --scope project needs a work tree: {s} belongs at its top\n", .{
+                options.client.projectFile(),
+            });
             return 128;
         };
         cwd = .{ .path = top };
     }
-    const argv = try claudeArgv(arena, options, cmd);
+    const argv = try clientArgv(arena, options, cmd);
     const result = std.process.run(
         arena,
         io,
         .{ .argv = argv, .cwd = cwd, .environ_map = environ_map },
     ) catch |e| switch (e) {
         error.FileNotFound => {
-            try err.writeAll(
-                \\error: 'claude' is not on PATH. Install Claude Code, or run
-                \\'git issue mcp install --print' for the configuration other clients take.
-                \\
+            try err.print(
+                "error: '{s}' is not on PATH. Install the client, or run\n" ++
+                    "       'git issue mcp install --client {s} --print' for manual setup.\n",
+                .{ @tagName(options.client), @tagName(options.client) },
             );
             return 1;
         },
@@ -162,7 +247,7 @@ test "the command by scope" {
                 "mcp",
             },
         ),
-        try claudeArgv(arena, .{}, user),
+        try clientArgv(arena, .{}, user),
     );
     const project = command(.project, "/opt/bin/git-issue");
     try testing.expectEqualDeep(
@@ -181,7 +266,7 @@ test "the command by scope" {
                 "mcp",
             },
         ),
-        try claudeArgv(arena, .{ .scope = .project, .name = "issues" }, project),
+        try clientArgv(arena, .{ .scope = .project, .name = "issues" }, project),
     );
 
     var json: Io.Writer.Allocating = .init(arena);
@@ -199,4 +284,74 @@ test "the command by scope" {
         \\}
         \\
     , json.written());
+}
+
+test "native client arguments and unsupported scopes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const user = command(.user, "/opt/my tools/git-issue");
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{
+            "codex", "mcp", "add", "issues", "--", "/opt/my tools/git-issue", "mcp",
+        }),
+        try clientArgv(a, .{ .client = .codex, .name = "issues" }, user),
+    );
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{
+            "opencode",
+            "mcp",
+            "add",
+            "git-issue",
+            "--global",
+            "--",
+            "/opt/my tools/git-issue",
+            "mcp",
+        }),
+        try clientArgv(a, .{ .client = .opencode }, user),
+    );
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{
+            "opencode", "mcp", "add", "git-issue", "--", "git", "issue", "mcp",
+        }),
+        try clientArgv(a, .{ .client = .opencode, .scope = .project }, command(.project, "unused")),
+    );
+    for ([_]Scope{ .local, .project }) |scope|
+        try testing.expectError(error.UnsupportedScope, clientArgv(a, .{
+            .client = .codex,
+            .scope = scope,
+        }, user));
+    try testing.expectError(error.UnsupportedScope, clientArgv(a, .{
+        .client = .opencode,
+        .scope = .local,
+    }, user));
+}
+
+test "client configuration formats and escaping" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var toml: Io.Writer.Allocating = .init(a);
+    try writeConfig(&toml.writer, .codex, "quote\".\\name", .{
+        .command = "C:\\tools\"\n\x7f/git-issue",
+        .args = &.{ "mcp", "--repo", "/a b" },
+    });
+    try testing.expectEqualStrings(
+        "[mcp_servers.\"quote\\\".\\\\name\"]\n" ++
+            "command = \"C:\\\\tools\\\"\\u000a\\u007f/git-issue\"\n" ++
+            "args = [\"mcp\", \"--repo\", \"/a b\"]\n",
+        toml.written(),
+    );
+    var json: Io.Writer.Allocating = .init(a);
+    try writeConfig(&json.writer, .opencode, "quote\"name", command(.project, "unused"));
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json.written(), .{});
+    const servers = parsed.value.object.get("mcp").?.object.get("servers").?;
+    const server = servers.object.get("quote\"name").?;
+    try testing.expectEqualStrings("local", server.object.get("type").?.string);
+    const cmd = server.object.get("command").?.array.items;
+    try testing.expectEqual(@as(usize, 3), cmd.len);
+    try testing.expectEqualStrings("git", cmd[0].string);
+    try testing.expectEqualStrings("issue", cmd[1].string);
+    try testing.expectEqualStrings("mcp", cmd[2].string);
+    try testing.expect(server.object.get("enabled") == null);
 }

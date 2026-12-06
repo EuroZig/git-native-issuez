@@ -15,7 +15,7 @@ The script downloads the latest release for your machine, checks it
 against `SHA256SUMS` and unpacks it into `~/.local`. It doesn't touch your
 shell configuration: if `~/.local/bin` isn't on `PATH`, it says so.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.7.1`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.8.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - To read it first, download it and run `sh install.sh`.
@@ -37,6 +37,22 @@ full flavor with the man pages and the bash, zsh and fish completions.
 `brew trust` is needed once, as Homebrew only loads formulae from taps
 outside its own once you trust them; a Homebrew without `brew trust`
 doesn't need that line. After that, `brew upgrade` keeps it up to date.
+
+# [Nix]($heading.id('nix'))
+
+```console
+$ nix run github:EuroZig/nix-git-native-issuez -- version
+$ nix profile install github:EuroZig/nix-git-native-issuez
+$ nix profile install github:EuroZig/nix-git-native-issuez#minimal
+```
+
+The [EuroZig flake](https://github.com/EuroZig/nix-git-native-issuez)
+installs the release archives, both flavors, for Linux (NixOS included)
+and Apple silicon, with the entry points, the man pages and the bash, zsh
+and fish completions. Each release updates it and tags it `vX.Y.Z` there:
+in a flake, pin a release as an input
+(`github:EuroZig/nix-git-native-issuez/v0.8.0`) and take its
+`packages.<system>.default`, or its overlay for `pkgs.git-native-issuez`.
 
 # [mise]($heading.id('mise'))
 

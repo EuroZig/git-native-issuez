@@ -37,8 +37,17 @@ const fingerprint = state_mod.fingerprint;
 /// A body's or a comment's fingerprint without the marker and the
 /// header a mirror puts around it: a copy upstream exported without them
 /// is the same text, and a new forge's link in the header is no change to it.
+/// Line ends count as git keeps them, `\r\n` as `\n`: a forge's CRLF text
+/// and its copy here are the same.
 pub fn content(t: []const u8) state_mod.Fingerprint {
-    return fingerprint(text.strip(t).text);
+    return state_mod.textPrint(text.strip(t).text);
+}
+
+/// Fingerprint `fp`, of now or by an older run that kept CRs, is that of
+/// text `t`'s content.
+pub fn sameContent(fp: state_mod.Fingerprint, t: []const u8) bool {
+    if (std.mem.eql(u8, &fp, &content(t))) return true;
+    return std.mem.eql(u8, &fp, &fingerprint(text.strip(t).text));
 }
 
 /// What the forge shows of issue `m`, into its snapshot `s`.
@@ -104,16 +113,16 @@ pub const Options = struct {
     budget: ?*ic.WriteBudget = null,
     /// Issues deleted here are deleted (or closed) there.
     deletions: bool = true,
-    /// `@login` from this repository's logins (the primary mirror's) to
+    /// `@login` from this repository's logins (the default mirror's) to
     /// this forge's; null leaves mentions as they are.
     mentions: ?refs.Mentions = null,
     /// `attachment:<uuid>` links as this forge's URLs; null leaves them.
     images: ?images_mod.Out = null,
     /// Priority and workflow state as prefixed labels; null: not sent.
     labels: ?labels_mod.Map = null,
-    /// Where `#n` of an issue not on this forge points: the primary
+    /// Where `#n` of an issue not on this forge points: the default
     /// mirror's copy. Null leaves such references as they are.
-    primary: ?ic.Repository = null,
+    default_mirror: ?ic.Repository = null,
     /// The mirrors' repositories: a `Provider-ID` without an instance
     /// (upstream's) links to the one whose IDs it matches.
     repositories: []const ic.Repository = &.{},
@@ -376,15 +385,22 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 n: u64,
             ) Allocator.Error!?refs.Target {
                 const ctx: *const Run = @ptrCast(@alignCast(context.?));
+                // `#n` here is the default mirror's number (forge IDs).
+                const p = ctx.options.default_mirror orelse return null;
                 const issue = for (ctx.issues) |i| {
-                    if (i.number == n and !i.deleted) break i;
-                } else return null;
-                if (ctx.numberOf(issue)) |m| return .{ .number = m };
-                const p = ctx.options.primary orelse return null;
-                for (issue.provider_ids) |pid| if (p.numberOf(pid)) |m| {
-                    return .{ .text = try issueUrl(arena, p, m) };
+                    if (i.deleted) continue;
+                    if (hasNumber(i, p, n)) break i;
+                } else {
+                    if (ctx.r.eql(p)) return null;
+                    return .{ .text = try issueUrl(arena, p, n) };
                 };
-                return null;
+                if (ctx.numberOf(issue)) |m| return .{ .number = m };
+                return .{ .text = try issueUrl(arena, p, n) };
+            }
+
+            fn hasNumber(issue: HubIssue, p: ic.Repository, n: u64) bool {
+                for (issue.provider_ids) |pid| if (p.numberOf(pid) == n) return true;
+                return false;
             }
 
             fn desiredLabels(ctx: *Run, issue: HubIssue) Allocator.Error![]const []const u8 {
@@ -396,7 +412,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// `own`: the copy there is its author's post (sent as them),
             /// which stays without a header.
             fn desiredBody(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
-                if (ctx.isFromHere(issue)) return ctx.refsOut(issue.description);
+                if (ctx.isFromHere(issue)) return ownRefs(ctx.arena, ctx.r, try ctx.refsOut(
+                    issue.description,
+                ));
                 const description = try ctx.refsOut(issue.description);
                 if (own) return text.sentIssue(ctx.arena, issue.id, description);
                 var links: std.ArrayList(text.Link) = .empty;
@@ -471,7 +489,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             fn desiredComment(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
                 const t = try ctx.refsOut(try c.currentText(ctx.arena));
-                if (ctx.commentFromHere(c) != null) return t;
+                if (ctx.commentFromHere(c) != null) return ownRefs(ctx.arena, ctx.r, t);
                 const hex = c.oid.hex();
                 const origin: ?text.Origin = if (c.provider_comment_id) |cid| blk: {
                     if (c.exported_commit != null) break :blk null;
@@ -665,7 +683,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const header = fingerprint(text.headerOf(body));
                 const header_moved = !ctx.isFromHere(issue) and
                     !std.mem.eql(u8, &(snap.header orelse fingerprint("")), &header);
-                if (!std.mem.eql(u8, &snap.body, &content(body)) or header_moved) {
+                // From here, its text as the author wrote it counts too:
+                // a `#n` there that came in as a URL (`ownRefs`).
+                const same_body = std.mem.eql(u8, &snap.body, &content(body)) or
+                    (ctx.isFromHere(issue) and std.mem.eql(
+                        u8,
+                        &snap.body,
+                        &content(try ctx.refsOut(issue.description)),
+                    ));
+                if (!same_body or header_moved) {
                     patch.body = body;
                     try fields.append(ctx.arena, "body");
                 }
@@ -797,7 +823,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     const want = try ctx.desiredComment(issue, c);
                     if (linked) |id| {
                         const have = findKept(kept.items, oid);
-                        if (have) |h| if (std.mem.eql(u8, &h.body, &content(want))) {
+                        const as_written = if (ctx.commentFromHere(c) != null)
+                            content(try ctx.refsOut(try c.currentText(ctx.arena)))
+                        else
+                            content(want);
+                        if (have) |h| if (std.mem.eql(u8, &h.body, &content(want)) or
+                            std.mem.eql(u8, &h.body, &as_written))
+                        {
                             // Its header too: a link that moved (an instance
                             // now known) is rewritten. Not kept yet (an older
                             // state): taken as it is, nothing rewritten blindly.
@@ -1157,6 +1189,59 @@ pub fn issueUrl(arena: Allocator, r: ic.Repository, number: u64) Allocator.Error
     });
 }
 
+/// Text from forge `r`, with `issueUrl` of its own issues back as `#n`:
+/// a `#n` there that names no issue here comes in as that URL, and goes
+/// back as its author wrote it. Only a bare URL: not one inside a link,
+/// or followed by more of a path or a fragment.
+fn ownRefs(arena: Allocator, r: ic.Repository, t: []const u8) Allocator.Error![]const u8 {
+    const prefix = try std.fmt.allocPrint(arena, "https://{s}/{s}/{s}/issues/", .{
+        r.host, r.owner, r.name,
+    });
+    if (std.mem.find(u8, t, prefix) == null) return t;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, t, i, prefix)) |at| {
+        var end = at + prefix.len;
+        while (end < t.len and std.ascii.isDigit(t[end])) end += 1;
+        const digits = t[at + prefix.len .. end];
+        const before_ok = at == 0 or !(std.ascii.isAlphanumeric(t[at - 1]) or
+            t[at - 1] == '(' or t[at - 1] == '<' or t[at - 1] == '/');
+        const after_ok = end == t.len or !(std.ascii.isAlphanumeric(t[end]) or
+            t[end] == '/' or t[end] == '#' or t[end] == '?' or t[end] == '>' or t[end] == '_');
+        const ok = digits.len > 0 and digits[0] != '0' and before_ok and after_ok;
+        try out.appendSlice(arena, t[i..at]);
+        if (ok) {
+            try out.append(arena, '#');
+            try out.appendSlice(arena, digits);
+        } else try out.appendSlice(arena, t[at..end]);
+        i = end;
+    }
+    try out.appendSlice(arena, t[i..]);
+    return out.items;
+}
+
+test ownRefs {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const r: ic.Repository = .{
+        .forge = .forgejo,
+        .host = "codeberg.org",
+        .owner = "o",
+        .name = "r",
+    };
+    const u = "https://codeberg.org/o/r/issues/";
+    try std.testing.expectEqualStrings(
+        "See #2. Fixed by #12, #3",
+        try ownRefs(arena, r, "See " ++ u ++ "2. Fixed by " ++ u ++ "12, " ++ u ++ "3"),
+    );
+    // Links, more of a path, a fragment, another repository: as they are.
+    const kept = "[x](" ++ u ++ "2) <" ++ u ++ "3> " ++ u ++ "4/files " ++ u ++
+        "5#issuecomment-1 https://codeberg.org/o/other/issues/6 " ++ u;
+    try std.testing.expectEqualStrings(kept, try ownRefs(arena, r, kept));
+}
+
 /// A comment's page on forge `r`: `…/issues/<n>#issuecomment-<id>`, the
 /// issue's number there from its records; without one, the repository.
 fn commentUrl(
@@ -1496,13 +1581,11 @@ test "export, then import from that forge: nothing new" {
     var im = Importer(GitSim, FakeForge).init(t.repo, &t.forge);
     const p = try im.plan(t.arena, .{ .state = .all });
     try testing.expectEqual(@as(usize, 1), p.items.len);
-    // Linked, not imported again: no comment to add; only the number
-    // the import gives to an issue without one.
+    // Linked, not imported again: nothing to add.
     const it = p.items[0];
-    try testing.expectEqual(@import("../import/Importer.zig").Action.update, it.action);
+    try testing.expectEqual(@import("../import/Importer.zig").Action.unchanged, it.action);
     try testing.expectEqual(@as(?u32, 0), it.new_comments);
     try testing.expect(it.state == null);
-    try testing.expectEqual(@as(?u64, 1), it.number);
 }
 
 test noreplyLogin {

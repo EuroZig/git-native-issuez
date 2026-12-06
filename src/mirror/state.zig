@@ -26,6 +26,7 @@
 //! ms 5d2e…-uuid 3 v1.0 9a0b… 2026-12-01 open
 //! img 5b0c…-uuid https://codeberg.org/attachments/1f2e…
 //! noimg https://codeberg.org/attachments/9a9a…
+//! person ada ada@example.org
 //! ```
 //!
 //! `trusted`: accounts the mirror wrote as there before `account` (a
@@ -43,7 +44,9 @@
 //! `ms`: a catalog milestone and its milestone there (ID, title,
 //! description fingerprint, due date or `-`, state). `img`: an attachment
 //! here and its URL there, uploaded or downloaded; `noimg`: an image
-//! there that can't be one here (too large, not an image).
+//! there that can't be one here (too large, not an image). `person`: a
+//! login there and the email its profile gave an import, which the hub
+//! knows the person by: an assignee goes back to that login.
 //!
 //! Values are percent-encoded where they would break a line or a word.
 //! Text is kept as a fingerprint (the first 16 bytes of its SHA-256, in
@@ -62,6 +65,22 @@ pub const ref_prefix = "refs/issuez-mirror/";
 const version_line = "issuez-mirror 1";
 
 pub const Fingerprint = [32]u8;
+
+/// `fingerprint` of `text` with `\r\n` as `\n`, without copying it.
+pub fn textPrint(text: []const u8) Fingerprint {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var rest = text;
+    while (std.mem.find(u8, rest, "\r\n")) |at| {
+        h.update(rest[0..at]);
+        rest = rest[at + 1 ..];
+    }
+    h.update(rest);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    var out: Fingerprint = undefined;
+    _ = std.fmt.bufPrint(&out, "{x}", .{digest[0..16]}) catch unreachable;
+    return out;
+}
 
 pub fn fingerprint(text: []const u8) Fingerprint {
     var digest: [32]u8 = undefined;
@@ -178,6 +197,9 @@ pub const Milestone = struct {
 /// An attachment here and the same image there.
 pub const Image = struct { uuid: []const u8, url: []const u8 };
 
+/// A login there and the email the hub knows its person by.
+pub const Person = struct { login: []const u8, email: []const u8 };
+
 fn sortedCopy(
     comptime T: type,
     arena: Allocator,
@@ -219,6 +241,9 @@ const Order = struct {
     }
     fn relations(_: void, a: Relations, b: Relations) bool {
         return a.number < b.number;
+    }
+    fn person(_: void, a: Person, b: Person) bool {
+        return std.mem.lessThan(u8, a.login, b.login);
     }
     fn milestone(_: void, a: Milestone, b: Milestone) bool {
         return std.mem.lessThan(u8, a.uuid, b.uuid);
@@ -267,6 +292,9 @@ pub const State = struct {
     milestones: std.ArrayList(Milestone) = .empty,
     images: std.ArrayList(Image) = .empty,
     refused_images: std.ArrayList([]const u8) = .empty,
+    /// Logins there whose profile gave an import the email the hub knows
+    /// them by (not that forge's noreply address).
+    people: std.ArrayList(Person) = .empty,
 
     pub fn matches(s: *const State, r: ic.Repository) bool {
         var saved = ic.Repository.parseUrl(s.url) catch return false;
@@ -287,6 +315,21 @@ pub const State = struct {
     pub fn refusedImage(s: *const State, url: []const u8) bool {
         for (s.refused_images.items) |u| if (std.mem.eql(u8, u, url)) return true;
         return false;
+    }
+
+    /// The login there of the person the hub knows by `email`.
+    pub fn loginOf(s: *const State, email: []const u8) ?[]const u8 {
+        for (s.people.items) |p| if (std.ascii.eqlIgnoreCase(p.email, email)) return p.login;
+        return null;
+    }
+
+    /// Notes `p`, replacing what was known of its login.
+    pub fn putPerson(s: *State, arena: Allocator, p: Person) Allocator.Error!void {
+        for (s.people.items) |*x| if (std.mem.eql(u8, x.login, p.login)) {
+            x.* = p;
+            return;
+        };
+        try s.people.append(arena, p);
     }
 
     pub fn milestoneOf(s: *State, uuid: []const u8) ?*Milestone {
@@ -425,6 +468,7 @@ pub const State = struct {
         c.refused_images = .fromOwnedSlice(
             try sortedCopy([]const u8, arena, s.refused_images.items, Order.text),
         );
+        c.people = .fromOwnedSlice(try sortedCopy(Person, arena, s.people.items, Order.person));
         return c;
     }
 
@@ -492,6 +536,7 @@ pub const State = struct {
         }
         for (s.images.items) |m| try w.print("img {s} {f}\n", .{ m.uuid, enc(m.url) });
         for (s.refused_images.items) |u| try w.print("noimg {f}\n", .{enc(u)});
+        for (s.people.items) |p| try w.print("person {f} {f}\n", .{ enc(p.login), enc(p.email) });
         for (s.relations.items) |r| {
             try w.print("rel {d} {d} ", .{ r.number, r.updated });
             if (r.count) |c| try w.print("{d}", .{c}) else try w.writeAll("-");
@@ -644,6 +689,10 @@ pub const State = struct {
             } else if (std.mem.eql(u8, key, "noimg")) {
                 const url = try dec(arena, words.next() orelse return error.InvalidState);
                 try s.refused_images.append(arena, url);
+            } else if (std.mem.eql(u8, key, "person")) {
+                const login = try dec(arena, words.next() orelse return error.InvalidState);
+                const email = try dec(arena, words.next() orelse return error.InvalidState);
+                try s.people.append(arena, .{ .login = login, .email = email });
             } else if (std.mem.eql(u8, key, "rel")) {
                 const number = try num(words.next());
                 const updated = std.fmt.parseInt(i64, words.next() orelse "", 10) catch
@@ -1027,6 +1076,9 @@ test "state: round trip" {
     try s.putRelations(a, .{ .number = 13, .children = &.{12} });
     try s.images.append(a, .{ .uuid = "5b0c", .url = "https://x.org/a b.png" });
     try s.refused_images.append(a, "https://x.org/big.png");
+    try s.putPerson(a, .{ .login = "bob", .email = "bob@example.org" });
+    try s.putPerson(a, .{ .login = "ada", .email = "ada@old.example" });
+    try s.putPerson(a, .{ .login = "ada", .email = "Ada@Example.org" });
     try s.milestones.append(a, .{
         .uuid = "5d2e0000-0000-4000-8000-000000000001",
         .id = 3,
@@ -1050,6 +1102,8 @@ test "state: round trip" {
     try testing.expectEqual(ic.StateReason.not_planned, i.reason.?);
     try testing.expectEqual(@as(u64, 990001), i.comment("0123abcd").?.id);
     try testing.expectEqualStrings(&fingerprint("+1 ada"), &i.hub_reactions.?);
+    try testing.expectEqualStrings("ada", back.loginOf("ada@example.org").?);
+    try testing.expect(back.loginOf("ada@old.example") == null);
     try testing.expectEqual(@as(i64, 98), back.listed);
     try testing.expectEqual(@as(i64, 50), back.full);
     const plain = back.find("8a1c0000-0000-4000-8000-000000000003").?;

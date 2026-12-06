@@ -135,8 +135,8 @@ extern "C" {
 /* ---------------------------------------- Version and init --------------------------------- */
 
 #define ISSUEZ_VERSION_MAJOR 0
-#define ISSUEZ_VERSION_MINOR 7
-#define ISSUEZ_VERSION_PATCH 1
+#define ISSUEZ_VERSION_MINOR 8
+#define ISSUEZ_VERSION_PATCH 0
 /* Major in the high 16 bits, minor in the low 16. The library accepts a
  * header with the same major and a minor <= its own; before 1.0 the minor
  * must match. */
@@ -309,7 +309,7 @@ typedef enum issuez_problem_kind {
     ISSUEZ_PROBLEM_BAD_FORMAT = 5, /* date, email, state slug, UUID, ... */
     ISSUEZ_PROBLEM_TRAILER_BODY = 6, /* text whose last paragraph would read as trailers */
     ISSUEZ_PROBLEM_UNKNOWN_WORKFLOW_STATE = 7,
-    ISSUEZ_PROBLEM_READ_ONLY_FIELD = 8, /* e.g. a number that is already set */
+    ISSUEZ_PROBLEM_READ_ONLY_FIELD = 8, /* e.g. NUMBER: X-Number isn't written any more */
     ISSUEZ_PROBLEM_UNKNOWN_TARGET = 9, /* target not valid in this op list */
     ISSUEZ_PROBLEM_BAD_VERB = 10, /* e.g. ADD on a scalar */
     ISSUEZ_PROBLEM_MISSING_VALUE = 11, /* the target's slot is empty */
@@ -323,7 +323,7 @@ typedef enum issuez_problem_kind {
     ISSUEZ_PROBLEM_CLOSED_ANCESTOR = 19, /* opening work under a closed parent */
     ISSUEZ_PROBLEM_MILESTONE_CLOSED = 20, /* completed or retired */
     ISSUEZ_PROBLEM_MILESTONE_OPEN_WORK = 21,
-    ISSUEZ_PROBLEM_DUPLICATE_NUMBER = 22,
+    ISSUEZ_PROBLEM_DUPLICATE_NUMBER = 22, /* no longer reported (X-Number isn't written any more) */
     ISSUEZ_PROBLEM_CONFLICT = 23, /* concurrent setters disagree (reads) */
     ISSUEZ_PROBLEM_INVALID_STORED_VALUE = 24, /* a stored value that doesn't parse (reads) */
     ISSUEZ_PROBLEM_PENDING_EVENT = 25, /* an event whose comment hasn't arrived (reads) */
@@ -416,7 +416,7 @@ void issuez_problems_free(issuez_problems *p);
  *   ESTIMATE                   SET num (minutes), CLEAR
  *   LOCKED                     SET num (0/1), str (reason)
  *   DELETED                    SET num (0/1): soft delete and restore
- *   NUMBER                     SET num, write-once
+ *   NUMBER                     refused: forges number issues (forge IDs)
  *   MILESTONE_STATUS           SET num (issuez_milestone_status)
  *   EXTRA                      SET name, str ("" clears)
  * DESCRIPTION on create is the body; on update a description-edit event,
@@ -453,6 +453,8 @@ typedef enum issuez_opt {
     /* update: str, an issue's full UUID. The issue goes right before that one in your order, among the issues of its board column, its key (RANK) chosen to fit, with the other changes; not with RANK, a comment event, a reaction or DELETED */
     ISSUEZ_OPT_RANK_BEFORE = 266,
     ISSUEZ_OPT_RANK_AFTER = 267, /* update: str. As RANK_BEFORE, right after that issue */
+    /* writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit. How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY) */
+    ISSUEZ_OPT_PROVIDER_ID = 268,
     ISSUEZ_OPT_Q_DONE = 512, /* query: num 0 not done (default), 1 done, -1 any */
     ISSUEZ_OPT_Q_DELETED = 513, /* query: num 0 (default), 1, -1 */
     ISSUEZ_OPT_Q_STATE = 514, /* query: ADD str; members OR */
@@ -498,6 +500,8 @@ typedef enum issuez_opt {
     ISSUEZ_OPT_ALLOW_PURGE = 1286,
     /* push check: ADD str, the pusher's UUIDs: under the author policy, a new commit's X-Author-Id must be one */
     ISSUEZ_OPT_PUSHER_USER_ID = 1287,
+    /* push check: str, the host's own repository as a forge ("forgejo:git.example.com/o/r"): its issue numbers are Provider-IDs naming it, which only the host writes unless ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet */
+    ISSUEZ_OPT_HOST_REPOSITORY = 1288,
 } issuez_opt;
 
 typedef struct issuez_op {
@@ -653,9 +657,10 @@ typedef enum issuez_kind {
 #define ISSUEZ_UUID_BUFSIZE 37
 
 /*
- * User input to a UUID: a full UUID, a unique prefix ("a7f3"), a number
- * ("#12"), or for milestones a name. Exactly one, or NOT_FOUND / AMBIGUOUS.
- * Writes the UUID and a NUL into buf (ISSUEZ_UUID_BUFSIZE bytes).
+ * User input to a UUID: a full UUID, a unique prefix ("a7f3"), a forge ID
+ * ("gh#40", "#40" on the default mirror, "github:owner/repo#40"), or for
+ * milestones a name. Exactly one, or NOT_FOUND / AMBIGUOUS. Writes the UUID and
+ * a NUL into buf (ISSUEZ_UUID_BUFSIZE bytes).
  */
 issuez_code issuez_resolve_one(issuez_repo *repo, issuez_kind kind, issuez_str input,
                                issuez_cancel *cancel, char *buf, issuez_error **err);
@@ -744,7 +749,8 @@ typedef enum issuez_priority {
 typedef struct issuez_issue_info {
     issuez_str id;
     issuez_oid tip; /* pass as expect */
-    bool has_number; /* false: no number yet, and number is 0 */
+    /* its number on the default mirror's forge (.gitissuez: the only mirror, or [mirrors] default), what #n names; false and 0 when it isn't there */
+    bool has_number;
     uint64_t number;
     issuez_str format_version;
     uint32_t commit_count;
@@ -798,6 +804,25 @@ const issuez_person *issuez_issue_assignee_at(const issuez_issue *i, size_t k);
 size_t issuez_issue_blocker_count(const issuez_issue *i);
 
 issuez_str issuez_issue_blocker_at(const issuez_issue *i, size_t k);
+
+/*
+ * An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its
+ * Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors
+ * are read when the repo is opened.
+ */
+typedef struct issuez_forge_id {
+    issuez_str mirror; /* the mirror's name in .gitissuez */
+    issuez_str label; /* what it is shown with: the mirror's alias, else its name (gh in gh#40) */
+    uint64_t number; /* the issue's number on that forge */
+    issuez_str url; /* the issue's page there */
+} issuez_forge_id;
+
+size_t issuez_issue_forge_id_count(const issuez_issue *i);
+
+/*
+ * Borrowed from i. NULL out of range.
+ */
+const issuez_forge_id *issuez_issue_forge_id_at(const issuez_issue *i, size_t k);
 
 /*
  * Fields this library doesn't interpret (X-Forgejo-* and others).
@@ -959,6 +984,7 @@ typedef enum issuez_sort {
     ISSUEZ_SORT_UNKNOWN = 0,
     ISSUEZ_SORT_CREATED = 1,
     ISSUEZ_SORT_UPDATED = 2,
+    /* the number on the default mirror's forge (issuez_issue_info.number) */
     ISSUEZ_SORT_NUMBER = 3,
     ISSUEZ_SORT_PRIORITY = 4,
     ISSUEZ_SORT_DUE_DATE = 5,
@@ -1263,7 +1289,8 @@ typedef struct issuez_push_verdict {
     uint32_t action; /* issuez_push_action */
     bool accept;
     const issuez_problems *problems; /* why not, or what to flag (author mismatch under WARN) */
-    bool needs_number; /* a new issue without one */
+    /* with HOST_REPOSITORY: an issue without a Provider-ID naming it after the push, to give a number (SET PROVIDER_ID) once the push is in; false without HOST_REPOSITORY */
+    bool needs_number;
     bool touches_locked; /* adds commits to a locked issue */
     size_t commit_count; /* new commits */
     /* issues: the new commits as timeline entries, see issuez_push_verdict_entry_at; 0 for other kinds */
@@ -1723,6 +1750,13 @@ static inline issuez_op issuez_opt_pusher_user_id(issuez_str v) {
     o.str = v;
     return o;
 }
+static inline issuez_op issuez_opt_host_repository(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_HOST_REPOSITORY;
+    o.str = v;
+    return o;
+}
 static inline issuez_op issuez_opt_object_dir(issuez_str v) {
     issuez_op o = ISSUEZ_OP_INIT;
     o.verb = ISSUEZ_OP_SET;
@@ -1812,6 +1846,13 @@ static inline issuez_op issuez_set_original_id(issuez_str v) {
     issuez_op o = ISSUEZ_OP_INIT;
     o.verb = ISSUEZ_OP_SET;
     o.target = ISSUEZ_OPT_ORIGINAL_ID;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_set_provider_id(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_PROVIDER_ID;
     o.str = v;
     return o;
 }

@@ -345,11 +345,9 @@ func TestWithCacheIssues(t *testing.T) {
 
 func TestRepo_ResolveOne_forms(t *testing.T) {
 	ctx := t.Context()
-	r := newRepo(t)
-	w, err := r.Create(ctx, new(issuez.Edit).SetTitle("Numbered").SetNumber(12), ada)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, dir := mirroredRepo(t)
+	w := create(t, r, "Numbered")
+	exported(t, dir, w.ID, 12)
 	m, err := r.CreateMilestone(ctx, new(issuez.MilestoneEdit).SetName("v1.0"), ada)
 	if err != nil {
 		t.Fatal(err)
@@ -363,6 +361,8 @@ func TestRepo_ResolveOne_forms(t *testing.T) {
 		{"uuid", issuez.KindIssue, w.ID, w.ID},
 		{"prefix", issuez.KindIssue, w.ID[:8], w.ID},
 		{"number", issuez.KindIssue, "#12", w.ID},
+		{"forge ID", issuez.KindIssue, "gh#12", w.ID},
+		{"provider ID", issuez.KindIssue, "github:acme/app#12", w.ID},
 		{"no number", issuez.KindIssue, "#13", ""},
 		{"milestone name", issuez.KindMilestone, "v1.0", m.ID},
 		{"milestone prefix", issuez.KindMilestone, m.ID[:8], m.ID},
@@ -386,11 +386,9 @@ func TestRepo_ResolveOne_forms(t *testing.T) {
 
 func TestRepo_ResolveOne(t *testing.T) {
 	ctx := t.Context()
-	r := newRepo(t)
-	w, err := r.Create(ctx, new(issuez.Edit).SetTitle("Numbered").SetNumber(7), ada)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, dir := mirroredRepo(t)
+	w := create(t, r, "Numbered")
+	exported(t, dir, w.ID, 7)
 	if id, err := r.ResolveOne(ctx, issuez.KindIssue, "#7"); err != nil || id != w.ID {
 		t.Errorf("#7: %q %v", id, err)
 	}
@@ -461,11 +459,9 @@ func TestWithEnvOverrides(t *testing.T) {
 
 func TestRepo_ResolveNumber(t *testing.T) {
 	ctx := t.Context()
-	r := newRepo(t)
-	w, err := r.Create(ctx, new(issuez.Edit).SetTitle("Numbered").SetNumber(12), ada)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, dir := mirroredRepo(t)
+	w := create(t, r, "Numbered")
+	exported(t, dir, w.ID, 12)
 	if id, err := r.ResolveNumber(ctx, 12); err != nil || id != w.ID {
 		t.Errorf("12: %q %v", id, err)
 	}

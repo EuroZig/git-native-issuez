@@ -5,6 +5,8 @@ package e2e_test
 import (
 	"strings"
 	"testing"
+
+	"github.com/EuroZig/git-native-issuez/bindings/go/issuez"
 )
 
 // syncFails runs `git issue sync` in a client, which the hub's hook must
@@ -58,9 +60,16 @@ func TestPreReceive(t *testing.T) {
 	})
 
 	t.Run("client number", func(t *testing.T) {
+		// Its number on the host's own repository, given by a client.
+		git(t, hub, "config", "e2ehook.hostRepository", hubRepository)
+		defer git(t, hub, "config", "--unset", "e2ehook.hostRepository")
 		c := newClient(t, hub, "Ada")
-		create(t, c, "Numbered by the client", "--number", "5")
-		syncFails(t, c, "numbers are the host's to give")
+		id := create(t, c, "Numbered by the client")
+		r := openHost(t, c)
+		if _, err := r.Update(bg, id, new(issuez.Edit).SetProviderID(hubRepository+"#5"), host); err != nil {
+			t.Fatal(err)
+		}
+		syncFails(t, c, "the host gives its numbers")
 	})
 
 	t.Run("purge", func(t *testing.T) {

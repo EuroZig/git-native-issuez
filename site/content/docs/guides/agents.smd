@@ -9,18 +9,43 @@
 [Model Context Protocol](https://modelcontextprotocol.io), on stdio. It is
 part of the default (full) flavor.
 
-# [Claude Code]($heading.id('claude-code'))
+# [Claude Code, Codex and OpenCode]($heading.id('claude-code'))
 
-Once, for every project:
+Choose your client (user-wide by default):
 
 ```console
-$ git issue mcp install
+$ git issue mcp install --client claude
+$ git issue mcp install --client codex
+$ git issue mcp install --client opencode
 ```
 
-That registers the server with `claude mcp add`, by its absolute path.
-`--scope local` registers it for the current project only; `--scope
-project` writes it to the repository's `.mcp.json`, to commit, so everyone
-working on it gets the server.
+The default is Claude Code and user scope, so `git issue mcp install`
+still works. Each uses the client's own CLI and a stable absolute path to
+`git-issue`, preserving other settings. The OpenCode installer targets
+OpenCode 2.
+
+| Client | Automatic scopes | Project config |
+| --- | --- | --- |
+| Claude Code | `user`, `local`, `project` | `.mcp.json` |
+| Codex | `user` | `.codex/config.toml`, using `--print` |
+| OpenCode 2 | `user`, `project` | `opencode.json(c)` |
+
+`--scope project` writes a portable `git issue mcp` command at the work
+tree's top, so it works for everyone. Claude's `--scope local` registers
+it just for you in that project. Unsupported scopes fail explicitly.
+
+`--client codex --print` prints TOML for Codex's user configuration. For a
+shared project, merge the output of this command into `.codex/config.toml`
+(Codex loads it only for trusted projects):
+
+```console
+$ git issue mcp install --client codex --scope project --print
+```
+
+`--client opencode --print` prints OpenCode 2 JSON with a local server
+under `mcp.servers`, its command and arguments in one array. `--print`
+changes nothing and needs no installed client. `--name` changes the
+server's name.
 
 # [Other clients]($heading.id('other-clients'))
 

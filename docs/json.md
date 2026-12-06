@@ -40,6 +40,10 @@ Conventions:
 {
   "id": "bd787fc5-d633-489d-b44f-c93a8f1dba8a",
   "short_id": "bd787fc",
+  "forge_ids": [
+    { "mirror": "github", "label": "gh", "id": "gh#40", "number": 40,
+      "url": "https://github.com/acme/app/issues/40" }
+  ],
   "title": "Login broken",
   "state": "open",
   "deleted": false,
@@ -68,6 +72,7 @@ Conventions:
   "reactions": [{ "comment": null, "emoji": ":+1:", "users": ["ada@example.com"] }],
   "closed": null,
   "effective_milestone_id": "95586de8-b8e3-47c9-ba85-887af6b78eba",
+  "effective_milestone": "v1.0",
   "effective_workflow": "in-progress",
   "progress": { "closed": 1, "total": 3 },
   "blocked": false,
@@ -75,13 +80,25 @@ Conventions:
 }
 ```
 
+- `forge_ids` are the issue's IDs on the forges `.gitissuez` mirrors it to
+  ([config.md](config.md)), from the `Provider-ID`s in its history, in the
+  order `.gitissuez` lists the mirrors: `mirror` is the mirror's name,
+  `label` its alias or else its name, `id` the two as shown (`gh#40`),
+  `number` the issue's number there and `url` its page. Empty without
+  `.gitissuez` or when the issue isn't on a mirror yet.
 - `assignee` is the email, also for the `<uuid> <email>` form.
   `assignees` lists everyone assigned, by email (format.md §3); `assignee`
   is one of them, usually the first, `null` when there are none.
-- `milestone` is the readable text. `milestone_id` is the catalog link as
-  written; `effective_milestone_id` follows `inherit` up the parent chain.
-- `number` is the issue's number in its host (`X-Number`), `null` when it
-  has none. `locked`, `lock_reason` and `ref` are `X-Locked`,
+- `milestone` is the name of the milestone `milestone_id` links, as it is
+  called now, also where the copy each issue keeps in `fields` is older
+  (a rename before 0.8.0, or one a client before it made). Without a link, or one that names no milestone, it
+  is the text as written. `effective_milestone_id` follows `inherit` up the
+  parent chain, and `effective_milestone` is its name.
+- `number` is the issue's number on the default mirror's forge (the only
+  mirror in `.gitissuez`, or `[mirrors] default`), what `#n` names; `null`
+  when it isn't there or there is no default. `forge_ids` has every
+  forge's. `X-Number`, which clients before 0.8.0 wrote, isn't read for it.
+  `locked`, `lock_reason` and `ref` are `X-Locked`,
   `X-Lock-Reason` and `X-Ref`.
 - `rank` is `X-Rank`, the issue's key in an order set by hand, as on the
   board: keys compare as bytes; null when it has none, and those come after.
@@ -110,8 +127,9 @@ Conventions:
   machine-readable name; `description` is the text `ls --problems` prints.
 - `ls --json` and `search --json` issues have no `description` or `comments`.
   `search --json` issues also have no projection fields
-  (`effective_milestone_id`, `effective_workflow`, `progress`, `blocked`,
-  `problems`).
+  (`effective_milestone_id`, `effective_milestone`, `effective_workflow`,
+  `progress`, `blocked`, `problems`), and their `milestone` is the text as
+  written.
 
 With `show --json`, the issue also has:
 
@@ -256,7 +274,7 @@ next merge.
       "new_comments": 2,
       "state": null,
       "state_diverged": false,
-      "x_number": 12,
+      "x_number": null,
       "number_taken": false
     }
   ]
@@ -265,8 +283,9 @@ next merge.
 
 `action` is `create`, `update` or `unchanged`; `id` the issue here, for
 updates; `state` the remote close (`closed`) or reopen (`open`) an update
-follows, and `state_diverged` true when it differs but was changed here;
-`x_number` the number it gets.
+follows, and `state_diverged` true when it differs but was changed here.
+`x_number` (always `null`) and `number_taken` (always `false`) are left
+from when imports gave numbers (`X-Number`), for scripts.
 
 Without `--dry-run`, what it did:
 
@@ -286,7 +305,7 @@ Without `--dry-run`, what it did:
       "comments": 2,
       "comments_skipped": 0,
       "state": null,
-      "x_number": 12,
+      "x_number": null,
       "number_taken": false,
       "labels_dropped": []
     }

@@ -62,7 +62,7 @@ const World = struct {
         // Pull requests take numbers on GitHub: numbers differ.
         w.forges[0].next_number = 3;
         w.targets = .{
-            .{ .name = "github", .forge = &w.forges[0], .primary = true },
+            .{ .name = "github", .forge = &w.forges[0], .is_default = true },
             .{ .name = "codeberg", .forge = &w.forges[1] },
         };
     }

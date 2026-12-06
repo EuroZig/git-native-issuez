@@ -12,13 +12,18 @@ import (
 	"github.com/EuroZig/git-native-issuez/bindings/go/issuez"
 )
 
-// TestNumbersAfterReceive: the hook reports new issues as needing a
-// number; once the push is in, the host gives them numbers, and clients
-// see and resolve #N after their next sync.
+// The hub as a forge: its numbers are Provider-IDs naming it.
+const hubRepository = "forgejo:git.example.com/acme/app"
+
+// TestNumbersAfterReceive: with the host's repository in the policy, the
+// hook reports new issues as needing a number; once the push is in, the
+// host records each one's (SetProviderID), and clients that name the hub
+// in .gitissuez see and resolve #N after their next sync.
 func TestNumbersAfterReceive(t *testing.T) {
 	hub := newHub(t)
-	installHook(t, hub, nil)
+	installHook(t, hub, map[string]string{"hostRepository": hubRepository})
 	ada := newClient(t, hub, "Ada")
+	mirrorHub(t, ada)
 	first := create(t, ada, "First")
 	second := create(t, ada, "Second")
 	cli(t, ada, "sync", "origin")
@@ -36,19 +41,22 @@ func TestNumbersAfterReceive(t *testing.T) {
 	numbers := map[string]uint64{}
 	for k, id := range pending {
 		n := uint64(k + 1)
-		if _, err := r.Update(bg, id, new(issuez.Edit).SetNumber(n), host); err != nil {
+		pid := hubRepository + "#" + strconv.FormatUint(n, 10)
+		if _, err := r.Update(bg, id, new(issuez.Edit).SetProviderID(pid), host); err != nil {
 			t.Fatal(err)
 		}
 		numbers[id] = n
 	}
 	for _, id := range []string{first, second} {
-		got, err := r.ResolveOne(bg, issuez.KindIssue, "#"+strconv.FormatUint(numbers[id], 10))
+		pid := hubRepository + "#" + strconv.FormatUint(numbers[id], 10)
+		got, err := r.ResolveOne(bg, issuez.KindIssue, pid)
 		if err != nil || got != id {
-			t.Errorf("host resolves #%d to %q: %v", numbers[id], got, err)
+			t.Errorf("host resolves %s to %q: %v", pid, got, err)
 		}
 	}
 
 	bob := newClient(t, hub, "Bob")
+	mirrorHub(t, bob)
 	for _, c := range []string{ada, bob} {
 		cli(t, c, "sync", "origin")
 		for _, id := range []string{first, second} {
@@ -69,5 +77,25 @@ func TestNumbersAfterReceive(t *testing.T) {
 	}
 	if got := strings.Fields(string(data)); len(got) != 3 || got[2] != third {
 		t.Errorf("needs a number after the second push: %v", got)
+	}
+
+	// A client may not number on the host itself.
+	fourth := create(t, bob, "Fourth")
+	bobRepo := openHost(t, bob)
+	if _, err := bobRepo.Update(bg, fourth, new(issuez.Edit).SetProviderID(hubRepository+"#9"), host); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := gitTry(bob, env(), "issue", "sync", "origin"); err == nil {
+		t.Errorf("a client's own number on the host was taken: %s", out)
+	}
+}
+
+// mirrorHub names the hub as the client's only forge in .gitissuez, so
+// #N is the hub's number.
+func mirrorHub(t *testing.T, dir string) {
+	t.Helper()
+	cfg := "[mirror \"hub\"]\n\turl = " + hubRepository + "\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitissuez"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

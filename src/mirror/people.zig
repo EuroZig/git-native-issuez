@@ -3,7 +3,7 @@
 //! addresses) that no `[person]` names yet, grouped by the name they
 //! came with. The output is the same for the same issues, whatever order
 //! they load in: people by name, each one's logins in the mirrors' order
-//! in `.gitissuez`, the section named after the primary's login (else
+//! in `.gitissuez`, the section named after the default mirror's login (else
 //! the first mirror's), so pasting it twice gives the same text.
 
 const std = @import("std");
@@ -53,7 +53,7 @@ pub fn suggest(
         for (cfg.mirrors, seen.logins) |m, maybe| {
             const login = maybe orelse continue;
             try logins.append(arena, .{ .mirror = m.name, .login = login });
-            if (m.primary or key == null) key = login;
+            if (m.is_default or key == null) key = login;
         }
         // Another section's name already: the login with a number.
         var unique = key.?;
@@ -126,13 +126,13 @@ pub fn write(w: *std.Io.Writer, suggestions: []const Suggestion) std.Io.Writer.E
 
 const testing = std.testing;
 
-test "suggest: by name, logins in the mirrors' order, keyed by the primary's" {
+test "suggest: by name, logins in the mirrors' order, keyed by the default's" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const cfg = try repo_config.parse(a,
         \\[mirrors]
-        \\    primary = codeberg
+        \\    default = codeberg
         \\[mirror "github"]
         \\    url = github:acme/app
         \\[mirror "codeberg"]

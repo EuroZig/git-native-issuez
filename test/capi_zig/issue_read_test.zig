@@ -53,7 +53,6 @@ const Rich = struct {
             c.issuez_set_start_date(.{ .year = 2026, .month = 11, .day = 1 }),
             c.issuez_set_due_date(.{ .year = 2026, .month = 12, .day = 1 }),
             c.issuez_set_estimate(90),
-            c.issuez_set_number(7),
             c.issuez_set_extra(fixture.str("X-Forgejo-Project"), fixture.str("3")),
             fixture.opStr(c.ISSUEZ_OPT_ORIGINAL_AUTHOR, c.ISSUEZ_OP_SET, "octo@github"),
             fixture.opStr(c.ISSUEZ_OPT_ORIGINAL_ID, c.ISSUEZ_OP_SET, "gh-12"),
@@ -257,7 +256,6 @@ test "issuez_issue_info_of: every value of a closed, locked issue" {
         c.issuez_set_start_date(.{ .year = 2026, .month = 11, .day = 1 }),
         c.issuez_set_due_date(.{ .year = 2027, .month = 12, .day = 31 }),
         c.issuez_set_estimate(90),
-        c.issuez_set_number(7),
         fixture.opStr(c.ISSUEZ_OPT_ORIGINAL_AUTHOR, c.ISSUEZ_OP_SET, "octo@github"),
         fixture.opStr(c.ISSUEZ_OPT_ORIGINAL_ID, c.ISSUEZ_OP_SET, "gh-12"),
     };
@@ -310,8 +308,8 @@ test "issuez_issue_info_of: every value of a closed, locked issue" {
     const ref = try std.fmt.allocPrint(r.arena(), "refs/issues/{s}", .{id_buf});
     const want_tip = try r.git(&.{ "rev-parse", ref });
     try testing.expectEqualStrings(want_tip, fixture.oidHex(info.*.tip)[0..want_tip.len]);
-    try testing.expect(info.*.has_number);
-    try testing.expectEqual(@as(u64, 7), info.*.number);
+    // No mirror in .gitissuez: no number (issuez_issue_forge_id_at's test).
+    try testing.expect(!info.*.has_number);
     try expect.str("1", info.*.format_version);
     try testing.expectEqual(@as(u32, 3), info.*.commit_count);
     try expect.str("Login page crashes", info.*.title);
@@ -396,15 +394,14 @@ test "issuez_issue_info_of: each optional is there on its own, an estimate of 0 
     try testing.expectEqual(@as(u32, 0), a.*.estimate_minutes);
     try testing.expectEqual(@as(i16, 2026), a.*.due_date.year);
     try testing.expectEqual(@as(i16, 0), a.*.start_date.year);
-    const numbered = try fixture.create(h, &.{
-        c.issuez_set_title(fixture.str("Numbered")),
-        c.issuez_set_number(3),
+    const started = try fixture.create(h, &.{
+        c.issuez_set_title(fixture.str("Started")),
         c.issuez_set_start_date(.{ .year = 2026, .month = 11, .day = 1 }),
     });
-    const second = try fixture.load(h, numbered.idStr());
+    const second = try fixture.load(h, started.idStr());
     defer c.issuez_issue_free(second);
     const b = c.issuez_issue_info_of(second);
-    try testing.expect(b.*.has_number and !b.*.has_estimate_minutes);
+    try testing.expect(!b.*.has_estimate_minutes);
     try testing.expectEqual(@as(i16, 2026), b.*.start_date.year);
     try testing.expectEqual(@as(i16, 0), b.*.due_date.year);
 }
@@ -748,4 +745,60 @@ test "issuez_entry_change_at: one change per field, unsaid values filled in, typ
     const state = changeOf(changesAt(i, 5), c.ISSUEZ_FIELD_STATE).?;
     try expect.str("open", state.old_value);
     try testing.expect(!state.old_done and state.new_done);
+}
+
+// covers: issuez_issue_forge_id_count, issuez_issue_forge_id_at
+test "issuez_issue_forge_id_at: the forge IDs .gitissuez's mirrors name, alias first" {
+    var r = try fixture.Repo.init(.{});
+    defer r.deinit();
+    try r.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.gitissuez",
+        .data = "[mirrors]\n\tdefault = github\n" ++
+            "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" ++
+            "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+    });
+    // The mirrors are read when the repo is opened.
+    const h = try r.open(&.{});
+    defer c.issuez_repo_close(h);
+    const x = try fixture.titled(h, "Mirrored");
+    try fixture.foreignCommit(&r, x.idSlice(), "Record export to GitHub #40\n\n" ++
+        "Provider-ID: github:acme/app#40\n");
+    try fixture.foreignCommit(&r, x.idSlice(), "Record export to Codeberg #7\n\n" ++
+        "Provider-ID: forgejo:acme/app#7\n");
+    try fixture.foreignCommit(&r, x.idSlice(), "Imported\n\nProvider-ID: github:other/x#1\n");
+
+    const i = try fixture.load(h, x.idStr());
+    defer c.issuez_issue_free(i);
+    try testing.expectEqual(@as(usize, 2), c.issuez_issue_forge_id_count(i));
+    const gh = c.issuez_issue_forge_id_at(i, 0).?;
+    try expect.str("github", gh.*.mirror);
+    try expect.str("gh", gh.*.label);
+    try testing.expectEqual(@as(u64, 40), gh.*.number);
+    try expect.str("https://github.com/acme/app/issues/40", gh.*.url);
+    const cb = c.issuez_issue_forge_id_at(i, 1).?;
+    try expect.str("codeberg", cb.*.label);
+    try testing.expectEqual(@as(u64, 7), cb.*.number);
+    try testing.expect(c.issuez_issue_forge_id_at(i, 2) == null);
+    // The default mirror's is its number, what #40 names.
+    const info = c.issuez_issue_info_of(i);
+    try testing.expect(info.*.has_number);
+    try testing.expectEqual(@as(u64, 40), info.*.number);
+    var buf: [c.ISSUEZ_UUID_BUFSIZE]u8 = undefined;
+    for ([_][]const u8{ "#40", "gh#40", "codeberg#7" }) |forge_id| {
+        try expect.code(c.ISSUEZ_OK, c.issuez_resolve_one(
+            h,
+            c.ISSUEZ_KIND_ISSUE,
+            fixture.str(forge_id),
+            null,
+            &buf,
+            null,
+        ), null);
+        try testing.expectEqualStrings(x.idSlice(), std.mem.sliceTo(&buf, 0));
+    }
+    try testing.expectEqual(@as(usize, 0), c.issuez_issue_forge_id_count(null));
+
+    // Without .gitissuez: none.
+    const plain = try fixture.load(r.handle, x.idStr());
+    defer c.issuez_issue_free(plain);
+    try testing.expectEqual(@as(usize, 0), c.issuez_issue_forge_id_count(plain));
 }

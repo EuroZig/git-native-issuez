@@ -36,6 +36,8 @@ pub const Options = struct {
 pub const MilestoneInfo = struct {
     id: []const u8,
     status: fields_fmt.MilestoneStatus,
+    /// Its current name; "" when not known.
+    name: []const u8 = "",
 };
 
 pub const Problem = struct {
@@ -82,7 +84,8 @@ pub const Problem = struct {
         /// `X-Milestone-Id` names no milestone we know.
         milestone_missing,
         milestone_retired,
-        /// Another issue has the same `X-Number` (clones gave it twice).
+        /// No longer reported: `X-Number` isn't written any more. Kept so
+        /// the kinds keep their values.
         duplicate_number,
         /// Open work in a completed milestone.
         open_in_completed_milestone,
@@ -251,6 +254,40 @@ pub const Projection = struct {
         return out.items;
     }
 
+    /// The current name of milestone `id`, null when the options don't
+    /// name it.
+    pub fn milestoneNameOf(p: *const Projection, id: []const u8) ?[]const u8 {
+        for (p.options.milestones orelse return null) |m| {
+            if (std.mem.eql(u8, m.id, id)) return if (m.name.len > 0) m.name else null;
+        }
+        return null;
+    }
+
+    /// The name of issue `i`'s effective milestone, an inherited one
+    /// included: the milestone's current name, not the copy an issue
+    /// keeps in `Milestone`, which may be older (a rename before 0.8.0, or
+    /// by an older client). That copy only where there is no link, or the
+    /// link doesn't resolve.
+    pub fn milestoneName(p: *const Projection, i: u32) ?[]const u8 {
+        if (p.milestone[i]) |id| if (p.milestoneNameOf(id)) |name| return name;
+        return p.issues[i].milestone;
+    }
+
+    /// The name of the milestone issue `i` links itself
+    /// (`X-Milestone-Id`), not an inherited one: its current name, else the
+    /// `Milestone` text as written.
+    pub fn ownMilestoneName(p: *const Projection, i: u32) ?[]const u8 {
+        if (p.issues[i].milestone_id) |id| if (p.milestoneNameOf(id)) |name| return name;
+        return p.issues[i].milestone;
+    }
+
+    /// Whether issue `i`'s effective milestone comes from a parent.
+    pub fn milestoneInherited(p: *const Projection, i: u32) bool {
+        const eff = p.milestone[i] orelse return false;
+        const own = p.issues[i].milestone_id orelse return true;
+        return !std.mem.eql(u8, own, eff);
+    }
+
     pub fn problemsOf(p: *const Projection, i: u32) []const Problem {
         return p.problems_of[i];
     }
@@ -289,38 +326,6 @@ pub fn build(arena: Allocator, issues: []const Issue, options: Options) Allocato
             try problems.append(arena, .{ .id = issue.id, .kind = .pending_event }),
     };
 
-    // The same number twice: each one names the other.
-    var by_number: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
-    for (issues) |issue| {
-        if (issue.deleted) continue;
-        const num = issue.number orelse continue;
-        const gop = try by_number.getOrPut(arena, num);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = issue.id;
-            continue;
-        }
-        const value = try std.fmt.allocPrint(arena, "{d}", .{num});
-        try problems.append(
-            arena,
-            .{
-                .id = issue.id,
-                .kind = .duplicate_number,
-                .other = gop.value_ptr.*,
-                .key = "X-Number",
-                .value = value,
-            },
-        );
-        try problems.append(
-            arena,
-            .{
-                .id = gop.value_ptr.*,
-                .kind = .duplicate_number,
-                .other = issue.id,
-                .key = "X-Number",
-                .value = value,
-            },
-        );
-    }
     for (issues) |issue| for (issue.invalid_fields) |f| try problems.append(arena, .{
         .id = issue.id,
         .kind = .invalid_value,

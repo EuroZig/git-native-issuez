@@ -31,9 +31,12 @@ pub const instructions =
     \\Issues of the git repository, stored in git refs (refs/issues/*) in the
     \\git-native-issue format and shared with `git issue` and every clone.
     \\Issue IDs are UUIDs; a unique prefix (the 7-character short_id, say) is
-    \\enough. Every change is a commit, nothing is rewritten. Writes take an
-    \\optional expect_version (an issue's `version`): if the issue changed since,
-    \\the write fails instead of overwriting. Sync with remotes is not done
+    \\enough. An issue's forge ID names it too, wherever an ID is taken: gh#40
+    \\(a .gitissuez mirror's alias or name, as in forge_ids), #40 on the
+    \\default mirror, or a full Provider-ID. Every change is a commit, nothing
+    \\is rewritten. Writes take an optional expect_version (an issue's
+    \\`version`): if the issue changed since, the write fails instead of
+    \\overwriting. Sync with remotes is not done
     \\here: run `git issue sync <remote>`. Every tool takes an optional repo,
     \\an absolute path to the repository; without it, the server's repository
     \\(the directory the client started it in). Pass repo when working in
@@ -45,6 +48,18 @@ pub const instructions =
 // Results. The field names follow `git issue --json` (docs/json.md).
 
 pub const Person = struct { name: []const u8, email: []const u8 };
+
+/// An issue's ID on a mirror's forge.
+pub const ForgeId = struct {
+    /// The mirror's name in `.gitissuez`.
+    mirror: []const u8,
+    /// Its alias, else its name.
+    label: []const u8,
+    /// `gh#40`.
+    id: []const u8,
+    number: u64,
+    url: []const u8,
+};
 
 pub const Conflict = struct {
     /// A field name, `Description` or `Comment <id>`.
@@ -88,8 +103,11 @@ pub const Issue = struct {
     assignee: ?[]const u8 = null,
     /// Everyone assigned, by email; `assignee` is the first.
     assignees: []const []const u8 = &.{},
-    /// `#number`, when it has one.
+    /// Its number on the default mirror's forge (`forge_ids`), when it
+    /// is there. Kept for scripts; `forge_ids` has every forge's.
     number: ?u64 = null,
+    /// Its IDs on the forges `.gitissuez` mirrors it to (`gh#40`).
+    forge_ids: []const ForgeId = &.{},
     locked: bool = false,
     lock_reason: ?[]const u8 = null,
     /// The branch or tag it is about.
@@ -114,6 +132,8 @@ pub const Issue = struct {
     attachments: usize,
     /// Follows `inherit` up the parent chain.
     effective_milestone_id: ?[]const u8 = null,
+    /// Its name now, also when inherited.
+    effective_milestone: ?[]const u8 = null,
     /// Includes the default for open issues without one.
     effective_workflow: ?[]const u8 = null,
     /// Done and total leaves below it. Null without sub-issues.
@@ -266,7 +286,7 @@ pub const IdArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .repo = repo_description,
     };
 };
@@ -304,7 +324,6 @@ pub const CreateArgs = struct {
     labels: []const []const u8 = &.{},
     assignee: ?[]const u8 = null,
     assignees: []const []const u8 = &.{},
-    number: ?u64 = null,
     priority: ?core.Priority = null,
     milestone: ?[]const u8 = null,
     milestone_id: ?[]const u8 = null,
@@ -327,7 +346,6 @@ pub const CreateArgs = struct {
         .labels = "Labels, without commas.",
         .assignee = "An email.",
         .assignees = "More emails to assign.",
-        .number = number_description,
         .priority = "The priority.",
         .milestone = milestone_description,
         .milestone_id = milestone_id_description,
@@ -373,7 +391,7 @@ pub const CommentArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .text = "Markdown. The first line is the subject.",
         .original_author = original_author_description,
         .original_id = original_id_description,
@@ -383,7 +401,6 @@ pub const CommentArgs = struct {
 };
 
 const expect_description = "Fail if the issue's version is no longer this one.";
-const number_description = "The issue's number (#n), unique in this repository.";
 const comment_description = "A comment in the same commit (Markdown, first line the subject).";
 
 pub const EditArgs = struct {
@@ -396,7 +413,6 @@ pub const EditArgs = struct {
     assignee: ?[]const u8 = null,
     add_assignees: []const []const u8 = &.{},
     remove_assignees: []const []const u8 = &.{},
-    number: ?u64 = null,
     locked: ?bool = null,
     lock_reason: ?[]const u8 = null,
     ref: ?[]const u8 = null,
@@ -421,7 +437,7 @@ pub const EditArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .title = "The new title.",
         .description = "Replaces the description.",
         .labels = "Replaces every label.",
@@ -433,7 +449,6 @@ pub const EditArgs = struct {
         .locked = "Lock (true) or unlock (false) the conversation.",
         .lock_reason = "With locked true: why.",
         .ref = "The branch or tag it is about. Empty clears it.",
-        .number = number_description ++ " Only when it has none.",
         .priority = "low, medium, high or critical. Empty clears it.",
         .milestone = milestone_description ++ " Empty clears it, and stops inheriting one.",
         .milestone_id = milestone_id_description,
@@ -467,7 +482,7 @@ pub const ReactArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .emoji = "`:+1:` or the character itself.",
         .comment = "React to this comment (its ID or a unique prefix, see show_issue) " ++
             "instead of the issue.",
@@ -488,7 +503,7 @@ pub const StateArgs = struct {
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
-        .id = "The issue ID or a unique prefix.",
+        .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .state = "open, closed, or another state (letters, digits, - and _).",
         .reason = "Why it was closed: duplicate, wontfix, invalid or completed.",
         .fixed_by = "The commit that fixes it.",
@@ -664,6 +679,8 @@ pub fn Handler(comptime Repos: type) type {
             settings: issuez.Settings,
             /// The local rules check of a clone that sends through a forge.
             policy: ?*issuez.mirror.sender.Policy(B) = null,
+            /// `.gitissuez`'s mirrors, for the issues' forge IDs.
+            mirrors: []const issuez.repo_config.Mirror = &.{},
 
             /// `fail`, with the repo's limits and git's error output.
             fn fail(s: Session, ctx: *mcp.Context, e: anyerror) anyerror {
@@ -722,7 +739,16 @@ pub fn Handler(comptime Repos: type) type {
                     } else |_| {}
                 }
             }
-            return .{ .backend = backend, .repo = repo, .settings = settings, .policy = policy };
+            const cfg = issuez.repo_config.load(B, ctx.arena, backend) catch null;
+            // `gh#40` and `#40` name issues by their forge IDs.
+            if (cfg) |c| repo.mirrors = c.mirrors;
+            return .{
+                .backend = backend,
+                .repo = repo,
+                .settings = settings,
+                .policy = policy,
+                .mirrors = if (cfg) |c| c.mirrors else &.{},
+            };
         }
 
         fn close(h: *Self, s: Session) void {
@@ -967,7 +993,6 @@ pub fn Handler(comptime Repos: type) type {
                 .body = args.description,
                 .labels = args.labels,
                 .assignees = try people(ctx, args.assignee, args.assignees),
-                .number = args.number,
                 .priority = args.priority,
                 .milestone = ms.edit(),
                 .parent = if (args.parent) |p| (try resolveIssue(ctx, s, p)).id() else null,
@@ -1017,7 +1042,6 @@ pub fn Handler(comptime Repos: type) type {
                 .set_assignees = if (args.assignee) |a| try people(ctx, a, &.{}) else null,
                 .add_assignees = try people(ctx, null, args.add_assignees),
                 .remove_assignees = args.remove_assignees,
-                .number = args.number,
                 .locked = args.locked,
                 .lock_reason = args.lock_reason,
                 .ref = .fromInput(args.ref),
@@ -1311,6 +1335,23 @@ pub fn Handler(comptime Repos: type) type {
                 );
         }
 
+        fn forgeIds(
+            arena: Allocator,
+            mirrors: []const issuez.repo_config.Mirror,
+            provider_ids: []const []const u8,
+        ) ![]const ForgeId {
+            const ids = try issuez.forge_ids.of(arena, mirrors, provider_ids);
+            const out = try arena.alloc(ForgeId, ids.len);
+            for (ids, out) |f, *o| o.* = .{
+                .mirror = try text(arena, f.mirror),
+                .label = try text(arena, f.label),
+                .id = try std.fmt.allocPrint(arena, "{f}", .{f}),
+                .number = f.number,
+                .url = try text(arena, f.url),
+            };
+            return out;
+        }
+
         fn issueResult(
             arena: Allocator,
             s: Session,
@@ -1331,12 +1372,17 @@ pub fn Handler(comptime Repos: type) type {
                     if (i.assignee) |a| a.email else i.field("Assignee"),
                 ),
                 .assignees = try emails(arena, i.assignees),
-                .number = i.number,
+                .number = issuez.forge_ids.numberOnDefault(s.mirrors, i.provider_ids),
+                .forge_ids = try forgeIds(arena, s.mirrors, i.provider_ids),
                 .locked = i.locked,
                 .lock_reason = try optionalText(arena, i.lock_reason),
                 .ref = try optionalText(arena, i.ref),
                 .priority = try optionalText(arena, i.field("Priority")),
-                .milestone = try optionalText(arena, i.milestone),
+                // The linked milestone's name now, not the copy written.
+                .milestone = try optionalText(arena, if (proj.find(i.id)) |x|
+                    proj.ownMilestoneName(x)
+                else
+                    i.milestone),
                 .milestone_id = try optionalText(arena, i.milestone_id),
                 .parent = try optionalText(arena, i.parent),
                 .blocked_by = try texts(arena, i.blocked_by),
@@ -1365,6 +1411,7 @@ pub fn Handler(comptime Repos: type) type {
             }
             if (proj.find(i.id)) |idx| {
                 out.effective_milestone_id = try optionalText(arena, proj.milestone[idx]);
+                out.effective_milestone = try optionalText(arena, proj.milestoneName(idx));
                 out.effective_workflow = try optionalText(arena, proj.workflow(idx));
                 out.progress = proj.progress(idx);
                 out.blocked = proj.activelyBlocked(idx);

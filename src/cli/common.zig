@@ -365,6 +365,8 @@ pub fn openRepo(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
         return null;
     };
     ctx.settings = settings;
+    // `gh#40` and `#40` name issues by their forge IDs.
+    if (repo_config) |rc| repo.mirrors = rc.mirrors;
     // One listing of the issues per command, until a write.
     repo.call.listing = ctx.arena.create(engine.Repo(B).Listing) catch {
         _ = oom(ctx.err);
@@ -498,6 +500,18 @@ pub fn resolveOne(
         .one => |r| return r,
         .none => {
             err.print("error: issue '{s}' not found\n", .{prefix}) catch {};
+            // `#40` is the default mirror's: without one, name the forge.
+            const default = issuez.repo_config.RepoConfig.defaultOf(repo.mirrors);
+            if (prefix.len > 1 and prefix[0] == '#' and default == null) {
+                if (repo.mirrors.len == 0) err.writeAll(
+                    "hint: #n is an issue's number on the forge .gitissuez mirrors it to, " ++
+                        "and there is no .gitissuez mirror (X-Number isn't read since 0.8.0)\n",
+                ) catch {} else err.print(
+                    "hint: .gitissuez has several mirrors and no [mirrors] default: " ++
+                        "name the forge, {s}{s}\n",
+                    .{ repo.mirrors[0].label(), prefix },
+                ) catch {};
+            }
             return null;
         },
         .many => |matches| {
@@ -701,14 +715,6 @@ pub fn validateAssigneeLine(err: *std.Io.Writer, value: []const u8) bool {
 pub fn priorityOf(err: *std.Io.Writer, value: []const u8) ?issuez.format.core.Priority {
     return issuez.format.core.Priority.parse(value) orelse {
         err.writeAll("error: priority must be low, medium, high, or critical\n") catch {};
-        return null;
-    };
-}
-
-/// Null after printing why.
-pub fn numberOf(err: *std.Io.Writer, value: []const u8) ?u64 {
-    return issuez.format.fields.parseNumber(value) orelse {
-        err.writeAll("error: a number is a decimal from 1, without leading zeros\n") catch {};
         return null;
     };
 }

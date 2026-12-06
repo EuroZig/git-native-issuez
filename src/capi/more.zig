@@ -587,6 +587,11 @@ pub fn parsePushOps(a: Allocator, ops: []const api.Op, problems: *rt.Problems) !
                 else => try check.add(.unknown_target, "not an issuez_author_policy"),
             },
             .allow_numbers => policy.allow_numbers = op.num != 0,
+            .host_repository => policy.host_repository = issuez.import.contract.Repository
+                .parseUrl(s) catch blk: {
+                try check.add(.bad_format, "not forge:host/owner/repo");
+                break :blk null;
+            },
             .allow_purge => policy.allow_purge = op.num != 0,
             .object_dir => try vars.append(a, .{ "GIT_OBJECT_DIRECTORY", s }),
             .alternate_object_dirs => try vars.append(

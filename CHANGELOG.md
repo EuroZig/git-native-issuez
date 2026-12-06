@@ -8,6 +8,139 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-06
+
+The C API and the Go binding change (forge IDs replace `X-Number`): a
+minor release.
+
+### Added
+
+- `git issue mcp install --client claude|codex|opencode` registers the
+  server through the selected client's CLI (Claude remains the default).
+  OpenCode 2 supports user and project registration; Codex supports user
+  registration. `--print` emits each client's format: Claude JSON,
+  Codex TOML (also for manual project setup), or OpenCode 2 JSON.
+- Nix: the flake [EuroZig/nix-git-native-issuez](https://github.com/EuroZig/nix-git-native-issuez)
+  installs the release archives (`nix profile install
+  github:EuroZig/nix-git-native-issuez`, `#minimal` for the CLI only) on
+  Linux and Apple silicon. The release workflow updates and tags it.
+
+- `.gitissuez`: a mirror's `alias` (`[mirror "github"] alias = gh`), a
+  short name its issues' IDs will show with (`gh#40`) that names the
+  mirror wherever its name does (`--mirror gh`, `mirror status gh`,
+  `sync --issue gh#40`, `default = gh`). `git issue mirror add --alias`.
+- An issue's forge IDs: where `.gitissuez` mirrors it, the `Provider-ID`s
+  in its history give its number on each forge, shown with the mirror's
+  alias or name (`gh#40`). `show` prints them (`Forges:  gh#40,
+  codeberg#7`); `--json` and the MCP tools have `forge_ids` (`mirror`,
+  `label`, `id`, `number`, `url`); the C API `issuez_issue_forge_id_count`
+  and `issuez_issue_forge_id_at` (`issuez_forge_id`), the Go binding
+  `Issue.ForgeIDs`. The library's `forge_ids.of` does it for every front
+  end.
+- A host can number its issues as a forge: push checks take the host's
+  own repository (`issuez_opt_host_repository`, Go
+  `PushPolicy.HostRepository`); a client's `Provider-ID` naming it is
+  refused unless clients may number, and `needs_number` says which issues
+  have none there yet. The host records one with `ISSUEZ_OPT_PROVIDER_ID`
+  (Go `Edit.SetProviderID`): on the root of a new issue, or alone in an
+  update as a `Record export to Forgejo #12` commit.
+- The terminal UI shows an issue's forge IDs: a Forge column in the list,
+  on its card and in the issue (`gh#40`). In `F`, each forge's
+  `[x] show IDs` box (a click, or `v`) hides its IDs from the list and
+  cards for you (kept per repository in `tui.zon`), and ⏎ on a forge
+  sets its alias.
+- A forge ID names an issue wherever an ID is taken (the CLI, MCP, the C
+  API's `issuez_resolve_one`): `gh#40` by a mirror's alias or name,
+  `#40` on the default mirror, `github:owner/repo#40` as a
+  `Provider-ID`. The parents cache (`issuez-parents 3`) keeps each
+  issue's `Provider-ID`s for it, so the lookup loads no issue.
+
+### Changed
+
+- The primary mirror is now the default mirror: `[mirrors] default`
+  (`primary`, its old name, is still read and is dropped when `default`
+  is written), `mirror add --default` (`--primary` still works), and the
+  terminal UI's forge setup says Default. It is needed only with several
+  mirrors: the only one is the default without it, and adding the second
+  makes the first the default, so issues keep going where they went.
+  What the primary decided in a mirror run (whose logins `@mentions` are
+  in, where `#n` of an issue not on a forge links, the numbers commit
+  messages use without `commitNumbers`, the key `mirror people`
+  suggests, `auth login`'s default host) is now the default mirror's,
+  which with one mirror is that one. Clones before 0.8.0 don't read
+  `default` or `alias`: a `.gitissuez` they share keeps `primary` until
+  they update.
+- Without push access, your own issues go to `.gitissuez`'s mirror: with
+  several, the default, else the one on the remote's forge; with none, the
+  remote's forge. Before, a repository with one mirror
+  and no primary sent to the remote's forge, which no mirror brings
+  back. When none fits, sync and the terminal UI say why: the mirror
+  isn't trusted here, or several and no `[mirrors] default`. Sending as
+  you with push access follows the same rule.
+- Renaming a milestone (`milestone edit --name`, the TUI, MCP, the C API)
+  also writes the new name into each issue that links it, in the same
+  transaction (renamed and completed at once: right after it), so
+  upstream git-native-issue, which only reads that `Milestone` text,
+  shows the new name too (format.md §6). A clone that sends through a
+  forge renames too: the restatements aren't an edit the forge takes.
+- The terminal UI's help (`?`) is a table: one key per line in its own
+  column, what it does beside it, a section per view (the forge setup,
+  the sync panel and the milestones' filter have their own), notes set
+  apart.
+
+### Removed
+
+- `X-Number` is no longer written: an issue's numbers are its forge IDs
+  (`Provider-ID`), which the mirrors and imports record anyway, and `#n`
+  is the default mirror's number. Gone: `create`/`edit --number`, the MCP
+  tools' `number` argument, imports and mirrors giving the remote number,
+  the duplicate-number problem and the `number-<n>` guard. `--json`'s and
+  the MCP's `number` and the C API's `issuez_issue_info.number` are now
+  the default mirror's forge number (null or 0 without one), `show`
+  prints `Forges:` in place of `Number:`, and `ISSUEZ_FIELD_NUMBER`
+  (Go `Edit.SetNumber`) is refused. `import --no-numbers` is accepted and
+  does nothing; its `--json` keeps `x_number` (null) and `number_taken`
+  (false). An `X-Number` already in a history stays there: merges and
+  purges restate it as before, so clones of every version still write the
+  same commits. Issues numbered only by hand or by a host lose their `#n`.
+
+### Fixed
+
+- Mirror references keep their source URL when several mirrors have no
+  default. A run selecting only another mirror still translates references
+  through the configured default's numbers.
+- Push checks with `allow_numbers` reject duplicate host `Provider-ID`
+  numbers in one push, and a different host number for an already numbered
+  issue, including two assignments in a newly pushed history.
+- Imports link an issue's milestone to the open catalog milestone with its
+  name, as `--milestone` does, instead of keeping the name only (GitHub,
+  Gitea and Forgejo; `git issue import` and mirror runs). A mirror run
+  links issues an earlier import left with the name only, once the catalog
+  has the milestone (`milestones_linked` in `--json`).
+- A milestone changed on a forge moves the catalog link here too; it kept
+  the old link, so the change didn't stick and went back out.
+- A mirror's first run no longer writes imported text back to the forge:
+  a body or comment with CRLF line ends (git keeps LF) counted as changed
+  here.
+- A mirror keeps assigning people an import knew by their profile's email
+  (not a noreply address): the login goes into the mirror state
+  (`person`), so the next run doesn't unassign them there. A mirror's
+  first run after a `git issue import` finds them in the import's user
+  cache (`.git/issue-user-cache.<platform>`), as docs/mirror.md says.
+- A mirror leaves a forge's own text as its author wrote it: a comment
+  with CRLF line ends on an issue already linked was edited by the next
+  run, and a `#n` on a forge other than the default that names no issue
+  here was written back there as a link.
+- A mirror's dry run says that it can't preview what follows from the
+  issues it would import.
+- The terminal UI links an issue's copy on a forge instance off the
+  default one (`forgejo:git.example.com/acme/app#3`) too.
+- `show`, `ls --format full`, `--json` and the MCP tools name a linked
+  milestone as it is called now, not by the copy each issue keeps, which
+  a rename before 0.8.0 didn't rewrite (reported by Julian Dax, #61). An issue that
+  inherits its milestone from its parent shows it too (`show`:
+  `Milestone: v1 (inherited)`; JSON and MCP: `effective_milestone`).
+
 ## [0.7.1] - 2026-12-03
 
 ### Added

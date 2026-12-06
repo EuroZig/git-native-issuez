@@ -132,7 +132,9 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    `zig build release` and publishes the release with the changelog entry
    as its notes. A failed gate publishes nothing: fix it, then move the
    tag (`git tag -f vX.Y.Z && git push -f origin vX.Y.Z`). After publishing
-   it tags the Go module as `bindings/go/vX.Y.Z`, and updates the Homebrew tap
+   it tags the Go module as `bindings/go/vX.Y.Z`, and updates the Homebrew tap,
+   the Nix flake (`EuroZig/nix-git-native-issuez`, deploy key in the secret
+   `NIX_DEPLOY_KEY`; it checks both flavors and tags the flake `vX.Y.Z`)
    and `EuroZig/git-native-issuez-go`, the Go module with the archives
    (`tools/go-module.sh`, deploy key in the secret `GO_MODULE_DEPLOY_KEY`).
    It also copies the minimal builds and `SHA256SUMS` to the releases of
@@ -152,7 +154,7 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    If a job fails after the gate, rerun the failed jobs: `release` takes
    up a release that is already there (it replaces the archives and
    publishes a draft) and keeps a `bindings/go/vX.Y.Z` tag that is already
-   at the tagged commit. If only `go-module` or `homebrew` fails, the
+   at the tagged commit. If only `go-module`, `homebrew` or `nix` fails, the
    release is out and rerunning that job is enough. `go-module` also works
    on an empty `EuroZig/git-native-issuez-go`, so the first release
    creates its `main`.

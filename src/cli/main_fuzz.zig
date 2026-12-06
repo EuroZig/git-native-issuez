@@ -269,7 +269,7 @@ fn genPrefix(
     ids: []const []const u8,
 ) Allocator.Error![]const u8 {
     if (ids.len == 0 or oneIn(rand, 8)) return pick(rand, &.{ "ffff", "0", "zz" });
-    // By number now and then: `#1`, which may match none, one or several.
+    // A forge ID now and then: `#1`, which without mirrors matches none.
     if (oneIn(rand, 10)) return pick(rand, &.{ "#1", "#2", "#3", "#01" });
     const id = pick(rand, ids);
     return arena.dupe(u8, id[0..rand.intRangeAtMost(usize, 4, id.len)]);
@@ -636,11 +636,6 @@ fn generateCreate(
             valid = false;
         };
     }
-    if (oneIn(rand, 4)) {
-        x.number = pick(rand, &number_pool);
-        // Taken, or not a number: either may fail.
-        valid = false;
-    }
     if (oneIn(rand, 5)) {
         x.fields = try pickSome(arena, rand, 2, &field_pool);
         for (x.fields) |fl| if (!commands.hostFieldOk(fl) or
@@ -705,7 +700,6 @@ fn generateEdit(
     if (oneIn(rand, 3)) x.assignee = pick(rand, &email_pool);
     if (oneIn(rand, 4)) x.add_assignees = try pickSome(arena, rand, 2, &email_pool);
     if (oneIn(rand, 5)) x.unassign = try pickSome(arena, rand, 2, &email_pool);
-    if (oneIn(rand, 5)) x.number = pick(rand, &number_pool);
     if (oneIn(rand, 6)) {
         x.lock = rand.boolean();
         const reasons = [_][]const u8{ "too heated", "", "spam\nmore" };
@@ -1975,12 +1969,10 @@ fn sameAsNaive(
         const v = o.get(f[0]) orelse return false;
         if (v != .bool or v.bool != std.mem.eql(u8, f[1], "true")) return false;
     }
-    // `number` only when it reads as one.
+    // `number` is the default mirror's forge number: the worlds have no
+    // `.gitissuez`, so none, whatever X-Number an old clone wrote.
     const number = o.get("number") orelse return false;
-    if (commands.validNumber(n.number)) {
-        const want = std.fmt.parseInt(i64, n.number, 10) catch -1;
-        if (number != .integer or number.integer != want) return false;
-    } else if (number != .null) return false;
+    if (number != .null) return false;
     // Host fields, as written, in `fields`.
     const fields = o.get("fields") orelse return false;
     if (fields != .object) return false;

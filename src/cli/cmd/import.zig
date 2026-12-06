@@ -38,7 +38,6 @@ pub const help =
     \\   --url <url>       Gitea/Forgejo: the instance (https://git.example.com)
     \\   --token <token>   A token for the forge (see `git issue auth`)
     \\   --transport <t>   auto, http or cli (default: issue.transport, else auto)
-    \\   --no-numbers      Don't give imported issues their remote number
     \\   --json            The plan or the result as JSON (docs/json.md)
     \\   -h, --help        Show this help
     \\
@@ -55,7 +54,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var token: ?[]const u8 = null;
     var transport: ?[]const u8 = null;
     var dry_run = false;
-    var no_numbers = false;
+    var no_numbers = false; // ignored
     var as_json = false;
     if (common.parseArgs(ctx, argv, .{
         .command = "import",
@@ -68,6 +67,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             .{ "--token", .{ .text = &token } },
             .{ "--transport", .{ .text = &transport } },
             .{ "--dry-run", .{ .on = &dry_run } },
+            // Numbers aren't given any more (X-Number): accepted, ignored.
             .{ "--no-numbers", .{ .on = &no_numbers } },
             .{ "--json", .{ .on = &as_json } },
         },
@@ -87,7 +87,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     return runWith(B, ctx, repo, conn.forge, .{
         .state = state,
         .dry_run = dry_run,
-        .numbers = !no_numbers,
         .json = as_json,
     });
 }
@@ -212,7 +211,6 @@ pub fn target(
 const RunOptions = struct {
     state: contract.StateFilter,
     dry_run: bool,
-    numbers: bool,
     json: bool,
 };
 
@@ -233,7 +231,7 @@ fn runWith(
     }
     source.check(arena) catch |e| return sourceFailed(ctx, e, source.problem());
     var im = imp.Importer(B, S).init(repo, &source);
-    const options: importer.Options = .{ .state = o.state, .numbers = o.numbers };
+    const options: importer.Options = .{ .state = o.state };
     const p = im.plan(arena, options) catch |e| {
         if (contract.isSourceError(e)) return sourceFailed(ctx, e, source.problem());
         return common.repoFailed(B, ctx, e);
@@ -286,7 +284,7 @@ fn printPlan(ctx: anytype, p: importer.Plan) void {
             w.print("[dry-run] Would update {s} from #{d}:", .{
                 issuez.shortId(l.id), it.remote.number,
             }) catch {};
-            printChanges(w, it.new_comments orelse 0, it.state, it.number);
+            printChanges(w, it.new_comments orelse 0, it.state);
             w.writeAll("\n") catch {};
         },
         .unchanged => {},
@@ -297,7 +295,7 @@ fn printPlan(ctx: anytype, p: importer.Plan) void {
     printPlanNotes(ctx, p);
 }
 
-fn printChanges(w: *std.Io.Writer, comments: u32, state: ?contract.State, number: ?u64) void {
+fn printChanges(w: *std.Io.Writer, comments: u32, state: ?contract.State) void {
     var sep: []const u8 = " ";
     if (comments > 0) {
         w.print("{s}{d} new comment(s)", .{ sep, comments }) catch {};
@@ -307,7 +305,6 @@ fn printChanges(w: *std.Io.Writer, comments: u32, state: ?contract.State, number
         w.print("{s}{s}", .{ sep, if (s == .closed) "closed" else "reopened" }) catch {};
         sep = ", ";
     }
-    if (number) |n| w.print("{s}number #{d}", .{ sep, n }) catch {};
 }
 
 fn printPlanNotes(ctx: anytype, p: importer.Plan) void {
@@ -315,10 +312,6 @@ fn printPlanNotes(ctx: anytype, p: importer.Plan) void {
     if (p.pull_requests > 0)
         w.print("Pull requests skipped: {d}\n", .{p.pull_requests}) catch {};
     for (p.items) |it| {
-        if (it.number_taken) w.print(
-            "note: #{d} gets no number here: another issue has #{d}\n",
-            .{ it.remote.number, it.remote.number },
-        ) catch {};
         if (it.state_diverged) w.print(
             "note: #{d} is {t} on {s} but {s} here, changed here: left as it is\n",
             .{
@@ -339,13 +332,13 @@ fn printResult(ctx: anytype, p: importer.Plan, result: importer.Result) void {
                 w.print("Imported #{d} as {s}: {s}\n", .{ d.number, short, d.title }) catch {};
             },
             .update => {
-                if (d.comments > 0 and d.state == null and d.number_given == null) {
+                if (d.comments > 0 and d.state == null) {
                     w.print("Updated {s} with {d} new comment(s) from #{d}\n", .{
                         short, d.comments, d.number,
                     }) catch {};
                 } else {
                     w.print("Updated {s} from #{d}:", .{ short, d.number }) catch {};
-                    printChanges(w, d.comments, d.state, d.number_given);
+                    printChanges(w, d.comments, d.state);
                     if (d.state != null) w.print(" (on {s})", .{forge}) catch {};
                     w.writeAll("\n") catch {};
                 }
@@ -424,10 +417,11 @@ fn planJson(s: *json.Stringify, p: importer.Plan) json.Error!void {
         try s.write(if (it.state) |x| @tagName(x) else null);
         try s.objectField("state_diverged");
         try s.write(it.state_diverged);
+        // No numbers are given any more; kept for scripts.
         try s.objectField("x_number");
-        try s.write(it.number);
+        try s.write(null);
         try s.objectField("number_taken");
-        try s.write(it.number_taken);
+        try s.write(false);
         try s.endObject();
     }
     try s.endArray();
@@ -471,10 +465,11 @@ fn resultJson(s: *json.Stringify, p: importer.Plan, result: importer.Result) jso
         try s.write(d.comments_skipped);
         try s.objectField("state");
         try s.write(if (d.state) |x| @tagName(x) else null);
+        // No numbers are given any more; kept for scripts.
         try s.objectField("x_number");
-        try s.write(d.number_given);
+        try s.write(null);
         try s.objectField("number_taken");
-        try s.write(d.number_taken);
+        try s.write(false);
         try s.objectField("labels_dropped");
         try s.write(d.labels_dropped);
         try s.endObject();

@@ -135,6 +135,9 @@ pub const Result = struct {
     /// A forge that stopped the run (rate limit, network).
     stopped: ?anyerror = null,
     problem: []const u8 = "",
+    /// Issues on a forge whose milestone was a name only, now linked to
+    /// the catalog milestone with it (imported before imports linked).
+    milestones_linked: u32 = 0,
 };
 
 pub const Held = struct { target: []const u8, number: u64, what: []const u8 };
@@ -154,7 +157,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// Its name in `.gitissuez`: the state ref's.
             name: []const u8,
             forge: *F,
-            primary: bool = false,
+            /// The default mirror (`RepoConfig.defaultMirror`): its people's
+            /// logins are this repository's, `#n` of an issue not on a forge
+            /// links to its copy, and commits' numbers are its by default.
+            is_default: bool = false,
+            /// Logins on it by email that the hub learnt outside a mirror
+            /// run: `git issue import`'s user cache
+            /// (`.git/issue-user-cache.<platform>`), for people it knew
+            /// by their profile's email. Null: none.
+            logins: ?exporter.Logins = null,
         };
 
         repo: Repo,
@@ -258,14 +269,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 return imageHere(r.ctx, url);
             }
 
-            /// A login there, as this repository's (the primary's) people.
+            /// A login there, as this repository's (the default's) people.
             fn mentionIn(
                 context: ?*const anyopaque,
                 arena: Allocator,
                 login: []const u8,
             ) Allocator.Error!?[]const u8 {
                 const r: *const RefIn = @ptrCast(@alignCast(context.?));
-                return mentionTo(r.ctx, r.target, primaryOf(r.ctx.self), arena, login);
+                return mentionTo(r.ctx, r.target, defaultOf(r.ctx.self), arena, login);
             }
 
             fn map(
@@ -275,19 +286,50 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ) Allocator.Error!?refs.Target {
                 const r: *const RefIn = @ptrCast(@alignCast(context.?));
                 const forge = r.ctx.self.targets[r.target].forge.repository();
+                // `#n` here is the default mirror's number (forge IDs).
+                const default = defaultRepository(r.ctx.self) orelse
+                    return .{ .text = try exporter.issueUrl(arena, forge, n) };
+                if (default.eql(forge)) return .{ .number = n };
                 for (r.ctx.hub) |h| if (numberOn(r.ctx, r.target, h) == n) {
-                    if (h.number) |num| return .{ .number = num };
-                    return .{ .text = @import("../format/uuid.zig").shortId(h.id) };
+                    for (h.provider_ids) |pid| if (default.numberOf(pid)) |num|
+                        return .{ .number = num };
+                    break;
                 };
-                const t = r.ctx.self.targets[r.target];
-                if (t.primary and r.ctx.incoming[r.target].contains(n)) return .{ .number = n };
                 return .{ .text = try exporter.issueUrl(arena, forge, n) };
             }
         };
 
-        fn primaryOf(self: *const Self) ?usize {
-            for (self.targets, 0..) |t, n| if (t.primary) return n;
-            return if (self.targets.len > 0) 0 else null;
+        /// A forge's milestone for `issue`, as `--milestone` takes a name:
+        /// the one open catalog milestone with it, linked; else the name
+        /// as text, dropping a link to another one. "" takes it off.
+        fn milestoneHere(
+            ctx: *const Ctx,
+            issue: HubIssue,
+            name: []const u8,
+        ) Error!repo_mod.MilestoneEdit {
+            const cat = milestone_mod.Catalog(B).fromRepo(ctx.self.repo);
+            const linked = issue.milestone_id != null;
+            return switch (try cat.choose(ctx.arena, .{ .name = name, .current = issue })) {
+                .ok => |chosen| chosen.edit() orelse .named(name),
+                // A completed or retired one takes no open issue.
+                .refused => .{ .text = name, .link = if (linked) .none else .keep },
+            };
+        }
+
+        fn defaultOf(self: *const Self) ?usize {
+            for (self.targets, 0..) |t, n| if (t.is_default) return n;
+            return null;
+        }
+
+        /// The configured default also supplies the hub's numbers when a
+        /// run selects only other mirrors. No default: keep source URLs.
+        fn defaultRepository(self: *const Self) ?ic.Repository {
+            if (self.config) |cfg| {
+                const m = cfg.defaultMirror() orelse return null;
+                return m.repository() catch null;
+            }
+            const i = defaultOf(self) orelse return null;
+            return self.targets[i].forge.repository();
         }
 
         /// `@login` of `from`'s forge, for `to`'s: the person's login there,
@@ -310,7 +352,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return try std.fmt.allocPrint(arena, "{s} ({s})", .{ login, forge });
         }
 
-        /// For the push to `target`: from the primary's logins to its.
+        /// For the push to `target`: from the default's logins to its.
         fn imageHere(ctx: *const Ctx, url: []const u8) ?[]const u8 {
             for (ctx.states) |*st| if (st.imageOf(url)) |u| return u;
             return null;
@@ -391,7 +433,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 login: []const u8,
             ) Allocator.Error!?[]const u8 {
                 const m: *const MentionOut = @ptrCast(@alignCast(context.?));
-                const from = primaryOf(m.ctx.self) orelse return null;
+                const from = defaultOf(m.ctx.self) orelse return null;
                 return mentionTo(m.ctx, from, m.target, arena, login);
             }
         };
@@ -456,8 +498,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             touched: []std.StringHashMapUnmanaged(void),
             /// What the forge actually showed, before applying hub changes.
             observed: []std.StringHashMapUnmanaged(state_mod.Issue),
-            /// Per target, numbers there this run imports: on the primary
-            /// forge they keep their number here, so `#n` stays.
+            /// Per target, numbers there this run imports.
             incoming: []std.AutoHashMapUnmanaged(u64, void),
             /// Per target, every issue there, by number.
             remotes: []std.AutoHashMapUnmanaged(u64, ic.Issue),
@@ -613,6 +654,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 t.forge.setWriteBudget(null);
             };
             if (!options.dry_run) try syncMilestones(&ctx);
+            result.milestones_linked = try linkMilestones(&ctx);
             for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
                 try ctx.milestone_names.put(arena, m.id, m.name);
             }
@@ -669,6 +711,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 result.held = try apply(&ctx);
                 if (!options.dry_run) for (self.targets, 0..) |t, i| {
                     const st = &ctx.states[i];
+                    try notePeople(&ctx, i);
                     var it = ctx.observed[i].iterator();
                     while (it.next()) |e| {
                         if (ctx.held_ids[i].contains(e.key_ptr.*)) continue;
@@ -919,6 +962,38 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 try ctx.stores[i].save(arena, st, who, "Mirror milestones\n");
             }
             if (out.hub_writes > 0) ctx.hub = try ctx.self.repo.loadAll(arena);
+        }
+
+        /// Issues on a forge with a milestone that is a name only (an
+        /// import's, before imports linked them, or upstream's), linked to
+        /// the one open catalog milestone with that name, as `--milestone`
+        /// would. A dry run counts them.
+        fn linkMilestones(ctx: *Ctx) Error!u32 {
+            const arena = ctx.arena;
+            const cat = milestone_mod.Catalog(B).fromRepo(ctx.self.repo);
+            var linked: u32 = 0;
+            for (ctx.hub) |issue| {
+                if (issue.deleted or issue.milestone_id != null) continue;
+                if (issue.milestone_mode != null) continue;
+                const name = issue.milestone orelse continue;
+                if (name.len == 0) continue;
+                const on_forge = for (0..ctx.self.targets.len) |i| {
+                    if (numberOn(ctx, i, issue) != null) break true;
+                } else false;
+                if (!on_forge) continue;
+                const id = switch (try cat.choose(arena, .{ .name = name, .current = issue })) {
+                    .ok => |chosen| chosen.id orelse continue,
+                    .refused => continue,
+                };
+                linked += 1;
+                if (ctx.options.dry_run) continue;
+                _ = try ctx.self.repo.edit(arena, issue.id, .{
+                    .milestone = .linked(id),
+                    .message = "Link milestone",
+                }, .{});
+            }
+            if (linked > 0 and !ctx.options.dry_run) ctx.hub = try ctx.self.repo.loadAll(arena);
+            return linked;
         }
 
         // --- Sub-issues and blockers (62bb7b7): a three-way merge per issue
@@ -1422,9 +1497,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (self.targets, pushed, 0..) |t, *report, idx| {
                 if (ctx.export_stopped[idx]) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
-                const primary: ?ic.Repository = for (self.targets) |x| {
-                    if (x.primary) break x.forge.repository();
-                } else null;
+                const default_mirror = defaultRepository(self);
                 const mo = try arena.create(MentionOut);
                 mo.* = .{ .ctx = ctx, .target = idx };
                 const io = try arena.create(ImageOut);
@@ -1433,7 +1506,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .mentions = .{ .context = mo, .call = MentionOut.call },
                     .images = .{ .context = io, .call = ImageOut.call },
                     .labels = ctx.label_map,
-                    .primary = primary,
+                    .default_mirror = default_mirror,
                     .repositories = repositories,
                     .dry_run = options.dry_run,
                     .budget = &ctx.budgets[idx],
@@ -1444,7 +1517,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .would_link = if (options.dry_run) &ctx.would_link[idx] else null,
                     .logins = blk: {
                         const l = try arena.create(LoginCtx);
-                        l.* = .{ .self = self, .target = idx };
+                        l.* = .{ .self = self, .ctx = ctx, .target = idx };
                         break :blk .{ .context = l, .call = LoginCtx.loginOf };
                     },
                 }) catch |err| blk: {
@@ -1479,13 +1552,55 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         const LoginCtx = struct {
             self: *const Self,
+            ctx: *const Ctx,
             target: usize,
 
             fn loginOf(context: ?*anyopaque, email: []const u8) ?[]const u8 {
                 const l: *const LoginCtx = @ptrCast(@alignCast(context.?));
-                return l.self.loginOn(l.target, email);
+                if (l.self.loginOn(l.target, email)) |x| return x;
+                return profileLogin(l.ctx, l.target, email);
             }
         };
+
+        /// The login on target `t` whose profile gave the hub `email`: as
+        /// the mirror state notes it, this run's import read it, or an
+        /// import before the mirror did (`Target.logins`).
+        fn profileLogin(ctx: *const Ctx, t: usize, email: []const u8) ?[]const u8 {
+            if (ctx.states[t].loginOf(email)) |l| return l;
+            var it = ctx.imports[t].users.valueIterator();
+            while (it.next()) |u| if (std.ascii.eqlIgnoreCase(u.email, email)) return u.login;
+            const l = ctx.self.targets[t].logins orelse return null;
+            return l.call(l.context, email);
+        }
+
+        /// The people this run's import of target `i` read from profiles,
+        /// and assignees `Target.logins` knows, into its state: later runs
+        /// assign them by login there.
+        fn notePeople(ctx: *Ctx, i: usize) Allocator.Error!void {
+            const r = ctx.self.targets[i].forge.repository();
+            var it = ctx.imports[i].users.valueIterator();
+            while (it.next()) |u| try notePerson(ctx, i, r, u.login, u.email);
+            const l = ctx.self.targets[i].logins orelse return;
+            for (ctx.hub) |h| for (h.assignees) |a| {
+                if (ctx.states[i].loginOf(a.email) != null) continue;
+                const login = l.call(l.context, a.email) orelse continue;
+                try notePerson(ctx, i, r, login, a.email);
+            };
+        }
+
+        fn notePerson(
+            ctx: *Ctx,
+            i: usize,
+            r: ic.Repository,
+            login: []const u8,
+            email: []const u8,
+        ) Allocator.Error!void {
+            if (exporter.noreplyLogin(r, email) != null) return;
+            if (ctx.states[i].loginOf(email)) |known| {
+                if (std.mem.eql(u8, known, login)) return;
+            }
+            try ctx.states[i].putPerson(ctx.arena, .{ .login = login, .email = email });
+        }
 
         /// Someone's login on target `t`, for assigning them there, from
         /// the email the hub has:
@@ -1915,8 +2030,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     ctx.pulled[i].imported += 1;
                     continue;
                 }
-                const number: ?u64 = if (t.primary) ri.number else null;
-                const done = try ctx.imports[i].importAs(arena, r, ri, null, number, sent_uuid);
+                const done = try ctx.imports[i].importAs(arena, r, ri, null, sent_uuid);
                 try ctx.imported[i].put(arena, ri.number, done.id);
                 ctx.pulled[i].imported += 1;
             }
@@ -1980,7 +2094,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const at = ri.updated;
             if (!std.mem.eql(u8, &base.title, &seen.title))
                 try add.change(.title, ri.author, at, .{ .title = ri.title });
-            if (!std.mem.eql(u8, &base.body, &seen.body)) {
+            if (!exporter.sameContent(base.body, ri.body)) {
                 const hub_body = try refIn(ctx, i, body);
                 const editor = try editorOf(ctx, i, ri.number, null);
                 try add.change(.body, editor orelse ri.author, at, .{ .body = hub_body });
@@ -2039,7 +2153,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         /// Decision 2 on 39debbe: a close by a commit whose "fixes #n"
         /// names another issue here, in the numbers commits use (the
-        /// `commitNumbers` mirror's, else the primary's): numbers differ
+        /// `commitNumbers` mirror's, else the default's): numbers differ
         /// between forges, so a commit pushed to all of them closes the
         /// wrong one on some.
         fn closedByOthersCommit(
@@ -2060,14 +2174,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var buf: [8]u64 = undefined;
             const named = closingRefs(message, &buf);
             if (named.len == 0) return false;
-            const by_name = if (ctx.self.config) |c| c.settings.commit_numbers else null;
-            var which: usize = 0;
-            for (ctx.self.targets, 0..) |t, n| {
-                if (by_name) |want| {
-                    if (std.mem.eql(u8, t.name, want)) which = n;
-                } else if (t.primary) which = n;
-            }
-            for (named) |n| if (numberOn(ctx, which, h.*) == n) return false;
+            const numbers = if (ctx.self.config) |cfg| blk: {
+                const m = cfg.commitNumbersMirror() orelse return false;
+                break :blk m.repository() catch return false;
+            } else defaultRepository(ctx.self) orelse return false;
+            for (named) |n| for (h.provider_ids) |pid| {
+                if (numbers.numberOf(pid) == n) return false;
+            };
             return true;
         }
 
@@ -2150,7 +2263,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const s = snap orelse continue;
                     const hex = oid.hex();
                     const known = s.comment(hex.slice()) orelse continue;
-                    if (std.mem.eql(u8, &known.body, &fingerprint(stripped.text))) continue;
+                    if (exporter.sameContent(known.body, stripped.text)) continue;
                     const editor = try editorOf(ctx, i, ri.number, rc.id);
                     try ctx.changes.append(arena, .{
                         .uuid = h.id,
@@ -2203,7 +2316,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .actor = rc.author,
                     .what = .{ .comment_new = copy },
                     .sent = sent,
-                    .observed_body = fingerprint(stripped.text),
+                    // As `Exporter.content`: `\r\n` as git keeps it.
+                    .observed_body = state_mod.textPrint(stripped.text),
                 });
             }
             observed.comments = comments.items;
@@ -2418,7 +2532,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     if (std.mem.eql(u8, v, ctx.milestoneOf(issue) orelse "")) return;
                     if (!later(ctx, issue, "Milestone", c)) return keep(pulled);
                     _ = try repo.edit(arena, c.uuid, .{
-                        .milestone = .{ .text = v },
+                        .milestone = try milestoneHere(ctx, issue, v),
                         .author = author,
                     }, .{});
                 },
@@ -2617,8 +2731,11 @@ fn sameOpt(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
+/// The same text as git keeps it: CRLF as LF, outer blanks aside.
 fn sameText(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, std.mem.trim(u8, a, " \t\r\n"), std.mem.trim(u8, b, " \t\r\n"));
+    const x = std.mem.trim(u8, a, " \t\r\n");
+    const y = std.mem.trim(u8, b, " \t\r\n");
+    return std.mem.eql(u8, &state_mod.textPrint(x), &state_mod.textPrint(y));
 }
 
 const contains = importer.contains;
@@ -2663,7 +2780,7 @@ const World = struct {
         w.gh.clock = 1_800_000_000;
         w.cb.clock = 1_800_000_000;
         w.targets = .{
-            .{ .name = "github", .forge = &w.gh, .primary = true },
+            .{ .name = "github", .forge = &w.gh, .is_default = true },
             .{ .name = "codeberg", .forge = &w.cb },
         };
     }
@@ -2697,6 +2814,12 @@ const World = struct {
         }
     }
 
+    /// A hub issue's number on forge `f`: its `Provider-ID` there.
+    fn numberOn(f: *const FakeForge, h: HubIssue) ?u64 {
+        for (h.provider_ids) |pid| if (f.repo.numberOf(pid)) |n| return n;
+        return null;
+    }
+
     fn copy(w: *World, f: *FakeForge, id: []const u8) !*FakeForge.Issue {
         const issue = (try w.repo.find(w.arena, id)).?;
         for (issue.provider_ids) |pid| if (f.repo.numberOf(pid)) |n| return f.get(n).?;
@@ -2715,7 +2838,7 @@ test "mirror: an issue opened on one forge reaches the other, and edits go round
     try testing.expectEqual(@as(u32, 1), r.pulled[0].imported);
     try testing.expectEqual(@as(usize, 1), w.cb.count());
     const hub = (try w.repo.loadAll(w.arena))[0];
-    try testing.expectEqual(@as(?u64, n), hub.number);
+    try testing.expectEqual(@as(?u64, n), World.numberOn(&w.gh, hub));
     const on_cb = try w.copy(&w.cb, hub.id);
     try testing.expectEqualStrings("It crashes.", text.strip(on_cb.body).text);
     try testing.expectEqual(@as(usize, 1), on_cb.comments.items.len);
@@ -3268,8 +3391,8 @@ test "mirror: #n references point at the same issue on every forge" {
     const two = for (hub) |h| {
         if (std.mem.eql(u8, h.title, "Second")) break h;
     } else return error.Missing;
-    // The hub's numbers are the primary's (GitHub's).
-    try testing.expectEqual(@as(?u64, second), two.number);
+    // The hub's #n are the default's (GitHub's), its forge IDs.
+    try testing.expectEqual(@as(?u64, second), World.numberOn(&w.gh, two));
     try testing.expectEqualStrings("Blocks #3 here, see `#3` too.", two.description);
     // On Codeberg, #3 is GitHub's #3's copy there (#1); the code span stays.
     const on_cb = try w.copy(&w.cb, two.id);
@@ -3296,7 +3419,7 @@ test "mirror: a close by a commit naming another issue's number is undone" {
     // "Fixes #2" (GitHub's #2, the login) pushed there closes dark mode.
     const hub = try w.repo.loadAll(w.arena);
     const hb = for (hub) |h| {
-        if (h.number == b) break h;
+        if (World.numberOn(&w.gh, h) == b) break h;
     } else return error.Missing;
     const on_cb = try w.copy(&w.cb, hb.id);
     try testing.expectEqual(@as(u64, 2), on_cb.number);
@@ -3585,7 +3708,8 @@ test "mirror: sub-issues and blockers; on Forgejo a parent depends on its child"
     try w.quiet();
     var ids: [3][]const u8 = undefined;
     for (try w.repo.loadAll(w.arena)) |h| {
-        const k: usize = if (h.number.? == a) 0 else if (h.number.? == b) 1 else 2;
+        const num = World.numberOn(&w.gh, h).?;
+        const k: usize = if (num == a) 0 else if (num == b) 1 else 2;
         ids[k] = h.id;
     }
     const ca = (try w.copy(&w.cb, ids[0])).number;
@@ -3790,4 +3914,275 @@ test "mirror: edits credited to their editor where the forge says, else noted" {
     const obj = (try w.repo.backend.readObject(w.arena, rev.oid)).?;
     try testing.expect(std.mem.find(u8, obj.data, "(edited on Codeberg)") != null);
     try testing.expect(std.mem.find(u8, obj.data, "X-Original-Author: ") != null);
+}
+
+test "mirror: a first run imports a forge's issues and writes nothing back there" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(91);
+    // Forgejo alone, the default: its #n are the hub's.
+    w.cb.repo = .{ .forge = .forgejo, .host = "git.example.com", .owner = "acme", .name = "app" };
+    w.targets[0] = .{ .name = "forgejo", .forge = &w.cb, .is_default = true };
+    // Ada's profile has her email: the hub knows her by it.
+    w.cb.emails = &.{.{ "ada", "ada@example.org" }};
+    const pr = try w.cb.addPull("A pull request");
+    const n = try w.cb.openBy("ada", "Crash", "Fixed by #" ++ "1.  \r\nSee it.\r\n");
+    try testing.expectEqual(@as(u64, 1), pr);
+    _ = try w.cb.createMilestone(w.arena, .{ .title = "v1", .description = "" });
+    const i = w.cb.get(n).?;
+    i.milestone = "v1";
+    i.assignees = &.{"ada"};
+    _ = try w.cb.commentBy(n, "bob", "PR #" ++ "1 does it.  \r\nOk.");
+    const before = w.cb.writes;
+    var m = Mirror(GitSim, FakeForge).init(w.repo, w.targets[0..1]);
+    const r = try m.run(w.arena, .{});
+    try testing.expectEqual(@as(u32, 1), r.pulled[0].imported);
+    // Nothing went back: the forge's text is its authors'.
+    try testing.expectEqual(before, w.cb.writes);
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expect(std.mem.find(u8, hub.description, "#1") != null);
+    try testing.expect(std.mem.find(u8, hub.description, "/issues/") == null);
+    // The milestone is the catalog's.
+    try testing.expect(hub.milestone_id != null);
+    try testing.expectEqual(@as(usize, 1), hub.assignees.len);
+    try testing.expectEqualStrings("ada@example.org", hub.assignees[0].email);
+    // Later runs still know her login there.
+    var again = Mirror(GitSim, FakeForge).init(w.repo, w.targets[0..1]);
+    _ = try again.run(w.arena, .{ .full = true });
+    try testing.expectEqual(before, w.cb.writes);
+    try testing.expectEqualStrings("ada", w.cb.get(n).?.assignees[0]);
+}
+
+test "mirror: a forge's milestone change moves the catalog link" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(92);
+    _ = try w.gh.createMilestone(w.arena, .{ .title = "v1", .description = "" });
+    _ = try w.gh.createMilestone(w.arena, .{ .title = "v2", .description = "" });
+    const n = try w.gh.openBy("ada", "Crash", "");
+    w.gh.get(n).?.milestone = "v1";
+    _ = try w.run(.{});
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const v1 = (try cat.resolve(w.arena, "v1")).one;
+    const v2 = (try cat.resolve(w.arena, "v2")).one;
+    var hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqualStrings(v1.id, hub.milestone_id.?);
+    try w.quiet();
+    // Moved to v2 on GitHub: linked to v2 here, and on Codeberg.
+    const g = try w.gh.by(n, "bob", .milestone);
+    g.milestone = "v2";
+    _ = try w.run(.{});
+    hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqualStrings(v2.id, hub.milestone_id.?);
+    try testing.expectEqualStrings("v2", hub.milestone.?);
+    try testing.expectEqualStrings("v2", g.milestone.?);
+    try testing.expectEqualStrings("v2", (try w.copy(&w.cb, hub.id)).milestone.?);
+    try w.quiet();
+    // Taken off on Codeberg: none here, and none on GitHub.
+    const c = try w.cb.by((try w.copy(&w.cb, hub.id)).number, "carol", .milestone);
+    c.milestone = null;
+    _ = try w.run(.{});
+    hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expect(hub.milestone_id == null);
+    try testing.expect(hub.milestone == null);
+    try testing.expect(w.gh.get(n).?.milestone == null);
+    try w.quiet();
+}
+
+test "mirror: an issue whose milestone is a name only is linked once the catalog has it" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(93);
+    // As upstream or an older import wrote it: text, no catalog yet.
+    const made = try w.repo.create(w.arena, .{
+        .title = "Crash",
+        .milestone = .named("v1"),
+    }, .{});
+    const r1 = try w.run(.{});
+    try testing.expectEqualStrings("v1", (try w.copy(&w.gh, made.id)).milestone.?);
+    // The forges' milestone came into the catalog: linked to it.
+    const r2 = try w.run(.{});
+    try testing.expectEqual(@as(u32, 1), r1.milestones_linked + r2.milestones_linked);
+    const hub = (try w.repo.find(w.arena, made.id)).?;
+    try testing.expect(hub.milestone_id != null);
+    try testing.expectEqualStrings("v1", hub.milestone.?);
+    try w.quiet();
+}
+
+test "mirror: references keep their source without a default" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(223);
+    w.targets[0].is_default = false;
+    _ = try w.gh.addPull("pull one");
+    _ = try w.gh.addPull("pull two");
+    const first = try w.gh.openBy("ada", "First", "First body.");
+    const second = try w.gh.openBy("bob", "Second", "Original.");
+    _ = try w.run(.{});
+    try w.quiet();
+    const g = try w.gh.by(second, "bob", .body);
+    g.body = "See #3 for details.";
+    _ = try w.gh.commentBy(second, "bob", "Same as #3");
+    _ = try w.run(.{});
+    const hub = try w.repo.loadAll(w.arena);
+    const h1 = for (hub) |h| {
+        if (World.numberOn(&w.gh, h) == first) break h;
+    } else return error.Missing;
+    const h2 = for (hub) |h| {
+        if (World.numberOn(&w.gh, h) == second) break h;
+    } else return error.Missing;
+    const cb1 = try w.copy(&w.cb, h1.id);
+    const cb2 = try w.copy(&w.cb, h2.id);
+    try testing.expectEqual(@as(u64, 1), cb1.number);
+    try testing.expectEqualStrings(
+        "See https://github.com/acme/app/issues/3 for details.",
+        text.strip(cb2.body).text,
+    );
+    try testing.expectEqualStrings(
+        "Same as https://github.com/acme/app/issues/3",
+        text.strip(cb2.comments.items[cb2.comments.items.len - 1].body).text,
+    );
+    try w.quiet();
+    // The other direction preserves Codeberg's identity as well.
+    _ = try w.cb.commentBy(cb2.number, "carol", "See #1");
+    _ = try w.run(.{});
+    const gh2 = w.gh.get(second).?;
+    try testing.expectEqualStrings(
+        "See https://codeberg.org/acme/app/issues/1",
+        text.strip(gh2.comments.items[gh2.comments.items.len - 1].body).text,
+    );
+    try w.quiet();
+}
+
+test "mirror: a selected mirror uses the configured default's numbers" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(225);
+    _ = try w.gh.addPull("pull one");
+    _ = try w.gh.addPull("pull two");
+    _ = try w.gh.openBy("ada", "First", "First body.");
+    const second = try w.gh.openBy("bob", "Second", "Original.");
+    _ = try w.run(.{});
+    try w.quiet();
+    const h = for (try w.repo.loadAll(w.arena)) |h| {
+        if (World.numberOn(&w.gh, h) == second) break h;
+    } else return error.Missing;
+    const cb = try w.copy(&w.cb, h.id);
+    const cfg = try repo_config.parse(w.arena,
+        \\[mirrors]
+        \\    default = github
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+    );
+    // Only Codeberg is selected; GitHub still defines the hub's #n.
+    var m = Mirror(GitSim, FakeForge).init(w.repo, w.targets[1..]);
+    m.config = &cfg;
+    _ = try w.repo.edit(w.arena, h.id, .{ .description = "See #3 here." }, .{});
+    _ = try m.run(w.arena, .{});
+    try testing.expectEqualStrings("See #1 here.", text.strip(cb.body).text);
+    const g = try w.cb.by(cb.number, "bob", .body);
+    g.body = "Same as #1.";
+    _ = try m.run(w.arena, .{});
+    const changed = (try w.repo.find(w.arena, h.id)).?;
+    try testing.expectEqualStrings("Same as #3.", changed.description);
+    try testing.expectEqualStrings("Same as #1.", text.strip(cb.body).text);
+}
+
+test "mirror: a commit close without default numbering is not undone" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(226);
+    w.targets[0].is_default = false;
+    _ = try w.gh.addPull("a pull request");
+    const n = try w.gh.openBy("ada", "First", "");
+    _ = try w.run(.{});
+    try w.quiet();
+    const h = for (try w.repo.loadAll(w.arena)) |h| {
+        if (World.numberOn(&w.gh, h) == n) break h;
+    } else return error.Missing;
+    const cb = try w.copy(&w.cb, h.id);
+    try testing.expectEqual(@as(u64, 1), cb.number);
+    w.cb.commits = &.{.{ "abc123", "Fixes #1" }};
+    const e = try w.cb.by(cb.number, "ada", .state);
+    e.state = .closed;
+    e.closed = e.updated;
+    e.events.items[e.events.items.len - 1].commit = "abc123";
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 0), r.pulled[1].wrong_closes);
+    try testing.expectEqual(ic.State.closed, cb.state);
+    try testing.expectEqualStrings("closed", (try w.repo.find(w.arena, h.id)).?.state.text());
+}
+
+test "mirror: a CRLF comment on a linked issue isn't written back" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(94);
+    const n = try w.gh.openBy("ada", "Crash", "x");
+    _ = try w.run(.{});
+    try w.quiet();
+    _ = try w.gh.commentBy(n, "bob", "line one\r\nline two\r\n");
+    const before = w.gh.writes;
+    _ = try w.run(.{});
+    try testing.expectEqual(before, w.gh.writes);
+    try testing.expectEqualStrings(
+        "line one\r\nline two\r\n",
+        w.gh.get(n).?.comments.items[0].body,
+    );
+    try w.quiet();
+}
+
+test "mirror: #n on a forge that isn't the default stays its author's there" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(98);
+    // A first run: Codeberg's issues name each other and a pull request.
+    const pr = try w.cb.addPull("pr");
+    const a = try w.cb.openBy("bob", "A", "See #3.");
+    const b = try w.cb.openBy("bob", "B", "See #2. Fixed by #1.");
+    try testing.expectEqual(@as(u64, 1), pr);
+    const before = w.cb.writes;
+    _ = try w.run(.{});
+    try testing.expectEqual(before, w.cb.writes);
+    try testing.expectEqualStrings("See #3.", text.strip(w.cb.get(a).?.body).text);
+    try testing.expectEqualStrings("See #2. Fixed by #1.", text.strip(w.cb.get(b).?.body).text);
+    try w.quiet();
+    // Later: a new issue there naming its pull request.
+    const c = try w.cb.openBy("bob", "C", "Fixed by #1.");
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Fixed by #1.", text.strip(w.cb.get(c).?.body).text);
+    try w.quiet();
+}
+
+test "mirror: after an import, a first run keeps its profile-email assignees" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(95);
+    w.gh.emails = &.{.{ "ada", "ada@example.org" }};
+    const n = try w.gh.openBy("ada", "Crash", "x");
+    w.gh.get(n).?.assignees = &.{"ada"};
+    var im = importer.Importer(GitSim, FakeForge).init(w.repo, &w.gh);
+    const p = try im.plan(w.arena, .{ .state = .all });
+    _ = try im.apply(w.arena, p, null, .{ .state = .all });
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    try testing.expectEqualStrings("ada@example.org", hub.assignees[0].email);
+    // The import's user cache, as `git issue mirror` reads it.
+    const Cache = struct {
+        fn loginOf(_: ?*anyopaque, email: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, email, "ada@example.org")) "ada" else null;
+        }
+    };
+    w.targets[0].logins = .{ .call = Cache.loginOf };
+    const before = w.gh.writes;
+    var m = Mirror(GitSim, FakeForge).init(w.repo, w.targets[0..1]);
+    _ = try m.run(w.arena, .{});
+    try testing.expectEqual(before, w.gh.writes);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
+    // Noted in the state: later runs know her without the cache.
+    w.targets[0].logins = null;
+    var again = Mirror(GitSim, FakeForge).init(w.repo, w.targets[0..1]);
+    _ = try again.run(w.arena, .{ .full = true });
+    try testing.expectEqual(before, w.gh.writes);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
 }

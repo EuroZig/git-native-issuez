@@ -411,7 +411,10 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
             .win = row.child(.{ .x_off = id_x, .width = l.x -| id_x -| 1 }),
             .what = .id,
         });
-        if (issue.number) |num| l.word(f.fmt("#{d}", .{num}), .{ .fg = palette.id, .bold = true });
+        // Its IDs on every mirror, hidden ones too: this is the issue.
+        for (try issuez.forge_ids.of(f.arena, s.forges, issue.provider_ids)) |id| {
+            l.word(f.fmt("{f}", .{id}), .{ .fg = palette.id, .bold = true });
+        }
         const updated = ui.ago(f, issue.updated);
         l.word(f.fmt("opened by {s} on {s}, updated {s}{s}", .{
             issue.author.name,
@@ -614,16 +617,13 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
     c.skip(1);
 }
 
-/// `:+1: 2  heart 1` for the reactions on `target` (null: the issue).
-/// `github:acme/app#12` as `https://github.com/acme/app/issues/12`.
+/// `github:acme/app#12` as `https://github.com/acme/app/issues/12`, and
+/// one with an instance (`forgejo:git.example.com/acme/app#3`) too.
 pub fn forgeUrl(a: std.mem.Allocator, pid: []const u8) !?[]const u8 {
-    const contract = issuez.import.contract;
-    const hash = std.mem.findScalarLast(u8, pid, '#') orelse return null;
-    const r = contract.Repository.parse(pid[0..hash]) catch return null;
-    const n = r.numberOf(pid) orelse return null;
-    return try issuez.mirror.exporter.issueUrl(a, r, n);
+    return issuez.forge_ids.urlOf(a, pid);
 }
 
+/// `:+1: 2  heart 1` for the reactions on `target` (null: the issue).
 fn reactionsText(
     f: ui.Frame,
     issue: issuez.engine.Issue,
