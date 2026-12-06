@@ -65,17 +65,19 @@ minor release.
   which with one mirror is that one. Clones before 0.8.0 don't read
   `default` or `alias`: a `.gitissuez` they share keeps `primary` until
   they update.
-- Without push access, your own go to `.gitissuez`'s mirror, the default
-  when there are several, else the one on the remote's forge; only with
-  no mirror to the remote's forge. Before, a repository with one mirror
+- Without push access, your own issues go to `.gitissuez`'s mirror: with
+  several, the default, else the one on the remote's forge; with none, the
+  remote's forge. Before, a repository with one mirror
   and no primary sent to the remote's forge, which no mirror brings
   back. When none fits, sync and the terminal UI say why: the mirror
   isn't trusted here, or several and no `[mirrors] default`. Sending as
   you with push access follows the same rule.
 - Renaming a milestone (`milestone edit --name`, the TUI, MCP, the C API)
   also writes the new name into each issue that links it, in the same
-  transaction, so upstream git-native-issue, which only reads that
-  `Milestone` text, shows the new name too (format.md §6).
+  transaction (renamed and completed at once: right after it), so
+  upstream git-native-issue, which only reads that `Milestone` text,
+  shows the new name too (format.md §6). A clone that sends through a
+  forge renames too: the restatements aren't an edit the forge takes.
 - The terminal UI's help (`?`) is a table: one key per line in its own
   column, what it does beside it, a section per view (the forge setup,
   the sync panel and the milestones' filter have their own), notes set
@@ -117,14 +119,20 @@ minor release.
   here.
 - A mirror keeps assigning people an import knew by their profile's email
   (not a noreply address): the login goes into the mirror state
-  (`person`), so the next run doesn't unassign them there.
+  (`person`), so the next run doesn't unassign them there. A mirror's
+  first run after a `git issue import` finds them in the import's user
+  cache (`.git/issue-user-cache.<platform>`), as docs/mirror.md says.
+- A mirror leaves a forge's own text as its author wrote it: a comment
+  with CRLF line ends on an issue already linked was edited by the next
+  run, and a `#n` on a forge other than the default that names no issue
+  here was written back there as a link.
 - A mirror's dry run says that it can't preview what follows from the
   issues it would import.
 - The terminal UI links an issue's copy on a forge instance off the
   default one (`forgejo:git.example.com/acme/app#3`) too.
 - `show`, `ls --format full`, `--json` and the MCP tools name a linked
-  milestone as it is called now, not by the copy each issue keeps, which a
-  rename doesn't rewrite (reported by Julian Dax, #61). An issue that
+  milestone as it is called now, not by the copy each issue keeps, which
+  a rename before 0.8.0 didn't rewrite (reported by Julian Dax, #61). An issue that
   inherits its milestone from its parent shows it too (`show`:
   `Milestone: v1 (inherited)`; JSON and MCP: `effective_milestone`).
 

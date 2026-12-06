@@ -31,14 +31,15 @@ only ever grows.
 - **No more `X-Number`:** an issue's numbers are its forge IDs. `--number`
   is gone, and JSON's, MCP's and the C API's `number` is the default
   mirror's. Old `X-Number` trailers stay in the history.
-- **Milestones:** a linked milestone shows its current name everywhere,
-  also when inherited from the parent (#61, reported by Julian Dax); a
+- **Milestones:** `show`, `ls`, `--json`, MCP and the terminal UI show a
+  linked milestone's current name, also when inherited from the parent (#61, reported by Julian Dax); a
   rename writes the new name into the issues for upstream too. Imports
   link the catalog milestone with the issue's milestone name, and a
   forge's milestone change moves the link.
-- **Mirroring a forge for the first time:** nothing is written back to
-  it (text with CRLF line ends counted as changed), and people the
-  import knew by their profile's email stay assigned there.
+- **Mirroring:** a forge's own text stays as its author wrote it (CRLF
+  line ends, `#n` on a forge other than the default), so a first run
+  writes nothing back; people an import knew by their profile's email
+  stay assigned there.
 - **Hosts can number issues** with their own forge ID, checked on push.
 - **Nix:** `nix profile install github:EuroZig/nix-git-native-issuez`
   installs the release on Linux and Apple silicon; each release updates
