@@ -1025,7 +1025,7 @@ pub fn Handler(comptime Repos: type) type {
                 .estimate_minutes = if (args.estimate) |e| try duration(ctx, e) else null,
                 .workflow = args.workflow,
                 .rank = args.rank,
-                .extra = args.fields,
+                .extra = try hostFields(ctx, args.fields),
                 .original = .{ .author = args.original_author, .id = args.original_id },
             }, .{}) catch |e| return s.fail(ctx, e);
             return .{
@@ -1075,7 +1075,7 @@ pub fn Handler(comptime Repos: type) type {
                 .rank = .fromInput(args.rank),
                 .message = args.message,
                 .comment = args.comment,
-                .extra = args.fields,
+                .extra = try hostFields(ctx, args.fields),
                 .expect = try expectVersion(ctx, s.backend, args.expect_version),
             };
             if (args.priority) |p| spec.priority = if (p.len == 0) .clear else .{
@@ -1580,6 +1580,13 @@ fn people(
         ));
     }
     return out.items;
+}
+
+/// `fields`, after saying why a key can't be a host field.
+fn hostFields(ctx: *mcp.Context, fields: []const Field) ![]const Field {
+    for (fields) |f| if (issuez.model.issue.hostKeyRefusal(f.key)) |why|
+        return ctx.fail(error.InvalidValue, "field {s}: {s}", .{ f.key, why });
+    return fields;
 }
 
 fn duration(ctx: *mcp.Context, value: []const u8) !u32 {

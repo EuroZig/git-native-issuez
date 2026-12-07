@@ -1097,6 +1097,23 @@ pub fn isHostKey(key: []const u8) bool {
     return namespaced and !isFormatKey(key);
 }
 
+/// Why `key` can't be a host field, for the message; null when it can.
+pub fn hostKeyRefusal(key: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(key, "X-Number")) return "X-Number is retired: an issue's " ++
+        "numbers are its forge IDs (Provider-ID), written by import, export and the mirrors";
+    if (!trailers.isValidKey(key)) return "not a field name";
+    if (!isHostKey(key)) return "a host field is an X- key the format doesn't use";
+    return null;
+}
+
+test hostKeyRefusal {
+    try std.testing.expect(hostKeyRefusal("X-Team") == null);
+    try std.testing.expect(std.mem.startsWith(u8, hostKeyRefusal("x-number").?, "X-Number is"));
+    try std.testing.expect(hostKeyRefusal("X-Parent") != null);
+    try std.testing.expect(hostKeyRefusal("Team") != null);
+    try std.testing.expect(hostKeyRefusal("X Team") != null);
+}
+
 fn isPerCommitKey(key: []const u8) bool {
     for (per_commit_keys) |k| if (std.ascii.eqlIgnoreCase(k, key)) return true;
     return false;
