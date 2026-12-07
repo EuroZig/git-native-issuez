@@ -1329,6 +1329,11 @@ pub fn Handler(comptime Repos: type) type {
                         if (i > 0) try ids.appendSlice(ctx.arena, ", ");
                         try ids.appendSlice(ctx.arena, uuid.shortId(m.id()));
                     }
+                    if (issuez.forge_ids.isForgeId(prefix)) return ctx.fail(
+                        error.AmbiguousId,
+                        "'{s}' names {d} issues: {s}; name one by its ID",
+                        .{ prefix, matches.len, ids.items },
+                    );
                     return ctx.fail(
                         error.AmbiguousId,
                         "'{s}' matches several issues ({s}); give more of the ID",

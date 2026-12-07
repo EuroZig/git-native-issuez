@@ -8,7 +8,8 @@
 `git issue <command> --help`, or `man git-issue-<command>`, describes each
 command and its options. Issue IDs can be shortened to any unique prefix,
 and a forge ID names an issue too: `gh#40` (a mirror's alias or name in
-`.gitissuez`), `#40` (the default mirror's).
+`.gitissuez`), `#40` (the default mirror's). A forge ID two issues carry
+names neither: the error lists both, and `ls --problems` shows them.
 
 # [Upstream-compatible commands]($heading.id('upstream-compatible-commands'))
 

@@ -172,6 +172,7 @@ the name of the one it is in, inherited ones included.
 Issues are named by their UUID or a unique prefix, like on the command line,
 or by a forge ID: `gh#40` (a mirror's alias or name in `.gitissuez`), `#40`
 (the default mirror's) or a `Provider-ID` (`github:owner/repo#40`).
+A forge ID two issues carry is an error naming both.
 Errors (an ambiguous prefix, closing an issue with open sub-issues, an
 unknown workflow state, ...) come back as tool errors with a message saying
 what to do. Arguments a tool doesn't know are ignored, except `number`:

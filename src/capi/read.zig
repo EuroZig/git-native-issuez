@@ -1032,12 +1032,28 @@ pub fn issuez_resolve_one(
             buf[36] = 0;
             return .ok;
         },
-        else => return rt.failWith(
-            err,
-            .e_ambiguous,
-            .{ .subject = input.slice() },
-            "{d} match",
-            .{ids.len},
-        ),
+        else => {
+            if (kind == .issue and issuez.forge_ids.isForgeId(input.slice())) {
+                var shorts: std.ArrayList(u8) = .empty;
+                for (ids, 0..) |id, i| {
+                    if (i > 0) shorts.appendSlice(c.arena(), ", ") catch break;
+                    shorts.appendSlice(c.arena(), uuid_fmt.shortId(id)) catch break;
+                }
+                return rt.failWith(
+                    err,
+                    .e_ambiguous,
+                    .{ .subject = input.slice() },
+                    "names {d} issues: {s}",
+                    .{ ids.len, shorts.items },
+                );
+            }
+            return rt.failWith(
+                err,
+                .e_ambiguous,
+                .{ .subject = input.slice() },
+                "{d} match",
+                .{ids.len},
+            );
+        },
     }
 }

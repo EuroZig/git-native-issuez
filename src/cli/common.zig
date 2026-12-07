@@ -515,7 +515,14 @@ pub fn resolveOne(
             return null;
         },
         .many => |matches| {
-            err.print("error: ambiguous issue prefix '{s}', matches:\n", .{prefix}) catch {};
+            // Two issues claim one forge issue: more of it can't tell them apart.
+            if (issuez.forge_ids.isForgeId(prefix)) err.print(
+                "error: '{s}' names {d} issues; name one by its ID:\n",
+                .{ prefix, matches.len },
+            ) catch {} else err.print(
+                "error: ambiguous issue prefix '{s}', matches:\n",
+                .{prefix},
+            ) catch {};
             for (matches) |m| {
                 const title = if (repo.load(arena, m)) |issue| issue.title else |_| "?";
                 err.print("  {s}  {s}\n", .{ issuez.format.uuid.shortId(m.id()), title }) catch {};

@@ -84,7 +84,8 @@ Conventions:
   ([config.md](config.md)), from the `Provider-ID`s in its history, in the
   order `.gitissuez` lists the mirrors: `mirror` is the mirror's name,
   `label` its alias or else its name, `id` the two as shown (`gh#40`),
-  `number` the issue's number there and `url` its page. Empty without
+  `number` the issue's number there and `url` its page: of several
+  `Provider-ID`s of one repository, the one added last. Empty without
   `.gitissuez` or when the issue isn't on a mirror yet.
 - `assignee` is the email, also for the `<uuid> <email>` form.
   `assignees` lists everyone assigned, by email (format.md §3); `assignee`
@@ -123,7 +124,8 @@ Conventions:
   `issue.doneStates`).
 - `blocked` is true when an open blocker remains.
 - `problems` are objects `{ "kind", "other", "key", "value", "description" }`,
-  for example `parent_cycle` or `milestone_retired`. `kind` is the
+  for example `parent_cycle`, `milestone_retired` or `duplicate_forge_id`
+  (another issue, `other`, has the forge ID `value`). `kind` is the
   machine-readable name; `description` is the text `ls --problems` prints.
 - `ls --json` and `search --json` issues have no `description` or `comments`.
   `search --json` issues also have no projection fields

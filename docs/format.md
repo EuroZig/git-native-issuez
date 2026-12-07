@@ -174,9 +174,14 @@ Format-Version: 1
 - Wherever an ID is taken, a forge ID names an issue too: `gh#40` by the
   `Provider-ID`s (§9) on a mirror `.gitissuez` names, by its alias or
   name; `github:owner/repo#40` by a `Provider-ID` itself; `#40` on the
-  default mirror (the only one, or `[mirrors] default`). Several issues
-  can carry one forge ID (two imports of one remote issue): it names them
-  all.
+  default mirror (the only one, or `[mirrors] default`). An issue with
+  several `Provider-ID`s of one repository (exported again after a
+  transfer) has the one its history added last as its number there; the
+  earlier ones name nothing any more. Several issues can carry one forge
+  ID (two imports of one remote issue, or a `Provider-ID` anyone wrote):
+  it names them all, so a lookup by it fails and names them, and each is
+  reported as a problem (`duplicate_forge_id`, `ls --problems`). Deleted
+  issues don't count while another has it.
 - References (`X-Parent`, `X-Blocked-By`, `X-Milestone-Id`) are full UUIDs.
   Whether the target exists, cycles and depth are questions across issues,
   answered when reading (the projection, `ls --problems`, `tree`), never by

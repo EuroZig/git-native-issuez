@@ -16,6 +16,7 @@ const issue_model = @import("../model/issue.zig");
 const fields_fmt = @import("../format/fields.zig");
 const core_fmt = @import("../format/core.zig");
 const uuid_fmt = @import("../format/uuid.zig");
+const ic = @import("../import/contract.zig");
 
 const Issue = issue_model.Issue;
 
@@ -56,6 +57,10 @@ pub const Problem = struct {
             "{s} '{s}' is not valid and is ignored",
             .{ p.key.?, p.value.? },
         );
+        if (p.kind == .duplicate_forge_id) return w.print(
+            "{s} is also issue {s}'s forge ID",
+            .{ p.value.?, uuid_fmt.shortId(p.other.?) },
+        );
         if (p.other) |o| return w.print("{s} ({s})", .{ p.kind.describe(), uuid_fmt.shortId(o) });
         try w.writeAll(p.kind.describe());
     }
@@ -89,6 +94,9 @@ pub const Problem = struct {
         duplicate_number,
         /// Open work in a completed milestone.
         open_in_completed_milestone,
+        /// Another issue's live `Provider-ID` names the same forge issue
+        /// (`value`): `gh#40` names both. Deleted issues don't count.
+        duplicate_forge_id,
 
         pub fn describe(k: Kind) []const u8 {
             return switch (k) {
@@ -111,6 +119,7 @@ pub const Problem = struct {
                 .duplicate_number => "another issue has the same number",
                 .milestone_retired => "milestone is retired",
                 .open_in_completed_milestone => "open in a completed milestone",
+                .duplicate_forge_id => "another issue has the same forge ID",
             };
         }
     };
@@ -332,6 +341,7 @@ pub fn build(arena: Allocator, issues: []const Issue, options: Options) Allocato
         .key = f.key,
         .value = f.value,
     });
+    try duplicateForgeIds(arena, issues, &problems);
 
     // Parents as written, minus missing targets and self-references.
     const parent = try arena.alloc(u32, n);
@@ -576,6 +586,58 @@ pub fn build(arena: Allocator, issues: []const Issue, options: Options) Allocato
         .index = index,
         .leaves = leaves,
     };
+}
+
+/// Issues whose live `Provider-ID`s (`forge_ids.liveNumber`: per
+/// repository, the one added last) name one forge issue: each is reported
+/// with another of them. Deleted issues are left out.
+fn duplicateForgeIds(
+    arena: Allocator,
+    issues: []const Issue,
+    problems: *std.ArrayList(Problem),
+) Allocator.Error!void {
+    const Claim = struct { issue: u32, provider_id: []const u8 };
+    var claims: std.StringArrayHashMapUnmanaged(std.ArrayList(Claim)) = .empty;
+    var repos: std.ArrayList([]const u8) = .empty;
+    for (issues, 0..) |issue, i| {
+        if (issue.deleted) continue;
+        repos.clearRetainingCapacity();
+        var k = issue.provider_ids.len;
+        each: while (k > 0) {
+            k -= 1;
+            const pid = issue.provider_ids[k];
+            const r = ic.Repository.fromProviderId(pid) orelse continue;
+            const n = r.numberOf(pid) orelse continue;
+            const repo = try forgeKey(arena, r);
+            for (repos.items) |seen| if (std.mem.eql(u8, seen, repo)) continue :each;
+            try repos.append(arena, repo);
+            const key = try std.fmt.allocPrint(arena, "{s}#{d}", .{ repo, n });
+            const gop = try claims.getOrPut(arena, key);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(arena, .{ .issue = @intCast(i), .provider_id = pid });
+        }
+    }
+    for (claims.values()) |list| {
+        if (list.items.len < 2) continue;
+        for (list.items, 0..) |c, j| {
+            const other = list.items[if (j == 0) 1 else 0];
+            try problems.append(arena, .{
+                .id = issues[c.issue].id,
+                .kind = .duplicate_forge_id,
+                .other = issues[other.issue].id,
+                .key = "Provider-ID",
+                .value = c.provider_id,
+            });
+        }
+    }
+}
+
+/// One text per forge repository, however its IDs spell it: the host in
+/// lower case, GitHub's owner and name too (github.com ignores their case).
+fn forgeKey(arena: Allocator, r: ic.Repository) Allocator.Error![]const u8 {
+    const canonical = try r.canonical(arena);
+    if (r.forge != .github) return canonical;
+    return std.ascii.allocLowerString(arena, canonical);
 }
 
 /// Tarjan's strongly connected components, iterative. A component with
@@ -853,6 +915,42 @@ test "deleted issues" {
     try testing.expect(std.mem.findScalar(Problem.Kind, kinds.items, .parent_deleted) != null);
     const has = std.mem.findScalar(Problem.Kind, kinds.items, .open_under_closed_ancestor);
     try testing.expect(has != null);
+}
+
+test "duplicate forge IDs: live ones of issues not deleted" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var issues = [_]Issue{
+        fakeIssue("a", 1, "open", .{}),
+        fakeIssue("b", 2, "open", .{}),
+        fakeIssue("c", 3, "open", .{}),
+        fakeIssue("d", 4, "open", .{}),
+        fakeIssue("e", 5, "open", .{}),
+    };
+    issues[0].provider_ids = &.{"github:acme/app#40"};
+    // Another spelling of the same: GitHub ignores case.
+    issues[1].provider_ids = &.{ "forgejo:acme/app#40", "github:Acme/App#40" };
+    // #40 superseded by #55: no longer its number.
+    issues[2].provider_ids = &.{ "github:acme/app#40", "github:acme/app#55" };
+    issues[3].provider_ids = &.{"github:acme/app#40"};
+    issues[3].deleted = true;
+    // Another instance's #40.
+    issues[4].provider_ids = &.{"forgejo:git.example.com/acme/app#40"};
+    const p = try build(arena, &issues, .{});
+    var found: usize = 0;
+    for (p.problems) |pr| if (pr.kind == .duplicate_forge_id) {
+        found += 1;
+        try testing.expect(std.mem.eql(u8, pr.id, "a") or std.mem.eql(u8, pr.id, "b"));
+    };
+    try testing.expectEqual(@as(usize, 2), found);
+    const of_a = p.problemsOf(p.find("a").?);
+    try testing.expectEqualStrings("b", of_a[0].other.?);
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "github:acme/app#40 is also issue b's forge ID",
+        try std.fmt.bufPrint(&buf, "{f}", .{of_a[0]}),
+    );
 }
 
 test "effective milestones" {

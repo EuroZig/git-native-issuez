@@ -20,6 +20,7 @@ const order_mod = @import("order.zig");
 const settings_mod = @import("settings.zig");
 const repo_config = @import("repo_config.zig");
 const ic = @import("../import/contract.zig");
+const forge_ids = @import("forge_ids.zig");
 const errors_mod = @import("errors.zig");
 const issue_model = @import("../model/issue.zig");
 
@@ -1013,7 +1014,9 @@ pub fn Repo(comptime B: type) type {
         /// directly, without listing every issue. A forge ID names the
         /// issues with it: `gh#40` (a mirror's alias or name, `mirrors`),
         /// `#40` (the default mirror's; nothing without one),
-        /// `github:acme/app#40` (a `Provider-ID`).
+        /// `github:acme/app#40` (a `Provider-ID`). Only an issue's live
+        /// number there counts (`forge_ids.liveNumber`); of several issues
+        /// with it, the deleted ones count only when all are.
         pub fn resolve(self: Self, arena: Allocator, prefix: []const u8) LoadError!Resolution {
             if (std.mem.findScalar(u8, prefix, '#')) |hash| {
                 const n = fields_fmt.parseNumber(prefix[hash + 1 ..]) orelse return .none;
@@ -1035,7 +1038,7 @@ pub fn Repo(comptime B: type) type {
                 return switch (owners.len) {
                     0 => .none,
                     1 => .{ .one = owners[0] },
-                    else => .{ .many = owners },
+                    else => self.liveOwners(arena, owners),
                 };
             }
             if (uuid_fmt.isCanonical(prefix)) {
@@ -1050,6 +1053,21 @@ pub fn Repo(comptime B: type) type {
                 0 => .none,
                 1 => .{ .one = matches.items[0] },
                 else => .{ .many = matches.items },
+            };
+        }
+
+        /// Several issues with one forge ID: the one not deleted, else
+        /// all of them.
+        fn liveOwners(self: Self, arena: Allocator, owners: []const IssueRef) LoadError!Resolution {
+            var live: std.ArrayList(IssueRef) = .empty;
+            for (owners) |o| {
+                const issue = (try self.loadReadable(arena, o)) orelse continue;
+                if (!issue.deleted) try live.append(arena, o);
+            }
+            return switch (live.items.len) {
+                0 => .{ .many = owners },
+                1 => .{ .one = live.items[0] },
+                else => .{ .many = live.items },
             };
         }
 
@@ -3485,9 +3503,10 @@ pub fn Repo(comptime B: type) type {
             };
         }
 
-        /// The issues whose number on forge `r` is `n` (a `Provider-ID` of
-        /// theirs), through the parents cache (refreshed when stale, best
-        /// effort). Several: two issues carry one remote issue.
+        /// The issues whose live number on forge `r` is `n`
+        /// (`forge_ids.liveNumber`: of their `Provider-ID`s there, the one
+        /// added last), through the parents cache (refreshed when stale,
+        /// best effort). Several: two issues carry one remote issue.
         pub fn findForge(
             self: Self,
             arena: Allocator,
@@ -3496,18 +3515,19 @@ pub fn Repo(comptime B: type) type {
         ) LoadError![]const IssueRef {
             const index = try self.childIndex(arena);
             if (index.refreshed) |c| self.writeParentCache(c);
-            return forgedWith(arena, index, r, n);
+            return forgedWith(arena, index, r, n, .live);
         }
 
-        /// `findForge`, without writing the cache: for checks that must
-        /// not write.
+        /// The issues with any `Provider-ID` giving them number `n` on
+        /// forge `r`, a superseded one too, without writing the cache: for
+        /// checks that must not write.
         pub fn forgeOwners(
             self: Self,
             arena: Allocator,
             r: ic.Repository,
             n: u64,
         ) LoadError![]const IssueRef {
-            return forgedWith(arena, try self.childIndex(arena), r, n);
+            return forgedWith(arena, try self.childIndex(arena), r, n, .any);
         }
 
         fn forgedWith(
@@ -3515,13 +3535,18 @@ pub fn Repo(comptime B: type) type {
             index: ChildIndex,
             r: ic.Repository,
             n: u64,
+            which: enum { live, any },
         ) Allocator.Error![]const IssueRef {
             var out: std.ArrayList(IssueRef) = .empty;
-            for (index.forged.items) |f| for (f.provider_ids) |pid| {
-                if (r.numberOf(pid) != n) continue;
-                try out.append(arena, f.ref);
-                break;
-            };
+            for (index.forged.items) |f| {
+                const has = switch (which) {
+                    .live => forge_ids.liveNumber(r, f.provider_ids) == n,
+                    .any => for (f.provider_ids) |pid| {
+                        if (r.numberOf(pid) == n) break true;
+                    } else false,
+                };
+                if (has) try out.append(arena, f.ref);
+            }
             return out.items;
         }
 
@@ -4350,6 +4375,54 @@ test "resolve: forge IDs, by mirror alias or name, the default's #n, a Provider-
     try testing.expect(try repo.resolve(arena, "gh#040") == .none);
     // Again from the cache it wrote.
     try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "west#7")).one.id());
+}
+
+test "resolve: a forge ID two issues carry names both; superseded numbers name none" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, var repo = try fx.open(9);
+    const cfg = try repo_config.parse(arena,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+    );
+    repo.mirrors = cfg.mirrors;
+    const a = try repo.create(arena, .{ .title = "one" }, .{});
+    const b = try repo.create(arena, .{ .title = "two" }, .{});
+    for ([_][]const u8{ a.id, b.id }) |id| _ = try repo.recordExport(arena, id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    for ([_][]const u8{ "gh#40", "#40", "github:acme/app#40" }) |input| {
+        const many = (try repo.resolve(arena, input)).many;
+        try testing.expectEqual(@as(usize, 2), many.len);
+    }
+    // Transferred, then exported again as #55: #40 is no longer b's.
+    _ = try repo.recordExport(arena, b.id, .{
+        .forge = "GitHub",
+        .number = 55,
+        .what = .{ .issue = "github:acme/app#55" },
+    }, .{});
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "gh#40")).one.id());
+    try testing.expectEqualStrings(b.id, (try repo.resolve(arena, "#55")).one.id());
+    // An ID restated counts where it was first added: still #55.
+    _ = try repo.recordExport(arena, b.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    try testing.expectEqualStrings(b.id, (try repo.resolve(arena, "#55")).one.id());
+    // Two again, one deleted: the other.
+    const c = try repo.create(arena, .{ .title = "three" }, .{});
+    _ = try repo.recordExport(arena, c.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    try testing.expect(try repo.resolve(arena, "gh#40") == .many);
+    _ = try repo.setDeleted(arena, try refNameOf(arena, c.id), .{}, .{});
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "gh#40")).one.id());
 }
 
 test "comments that would read as trailers are refused" {
