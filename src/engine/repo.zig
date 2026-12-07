@@ -1471,6 +1471,7 @@ pub fn Repo(comptime B: type) type {
             const images: AttachmentChanges = .{ .add = spec.attachments };
             try images.trailerList(arena, &list);
             try checkOriginal(spec.original);
+            if (spec.original.provider_id) |pid| try checkProviderId(pid);
             try spec.original.trailerList(arena, &list);
             if (self.call.author_id) |id| {
                 if (!uuid_fmt.isCanonical(id)) return error.InvalidValue;
@@ -2644,11 +2645,7 @@ pub fn Repo(comptime B: type) type {
                 try changes.append(arena, .attachments);
             }
             try checkOriginal(spec.original);
-            // A forge ID it is recorded with: an issue's, with its number.
-            if (spec.original.provider_id) |pid| {
-                const r = ic.Repository.fromProviderId(pid) orelse return error.InvalidValue;
-                if (r.numberOf(pid) == null) return error.InvalidValue;
-            }
+            if (spec.original.provider_id) |pid| try checkProviderId(pid);
             if (spec.comment) |text| {
                 if (spec.description != null or givenMessage(spec.message) != null)
                     return error.CommentNotAlone;
@@ -3890,6 +3887,23 @@ fn checkOriginal(o: Original) error{InvalidText}!void {
     };
 }
 
+/// A `Provider-ID` an issue is created or edited with: `tracker:...`,
+/// without spaces. One of our forges (`github:`, `gitea:`, `forgejo:`)
+/// names a repository and an issue number, `github:owner/repo#12`; another
+/// tracker's (`gitlab:group/app#3`) passes as it is.
+pub fn checkProviderId(pid: []const u8) error{InvalidValue}!void {
+    const colon = std.mem.findScalar(u8, pid, ':') orelse return error.InvalidValue;
+    if (colon == 0 or colon + 1 == pid.len) return error.InvalidValue;
+    for (pid[0..colon]) |c| switch (c) {
+        'a'...'z', '0'...'9', '-', '_' => {},
+        else => return error.InvalidValue,
+    };
+    if (std.mem.findAny(u8, pid, " \t") != null) return error.InvalidValue;
+    if (ic.Forge.parse(pid[0..colon]) == null) return;
+    const r = ic.Repository.fromProviderId(pid) orelse return error.InvalidValue;
+    if (r.numberOf(pid) == null) return error.InvalidValue;
+}
+
 fn assigneeTexts(
     arena: Allocator,
     list: []const fields_fmt.Assignee,
@@ -3906,12 +3920,13 @@ fn checkAssignee(v: []const u8) error{InvalidValue}!void {
 
 /// "Record export to Forgejo #12": the issue's ID on a forge (§9), like an
 /// export's record, for a host that numbers its issues.
+/// "Record export to GitHub #7"; another tracker's ID "Record gitlab:g/app#3".
 fn recordSubject(arena: Allocator, provider_id: []const u8) Allocator.Error![]const u8 {
-    const r = ic.Repository.fromProviderId(provider_id).?;
-    return std.fmt.allocPrint(arena, "Record export to {s} #{d}", .{
-        r.siteName(),
-        r.numberOf(provider_id).?,
-    });
+    const r = ic.Repository.fromProviderId(provider_id) orelse
+        return std.fmt.allocPrint(arena, "Record {s}", .{provider_id});
+    const n = r.numberOf(provider_id) orelse
+        return std.fmt.allocPrint(arena, "Record {s}", .{provider_id});
+    return std.fmt.allocPrint(arena, "Record export to {s} #{d}", .{ r.siteName(), n });
 }
 
 fn defaultEditSubject(arena: Allocator, changes: []const Change) Allocator.Error![]const u8 {
@@ -4747,6 +4762,29 @@ test "provider trailers of an import" {
         .text = "x",
         .original = .{ .provider_comment_id = "a\nb" },
     }, .{}));
+}
+
+test "Provider-ID: our forges' checked on create and edit, another tracker's kept" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(212);
+    for ([_][]const u8{ "github:o/r", "github:o/r#x", "forgejo:#3", "no ID", "gitlab:" }) |bad| {
+        try testing.expectError(error.InvalidValue, repo.create(arena, .{
+            .title = "T",
+            .original = .{ .provider_id = bad },
+        }, .{}));
+    }
+    const created = try repo.create(arena, .{
+        .title = "Imported",
+        .original = .{ .provider_id = "gitlab:group/app#3" },
+    }, .{});
+    const ref = try refNameOf(arena, created.id);
+    try testing.expectError(error.InvalidValue, repo.edit(arena, ref, .{
+        .original = .{ .provider_id = "gitea:o/r" },
+    }, .{}));
+    const tip = try repo.edit(arena, ref, .{ .original = .{ .provider_id = "jira:APP-1" } }, .{});
+    const issue = try repo.load(arena, .{ .name = ref, .tip = tip.tip });
+    try testing.expectEqualStrings("Record jira:APP-1", issue.comments[0].subject);
 }
 
 test "export records" {

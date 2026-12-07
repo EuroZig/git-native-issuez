@@ -453,7 +453,7 @@ typedef enum issuez_opt {
     /* update: str, an issue's full UUID. The issue goes right before that one in your order, among the issues of its board column, its key (RANK) chosen to fit, with the other changes; not with RANK, a comment event, a reaction or DELETED */
     ISSUEZ_OPT_RANK_BEFORE = 266,
     ISSUEZ_OPT_RANK_AFTER = 267, /* update: str. As RANK_BEFORE, right after that issue */
-    /* writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit. How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY) */
+    /* writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit. How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea: and forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3") is written as given */
     ISSUEZ_OPT_PROVIDER_ID = 268,
     ISSUEZ_OPT_Q_DONE = 512, /* query: num 0 not done (default), 1 done, -1 any */
     ISSUEZ_OPT_Q_DELETED = 513, /* query: num 0 (default), 1, -1 */
