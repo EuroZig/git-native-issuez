@@ -272,6 +272,8 @@ _Opened by **Ada Lovelace** on [GitHub #12](https://github.com/acme/app/issues/1
 The description.
 ```
 
+![A GitHub issue synced from Forgejo: its description starts with "Opened by JanBeelte on GitHub #41 · also on Forgejo #40", and a comment with "Jan Beelte wrote on Forgejo"](issuez-forge-sync.png)
+
 An issue opened here says `_Opened by **Ada Lovelace** · also on
 [Codeberg #12](…)_`, and a comment `_**Bob** wrote on [GitHub](…):_`.
 When the issue reaches another forge, the line on the earlier copies gets

@@ -12,3 +12,8 @@ zig = "0.17.1"
 [tasks.site]
 description = "Run the site's dev server (http://127.0.0.1:1990/)"
 run = "mise //site:dev"
+
+[env]
+# Zig caches go to shared dirs in $HOME, not into the repo, in every shell.
+ZIG_LOCAL_CACHE_DIR = "{{env.HOME}}/.cache/.zig-cache"
+ZIG_LOCAL_PKG_DIR = "{{env.HOME}}/.cache/zig-pkg"
