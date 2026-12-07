@@ -81,7 +81,11 @@ push is refused, and sends the same way.
    within a minute. On GitHub, a workflow on `issues` and
    `issue_comment` runs `git issue sync --issue <the event's issue>`,
    plus a scheduled full run for everything else
-   ([mirror.md](mirror.md#one-issue-from-an-event)).
+   ([mirror.md](mirror.md#one-issue-from-an-event)). The
+   [issuez-sync](https://github.com/EuroZig/issuez-sync) action does
+   both; this project's own
+   [workflow](https://github.com/EuroZig/git-native-issuez/blob/main/.github/workflows/issuez.yml)
+   uses it.
 3. Let the mirror write as a bot, not as a person (a person's token makes
    every copy look like theirs; [auth.md](auth.md#the-tokens-to-make)):
    - GitHub Actions' own token works with `issues: write`; the mirror's
