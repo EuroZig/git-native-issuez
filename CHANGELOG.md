@@ -51,6 +51,21 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Changed
 
+- An issue's numbers are `numbers: [{provider, number}]`, every
+  `Provider-ID` of its history as written, the same in every clone, in
+  `--json`, MCP, the C API and Go. `.gitissuez` only orders them (its
+  hosts, then its mirrors, then the others), and gives no names: 0.8.0's
+  `forge_ids` (`{mirror, label, id, number, url}`) and `number` (the
+  default mirror's) left out every forge `.gitissuez` doesn't list, and
+  changed with the reader's aliases and default. In the C API
+  `issuez_issue_number_count` and `issuez_issue_number_at` (an
+  `issuez_number`: `provider`, `number`) replace `issuez_forge_id` and its
+  functions, and `issuez_issue_info` loses `has_number` and `number`. In
+  Go, `Issue.Numbers` (`issuez.Number`, whose `String` is the
+  Provider-ID) replaces `Issue.Number` and `Issue.ForgeIDs`.
+  `ISSUEZ_SORT_NUMBER` still sorts by the default's number. This breaks
+  the ABI: the next release is a minor one, 0.9.0, with a new
+  `ISSUEZ_ABI_VERSION`.
 - `X-Number` does nothing in a push: `git issue push-check` accepts it, and
   `--allow-numbers` goes. A `Provider-ID` naming the host's own repository
   (C API `ISSUEZ_OPT_HOST_REPOSITORY`, Go `PushPolicy.HostRepository`, now

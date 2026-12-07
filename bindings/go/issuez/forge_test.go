@@ -11,9 +11,10 @@ import (
 	"github.com/EuroZig/git-native-issuez/bindings/go/issuez"
 )
 
-// TestForgeID_String: an issue's IDs on .gitissuez's mirrors, read when
-// the repository is opened, shown as gh#40.
-func TestForgeID_String(t *testing.T) {
+// TestNumber_String: an issue's numbers as written, .gitissuez's mirrors
+// first in their order (read when the repository is opened), then the
+// others; String is the Provider-ID.
+func TestNumber_String(t *testing.T) {
 	dir := initRepo(t)
 	cfg := "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" +
 		"[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n"
@@ -24,7 +25,7 @@ func TestForgeID_String(t *testing.T) {
 	w := create(t, r, "Mirrored")
 	ref := "refs/issues/" + w.ID
 	tree := git(t, dir, "hash-object", "-t", "tree", "-w", "/dev/null")
-	for _, pid := range []string{"github:acme/app#40", "forgejo:acme/app#7"} {
+	for _, pid := range []string{"github:other/x#1", "github:acme/app#40", "forgejo:acme/app#7"} {
 		tip := git(t, dir, "commit-tree", tree, "-p", ref, "-m", "Record export\n\nProvider-ID: "+pid)
 		git(t, dir, "update-ref", ref, tip)
 	}
@@ -32,20 +33,21 @@ func TestForgeID_String(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []issuez.ForgeID{
-		{Mirror: "github", Label: "gh", Number: 40, URL: "https://github.com/acme/app/issues/40"},
-		{Mirror: "codeberg", Label: "codeberg", Number: 7, URL: "https://codeberg.org/acme/app/issues/7"},
+	want := []issuez.Number{
+		{Provider: "github:acme/app", Number: 40},
+		{Provider: "forgejo:acme/app", Number: 7},
+		{Provider: "github:other/x", Number: 1},
 	}
-	if len(i.ForgeIDs) != len(want) {
-		t.Fatalf("ForgeIDs = %v, want %v", i.ForgeIDs, want)
+	if len(i.Numbers) != len(want) {
+		t.Fatalf("Numbers = %v, want %v", i.Numbers, want)
 	}
 	for k := range want {
-		if i.ForgeIDs[k] != want[k] {
-			t.Errorf("ForgeIDs[%d] = %+v, want %+v", k, i.ForgeIDs[k], want[k])
+		if i.Numbers[k] != want[k] {
+			t.Errorf("Numbers[%d] = %+v, want %+v", k, i.Numbers[k], want[k])
 		}
 	}
-	if got := i.ForgeIDs[0].String(); got != "gh#40" {
-		t.Errorf("String() = %q, want gh#40", got)
+	if got := i.Numbers[0].String(); got != "github:acme/app#40" {
+		t.Errorf("String() = %q, want github:acme/app#40", got)
 	}
 }
 
@@ -88,7 +90,7 @@ func TestEdit_SetNumber(t *testing.T) {
 }
 
 // TestEdit_SetProviderID: alone in an update, a record of the issue's
-// number on a forge, which ForgeIDs and #n then read.
+// number on a forge, which Numbers and #n then read.
 func TestEdit_SetProviderID(t *testing.T) {
 	ctx := context.Background()
 	r, _ := mirroredRepo(t)
@@ -100,8 +102,11 @@ func TestEdit_SetProviderID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if i.Number != 40 || len(i.ForgeIDs) != 1 || i.ForgeIDs[0].String() != "gh#40" {
-		t.Fatalf("after SetProviderID: %d %v", i.Number, i.ForgeIDs)
+	if len(i.Numbers) != 1 || i.Numbers[0].String() != "github:acme/app#40" {
+		t.Fatalf("after SetProviderID: %v", i.Numbers)
+	}
+	if got, err := r.ResolveNumber(ctx, 40); err != nil || got != w.ID {
+		t.Fatalf("#40: %q %v", got, err)
 	}
 	for _, bad := range []string{"not an ID", "github:acme/app", "forgejo:#3"} {
 		if _, err := r.Update(ctx, w.ID, new(issuez.Edit).SetProviderID(bad), ada); err == nil {

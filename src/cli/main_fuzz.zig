@@ -1968,10 +1968,10 @@ fn sameAsNaive(
         const v = o.get(f[0]) orelse return false;
         if (v != .bool or v.bool != std.mem.eql(u8, f[1], "true")) return false;
     }
-    // `number` is the default mirror's forge number: the worlds have no
-    // `.gitissuez`, so none, whatever X-Number an old clone wrote.
-    const number = o.get("number") orelse return false;
-    if (number != .null) return false;
+    // `numbers` are the Provider-IDs: the worlds write none, so none,
+    // whatever X-Number an old clone wrote.
+    const numbers = asArray(o.get("numbers")) orelse return false;
+    if (numbers.len != 0) return false;
     // Host fields, as written, in `fields`.
     const fields = o.get("fields") orelse return false;
     if (fields != .object) return false;

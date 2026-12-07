@@ -62,7 +62,8 @@ func TestNumbersAfterReceive(t *testing.T) {
 		for _, id := range []string{first, second} {
 			want := "hub#" + strconv.FormatUint(numbers[id], 10)
 			s := show(t, c, want)
-			if s.ID != id || len(s.ForgeIDs) != 1 || s.ForgeIDs[0].ID != want || s.Number != nil {
+			if s.ID != id || len(s.Numbers) != 1 || s.Numbers[0].Provider != hubRepository ||
+				s.Numbers[0].Number != numbers[id] {
 				t.Errorf("%s in %s: %+v", want, filepath.Base(c), s)
 			}
 		}

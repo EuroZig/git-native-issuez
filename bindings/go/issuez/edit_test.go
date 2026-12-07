@@ -100,7 +100,7 @@ func TestEditAppliesEveryBuilder(t *testing.T) {
 		len(i.Labels) != 2 || len(i.Assignees) != 1 || i.Assignees[0].UserID != grace.UserID ||
 		i.Priority != issuez.PriorityHigh || i.MilestoneID != m.ID || i.ParentID != parent.ID ||
 		len(i.BlockedBy) != 1 || i.StartDate == nil || *i.StartDate != day || *i.DueDate != day || i.Estimate != 90*time.Minute ||
-		i.Number != 0 || i.Extra["X-Forgejo-Project"] != "3" || i.OriginalAuthor != "octo@github" || i.OriginalID != "gh-1" {
+		len(i.Numbers) != 0 || i.Extra["X-Forgejo-Project"] != "3" || i.OriginalAuthor != "octo@github" || i.OriginalID != "gh-1" {
 		t.Fatalf("after create: %+v", i)
 	}
 	w, err = r.Update(ctx, w.ID, new(issuez.Edit).

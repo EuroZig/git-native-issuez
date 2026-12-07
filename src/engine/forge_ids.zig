@@ -10,12 +10,69 @@
 //! added last (`Issue.provider_ids` lists them in the order the history
 //! added them, each once): it is the issue's number there, and the earlier
 //! ones name nothing any more.
+//! `numbers` is what the API gives (JSON, MCP, the C API): every number as
+//! the history has it, `{provider, number}`, the same in every clone.
+//! `.gitissuez` only orders them, and gives no names.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const repo_config = @import("repo_config.zig");
 const ic = @import("../import/contract.zig");
 const HostRepository = @import("../format/host_repository.zig").HostRepository;
+const fields = @import("../format/fields.zig");
+
+/// An issue's number on one source: a `Provider-ID` split at its last
+/// `#` (`github:acme/app` and 40 of `github:acme/app#40`).
+pub const Number = struct {
+    /// The `Provider-ID` before the `#`, as written.
+    provider: []const u8,
+    number: u64,
+
+    /// `github:acme/app#40` as a number; null for a comment's ID
+    /// (`#comment-34`) or a malformed one.
+    pub fn parse(provider_id: []const u8) ?Number {
+        const hash = std.mem.findScalarLast(u8, provider_id, '#') orelse return null;
+        if (hash == 0) return null;
+        return .{
+            .provider = provider_id[0..hash],
+            .number = fields.parseNumber(provider_id[hash + 1 ..]) orelse return null,
+        };
+    }
+};
+
+/// Every number of an issue with `provider_ids` (`Issue.provider_ids`),
+/// once each: those on the sources `.gitissuez` lists, in its order (hosts,
+/// then mirrors: `RepoConfig.sources`), then the others in the order of
+/// the history. Nothing is left out for a source `.gitissuez` doesn't
+/// list.
+pub fn numbers(
+    arena: Allocator,
+    sources: []const repo_config.Mirror,
+    provider_ids: []const []const u8,
+) Allocator.Error![]const Number {
+    var out: std.ArrayList(Number) = .empty;
+    const taken = try arena.alloc(bool, provider_ids.len);
+    @memset(taken, false);
+    for (sources) |m| for (provider_ids, taken) |pid, *t| {
+        if (t.* or m.numberOf(pid) == null) continue;
+        t.* = true;
+        try appendNumber(arena, &out, pid);
+    };
+    for (provider_ids, taken) |pid, t| if (!t) try appendNumber(arena, &out, pid);
+    return out.items;
+}
+
+fn appendNumber(
+    arena: Allocator,
+    out: *std.ArrayList(Number),
+    pid: []const u8,
+) Allocator.Error!void {
+    const n = Number.parse(pid) orelse return;
+    for (out.items) |o| {
+        if (o.number == n.number and std.mem.eql(u8, o.provider, n.provider)) return;
+    }
+    try out.append(arena, n);
+}
 
 pub const ForgeId = struct {
     /// The source's name in `.gitissuez`; an issuez-host's hostname when
@@ -240,4 +297,41 @@ test "of: hosts first, then hosts no [host] names, then mirrors" {
     // Mirrors only: the host is one no [host] names.
     const plain = try of(a, cfg.mirrors, &.{"issuez:flow-control.dev/app#12"});
     try testing.expectEqualStrings("flow-control.dev", plain[0].label);
+}
+
+test "numbers: every one, the sources' first in their order, as written" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cfg = try repo_config.parse(a,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+        \\[host "flow"]
+        \\    url = issuez:flow-control.dev/app
+        \\    alias = fc
+    );
+    const pids = [_][]const u8{
+        "gitea:other/app#9",
+        "github:Acme/App#40",
+        "github:acme/app#comment-3",
+        "issuez:other.example/app#3",
+        "issuez:flow-control.dev/app#12",
+        "github:Acme/App#40",
+        "nonsense",
+    };
+    const ns = try numbers(a, cfg.sources, &pids);
+    try testing.expectEqual(@as(usize, 4), ns.len);
+    try testing.expectEqualStrings("issuez:flow-control.dev/app", ns[0].provider);
+    try testing.expectEqual(@as(u64, 12), ns[0].number);
+    try testing.expectEqualStrings("github:Acme/App", ns[1].provider);
+    try testing.expectEqual(@as(u64, 40), ns[1].number);
+    try testing.expectEqualStrings("gitea:other/app", ns[2].provider);
+    try testing.expectEqualStrings("issuez:other.example/app", ns[3].provider);
+    // Without .gitissuez: the same numbers, in the history's order.
+    const bare = try numbers(a, &.{}, &pids);
+    try testing.expectEqual(@as(usize, 4), bare.len);
+    try testing.expectEqualStrings("gitea:other/app", bare[0].provider);
+    try testing.expect(Number.parse("#12") == null);
+    try testing.expect(Number.parse("github:acme/app#012") == null);
 }

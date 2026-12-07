@@ -328,7 +328,7 @@ func (e *Edit) RankAfter(id string) *Edit {
 func (e *Edit) SetDeleted(deleted bool) *Edit { return e.num(VerbSet, FieldDeleted, b2i(deleted)) }
 
 // SetNumber is refused (ProblemReadOnlyField): X-Number isn't written any
-// more; an issue's numbers are its forge IDs (Issue.ForgeIDs).
+// more; an issue's numbers are its Provider-IDs (Issue.Numbers).
 //
 // Deprecated: kept so code that calls it builds.
 func (e *Edit) SetNumber(n uint64) *Edit { return e.num(VerbSet, FieldNumber, int64(n)) }

@@ -1139,15 +1139,14 @@ test "forge IDs: show and --json name an issue's IDs on .gitissuez's mirrors" {
     const json = try gitIssue(&sb, &.{ "show", id, "--json" });
     try expectSuccess(json);
     const o = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json.stdout, .{})).object;
-    const ids = o.get("forge_ids").?.array.items;
+    // The numbers as the history has them, the mirrors' order; no alias.
+    const ids = o.get("numbers").?.array.items;
     try testing.expectEqual(@as(usize, 2), ids.len);
-    try testing.expectEqualStrings("github", ids[0].object.get("mirror").?.string);
-    try testing.expectEqualStrings("gh#40", ids[0].object.get("id").?.string);
+    try testing.expectEqualStrings("github:acme/app", ids[0].object.get("provider").?.string);
     try testing.expectEqual(@as(i64, 40), ids[0].object.get("number").?.integer);
-    try testing.expectEqualStrings(
-        "https://codeberg.org/acme/app/issues/7",
-        ids[1].object.get("url").?.string,
-    );
+    try testing.expectEqualStrings("forgejo:acme/app", ids[1].object.get("provider").?.string);
+    try testing.expectEqual(@as(usize, 2), ids[1].object.count());
+    try testing.expect(o.get("forge_ids") == null and o.get("number") == null);
 }
 
 test "attachments" {

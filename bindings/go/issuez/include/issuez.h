@@ -749,9 +749,6 @@ typedef enum issuez_priority {
 typedef struct issuez_issue_info {
     issuez_str id;
     issuez_oid tip; /* pass as expect */
-    /* its number on the default mirror's forge (.gitissuez: the only mirror, or [mirrors] default), what #n names; false and 0 when it isn't there */
-    bool has_number;
-    uint64_t number;
     issuez_str format_version;
     uint32_t commit_count;
     issuez_str title;
@@ -806,23 +803,23 @@ size_t issuez_issue_blocker_count(const issuez_issue *i);
 issuez_str issuez_issue_blocker_at(const issuez_issue *i, size_t k);
 
 /*
- * An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its
- * Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors
- * are read when the repo is opened.
+ * An issue's numbers, on forges and issuez-hosts: its Provider-ID trailers,
+ * each once, as written. Those on .gitissuez's sources come first, in its order
+ * (hosts, then mirrors; read when the repo is opened), then the others; none is
+ * left out.
  */
-typedef struct issuez_forge_id {
-    issuez_str mirror; /* the mirror's name in .gitissuez */
-    issuez_str label; /* what it is shown with: the mirror's alias, else its name (gh in gh#40) */
-    uint64_t number; /* the issue's number on that forge */
-    issuez_str url; /* the issue's page there */
-} issuez_forge_id;
+typedef struct issuez_number {
+    /* the Provider-ID before the #: "github:acme/app", "issuez:flow-control.dev/app" */
+    issuez_str provider;
+    uint64_t number; /* the issue's number there */
+} issuez_number;
 
-size_t issuez_issue_forge_id_count(const issuez_issue *i);
+size_t issuez_issue_number_count(const issuez_issue *i);
 
 /*
  * Borrowed from i. NULL out of range.
  */
-const issuez_forge_id *issuez_issue_forge_id_at(const issuez_issue *i, size_t k);
+const issuez_number *issuez_issue_number_at(const issuez_issue *i, size_t k);
 
 /*
  * Fields this library doesn't interpret (X-Forgejo-* and others).
@@ -984,7 +981,7 @@ typedef enum issuez_sort {
     ISSUEZ_SORT_UNKNOWN = 0,
     ISSUEZ_SORT_CREATED = 1,
     ISSUEZ_SORT_UPDATED = 2,
-    /* the number on the default mirror's forge (issuez_issue_info.number) */
+    /* the number on the default source (.gitissuez: [mirrors] default, a mirror or a host, else the only mirror), what #n names; none sorts as 0 */
     ISSUEZ_SORT_NUMBER = 3,
     ISSUEZ_SORT_PRIORITY = 4,
     ISSUEZ_SORT_DUE_DATE = 5,

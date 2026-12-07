@@ -308,8 +308,8 @@ test "issuez_issue_info_of: every value of a closed, locked issue" {
     const ref = try std.fmt.allocPrint(r.arena(), "refs/issues/{s}", .{id_buf});
     const want_tip = try r.git(&.{ "rev-parse", ref });
     try testing.expectEqualStrings(want_tip, fixture.oidHex(info.*.tip)[0..want_tip.len]);
-    // No mirror in .gitissuez: no number (issuez_issue_forge_id_at's test).
-    try testing.expect(!info.*.has_number);
+    // No Provider-ID: no number (issuez_issue_number_at's test).
+    try testing.expectEqual(@as(usize, 0), c.issuez_issue_number_count(issue));
     try expect.str("1", info.*.format_version);
     try testing.expectEqual(@as(u32, 3), info.*.commit_count);
     try expect.str("Login page crashes", info.*.title);
@@ -361,8 +361,7 @@ test "issuez_issue_info_of: a deleted open issue with nothing else set, and NULL
     try expect.str("backlog", info.*.workflow_state);
     try testing.expect(info.*.closed_by == null);
     try testing.expectEqual(std.mem.zeroes(c.issuez_time), info.*.closed_at);
-    try testing.expect(!info.*.has_number and !info.*.has_estimate_minutes);
-    try testing.expectEqual(@as(u64, 0), info.*.number);
+    try testing.expect(!info.*.has_estimate_minutes);
     try testing.expectEqual(@as(u32, 0), info.*.estimate_minutes);
     try testing.expectEqual(std.mem.zeroes(c.issuez_date), info.*.start_date);
     try testing.expectEqual(std.mem.zeroes(c.issuez_date), info.*.due_date);
@@ -390,7 +389,7 @@ test "issuez_issue_info_of: each optional is there on its own, an estimate of 0 
     const first = try fixture.load(h, zero.idStr());
     defer c.issuez_issue_free(first);
     const a = c.issuez_issue_info_of(first);
-    try testing.expect(a.*.has_estimate_minutes and !a.*.has_number);
+    try testing.expect(a.*.has_estimate_minutes);
     try testing.expectEqual(@as(u32, 0), a.*.estimate_minutes);
     try testing.expectEqual(@as(i16, 2026), a.*.due_date.year);
     try testing.expectEqual(@as(i16, 0), a.*.start_date.year);
@@ -747,8 +746,8 @@ test "issuez_entry_change_at: one change per field, unsaid values filled in, typ
     try testing.expect(!state.old_done and state.new_done);
 }
 
-// covers: issuez_issue_forge_id_count, issuez_issue_forge_id_at
-test "issuez_issue_forge_id_at: the forge IDs .gitissuez's mirrors name, alias first" {
+// covers: issuez_issue_number_count, issuez_issue_number_at
+test "issuez_issue_number_at: every number as written, .gitissuez's sources first" {
     var r = try fixture.Repo.init(.{});
     defer r.deinit();
     try r.tmp.dir.writeFile(testing.io, .{
@@ -766,23 +765,22 @@ test "issuez_issue_forge_id_at: the forge IDs .gitissuez's mirrors name, alias f
     try fixture.foreignCommit(&r, x.idSlice(), "Record export to Codeberg #7\n\n" ++
         "Provider-ID: forgejo:acme/app#7\n");
     try fixture.foreignCommit(&r, x.idSlice(), "Imported\n\nProvider-ID: github:other/x#1\n");
+    try fixture.foreignCommit(&r, x.idSlice(), "Number the issue #3 on flow.example\n\n" ++
+        "Provider-ID: issuez:flow.example/app#3\n");
 
     const i = try fixture.load(h, x.idStr());
     defer c.issuez_issue_free(i);
-    try testing.expectEqual(@as(usize, 2), c.issuez_issue_forge_id_count(i));
-    const gh = c.issuez_issue_forge_id_at(i, 0).?;
-    try expect.str("github", gh.*.mirror);
-    try expect.str("gh", gh.*.label);
+    // The mirrors' in their order, then the others in the history's.
+    try testing.expectEqual(@as(usize, 4), c.issuez_issue_number_count(i));
+    const gh = c.issuez_issue_number_at(i, 0).?;
+    try expect.str("github:acme/app", gh.*.provider);
     try testing.expectEqual(@as(u64, 40), gh.*.number);
-    try expect.str("https://github.com/acme/app/issues/40", gh.*.url);
-    const cb = c.issuez_issue_forge_id_at(i, 1).?;
-    try expect.str("codeberg", cb.*.label);
+    const cb = c.issuez_issue_number_at(i, 1).?;
+    try expect.str("forgejo:acme/app", cb.*.provider);
     try testing.expectEqual(@as(u64, 7), cb.*.number);
-    try testing.expect(c.issuez_issue_forge_id_at(i, 2) == null);
-    // The default mirror's is its number, what #40 names.
-    const info = c.issuez_issue_info_of(i);
-    try testing.expect(info.*.has_number);
-    try testing.expectEqual(@as(u64, 40), info.*.number);
+    try expect.str("github:other/x", c.issuez_issue_number_at(i, 2).?.*.provider);
+    try expect.str("issuez:flow.example/app", c.issuez_issue_number_at(i, 3).?.*.provider);
+    try testing.expect(c.issuez_issue_number_at(i, 4) == null);
     var buf: [c.ISSUEZ_UUID_BUFSIZE]u8 = undefined;
     for ([_][]const u8{ "#40", "gh#40", "codeberg#7" }) |forge_id| {
         try expect.code(c.ISSUEZ_OK, c.issuez_resolve_one(
@@ -795,10 +793,12 @@ test "issuez_issue_forge_id_at: the forge IDs .gitissuez's mirrors name, alias f
         ), null);
         try testing.expectEqualStrings(x.idSlice(), std.mem.sliceTo(&buf, 0));
     }
-    try testing.expectEqual(@as(usize, 0), c.issuez_issue_forge_id_count(null));
+    try testing.expectEqual(@as(usize, 0), c.issuez_issue_number_count(null));
 
-    // Without .gitissuez: none.
+    // Without .gitissuez: the same numbers, in the history's order.
     const plain = try fixture.load(r.handle, x.idStr());
     defer c.issuez_issue_free(plain);
-    try testing.expectEqual(@as(usize, 0), c.issuez_issue_forge_id_count(plain));
+    try testing.expectEqual(@as(usize, 4), c.issuez_issue_number_count(plain));
+    try expect.str("github:acme/app", c.issuez_issue_number_at(plain, 0).?.*.provider);
+    try expect.str("issuez:flow.example/app", c.issuez_issue_number_at(plain, 3).?.*.provider);
 }

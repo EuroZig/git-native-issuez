@@ -12,28 +12,27 @@ import (
 	"time"
 )
 
-// ForgeID is an issue's ID on one mirror's forge.
-type ForgeID struct {
-	Mirror string // the mirror's name in .gitissuez
-	Label  string // its alias, else its name: "gh" in gh#40
-	Number uint64
-	URL    string // the issue's page there
+// Number is an issue's number on one source, a forge or an issuez-host:
+// a Provider-ID trailer of its history, split at the "#".
+type Number struct {
+	Provider string // "github:acme/app", "issuez:flow-control.dev/app"
+	Number   uint64
 }
 
-// String is the ID as shown: gh#40.
-func (f ForgeID) String() string {
-	return f.Label + "#" + strconv.FormatUint(f.Number, 10)
+// String is the Provider-ID: github:acme/app#40. ResolveOne takes it.
+func (n Number) String() string {
+	return n.Provider + "#" + strconv.FormatUint(n.Number, 10)
 }
 
 // Issue is a loaded issue, copied out of the library. Safe to keep and
 // share.
 type Issue struct {
-	ID     string
-	Tip    OID    // pass to ExpectTip
-	Number uint64 // on the default mirror's forge, what #n names; 0: not there
-	// ForgeIDs are its IDs on the forges .gitissuez mirrors it to (gh#40),
-	// in the order .gitissuez lists them; read when the repo was opened.
-	ForgeIDs      []ForgeID
+	ID  string
+	Tip OID // pass to ExpectTip
+	// Numbers are every number it has, each once, as written: those on
+	// .gitissuez's sources first, in its order (hosts, then mirrors; read
+	// when the repo was opened), then the others.
+	Numbers       []Number
 	FormatVersion string
 	CommitCount   int
 
@@ -273,7 +272,6 @@ func goIssue(i *C.issuez_issue, history bool) *Issue {
 	out := &Issue{
 		ID:             goStr(r.id),
 		Tip:            goOID(r.tip),
-		Number:         uint64(r.number),
 		FormatVersion:  goStr(r.format_version),
 		CommitCount:    int(r.commit_count),
 		Title:          goStr(r.title),
@@ -311,9 +309,9 @@ func goIssue(i *C.issuez_issue, history bool) *Issue {
 	}
 	out.Labels = goStrs(C.issuez_issue_label_count(i), func(k C.size_t) C.issuez_str { return C.issuez_issue_label_at(i, k) })
 	out.BlockedBy = goStrs(C.issuez_issue_blocker_count(i), func(k C.size_t) C.issuez_str { return C.issuez_issue_blocker_at(i, k) })
-	out.ForgeIDs = goList(C.issuez_issue_forge_id_count(i), func(k C.size_t) ForgeID {
-		f := C.issuez_issue_forge_id_at(i, k)
-		return ForgeID{Mirror: goStr(f.mirror), Label: goStr(f.label), Number: uint64(f.number), URL: goStr(f.url)}
+	out.Numbers = goList(C.issuez_issue_number_count(i), func(k C.size_t) Number {
+		n := C.issuez_issue_number_at(i, k)
+		return Number{Provider: goStr(n.provider), Number: uint64(n.number)}
 	})
 	out.Assignees = goList(C.issuez_issue_assignee_count(i), func(k C.size_t) Person {
 		return goPerson(C.issuez_issue_assignee_at(i, k))

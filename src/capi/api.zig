@@ -533,7 +533,8 @@ pub const Sort = enum(u32) {
     unknown = 0,
     created,
     updated,
-    /// the number on the default mirror's forge (issuez_issue_info.number)
+    /// the number on the default source (.gitissuez: [mirrors] default, a mirror or a
+    /// host, else the only mirror), what #n names; none sorts as 0
     number,
     priority,
     due_date,
@@ -714,10 +715,6 @@ pub const IssueInfo = extern struct {
     id: Str,
     /// pass as expect
     tip: Oid,
-    /// its number on the default mirror's forge (.gitissuez: the only mirror,
-    /// or [mirrors] default), what #n names; false and 0 when it isn't there
-    has_number: bool,
-    number: u64,
     format_version: Str,
     commit_count: u32,
     title: Str,
@@ -769,17 +766,13 @@ pub const IssueInfo = extern struct {
     pub const type_kind: TypeKind = .record;
 };
 
-pub const ForgeId = extern struct {
-    /// the mirror's name in .gitissuez
-    mirror: Str,
-    /// what it is shown with: the mirror's alias, else its name (gh in gh#40)
-    label: Str,
-    /// the issue's number on that forge
+pub const Number = extern struct {
+    /// the Provider-ID before the #: "github:acme/app", "issuez:flow-control.dev/app"
+    provider: Str,
+    /// the issue's number there
     number: u64,
-    /// the issue's page there
-    url: Str,
 
-    pub const c_name = "issuez_forge_id";
+    pub const c_name = "issuez_number";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -1578,14 +1571,14 @@ pub const items = [_]Item{
     ),
     f("issuez_issue_blocker_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f("issuez_issue_blocker_at", fn (?*const Issue, usize) callconv(.c) Str, &.{ "i", "k" }, ""),
-    .{ .prose = "An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its " ++
-        "Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors are read " ++
-        "when the repo is opened." },
-    .{ .type = ForgeId },
-    f("issuez_issue_forge_id_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    .{ .prose = "An issue's numbers, on forges and issuez-hosts: its Provider-ID trailers, " ++
+        "each once, as written. Those on .gitissuez's sources come first, in its order (hosts, " ++
+        "then mirrors; read when the repo is opened), then the others; none is left out." },
+    .{ .type = Number },
+    f("issuez_issue_number_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f(
-        "issuez_issue_forge_id_at",
-        fn (?*const Issue, usize) callconv(.c) ?*const ForgeId,
+        "issuez_issue_number_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const Number,
         &.{ "i", "k" },
         "Borrowed from i. NULL out of range.",
     ),

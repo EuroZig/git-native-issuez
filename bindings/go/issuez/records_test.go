@@ -42,8 +42,7 @@ var handWritten = map[string]map[string]string{
 	},
 	"issuez_reaction": {"emoji": "Reaction.Emoji", "user_count": "Reaction.Users"},
 	"issuez_issue_info": {
-		"id": "Issue.ID", "tip": "Issue.Tip", "has_number": "left out: Issue.Number 0 is none",
-		"number": "Issue.Number", "format_version": "Issue.FormatVersion",
+		"id": "Issue.ID", "tip": "Issue.Tip", "format_version": "Issue.FormatVersion",
 		"commit_count": "Issue.CommitCount", "title": "Issue.Title", "description": "Issue.Description",
 		"author": "Issue.Author", "created": "Issue.Created", "updated": "Issue.Updated",
 		"state": "left out: Issue.State is the name", "state_name": "Issue.State", "is_done": "Issue.Done",
@@ -57,10 +56,7 @@ var handWritten = map[string]map[string]string{
 		"ref": "Issue.Ref", "original_author": "Issue.OriginalAuthor", "original_id": "Issue.OriginalID",
 		"rewritten": "Issue.Rewritten",
 	},
-	"issuez_forge_id": {
-		"mirror": "ForgeID.Mirror", "label": "ForgeID.Label", "number": "ForgeID.Number",
-		"url": "ForgeID.URL",
-	},
+	"issuez_number": {"provider": "Number.Provider", "number": "Number.Number"},
 	"issuez_milestone_info": {
 		"id": "Milestone.ID", "tip": "Milestone.Tip", "name": "Milestone.Name",
 		"description": "Milestone.Description", "status": "Milestone.Status",
