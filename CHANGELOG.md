@@ -8,6 +8,46 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Changed
+
+- An import from a forge instance other than the provider's default
+  (`import --url`, `forgejo:git.example.com/...`) writes the instance into
+  its Provider-IDs, as the mirrors already do, so they no longer show as an
+  ID of a same-named mirror on the default instance. Old IDs without a host
+  are still read. Upstream's own `import --url` doesn't recognise these and
+  would import such issues again (docs/compatibility.md).
+- C API and Go: creating an issue checks a `github:`, `gitea:` or `forgejo:`
+  Provider-ID as editing does; other trackers' IDs are accepted on create
+  and edit alike.
+- A login a forge's profile gave for an email carries to the other forges,
+  mapped through `[person]` like a noreply login (docs/mirror.md).
+- The TUI's Forge column is as wide as the IDs in view, none when no row
+  has one, and gives way before the title gets narrower than 24 columns.
+
+### Fixed
+
+- After a transfer or re-export, an issue's newest Provider-ID on a forge
+  is its forge ID there; the old number no longer shows or names it.
+- A forge ID two issues carry (`gh#40`) is refused as ambiguous with both
+  issues listed, in the CLI, MCP and the C API, and reported as the problem
+  `duplicate_forge_id`.
+- Changing or removing a mirror's alias in the TUI rewrites `default` and
+  `commitNumbers` that named the mirror by it. Mirror names that differ
+  only in case are refused.
+- `--field X-Number=...` (and MCP `fields`) says X-Number is retired instead
+  of "invalid value"; MCP refuses the removed `number` argument of
+  `create_issue` and `edit_issue` instead of ignoring it.
+- Renaming a milestone works out which issues to restate on every attempt,
+  so an issue linked or relinked meanwhile gets the right name. Rename and
+  complete are one transaction; renaming to the same name repairs texts
+  left with an old one.
+- A mirror URL in `.gitissuez` that names no repository gets a message
+  naming the mirror and the forms it can take.
+- TUI: `t` help says it toggles trust, the mirror actions help lists the
+  URL, the sync panel's help has its keys, a single mirror isn't offered
+  "Make it the default", and hidden Forge columns of removed mirrors are
+  dropped from `tui.zon`.
+
 ## [0.8.0] - 2026-12-06
 
 The C API and the Go binding change (forge IDs replace `X-Number`): a
