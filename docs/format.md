@@ -550,11 +550,13 @@ the next sync. Milestones have the same refs, with `milestones` in place of
   issue's root and `Provider-Comment-ID` (`github:owner/repo#comment-34`)
   on each imported comment, so each re-imports the other's imports
   without duplicates. They name no instance: `forgejo:owner/repo` is
-  codeberg.org's, or with upstream's `--url` another one's, as both tools
-  write it for import and export. A mirror off the default instance
-  ([mirror.md](mirror.md)) writes the instance into its IDs,
+  codeberg.org's, or with upstream's `--url` another one's, as upstream
+  writes it for import and export, and this tool for export there. This
+  tool's import and a mirror ([mirror.md](mirror.md)) off the default
+  instance write the instance into their IDs,
   `forgejo:git.example.com/owner/repo#12`, so two instances with the same
   repository can't be mixed up; upstream doesn't read those as its own.
+  An import with `--url` still reads upstream's IDs there as its own.
   An ID without an instance matches its owner and name as written
   (GitHub's ignoring case, as github.com does). This tool also restates
   `Provider-ID` on the state

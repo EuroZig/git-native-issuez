@@ -986,6 +986,41 @@ test "an issue upstream imported is linked, not imported again" {
     try testing.expectEqual(@as(usize, 1), issue.comments.len);
 }
 
+test "import from another instance: its IDs name it; upstream's still link" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(24);
+    // Imported before, as upstream's `--url` writes it: no instance.
+    const old = try repo.create(arena, .{
+        .title = "Crash on start",
+        .original = .{ .provider_id = "forgejo:octo/demo#1" },
+    }, .{});
+    var src = fixture();
+    // As `import --url https://git.example.com forgejo:octo/demo` names it.
+    src.repo = .{
+        .forge = .forgejo,
+        .host = "git.example.com",
+        .owner = "octo",
+        .name = "demo",
+        .upstream_ids = true,
+    };
+    var imp = Importer(GitSim, FakeSource).init(repo, &src);
+    const p = try imp.plan(arena, .{ .state = .all });
+    try testing.expect(p.items[0].action != .create);
+    try testing.expectEqual(Action.create, p.items[1].action);
+    const r = try imp.apply(arena, p, null, .{});
+    const new = for (r.done) |d| {
+        if (d.number == 2) break d;
+    } else unreachable;
+    try testing.expect(!std.mem.eql(u8, new.id, old.id));
+    const two = (try repo.find(arena, new.id)).?;
+    const pid = two.field("Provider-ID").?;
+    try testing.expectEqualStrings("forgejo:git.example.com/octo/demo#2", pid);
+    // Not Codeberg's #2.
+    const codeberg = try contract.Repository.parseUrl("forgejo:octo/demo");
+    for (two.provider_ids) |id| try testing.expect(codeberg.numberOf(id) == null);
+}
+
 test "a source failure stops the run; the next run completes it" {
     var fx: TestRepo = .{};
     defer fx.deinit();
