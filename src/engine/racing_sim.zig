@@ -22,6 +22,8 @@ pub const RacingSim = struct {
         comment_edit: ?Oid = null,
         /// Creates an open child of this issue instead.
         child_of: ?[]const u8 = null,
+        /// Links the issue to this catalog milestone instead.
+        link_to: ?[]const u8 = null,
     } = null,
 
     pub const Error = GitSim.Error;
@@ -49,7 +51,14 @@ pub const RacingSim = struct {
             r.race = null;
             const other = Repo(GitSim).init(r.sim);
             const a = r.sim.arena;
-            if (race.child_of) |parent| {
+            if (race.link_to) |milestone| {
+                _ = other.edit(
+                    a,
+                    race.ref,
+                    .{ .milestone = .linked(milestone) },
+                    .{},
+                ) catch unreachable;
+            } else if (race.child_of) |parent| {
                 _ = other.create(
                     a,
                     .{ .title = "Late child", .parent = parent },

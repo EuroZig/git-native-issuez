@@ -131,7 +131,11 @@ prefix and with its own trailers ([format.md](format.md) §6). Issues
 reference a milestone by UUID; which milestone an issue is in, through its
 parents, is a question for the projection. Completing a milestone reads
 every issue in it and pins each one with a `verify` line, the same way the
-issue guards do.
+issue guards do. A rename writes the milestone's commit and the issues'
+restated `Milestone` text in one transaction, completing it too or not.
+Each attempt finds those issues afresh and pins the milestone's guard ref,
+so an issue linked or relinked meanwhile makes the retry restate it, or
+leave it alone.
 
 `Repo.editBatch` applies several issues' edits in one ref transaction.
 `Catalog.editBatch` combines issue edits and milestone due dates in the

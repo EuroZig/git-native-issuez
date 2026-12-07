@@ -370,8 +370,9 @@ Writers that link a milestone also write `Milestone: <name>`, so upstream,
 which only knows `Milestone`, shows the name. Renaming the milestone
 restates it on every issue that links it with `X-Milestone-Id` and has
 another name written: a `Rename milestone` commit with `Milestone: <new
-name>`, in the same transaction as the milestone's. Issues that inherit
-have none to restate. Readers name a linked milestone by its catalog
+name>`, in the same transaction as the milestone's, also when it is
+completed at once. Renaming it to the name it has restates whatever still
+has another one. Issues that inherit have none to restate. Readers name a linked milestone by its catalog
 name either way, and use the `Milestone` text only where there is no
 link or it doesn't resolve. Clearing it
 (`none`, or `inherit` without an ID) writes `Milestone: ` empty. A plain

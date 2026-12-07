@@ -83,6 +83,21 @@ pub fn moveOp(old: ?Oid, new: Oid) contract.RefUpdate.Op {
     return if (old) |o| .{ .update = .{ .new = new, .old = o } } else .{ .create = new };
 }
 
+/// Whether `op` moves a ref from `old` (null: creates it).
+fn sameOld(op: contract.RefUpdate.Op, old: ?Oid) bool {
+    return switch (op) {
+        .update => |u| sameTip(u.old, old),
+        .create => old == null,
+        else => false,
+    };
+}
+
+/// Two reads of a ref (null: absent) agree.
+fn sameTip(a: ?Oid, b: ?Oid) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.?.eql(b.?);
+}
+
 /// Every namespace of the library's refs, shared and local, as `dropAll`
 /// empties them; the first four are the shared ones, as `adoptFrom` takes
 /// them. Remote-tracking copies (`refs/remotes/`) aren't ours.
@@ -2336,29 +2351,24 @@ pub fn Repo(comptime B: type) type {
         /// &ops)` appends them on every attempt, `more.moved()` says
         /// whether a ref it expects moved after a conflict. A guard that
         /// read a ref `more` updates needs it at the update's old tip.
+        /// `more`'s verify lines are checked like the guards', and a guard
+        /// ref it moves isn't moved again. With `more.edits(arena)`, the
+        /// edits come from it, afresh on every attempt (`edits` unused),
+        /// and an `expect` that no longer holds retries instead of failing.
         pub fn editBatchWith(
             self: Self,
             arena: Allocator,
-            edits: []const BatchEdit,
+            edits_in: []const BatchEdit,
             more: anytype,
         ) Error![]EditResult {
             try self.checkLimits();
-            const out = try arena.alloc(EditResult, edits.len);
-            for (edits, 0..) |e, n| {
-                if (!std.mem.startsWith(u8, e.ref_name, issue_ref_prefix) or
-                    e.ref_name.len == issue_ref_prefix.len or
-                    !contract.isValidRefName(e.ref_name)) return error.InvalidIssueRef;
-                for (edits[0..n]) |prev| if (std.mem.eql(
-                    u8,
-                    prev.ref_name,
-                    e.ref_name,
-                )) return error.DuplicateEdit;
-                out[n].changes = try self.checkEdit(arena, e.spec);
-                try self.checkPolicyOf(arena, e.ref_name, .{ .edit = e.spec });
-            }
+            const fresh = @hasDecl(@TypeOf(more), "edits");
+            var out = try self.checkBatch(arena, if (fresh) &.{} else edits_in);
 
             var attempt: u8 = 0;
-            while (attempt < self.limits.cas_retries) : (attempt += 1) {
+            attempts: while (attempt < self.limits.cas_retries) : (attempt += 1) {
+                const edits = if (fresh) try more.edits(arena) else edits_in;
+                if (fresh) out = try self.checkBatch(arena, edits);
                 var ops: std.ArrayList(contract.RefUpdate) = .empty;
                 // Every commit first, each on its tip read once, so that the
                 // guards see the batch's issues as it leaves them.
@@ -2368,7 +2378,10 @@ pub fn Repo(comptime B: type) type {
                     const tip = (try self.backend.resolveRef(
                         e.ref_name,
                     )) orelse return error.IssueDisappeared;
-                    if (e.spec.expect) |want| if (!want.eql(tip)) return error.VersionMismatch;
+                    if (e.spec.expect) |want| if (!want.eql(tip)) {
+                        if (fresh) continue :attempts;
+                        return error.VersionMismatch;
+                    };
                     const commits = try self.loadCommits(arena, tip);
                     const ref: IssueRef = .{ .name = e.ref_name, .tip = tip };
                     current.* = try issue_model.materialize(arena, ref.id(), tip, commits);
@@ -2432,13 +2445,32 @@ pub fn Repo(comptime B: type) type {
                     }
                     if (guarded.parent_cache) |c| cache = c;
                 }
+                // `more`'s verify lines join the guards'. Two reads of a ref
+                // at different tips: it moved in between.
+                var stale = false;
+                const own = ops.items.len;
                 try more.ops(arena, &ops);
+                var i = own;
+                while (i < ops.items.len) {
+                    const o = ops.items[i];
+                    if (o.op != .verify) {
+                        i += 1;
+                        continue;
+                    }
+                    _ = ops.orderedRemove(i);
+                    const seen: ?bool = for (verify.items) |x| {
+                        if (std.mem.eql(u8, x.name, o.name))
+                            break sameTip(x.op.verify, o.op.verify);
+                    } else null;
+                    if (seen) |same| {
+                        if (!same) stale = true;
+                    } else try verify.append(arena, o);
+                }
                 if (ops.items.len == 0) return out;
                 // A ref the batch updates is checked by its update, when a
                 // guard read it at the update's old tip. Read at another,
                 // it moved in between: the attempt is stale.
                 const updates = ops.items.len;
-                var stale = false;
                 for (verify.items) |v| {
                     const same: ?bool = for (ops.items[0..updates]) |o| {
                         if (std.mem.eql(u8, o.name, v.name))
@@ -2451,6 +2483,23 @@ pub fn Repo(comptime B: type) type {
                     } else try ops.append(arena, v);
                 }
                 for (bumps.items) |b| {
+                    // Moved by `more` already: from where the guard read it.
+                    const moved: ?bool = for (ops.items[0..updates]) |o| {
+                        if (std.mem.eql(u8, o.name, b.name)) break sameOld(o.op, b.old);
+                    } else null;
+                    if (moved) |ok| {
+                        if (!ok) stale = true;
+                        continue;
+                    }
+                    // Read by `more` too: the move checks it, when at the same tip.
+                    var k = updates;
+                    while (k < ops.items.len) : (k += 1) {
+                        const o = ops.items[k];
+                        if (o.op != .verify or !std.mem.eql(u8, o.name, b.name)) continue;
+                        if (!sameTip(o.op.verify, b.old)) stale = true;
+                        _ = ops.orderedRemove(k);
+                        break;
+                    }
                     try ops.append(arena, .{ .name = b.name, .op = moveOp(b.old, out[0].tip) });
                 }
                 // Every check and guard ran; the commits are only hashed.
@@ -2464,7 +2513,7 @@ pub fn Repo(comptime B: type) type {
                     break :written false;
                 };
                 if (conflict) {
-                    for (edits) |e| if (e.spec.expect) |want| {
+                    if (!fresh) for (edits) |e| if (e.spec.expect) |want| {
                         const now = (try self.backend.resolveRef(e.ref_name)) orelse
                             return error.IssueDisappeared;
                         if (!now.eql(want)) return error.VersionMismatch;
@@ -2476,6 +2525,25 @@ pub fn Repo(comptime B: type) type {
                 return out;
             }
             return error.ConcurrentModification;
+        }
+
+        /// A batch's edits checked, before any attempt: their results,
+        /// with the changes each makes.
+        fn checkBatch(self: Self, arena: Allocator, edits: []const BatchEdit) Error![]EditResult {
+            const out = try arena.alloc(EditResult, edits.len);
+            for (edits, 0..) |e, n| {
+                if (!std.mem.startsWith(u8, e.ref_name, issue_ref_prefix) or
+                    e.ref_name.len == issue_ref_prefix.len or
+                    !contract.isValidRefName(e.ref_name)) return error.InvalidIssueRef;
+                for (edits[0..n]) |prev| if (std.mem.eql(
+                    u8,
+                    prev.ref_name,
+                    e.ref_name,
+                )) return error.DuplicateEdit;
+                out[n].changes = try self.checkEdit(arena, e.spec);
+                try self.checkPolicyOf(arena, e.ref_name, .{ .edit = e.spec });
+            }
+            return out;
         }
 
         /// What `edit` checks before writing; the changes for the subject.
