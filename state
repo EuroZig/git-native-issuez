@@ -3,7 +3,7 @@ url github:EuroZig/git-native-issuez
 host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
-cursor 1796668227
+cursor 1796683915
 lastrun 1796652853
 listed 1796652853
 full 1796652853
@@ -419,7 +419,7 @@ issue 42dcf138-7bfe-47d6-b368-6785618a8c6d 58 6816342947
  seen 1796498183 0
 issue 67609b93-fe4f-4fa9-8e79-680fee1919be 60 6820097194
  title c609d7cc4b437b6c0d3305847add0c93
- body 418b58d36fb30c4a8b0e07bd1946f309
+ body 7cde8e26502f6958afdce249f8b3d715
  state open
  labels hosting planned priority:medium status:ready
  assignees
@@ -427,6 +427,9 @@ issue 67609b93-fe4f-4fa9-8e79-680fee1919be 60 6820097194
  rtotal 0
  hubreact e3b0c44298fc1c149afbf4c8996fb924
  seen 1796518836 0
+ comment d972883b4bce7caf5ac8ebd96180b1375d3286a6 7498671205 73d380bb3a4921c875a9b08947d5d764 6e1de59e1b7c831d4809f8050aba0d7f
+ comment 6f6f9335a5b995daa2bf4c13cf08b7144f38bb9f 7498671455 0b4abda6a2988b68956d69cb52514cd2 6e1de59e1b7c831d4809f8050aba0d7f
+ comment b4153561022e697e16d1f813d783fbab9eb07950 7498671703 fcf975f93542bf2de36f41ee7efe5b14 6e1de59e1b7c831d4809f8050aba0d7f
 issue 25e5af07-e3fa-418a-a8c7-16dd9389336a 61 6824653295
  title 37cc6e8ba3e827ca938393d4d817ceda
  body e7d0969499d8c4daecf61b065630b153
@@ -444,6 +447,8 @@ issue 70e08d45-feb8-46cc-a568-ad1e87197180 63 6853353137
  labels
  assignees
  header 53b161b23b8b8694854696a24e166451
+ rtotal 0
+ hubreact e3b0c44298fc1c149afbf4c8996fb924
  seen 1796668227 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
@@ -486,3 +491,4 @@ rel 57 1796498183 0 - -
 rel 58 1796498183 0 - -
 rel 60 1796518836 0 - -
 rel 61 1796585329 0 - -
+rel 63 1796668227 0 - -
