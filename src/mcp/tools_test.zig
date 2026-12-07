@@ -486,6 +486,35 @@ test "your order: rank on create, before and after on edit, list sorted by rank"
     , .{a}))).len > 0);
 }
 
+test "number, removed: refused with what to pass instead, other unknown arguments ignored" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const made = try h.ok("create_issue", "{\"title\":\"Kept\",\"colour\":\"red\"}");
+    const want = "number is gone: issues have no numbers of their own since 0.8.0, forges " ++
+        "number them. Name an issue by a forge ID as id (gh#40, #40, a Provider-ID).";
+    try testing.expectEqualStrings(
+        want,
+        try h.failed("create_issue", "{\"title\":\"Seven\",\"number\":7}"),
+    );
+    const edit = try std.fmt.allocPrint(
+        h.arena,
+        "{{\"id\":\"{s}\",\"title\":\"x\",\"number\":40}}",
+        .{str(made, "id")},
+    );
+    try testing.expectEqualStrings(want, try h.failed("edit_issue", edit));
+    const list = try h.raw(
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+    );
+    for (list.get("result").?.object.get("tools").?.array.items) |t| {
+        const name = t.object.get("name").?.string;
+        const takes = std.mem.eql(u8, name, "create_issue") or std.mem.eql(u8, name, "edit_issue");
+        if (!takes) continue;
+        const props = t.object.get("inputSchema").?.object.get("properties").?.object;
+        const number = props.get("number").?.object;
+        try testing.expect(number.get("not") != null);
+    }
+}
+
 test "tools/list" {
     const h = try Harness.create();
     defer h.destroy();

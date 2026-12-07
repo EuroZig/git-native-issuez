@@ -174,7 +174,9 @@ or by a forge ID: `gh#40` (a mirror's alias or name in `.gitissuez`), `#40`
 (the default mirror's) or a `Provider-ID` (`github:owner/repo#40`).
 Errors (an ambiguous prefix, closing an issue with open sub-issues, an
 unknown workflow state, ...) come back as tool errors with a message saying
-what to do.
+what to do. Arguments a tool doesn't know are ignored, except `number`:
+issues have no numbers of their own since 0.8.0, so `create_issue` and
+`edit_issue` refuse it and say to pass a forge ID as `id`.
 
 ## Resources and live updates
 
