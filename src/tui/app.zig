@@ -771,8 +771,8 @@ pub fn App(comptime B: type) type {
             var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
             defer arena_state.deinit();
             const a = arena_state.allocator();
-            const cfg = (issuez.repo_config.load(B, a, self.store.backend) catch null) orelse
-                issuez.repo_config.RepoConfig{};
+            const read = issuez.repo_config.load(B, a, self.store.backend);
+            const cfg = (read catch null) orelse issuez.repo_config.RepoConfig{};
             var team: std.ArrayList(custom_view.Saved) = .empty;
             for (cfg.views) |v| team.append(a, .{
                 .name = v.name,
@@ -789,6 +789,8 @@ pub fn App(comptime B: type) type {
             _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
+            // Read: the hidden ones of mirrors gone go too.
+            if (read) |_| s.pruneHiddenForges() else |_| {}
         }
 
         fn shareView(self: *Self, slot: u8) void {

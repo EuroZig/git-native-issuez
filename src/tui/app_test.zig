@@ -5133,6 +5133,62 @@ test "forge IDs: in the list, on cards and in the detail; shown or hidden per fo
     try testing.expectEqualStrings("cb", h.app.state.forges[1].label());
 }
 
+test "forge IDs: the column fits the rows in view; hidden mirrors gone are dropped" {
+    const local: GitSim.World.Clone = .{ .name = "local" };
+    const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{local}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" ++
+            "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+    }} });
+    defer h.destroy();
+    const a = h.arena_state.allocator();
+    const repo = issuez.Repo(GitSim).init(&h.sim);
+    const created = try repo.create(a, .{ .title = "Mirrored" }, .{});
+    h.app.loadTeamViews();
+    try h.app.store.reload();
+    try h.draw();
+    // No row has an ID: no column.
+    try testing.expect(!h.shows("Forge"));
+    _ = try repo.recordExport(a, created.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    try h.app.store.reload();
+    try h.draw();
+    try testing.expect(h.shows("Forge"));
+    try testing.expect(h.shows("gh#40 "));
+    // A hidden mirror .gitissuez no longer has goes when it is read.
+    const hidden = [_][]const u8{ "gone", "codeberg" };
+    try h.app.state.setForges(h.app.state.forges, &hidden);
+    try testing.expect(h.app.state.takeHiddenForges() == null);
+    h.app.loadTeamViews();
+    const kept = h.app.state.takeHiddenForges().?;
+    try testing.expectEqual(@as(usize, 1), kept.len);
+    try testing.expectEqualStrings("codeberg", kept[0]);
+    // All there: nothing to save.
+    h.app.loadTeamViews();
+    try testing.expect(h.app.state.takeHiddenForges() == null);
+}
+
+test "forges: one forge's actions: no Make it the default, its URL" {
+    const local: GitSim.World.Clone = .{ .name = "local" };
+    const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{local}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[mirror \"github\"]\n\turl = github:acme/app\n",
+    }} });
+    defer h.destroy();
+    h.app.loadTeamViews();
+    try h.press('F', .{});
+    h.app.state.modal.?.mirror_setup.select(.{ .mirror = "github" });
+    try h.press(K.enter, .{});
+    try testing.expect(h.app.state.modal.? == .menu);
+    try testing.expect(!h.shows("Make it the default"));
+    try testing.expect(!h.shows("The default: issues go there"));
+    try testing.expect(h.shows("Change its URL…"));
+    try testing.expect(h.shows("Trust it in this clone"));
+}
+
 test "sync panel: the mirrors of .gitissuez, and m runs them" {
     const h = try Harness.createWorld(.{ .seed = 5, .clones = &.{
         .{ .name = "local", .config = &.{

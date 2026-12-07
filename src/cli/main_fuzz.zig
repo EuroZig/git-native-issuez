@@ -235,7 +235,6 @@ const field_pool = [_][]const u8{
     "X-Number=5",          "X-Forgejo-Ref-Id",
 };
 const original_pool = [_][]const u8{ "octocat", "github:o/r#1", "two\nlines" };
-const number_pool = [_][]const u8{ "1", "2", "3", "12", "01", "0", "x" };
 const priority_pool = [_][]const u8{ "low", "medium", "high", "critical", "urgent" };
 const milestone_pool = [_][]const u8{ "v1", "v2", "Later", "2026 Q4", "" };
 const milestone_key_pool = [_][]const u8{ "v1", "v2", "Later", "zzzz" };

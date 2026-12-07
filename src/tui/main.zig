@@ -1749,13 +1749,13 @@ fn run(
                 app.state.fail("couldn't copy: {t}", .{e});
             };
         }
-        // P's choice: used, and saved for the next session.
         // Forge IDs shown or hidden (F): kept for the next session.
         if (app.state.takeHiddenForges()) |hidden| {
             if (!views_file.saveHiddenForges(hidden)) {
                 app.state.fail("which forges' IDs show couldn't be saved", .{});
             }
         }
+        // P's choice: used, and saved for the next session.
         if (app.state.takeTheme()) |t| {
             applyTheme(t, terminal_theme);
             if (!saveTheme(io, gpa, environ_map, t)) {
@@ -1780,6 +1780,7 @@ test {
     _ = @import("copy.zig");
     _ = @import("context_menu.zig");
     _ = @import("filter.zig");
+    _ = @import("list_view.zig");
     _ = @import("ui.zig");
     _ = @import("store.zig");
     _ = @import("milestone_filter.zig");
