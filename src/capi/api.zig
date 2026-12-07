@@ -357,11 +357,12 @@ pub const Opt = enum(u32) {
     rank_before,
     /// update: str. As RANK_BEFORE, right after that issue
     rank_after,
-    /// writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that
-    /// forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit.
-    /// How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea: and
-    /// forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3")
-    /// is written as given
+    /// writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12", "issuez:<host>/<repo>#12"):
+    /// the issue's number on that forge or issuez-host. On create on the root; alone in an update,
+    /// a "Record export to <forge> #12" or "Number the issue #12 on <hostname>" commit. How a host
+    /// numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea:, forgejo: and issuez:
+    /// IDs must name a repository and a number; another tracker's ("gitlab:g/app#3") is written
+    /// as given
     provider_id,
 
     /// query: num 0 not done (default), 1 done, -1 any
@@ -434,10 +435,9 @@ pub const Opt = enum(u32) {
     pusher_email,
     /// push check: num (issuez_author_policy)
     author_policy,
-    /// push check: num 0/1 (default 0)
-    allow_numbers,
-    /// push check: str, the quarantine's GIT_OBJECT_DIRECTORY
-    object_dir,
+    /// push check: str, the quarantine's GIT_OBJECT_DIRECTORY (0x504: 0x503 was ALLOW_NUMBERS,
+    /// gone with X-Number)
+    object_dir = 0x504,
     /// push check: str, GIT_ALTERNATE_OBJECT_DIRECTORIES
     alternate_object_dirs,
     /// push check: num 0/1 (default 0), the pusher may push tombstones
@@ -445,9 +445,9 @@ pub const Opt = enum(u32) {
     /// push check: ADD str, the pusher's UUIDs: under the author policy, a new commit's X-Author-Id
     /// must be one
     pusher_user_id,
-    /// push check: str, the host's own repository as a forge ("forgejo:git.example.com/o/r"):
-    /// its issue numbers are Provider-IDs naming it, which only the host writes unless
-    /// ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet
+    /// push check: str, the host's own repository ("issuez:<hostname>/<repo>"): its issue
+    /// numbers are Provider-IDs naming it, which only the host writes; NEEDS_NUMBER says which
+    /// issues have none yet
     host_repository,
     _,
 
@@ -2074,7 +2074,6 @@ pub const helpers = [_]Helper{
     h(.set, "pusher", .person, .{}),
     h(.add, "pusher_email", .str, .{}),
     h(.set, "author_policy", .num, .{ .num_type = "issuez_author_policy", .param = "policy" }),
-    h(.set, "allow_numbers", .num, .{ .num_type = "bool", .param = "allow" }),
     h(.set, "allow_purge", .num, .{ .num_type = "bool", .param = "allow" }),
     h(.add, "pusher_user_id", .str, .{}),
     h(.set, "host_repository", .str, .{}),

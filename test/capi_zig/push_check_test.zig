@@ -173,7 +173,7 @@ test "issuez_push_check: create, fast-forward, ignored" {
     const hosted = [_]c.issuez_op{
         enforce_ada[0],
         enforce_ada[1],
-        c.issuez_opt_host_repository(fixture.str("forgejo:git.example.com/acme/app")),
+        c.issuez_opt_host_repository(fixture.str("issuez:issues.example.org/app")),
     };
     var v = try p.check(&.{ try p.update(ref), branch }, &hosted, c.ISSUEZ_OK);
     try testing.expectEqual(@as(usize, 2), c.issuez_push_verdicts_len(v));
@@ -293,85 +293,36 @@ test "issuez_push_check: refused refs, rewinds, deletes, authors, numbers, forma
     );
     c.issuez_push_verdicts_free(v);
 
-    // A client number (X-Number, as clients before 0.8.0 wrote it):
-    // refused unless clients may number; then a taken one.
+    // X-Number, as clients before 0.8.0 wrote it: passes, and does
+    // nothing. A Provider-ID naming the host's repository is the host's.
     const numbered = try fixture.titled(p.client, "Numbered");
     const nref = try std.fmt.allocPrint(a, "refs/issues/{s}", .{numbered.idSlice()});
-    const empty_tree = try fixture.runGit(a, p.client_path, &.{
-        "hash-object", "-t", "tree", "-w", "/dev/null",
-    });
-    const numbered_hex = try fixture.runGit(a, p.client_path, &.{
-        "commit-tree", empty_tree, "-p", nref, "-m", "Number\n\nX-Number: 5",
-    });
-    _ = try fixture.runGit(a, p.client_path, &.{ "update-ref", nref, numbered_hex });
-    const numbered_tip = try fixture.oidParse(numbered_hex);
-    v = try p.check(&.{try p.update(nref)}, &.{}, c.ISSUEZ_E_REJECTED);
-    try expectProblem(
-        verdict(v, 0),
-        c.ISSUEZ_PROBLEM_READ_ONLY_FIELD,
-        c.ISSUEZ_FIELD_NUMBER,
-        numbered_tip,
-        "",
-    );
-    c.issuez_push_verdicts_free(v);
-    const numbers = [_]c.issuez_op{c.issuez_opt_allow_numbers(true)};
-    v = try p.check(&.{try p.update(nref)}, &numbers, c.ISSUEZ_OK);
-    try testing.expect(!verdict(v, 0).needs_number);
-    c.issuez_push_verdicts_free(v);
-    try p.land(&.{nref});
-    const twin = try fixture.titled(p.client, "Twin");
-    const tref = try std.fmt.allocPrint(a, "refs/issues/{s}", .{twin.idSlice()});
-    _ = try fixture.runGit(
-        a,
-        p.client_path,
-        &.{
-            "update-ref",
-            tref,
-            try fixture.runGit(
-                a,
-                p.client_path,
-                &.{
-                    "commit-tree",
-                    try fixture.runGit(a, p.client_path, &.{
-                        "hash-object", "-t", "tree", "-w", "/dev/null",
-                    }),
-                    "-p",
-                    tref,
-                    "-m",
-                    "Number\n\nX-Number: 5",
-                },
-            ),
-        },
-    );
-    v = try p.check(&.{try p.update(tref)}, &numbers, c.ISSUEZ_E_REJECTED);
-    try expectProblem(
-        verdict(v, 0),
-        c.ISSUEZ_PROBLEM_DUPLICATE_NUMBER,
-        c.ISSUEZ_FIELD_NUMBER,
-        null,
-        numbered.idSlice(),
-    );
-    c.issuez_push_verdicts_free(v);
-
     const tree = try fixture.runGit(
         a,
         p.client_path,
         &.{ "hash-object", "-t", "tree", "-w", "/dev/null" },
     );
-
-    // The landed #5 becomes #6: only a foreign commit can say so.
-    const renumbered = try fixture.runGit(
-        a,
-        p.client_path,
-        &.{ "commit-tree", tree, "-p", nref, "-m", "Number\n\nX-Number: 6" },
-    );
-    _ = try fixture.runGit(a, p.client_path, &.{ "update-ref", nref, renumbered });
-    v = try p.check(&.{try p.update(nref)}, &numbers, c.ISSUEZ_E_REJECTED);
+    const legacy_hex = try fixture.runGit(a, p.client_path, &.{
+        "commit-tree", tree, "-p", nref, "-m", "Number\n\nX-Number: 5",
+    });
+    _ = try fixture.runGit(a, p.client_path, &.{ "update-ref", nref, legacy_hex });
+    const host = [_]c.issuez_op{
+        c.issuez_opt_host_repository(fixture.str("issuez:issues.example.org/app")),
+    };
+    v = try p.check(&.{try p.update(nref)}, &host, c.ISSUEZ_OK);
+    try testing.expect(verdict(v, 0).accept and verdict(v, 0).needs_number);
+    c.issuez_push_verdicts_free(v);
+    const claim = "Number the issue #5\n\nProvider-ID: issuez:issues.example.org/app#5";
+    const claimed_hex = try fixture.runGit(a, p.client_path, &.{
+        "commit-tree", tree, "-p", nref, "-m", claim,
+    });
+    _ = try fixture.runGit(a, p.client_path, &.{ "update-ref", nref, claimed_hex });
+    v = try p.check(&.{try p.update(nref)}, &host, c.ISSUEZ_E_REJECTED);
     try expectProblem(
         verdict(v, 0),
         c.ISSUEZ_PROBLEM_READ_ONLY_FIELD,
         c.ISSUEZ_FIELD_NUMBER,
-        null,
+        try fixture.oidParse(claimed_hex),
         "",
     );
     c.issuez_push_verdicts_free(v);

@@ -20,15 +20,24 @@ versions may change the library API; the on-disk format only ever grows (see
   on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
   the client. People manage their keys and emails over ssh, and admins ban
   emails and domains. See [docs/hosting.md](docs/hosting.md).
-- `issuez-host` gives each new issue a number (`#12`) after it accepts a
-  push, and the pusher sees `remote: #12 is issue 3f9a1c2 (Crash on start)`.
-  The next `git issue sync` fetches the number. A number is never used
-  again, not even after its issue is purged. Admins' numbers and the
-  numbers of an import stay as they are. The server numbers a repository
-  only after an import without numbers, or after a registry admin runs
-  `repo number <name>`, because a repository with numbers can follow a
-  forge's. `setup` lists the repositories that it does not number.
+- `issuez-host` gives each new issue a number after it accepts a push, as
+  `Provider-ID: issuez:<hostname>/<repo>#12`, a source of its own beside
+  the forges' numbers: a repository with a mirror is numbered too, and the
+  two never collide. The pusher sees `remote: issues.example.org#12 is
+  issue 3f9a1c2 (Crash on start)`, and the next `git issue sync` fetches
+  the number. A number is never used again, not even after its issue is
+  purged, and nobody else, not even an admin, can push one. The hostname
+  names the server for good: start the container with `--hostname <public
+  name>`. With Docker's default hostname the server gives no numbers.
   `-e ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server.
+- `.gitissuez` names an issuez-host in `[host "<name>"]`, with `url =
+  issuez:<hostname>/<repo>` and an optional `alias` (the section's name
+  without one): its numbers show as `fc#12`, and `git issue show fc#12`, the
+  TUI, MCP and the C API take them wherever an ID is taken. A host's
+  numbers without a section show and resolve by its hostname
+  (`flow-control.dev#12`). `[mirrors] default` can name a host, whose
+  numbers `#12` then names. `show` lists every number, hosts first, as
+  `Numbers:` (it said `Forges:`).
 - `issuez-host`: a `relay ssh:<fingerprint>` or `relay mail:<email>` line in
   a repository's policy names a relayer, usually a mirror's key, that can
   push commits by other authors, such as the issues a mirror brings from a
@@ -42,6 +51,17 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Changed
 
+- `X-Number` does nothing in a push: `git issue push-check` accepts it, and
+  `--allow-numbers` goes. A `Provider-ID` naming the host's own repository
+  (C API `ISSUEZ_OPT_HOST_REPOSITORY`, Go `PushPolicy.HostRepository`, now
+  `issuez:<hostname>/<repo>`) is refused from anyone. The C API's
+  `ISSUEZ_OPT_ALLOW_NUMBERS` and the Go binding's `PushPolicy.AllowNumbers`
+  go; the push check's options after it keep their values.
+- A mirror's pull writes a forge's `#12` as `gh#12`, named by its source
+  (the mirror's alias, else its name), and its push turns `gh#12`, a
+  host's `fc#12` and a bare `#12` (the default source's) into the forge's
+  number, or a link. Before, a pull rewrote `#12` into the default
+  mirror's number, and without a default into a URL.
 - An import from a forge instance other than the provider's default
   (`import --url`, `forgejo:git.example.com/...`) writes the instance into
   its Provider-IDs, as the mirrors already do, so they no longer show as an
@@ -55,6 +75,7 @@ versions may change the library API; the on-disk format only ever grows (see
   mapped through `[person]` like a noreply login (docs/mirror.md).
 - The TUI's Forge column is as wide as the IDs in view, none when no row
   has one, and gives way before the title gets narrower than 24 columns.
+
 
 ### Fixed
 

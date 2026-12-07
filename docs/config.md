@@ -2,8 +2,8 @@
 
 A file committed with the code, in git's config syntax (like
 `.gitmodules`). It holds what everyone working on the repository shares:
-the forges its issues are mirrored to, the people behind their logins,
-views, and a few settings. Its `[issue]` keys are overridden by the same
+the forges its issues are mirrored to, the issuez-hosts that serve them,
+the people behind their logins, views, and a few settings. Its `[issue]` keys are overridden by the same
 keys in git config, so each clone can still set its own.
 
 ```
@@ -16,6 +16,10 @@ keys in git config, so each clone can still set its own.
 
 [mirror "codeberg"]
 	url = forgejo:acme/app
+
+[host "flow-control"]
+	url = issuez:flow-control.dev/app
+	alias = fc
 
 [person "ada"]
 	name = Ada Lovelace
@@ -59,7 +63,7 @@ Only these, each overridden by the same key in git config:
 
 | Key | Default | What |
 | --- | --- | --- |
-| `default` | the only mirror | where issues go when one forge has to be picked (sending without push access, `#n`, links between forges); needed only with several mirrors. `primary`, its old name, is still read |
+| `default` | the only mirror | where issues go when one forge has to be picked (sending without push access, `#n`, links between forges); needed only with several mirrors. It can name a `[host]`: then `#n` is its number, and the rest uses the only mirror. `primary`, its old name, is still read |
 | `commitNumbers` | `default` | the mirror whose numbers commit messages use (`Fixes #12`) |
 | `deletions` | `mirror` | `mirror`: a delete goes everywhere; `hub`: deleted here only |
 | `maxDeletes` | `10` | more deletes than this in one run wait for `--confirm` |
@@ -91,6 +95,28 @@ The name is for good: it names the mirror's state
 (`refs/issuez-mirror/<name>`), its trust in each clone and its key in
 every `[person]`. A renamed mirror has no state, needs trusting again and
 loses its people. Pick it once.
+
+### `[host "<name>"]`
+
+An issuez-host that serves the repository and numbers its issues
+([hosting.md](hosting.md)). `url`: `issuez:<hostname>/<repo>`, the server's
+hostname and the repository's name there, as its numbers' `Provider-ID`s
+have them (`issuez:flow-control.dev/app#12`).
+
+`alias`: as a mirror's, what its numbers are shown with and named by
+(`alias = fc`: `fc#12`); the section's name without one. No mirror or
+other host may have its name or alias: a host whose name or alias is
+taken is reported and left out. It is for display only, never written
+into the issues, and can change any time. The server's messages after a
+push use it too (`fc#12 is issue …`), once it is in the file at the
+repository's `HEAD`.
+
+Without a section, a host's numbers are shown with its hostname
+(`flow-control.dev#12`), which names them as well. `[mirrors] default`
+can name a host: then `#12` is its number. A host is the default only
+when named so; the jobs that need a forge (sending, commit messages) then
+use the only mirror, if there is one. An issue's numbers are shown hosts
+first, then mirrors, each in the file's order.
 
 ### `[person "<name>"]`
 

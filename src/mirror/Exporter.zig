@@ -27,6 +27,7 @@ const milestone_mod = @import("../engine/milestone.zig");
 const images_mod = @import("images.zig");
 const text = @import("text.zig");
 const refs = @import("refs.zig");
+const repo_config = @import("../engine/repo_config.zig");
 const labels_mod = @import("labels.zig");
 const object = @import("../backend/object.zig");
 
@@ -120,9 +121,13 @@ pub const Options = struct {
     images: ?images_mod.Out = null,
     /// Priority and workflow state as prefixed labels; null: not sent.
     labels: ?labels_mod.Map = null,
-    /// Where `#n` of an issue not on this forge points: the default
-    /// mirror's copy. Null leaves such references as they are.
-    default_mirror: ?ic.Repository = null,
+    /// The sources `gh#n` names (`RepoConfig.sources`): `gh#n` of an
+    /// issue on this forge becomes its number here, else a link to its
+    /// copy on that forge.
+    sources: []const repo_config.Mirror = &.{},
+    /// Whose number a bare `#n` is (`RepoConfig.defaultOf`); null leaves
+    /// bare references as they are.
+    default_source: ?repo_config.Mirror = null,
     /// The mirrors' repositories: a `Provider-ID` without an instance
     /// (upstream's) links to the one whose IDs it matches.
     repositories: []const ic.Repository = &.{},
@@ -382,24 +387,32 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             fn refTarget(
                 context: ?*const anyopaque,
                 arena: Allocator,
+                label: []const u8,
                 n: u64,
             ) Allocator.Error!?refs.Target {
                 const ctx: *const Run = @ptrCast(@alignCast(context.?));
-                // `#n` here is the default mirror's number (forge IDs).
-                const p = ctx.options.default_mirror orelse return null;
+                // `gh#n` is that source's number, a bare `#n` the default's.
+                const source = if (label.len == 0)
+                    ctx.options.default_source orelse return null
+                else for (ctx.options.sources) |m| {
+                    if (m.isNamed(label)) break m;
+                } else return null;
                 const issue = for (ctx.issues) |i| {
                     if (i.deleted) continue;
-                    if (hasNumber(i, p, n)) break i;
-                } else {
-                    if (ctx.r.eql(p)) return null;
-                    return .{ .text = try issueUrl(arena, p, n) };
+                    if (hasNumber(i, source, n)) break i;
+                } else null;
+                if (issue) |i| if (ctx.numberOf(i)) |m| return .{ .number = m };
+                // Not here: a link to it on its forge; on this forge its
+                // number (a pull request), and a host's as it is named.
+                const p = source.repository() catch return .{
+                    .text = try std.fmt.allocPrint(arena, "{s}#{d}", .{ source.label(), n }),
                 };
-                if (ctx.numberOf(issue)) |m| return .{ .number = m };
+                if (ctx.r.eql(p)) return .{ .number = n };
                 return .{ .text = try issueUrl(arena, p, n) };
             }
 
-            fn hasNumber(issue: HubIssue, p: ic.Repository, n: u64) bool {
-                for (issue.provider_ids) |pid| if (p.numberOf(pid) == n) return true;
+            fn hasNumber(issue: HubIssue, source: repo_config.Mirror, n: u64) bool {
+                for (issue.provider_ids) |pid| if (source.numberOf(pid) == n) return true;
                 return false;
             }
 

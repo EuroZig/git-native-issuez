@@ -1127,7 +1127,7 @@ test "forge IDs: show and --json name an issue's IDs on .gitissuez's mirrors" {
 
     const show = try gitIssue(&sb, &.{ "show", id });
     try expectSuccess(show);
-    try testing.expect(std.mem.find(u8, show.stdout, "Forges:  gh#40, codeberg#7\n") != null);
+    try testing.expect(std.mem.find(u8, show.stdout, "Numbers: gh#40, codeberg#7\n") != null);
     // Named by them, the mirror by alias or name.
     for ([_][]const u8{ "gh#40", "GH#40", "codeberg#7", "github:acme/app#40" }) |forge_id| {
         const by = try gitIssue(&sb, &.{ "show", forge_id });

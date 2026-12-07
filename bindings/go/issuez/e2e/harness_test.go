@@ -174,6 +174,10 @@ type shown struct {
 	Title    string  `json:"title"`
 	State    string  `json:"state"`
 	Number   *uint64 `json:"number"`
+	ForgeIDs []struct {
+		ID     string `json:"id"`
+		Number uint64 `json:"number"`
+	} `json:"forge_ids"`
 	Comments []struct {
 		Subject string `json:"subject"`
 		Text    string `json:"text"`

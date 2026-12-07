@@ -763,13 +763,13 @@ pub fn Handler(comptime Repos: type) type {
             }
             const cfg = issuez.repo_config.load(B, ctx.arena, backend) catch null;
             // `gh#40` and `#40` name issues by their forge IDs.
-            if (cfg) |c| repo.mirrors = c.mirrors;
+            if (cfg) |c| repo.mirrors = c.sources;
             return .{
                 .backend = backend,
                 .repo = repo,
                 .settings = settings,
                 .policy = policy,
-                .mirrors = if (cfg) |c| c.mirrors else &.{},
+                .mirrors = if (cfg) |c| c.sources else &.{},
             };
         }
 

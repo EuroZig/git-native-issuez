@@ -111,7 +111,7 @@ var sample_oid: c.issuez_oid = blk: {
 // covers: issuez_set_extra, issuez_expect, issuez_set_subject, issuez_q_label, issuez_q_not_label
 // covers: issuez_q_assignee, issuez_q_state, issuez_q_done, issuez_q_limit, issuez_q_after
 // covers: issuez_opt_git_path, issuez_opt_committer, issuez_opt_pool_size, issuez_opt_pusher
-// covers: issuez_opt_pusher_email, issuez_opt_author_policy, issuez_opt_allow_numbers
+// covers: issuez_opt_pusher_email, issuez_opt_author_policy
 // covers: issuez_opt_allow_purge, issuez_opt_object_dir, issuez_opt_alternate_object_dirs
 // covers: issuez_opt_pusher_user_id, issuez_set_ref, issuez_clear_ref, issuez_set_locked
 // covers: issuez_add_attachment, issuez_remove_attachment, issuez_set_original_author
@@ -238,7 +238,6 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
             .list = c.ISSUEZ_LIST_PUSH_CHECK,
             .want = .{ .num = c.ISSUEZ_AUTHOR_ENFORCE },
         },
-        row("opt_allow_numbers", .{true}, set, "OPT_ALLOW_NUMBERS", push, .{ .num = 1 }),
         row("opt_allow_purge", .{true}, set, "OPT_ALLOW_PURGE", push, .{ .num = 1 }),
         .{
             .name = "issuez_opt_pusher_user_id",
@@ -250,7 +249,7 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         },
         strRow(
             "opt_host_repository",
-            "forgejo:git.example.com/o/r",
+            "issuez:issues.example.org/r",
             set,
             "OPT_HOST_REPOSITORY",
             push,

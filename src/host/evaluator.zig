@@ -16,8 +16,11 @@
 //! - `X-Event: comment-edit|comment-delete|comment-restore`: `comment` for
 //!   the pusher's own comment, `moderate` for someone else's;
 //! - text that is a comment (format.md §2): `comment`;
-//! - each field trailer: `field:<Key>`; `X-Number`: `numbers`;
-//!   `X-Attachment` and `X-Attachment-Removed`: `attachments`;
+//! - each field trailer: `field:<Key>`; `X-Attachment` and
+//!   `X-Attachment-Removed`: `attachments`. `X-Number` is none: it does
+//!   nothing (format.md §3), so older clients can still push it. A
+//!   `Provider-ID` naming this server is the format check's to refuse;
+//!   a forge's is `field:Provider-ID`;
 //! - any commit to an issue locked at its old tip: `locked` too.
 //!
 //! Ref updates: a rewrite or a delete of an issue is `purge`, as is a
@@ -60,24 +63,24 @@ pub const Denial = struct {
     message: []const u8,
 };
 
-/// The format check's policy for this pusher: enforced authors, and
-/// numbers and purges as the policy allows them.
 /// What the format check enforces for a pusher: every new commit theirs,
 /// unless the policy names them a relayer (`relay`), whose commits may be
-/// anyone's (flagged, not refused).
+/// anyone's (flagged, not refused); purges as the policy allows them; and
+/// this server's numbers (`host`, null when it gives none) its own.
 pub fn pushCheckPolicy(
     policy: Policy,
     role: Role,
     emails: []const []const u8,
     relayer: bool,
+    host: ?issuez.format.host_repository.HostRepository,
 ) push_check.Policy {
     return .{
         .pusher_emails = emails,
         // Under warn, a relayed commit's foreign author is only flagged,
         // and a merge that adds something stays flagged for `evaluate`.
         .author_policy = if (relayer) .warn else .enforce,
-        .allow_numbers = policy.allows(role, .numbers, false),
         .allow_purge = policy.allows(role, .purge, false),
+        .host_repository = host,
     };
 }
 
@@ -276,10 +279,11 @@ fn keyAction(key: []const u8) ?Action {
     const skip = [_][]const u8{ "Format-Version", "X-Event", "X-Comment" } ++
         issue_model.per_commit_keys;
     for (skip) |k| if (std.ascii.eqlIgnoreCase(k, key)) return null;
+    // Obsolete: ignored when read (format.md §3).
+    if (std.ascii.eqlIgnoreCase(key, "X-Number")) return null;
     if (std.ascii.eqlIgnoreCase(key, issuez.format.attachment.add_key) or
         std.ascii.eqlIgnoreCase(key, issuez.format.attachment.remove_key))
         return .attachments;
-    if (std.ascii.eqlIgnoreCase(key, "X-Number")) return .numbers;
     return .{ .field = key };
 }
 
@@ -451,7 +455,10 @@ const Fx = struct {
         const verdicts = try issuez.PushCheck(GitSim).init(&fx.sim).check(
             arena,
             &updates,
-            pushCheckPolicy(fx.policy, role, &.{email}, fx.relay),
+            pushCheckPolicy(fx.policy, role, &.{email}, fx.relay, .{
+                .hostname = "issues.example.org",
+                .repo = "p",
+            }),
         );
         var aw: std.Io.Writer.Allocating = .init(arena);
         for (verdicts) |v| for (v.problems) |p| if (p.rejects)
@@ -691,17 +698,35 @@ test "relayed: others' commits pass the format check, and the policy is the rela
     try fx.expectDenied("field:Labels", try fx.push(bob, issue_ref, sneaky));
 }
 
-test "numbers and purges follow the policy into the format check" {
+test "purges and the server's numbers follow into the format check" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const p = try Policy.default(arena_state.allocator());
-    const user = pushCheckPolicy(p, .user, &.{bob}, false);
-    try testing.expect(!user.allow_numbers and !user.allow_purge);
+    const host: issuez.format.host_repository.HostRepository = .{
+        .hostname = "issues.example.org",
+        .repo = "p",
+    };
+    const user = pushCheckPolicy(p, .user, &.{bob}, false, host);
+    try testing.expect(!user.allow_purge);
+    try testing.expect(user.host_repository.?.eql(host));
     try testing.expectEqual(push_check.AuthorPolicy.enforce, user.author_policy);
-    const admin = pushCheckPolicy(p, .admin, &.{carol}, false);
-    try testing.expect(admin.allow_numbers and admin.allow_purge);
-    const relayer = pushCheckPolicy(p, .user, &.{bob}, true);
+    const admin = pushCheckPolicy(p, .admin, &.{carol}, false, null);
+    try testing.expect(admin.allow_purge and admin.host_repository == null);
+    const relayer = pushCheckPolicy(p, .user, &.{bob}, true, host);
     try testing.expectEqual(push_check.AuthorPolicy.warn, relayer.author_policy);
+}
+
+test "X-Number does nothing: no action, so anyone may push it" {
+    var fx: Fx = undefined;
+    try fx.init("");
+    defer fx.deinit();
+    const root = try fx.aliceIssue();
+    const c = try fx.commit(root, alice, "Number\n\nX-Number: 5\n");
+    try fx.expectDenied("", try fx.push(alice, issue_ref, c));
+    // The server's own number is the server's, even from an admin.
+    const own = "Number\n\nProvider-ID: issuez:issues.example.org/p#5\n";
+    _ = try fx.push(carol, issue_ref, try fx.commit(root, carol, own));
+    try testing.expectEqualStrings("the host gives its numbers; ", fx.problems);
 }
 
 test "a role may be given an action on others' issues" {

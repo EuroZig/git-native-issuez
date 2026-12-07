@@ -22,11 +22,18 @@ The server is a container: OpenSSH with one login, `git`, and
    as the first admin:
 
    ```
-   docker run -d --name issues -p 2222:22 -v issues-data:/data \
+   docker run -d --name issues --hostname issues.example.org \
+     -p 2222:22 -v issues-data:/data \
      -e ISSUEZ_ADMIN_EMAIL=you@example.org \
      -e ISSUEZ_ADMIN_KEY="$(cat ~/.ssh/id_ed25519.pub)" \
      issuez-host
    ```
+
+   > **Give the container its public name with `--hostname`.** The hostname
+   > names the server in every number it gives
+   > (`issuez:issues.example.org/project#12`), and these numbers stay in
+   > the issues' history: it cannot change later. Without `--hostname`,
+   > Docker names the container by its ID, and the server gives no numbers.
 
    On the first start, the volume has no registry, and setup reads the admin
    variables. Later starts ignore them. To change the size limit of
@@ -83,8 +90,8 @@ use. `git push` and `git issue sync` show the server's answer,
 the ID.
 
 The server also gives each new issue a number, and shows it:
-`#12 is issue 3f9a1c2 (Crash on start)`. Your next `git issue sync` fetches
-the number (see Numbers).
+`issues.example.org#12 is issue 3f9a1c2 (Crash on start)`. Your next
+`git issue sync` fetches the number (see Numbers).
 
 The email in `git config user.email` is the account. The name is only for
 display. To commit with another email, add it first:
@@ -247,7 +254,6 @@ the actions:
   uploads the bytes before it pushes, and that push is what registers a new
   key.
 - `milestones`: push milestones.
-- `numbers`: give issue numbers (`X-Number`).
 - `purge`: push tombstones (format.md §10).
 - `refs`: push refs outside the issue namespaces, for example code, and a
   mirror's state (`refs/issuez-mirror/<name>`, see Mirrors).
@@ -288,8 +294,8 @@ The hook takes these steps for each push:
    a relayer.
 6. It runs the format check, `git issue push-check`, with every author
    enforced (format.md §11). For a relayer, commits by other authors pass.
-   The policy decides whether the pusher can give numbers and push
-   tombstones.
+   The policy decides whether the pusher can push tombstones. Nobody can
+   give the server's numbers: the format check refuses them.
 7. It applies the policy to each new commit, for the pusher's role.
 8. Each attachment that a new commit adds must have its bytes on the server
    already (see Attachments).
@@ -312,8 +318,9 @@ What a commit does decides which actions it needs:
 - An edit, delete or restore of a comment is `comment` for one's own comment,
   and `moderate` for another person's.
 - A commit whose text is a comment (format.md §2) is `comment`.
-- Each field trailer is `field:<Key>`. `X-Number` is `numbers`.
-  `X-Attachment` and `X-Attachment-Removed` are `attachments`.
+- Each field trailer is `field:<Key>`. `X-Attachment` and
+  `X-Attachment-Removed` are `attachments`. `X-Number`, which clients before
+  0.8.0 wrote, is no action: it does nothing (format.md §3).
 - Any commit to an issue that was locked before the push is also `locked`.
 
 A trailer that repeats a field's current value counts as a change to that
@@ -359,7 +366,6 @@ admin wildcard remove <domain>
 admin give <email> <ID>
 repo list
 repo delete <name> [--yes]
-repo number <name>
 ```
 
 `admin ban` of an email that an ID holds bans the person: every key, email
@@ -367,47 +373,54 @@ and wildcard of the ID goes to `banned`, and the reply lists them. An email
 that an ID has only through its wildcard is banned alone. `admin unban` frees
 one entry at a time: an email, a domain or a key. A freed key has no ID.
 `admin give` moves an exact email to an ID, or to `banned`. Each change is a
-registry commit that names the admin. `repo number` starts the numbers of a
-repository (see Numbers).
+registry commit that names the admin.
 
 ## Numbers
 
 The server gives each new issue a short number, such as `#12`. Clients
 cannot do this safely, because two offline clones can pick the same number.
-Thus the format makes numbers the host's job (format.md §3 and §11).
+Thus the format makes numbers the host's job (format.md §9 and §11).
 
 - After the server accepts a push, git runs the `post-receive` hook. The
-  hook gives a number to each issue of the push that has no number. Issues
-  get numbers in the order of their creation.
+  hook gives a number to each issue of the push that has no number from this
+  server. Issues get numbers in the order of their creation.
 - The number is one commit on the issue, by `issuez-host
-  <issuez-host@invalid>`, with the trailer `X-Number: 12`. The pusher sees
-  `remote: #12 is issue 3f9a1c2 (Crash on start)`.
+  <issuez-host@invalid>`:
+
+  ```
+  Number the issue #12 on issues.example.org
+
+  Provider-ID: issuez:issues.example.org/project#12
+  ```
+
+  The `Provider-ID` names the server by its hostname and the repository by
+  its name. So the server's numbers are a source of their own, next to a
+  forge's (`github:acme/project#40`) and another server's: they never
+  collide.
+- The pusher sees `remote: issues.example.org#12 is issue 3f9a1c2 (Crash on
+  start)`. If the repository's `.gitissuez` at `HEAD` names the server in a
+  `[host]` section, the line uses its alias instead: `fc#12 is issue …`.
 - A client gets the number with its next `git issue sync`. A sync keeps the
   server's number, also when the client changed the issue in the meantime.
-  Then `git issue show '#12'` and the TUI find the issue by its number.
+  Then `git issue show issues.example.org#12`, or `fc#12` with the alias
+  (docs/config.md), and the TUI find the issue by its number. A bare `#12`
+  is the default source's number: the server's only when `.gitissuez`
+  makes it the default (`[mirrors] default = fc`).
 - The server never uses a number again, not even after its issue is purged.
   The repository's git configuration value `issuez-host.nextNumber` holds
-  the next number.
+  the next number. Without it, the server starts one above the highest
+  number it gave in the repository.
 - A deleted issue gets no number.
-- By default, only admins can give numbers themselves: the policy's `numbers`
-  action. The server keeps such a number, and its next number is higher.
-  Numbers from an import stay as they are.
+- Nobody else gives the server's numbers, not even an admin: the format check
+  refuses a pushed `Provider-ID` that names this server. An import keeps the
+  numbers that this server gave before, for example from a backup.
+- `X-Number`, which clients before 0.8.0 wrote, is no number. A push with it
+  passes, and the server numbers the issue as any other.
 
-The server numbers a repository only if the repository has the counter
-`issuez-host.nextNumber`. The numbers of a repository can be a forge's, and
-then numbers from the server collide with the forge's next numbers. Only an
-admin knows which repositories these are, so the server never starts
-numbering a repository with numbers on its own:
-
-- An import starts the counter if none of its issues has a number. Then the
-  server numbers its issues, from `#1`.
-- An import with a number in it gets no counter. Its numbers stay, and the
-  server gives no new ones. The import says so.
-- A repository that the server never numbered gets no numbers from `setup`.
-  Setup lists it, with the count of its issues that have no number.
-- A registry admin starts the counter with `ssh git@<host> repo number
-  <name>`. This numbers the issues that have none, and the server numbers
-  new issues from then on.
+The server numbers every repository: an import, a repository that was in the
+volume before, and one with a primary mirror (see Mirrors). With Docker's
+default hostname, the container's ID, the server gives no numbers, and setup
+and the hook say to start the container with `--hostname`.
 
 A push never waits for its numbers, and a refused push uses no number. If
 the hook cannot give a number, it prints a warning and the push stays done.
@@ -415,8 +428,7 @@ The next push or the next run of `setup` gives the number.
 
 To turn numbering off on the whole server, start the container with
 `-e ISSUEZ_HOST_NUMBERS=off`. Then the server gives no numbers, after a push
-or in `setup`. The `numbers` action still decides who can give numbers
-themselves. If you turn numbering on again, the server goes on from its
+or in `setup`. If you turn numbering on again, the server goes on from its
 counter, and the next start of the container numbers the issues that came
 in while it was off.
 
@@ -440,14 +452,9 @@ can use this server as its git remote.
   its copy on a forge. This is the action `field:Provider-ID`. By default,
   only admins have it, so a user cannot link an issue to another issue on a
   forge.
-- If the repository's `.gitissuez` names a primary mirror, the issue numbers
-  follow the forge's numbers. Then the server must not give numbers in that
-  repository: do not run `repo number` for it. An import with the forge's
-  numbers starts no counter. Push the mirror's work with an ID that has the
-  `numbers` action. If the server also gives numbers, a clone can give an
-  issue a number that the server already gave to another issue. The format
-  check refuses that push, so two issues never get the same number, but the
-  mirror's push fails.
+- The forge's numbers and the server's are two sources: an issue that a
+  mirror brings has both, the forge's (`gh#40`) and the server's
+  (`fc#12`). A primary mirror does not change what the server numbers.
 - A mirror's pull writes commits by the issues' authors on the forge. The
   hook refuses commits whose author email is not one of the pusher's,
   unless the policy names the pusher in a `relay` line.
@@ -510,15 +517,13 @@ admin. The first push into it is an import:
   email with a first push and own the maintainer's issues.
 
 Every later push gets the usual checks. If the import is refused, the next
-push is an import again. If none of the import's issues has a number, they
-get numbers, as after any push. If one has a number, the server gives none
-(see Numbers).
+push is an import again. The import's issues get numbers, as after any push.
+Numbers that this server gave before stay (see Numbers).
 
 `setup` does the same for the repositories that are in the volume at the
 start. A repository without a policy gets one that names the registry admins.
 Then setup bans the emails of its history that no ID has. It gives numbers
-to the issues that have none only if the server numbered the repository
-before (see Numbers).
+to the issues that have none (see Numbers).
 
 ## Attachments
 

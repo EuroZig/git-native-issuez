@@ -21,6 +21,19 @@ const settings_mod = @import("settings.zig");
 const repo_config = @import("repo_config.zig");
 const ic = @import("../import/contract.zig");
 const forge_ids = @import("forge_ids.zig");
+const host_repository = @import("../format/host_repository.zig");
+
+/// The numbers of whichever issuez-host has this hostname: `<hostname>#12`
+/// names an issue that no `[host]` in `.gitissuez` lists.
+const Hostname = struct {
+    name: []const u8,
+
+    pub fn numberOf(h: Hostname, provider_id: []const u8) ?u64 {
+        const r = host_repository.HostRepository.fromProviderId(provider_id) orelse return null;
+        if (!std.ascii.eqlIgnoreCase(r.hostname, h.name)) return null;
+        return r.numberOf(provider_id);
+    }
+};
 const errors_mod = @import("errors.zig");
 const issue_model = @import("../model/issue.zig");
 
@@ -1011,29 +1024,32 @@ pub fn Repo(comptime B: type) type {
         }
 
         /// Like upstream's `refs/issues/<prefix>*`. A full UUID is looked up
-        /// directly, without listing every issue. A forge ID names the
-        /// issues with it: `gh#40` (a mirror's alias or name, `mirrors`),
-        /// `#40` (the default mirror's; nothing without one),
-        /// `github:acme/app#40` (a `Provider-ID`). Only an issue's live
-        /// number there counts (`forge_ids.liveNumber`); of several issues
-        /// with it, the deleted ones count only when all are.
+        /// directly, without listing every issue. A number names the
+        /// issues with it: `fc#12`, `gh#40` (a source's alias or name,
+        /// `mirrors`), `flow-control.dev#12` (an issuez-host's hostname,
+        /// when no source is named so), `#40` (the default source's, a
+        /// mirror or a host; nothing without one), `github:acme/app#40` and
+        /// `issuez:flow-control.dev/app#12` (a `Provider-ID`). Only an
+        /// issue's live number there counts (`forge_ids.liveNumber`); of
+        /// several issues with it, the deleted ones count only when all are.
         pub fn resolve(self: Self, arena: Allocator, prefix: []const u8) LoadError!Resolution {
             if (std.mem.findScalar(u8, prefix, '#')) |hash| {
                 const n = fields_fmt.parseNumber(prefix[hash + 1 ..]) orelse return .none;
                 const owners = if (hash == 0) blk: {
                     const m = repo_config.RepoConfig.defaultOf(self.mirrors) orelse return .none;
-                    const r = m.repository() catch return .none;
+                    break :blk try self.findForge(arena, m, n);
+                } else if (host_repository.HostRepository.fromProviderId(prefix)) |r| blk: {
                     break :blk try self.findForge(arena, r, n);
                 } else if (std.mem.findScalar(u8, prefix[0..hash], ':') != null) blk: {
                     const r = ic.Repository.fromProviderId(prefix) orelse return .none;
                     break :blk try self.findForge(arena, r, n);
                 } else blk: {
                     const label = prefix[0..hash];
-                    const m = for (self.mirrors) |m| {
-                        if (m.isNamed(label)) break m;
-                    } else return .none;
-                    const r = m.repository() catch return .none;
-                    break :blk try self.findForge(arena, r, n);
+                    for (self.mirrors) |m| {
+                        if (m.isNamed(label)) break :blk try self.findForge(arena, m, n);
+                    }
+                    if (!host_repository.validHostname(label)) return .none;
+                    break :blk try self.findForge(arena, Hostname{ .name = label }, n);
                 };
                 return switch (owners.len) {
                     0 => .none,
@@ -3510,7 +3526,7 @@ pub fn Repo(comptime B: type) type {
         pub fn findForge(
             self: Self,
             arena: Allocator,
-            r: ic.Repository,
+            r: anytype,
             n: u64,
         ) LoadError![]const IssueRef {
             const index = try self.childIndex(arena);
@@ -3524,16 +3540,30 @@ pub fn Repo(comptime B: type) type {
         pub fn forgeOwners(
             self: Self,
             arena: Allocator,
-            r: ic.Repository,
+            r: anytype,
             n: u64,
         ) LoadError![]const IssueRef {
             return forgedWith(arena, try self.childIndex(arena), r, n, .any);
         }
 
+        /// The highest number any issue has on source `r` (with
+        /// `numberOf(provider_id) ?u64`), 0 for none, without writing the
+        /// cache: for a host that gives the next one.
+        pub fn highestNumber(self: Self, arena: Allocator, r: anytype) LoadError!u64 {
+            const index = try self.childIndex(arena);
+            var highest: u64 = 0;
+            for (index.forged.items) |f| for (f.provider_ids) |pid| {
+                if (r.numberOf(pid)) |n| highest = @max(highest, n);
+            };
+            return highest;
+        }
+
+        /// `r` is a source of numbers, with `numberOf(provider_id) ?u64`:
+        /// an `ic.Repository`, a `HostRepository`, a `.gitissuez` source.
         fn forgedWith(
             arena: Allocator,
             index: ChildIndex,
-            r: ic.Repository,
+            r: anytype,
             n: u64,
             which: enum { live, any },
         ) Allocator.Error![]const IssueRef {
@@ -3924,6 +3954,13 @@ pub fn checkProviderId(pid: []const u8) error{InvalidValue}!void {
         else => return error.InvalidValue,
     };
     if (std.mem.findAny(u8, pid, " \t") != null) return error.InvalidValue;
+    // An issuez-host's: a hostname, a repository and a number.
+    if (std.mem.eql(u8, pid[0..colon], "issuez")) {
+        const h = host_repository.HostRepository.fromProviderId(pid) orelse
+            return error.InvalidValue;
+        if (h.numberOf(pid) == null) return error.InvalidValue;
+        return;
+    }
     if (ic.Forge.parse(pid[0..colon]) == null) return;
     const r = ic.Repository.fromProviderId(pid) orelse return error.InvalidValue;
     if (r.numberOf(pid) == null) return error.InvalidValue;
@@ -3945,8 +3982,12 @@ fn checkAssignee(v: []const u8) error{InvalidValue}!void {
 
 /// "Record export to Forgejo #12": the issue's ID on a forge (§9), like an
 /// export's record, for a host that numbers its issues.
-/// "Record export to GitHub #7"; another tracker's ID "Record gitlab:g/app#3".
+/// "Record export to GitHub #7"; an issuez-host's "Number the issue #12 on
+/// flow-control.dev"; another tracker's ID "Record gitlab:g/app#3".
 fn recordSubject(arena: Allocator, provider_id: []const u8) Allocator.Error![]const u8 {
+    if (host_repository.HostRepository.fromProviderId(provider_id)) |h| {
+        if (h.numberOf(provider_id)) |n| return host_repository.numberSubject(arena, h, n);
+    }
     const r = ic.Repository.fromProviderId(provider_id) orelse
         return std.fmt.allocPrint(arena, "Record {s}", .{provider_id});
     const n = r.numberOf(provider_id) orelse
@@ -5771,4 +5812,51 @@ test "edit: a new description keeps the lock, ref, host fields and provenance be
     try std.testing.expect(std.mem.find(u8, msg, "X-Forgejo-Project: 7") != null);
     const note = "X-Original-Author: Ada (edited on GitHub)";
     try std.testing.expect(std.mem.find(u8, msg, note) != null);
+}
+
+test "resolve: an issuez-host's numbers, by alias, by hostname, as a Provider-ID" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, var repo = try fx.open(9);
+    const a = try repo.create(arena, .{ .title = "numbered" }, .{});
+    const b = try repo.create(arena, .{ .title = "elsewhere" }, .{});
+    _ = try repo.recordExport(arena, a.id, .{
+        .forge = "flow-control.dev",
+        .number = 12,
+        .what = .{ .issue = "issuez:flow-control.dev/app#12" },
+    }, .{});
+    _ = try repo.recordExport(arena, b.id, .{
+        .forge = "west.example",
+        .number = 12,
+        .what = .{ .issue = "issuez:west.example/app#12" },
+    }, .{});
+    // No [host]: the hostname, and the Provider-ID.
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "flow-control.dev#12")).one.id());
+    try testing.expectEqualStrings(b.id, (try repo.resolve(arena, "WEST.example#12")).one.id());
+    try testing.expectEqualStrings(
+        a.id,
+        (try repo.resolve(arena, "issuez:flow-control.dev/app#12")).one.id(),
+    );
+    try testing.expect(try repo.resolve(arena, "#12") == .none);
+    try testing.expect(try repo.resolve(arena, "fc#12") == .none);
+    const cfg = try repo_config.parse(arena,
+        \\[host "flow"]
+        \\    url = issuez:flow-control.dev/app
+        \\    alias = fc
+    );
+    repo.mirrors = cfg.sources;
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "fc#12")).one.id());
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "flow#12")).one.id());
+    // A host is the default only when named so: a bare #12 names none.
+    try testing.expect(try repo.resolve(arena, "#12") == .none);
+    try testing.expect(try repo.resolve(arena, "fc#13") == .none);
+    const named = try repo_config.parse(arena,
+        \\[mirrors]
+        \\    default = fc
+        \\[host "flow"]
+        \\    url = issuez:flow-control.dev/app
+        \\    alias = fc
+    );
+    repo.mirrors = named.sources;
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "#12")).one.id());
 }

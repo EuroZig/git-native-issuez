@@ -1,31 +1,28 @@
-//! Server-assigned issue numbers (format.md §3 and §11): after a push is
-//! accepted, every issue without an `X-Number` gets the next one, in one
-//! commit by the server on the issue's tip:
+//! Server-assigned issue numbers (format.md §9 and §11): after a push is
+//! accepted, every issue without a number from this server gets the next
+//! one, in one commit by the server on the issue's tip:
 //!
-//!     Number the issue #12
+//!     Number the issue #12 on flow-control.dev
 //!
-//!     X-Number: 12
+//!     Provider-ID: issuez:flow-control.dev/git-native-issuez#12
+//!
+//! The `Provider-ID` names the server by its hostname and the repository
+//! by its name (`HostRepository`), so its numbers are its own: a forge's,
+//! another server's and a mirror's are other sources, and never collide.
+//! `X-Number` is no number (format.md §3).
 //!
 //! A number is never given twice, even after its issue is purged: the
 //! counter `issuez-host.nextNumber` in the repository's configuration
 //! holds the next one, and only goes up. Without it, it starts one above
-//! the highest number in the repository. A number a client gave (an
-//! admin, with the policy's `numbers` action) moves it above that number.
+//! the highest number of this server in the repository.
 //!
 //! The caller holds the repository's numbering lock (`lock_file`), so
 //! reading the counter, writing the commits and saving the counter happen
 //! together.
 //!
-//! The counter also decides whether the server numbers a repository at
-//! all. Without it, the server gives none: the repository's numbers can be
-//! a forge's, and only an admin knows. An import starts the counter if
-//! none of its issues has a number (`hook.zig`), and `repo number <name>`
-//! starts it for a repository that has none (`repos.zig`).
-//!
-//! `ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server
-//! (`enabled`). Who may push a number of their own is the policy's
-//! `numbers` action either way. The counter stays, so turned on again,
-//! numbering goes on from where it stopped.
+//! The server numbers every repository, unless `ISSUEZ_HOST_NUMBERS=off`
+//! (`enabled`) or its hostname can't name it (`hostName`). The counter
+//! stays, so turned on again, numbering goes on from where it stopped.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,6 +30,8 @@ const issuez = @import("issuez");
 const object = issuez.backend.object;
 const Oid = object.Oid;
 const IssueRef = issuez.IssueRef;
+const host_repository = issuez.format.host_repository;
+const HostRepository = host_repository.HostRepository;
 
 /// In the repository's directory.
 pub const lock_file = "issuez-host-numbers.lock";
@@ -55,6 +54,55 @@ pub fn enabled(environ_map: *const std.process.Environ.Map) error{InvalidSetting
     return error.InvalidSetting;
 }
 
+/// The server's hostname, which names it in every number it gives.
+pub const HostName = union(enum) {
+    ok: []const u8,
+    /// Docker's default, the container's ID: no name, and a new container
+    /// gets another. `docker run --hostname` gives the server its name.
+    docker_default: []const u8,
+    /// Not a DNS name, or unreadable.
+    invalid: []const u8,
+
+    /// Why it gives no numbers, for a warning; null when it does.
+    pub fn problem(h: HostName) ?[]const u8 {
+        return switch (h) {
+            .ok => null,
+            .docker_default => "the hostname is Docker's default, the container's ID: " ++
+                "start the container with --hostname <public name>",
+            .invalid => "the hostname is no DNS name: start the container with " ++
+                "--hostname <public name>",
+        };
+    }
+};
+
+/// `gethostname`, judged.
+pub fn hostName(arena: Allocator) Allocator.Error!HostName {
+    var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const name = std.posix.gethostname(&buf) catch return .{ .invalid = "" };
+    return judge(try arena.dupe(u8, name));
+}
+
+fn judge(name: []const u8) HostName {
+    if (host_repository.isDockerDefault(name)) return .{ .docker_default = name };
+    if (!host_repository.validHostname(name)) return .{ .invalid = name };
+    return .{ .ok = name };
+}
+
+/// The served repository at `path` (`<data>/repos/<name>.git`), as this
+/// server's numbers name it: `issuez:<hostname>/<name>`. Null when the
+/// directory isn't a repository name.
+pub fn hostRepository(hostname: []const u8, path: []const u8) ?HostRepository {
+    const base = std.fs.path.basename(path);
+    const name = if (std.mem.endsWith(u8, base, ".git")) base[0 .. base.len - 4] else base;
+    const r: HostRepository = .{ .hostname = hostname, .repo = name };
+    var buf: [400]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{s}:{s}/{s}", .{
+        host_repository.scheme, hostname, name,
+    }) catch return null;
+    _ = HostRepository.parse(text) catch return null;
+    return r;
+}
+
 /// Tries for one issue when pushes keep moving its ref.
 const max_tries = 5;
 
@@ -72,14 +120,7 @@ pub const Result = struct {
     missed: []const []const u8,
     /// Why numbering stopped early, if it did.
     failure: ?anyerror = null,
-    /// Issues without a number that got none, because the repository has
-    /// no counter.
-    uncounted: usize = 0,
 };
-
-/// Whether numbering needs the counter (`counted`), or starts it if it is
-/// missing (`start`).
-pub const Start = enum { counted, start };
 
 /// What the order of numbering needs to know of an issue.
 pub const Candidate = struct {
@@ -102,20 +143,17 @@ pub fn Numberer(comptime B: type) type {
             error{ IdentityUnknown, CounterInvalid, NumbersExhausted };
 
         backend: *B,
+        /// This server's repository: whose `Provider-ID`s are its numbers.
+        host: HostRepository,
 
-        pub fn init(backend: *B) Self {
-            return .{ .backend = backend };
+        pub fn init(backend: *B, host: HostRepository) Self {
+            return .{ .backend = backend, .host = host };
         }
 
         /// Numbers the issues at `names` (refs under `refs/issues/`; others
-        /// are ignored) that have none and are not deleted. With `counted`,
-        /// a repository without the counter gets no numbers.
-        pub fn numberRefs(
-            self: Self,
-            arena: Allocator,
-            names: []const []const u8,
-            mode: Start,
-        ) Error!Result {
+        /// are ignored) that have no number from this server and are not
+        /// deleted.
+        pub fn numberRefs(self: Self, arena: Allocator, names: []const []const u8) Error!Result {
             const repo = Repo.init(self.backend);
             var candidates: std.ArrayList(Candidate) = .empty;
             var missed: std.ArrayList([]const u8) = .empty;
@@ -130,7 +168,7 @@ pub fn Numberer(comptime B: type) type {
                         continue;
                     },
                 };
-                if (issue.number != null or issue.deleted) continue;
+                if (self.numbered(issue) or issue.deleted) continue;
                 try candidates.append(arena, .{
                     .ref = ref,
                     .created = issue.created,
@@ -138,11 +176,7 @@ pub fn Numberer(comptime B: type) type {
                 });
             }
             std.mem.sort(Candidate, candidates.items, {}, Candidate.lessThan);
-            if (mode == .counted and try self.readCounter(arena) == null) return .{
-                .given = &.{},
-                .missed = missed.items,
-                .uncounted = candidates.items.len,
-            };
+            if (candidates.items.len == 0) return .{ .given = &.{}, .missed = missed.items };
 
             var next = try self.startNumber(arena, repo);
             const start = next;
@@ -181,27 +215,25 @@ pub fn Numberer(comptime B: type) type {
             return .{ .given = given.items, .missed = missed.items, .failure = failure };
         }
 
-        /// Every issue of the repository: for setup and `repo number`.
-        pub fn numberAll(self: Self, arena: Allocator, mode: Start) Error!Result {
+        /// Every issue of the repository: for setup.
+        pub fn numberAll(self: Self, arena: Allocator) Error!Result {
             const all = try self.backend.listRefs(arena, issue_prefix);
             var names: std.ArrayList([]const u8) = .empty;
             for (all) |r| try names.append(arena, r.name);
-            return self.numberRefs(arena, names.items, mode);
+            return self.numberRefs(arena, names.items);
         }
 
-        /// Starts the counter, if the repository has none, so that the
-        /// server numbers its issues from now on.
-        pub fn startCounter(self: Self, arena: Allocator) Error!void {
-            if (try self.readCounter(arena) == null) try self.saveCounter(arena, 1);
+        /// Whether the issue has a number from this server.
+        pub fn numbered(self: Self, issue: issuez.model.issue.Issue) bool {
+            for (issue.provider_ids) |pid| if (self.host.numberOf(pid) != null) return true;
+            return false;
         }
 
-        /// The counter, moved above every number in the repository.
+        /// The counter, moved above every number of this server in the
+        /// repository.
         fn startNumber(self: Self, arena: Allocator, repo: Repo) Error!u64 {
             const saved = try self.readCounter(arena);
-            const numbers = try repo.numbers(arena);
-            var highest: u64 = 0;
-            var it = numbers.keyIterator();
-            while (it.next()) |n| highest = @max(highest, n.*);
+            const highest = try repo.highestNumber(arena, self.host);
             return @max(saved orelse 1, highest + 1);
         }
 
@@ -234,7 +266,7 @@ pub fn Numberer(comptime B: type) type {
             var ref = first;
             var tries: usize = 0;
             while (tries < max_tries) : (tries += 1) {
-                const c = try numberCommit(B, self.backend, arena, ref.tip, n);
+                const c = try numberCommit(B, self.backend, arena, self.host, ref.tip, n);
                 self.backend.updateRefs(&.{.{
                     .name = ref.name,
                     .op = .{ .update = .{ .new = c, .old = ref.tip } },
@@ -243,7 +275,7 @@ pub fn Numberer(comptime B: type) type {
                         const tip = (try self.backend.resolveRef(ref.name)) orelse return false;
                         ref = .{ .name = ref.name, .tip = tip };
                         const issue = repo.load(arena, ref) catch return false;
-                        if (issue.number != null or issue.deleted) return false;
+                        if (self.numbered(issue) or issue.deleted) return false;
                         continue;
                     },
                     else => |other| return other,
@@ -256,17 +288,18 @@ pub fn Numberer(comptime B: type) type {
         fn stillUnnumbered(self: Self, arena: Allocator, repo: Repo, name: []const u8) Error!bool {
             const tip = (try self.backend.resolveRef(name)) orelse return false;
             const issue = repo.load(arena, .{ .name = name, .tip = tip }) catch return true;
-            return issue.number == null and !issue.deleted;
+            return !self.numbered(issue) and !issue.deleted;
         }
     };
 }
 
-/// The commit that gives `tip`'s issue the number `n`: the empty tree,
-/// `tip` its only parent, by the backend's identity (the server's).
+/// The commit that gives `tip`'s issue the number `n` on `host`: the empty
+/// tree, `tip` its only parent, by the backend's identity (the server's).
 pub fn numberCommit(
     comptime B: type,
     backend: *B,
     arena: Allocator,
+    host: HostRepository,
     tip: Oid,
     n: u64,
 ) (B.Error || Allocator.Error || error{IdentityUnknown})!Oid {
@@ -276,20 +309,28 @@ pub fn numberCommit(
         .parents = try arena.dupe(Oid, &.{tip}),
         .author = who.author,
         .committer = who.committer,
-        .message = try std.fmt.allocPrint(
-            arena,
-            "Number the issue #{d}\n\nX-Number: {d}\n",
-            .{ n, n },
-        ),
+        .message = try std.fmt.allocPrint(arena, "{s}\n\nProvider-ID: {s}\n", .{
+            try host_repository.numberSubject(arena, host, n),
+            try host.providerId(arena, n),
+        }),
     };
     return backend.writeObject(.commit, try c.serializeAlloc(arena));
 }
 
-/// `#12 is issue 3f9a1c2 (Crash on start)`, one line for each.
-pub fn report(w: *std.Io.Writer, given: []const Given) std.Io.Writer.Error!void {
+/// What the server's numbers are shown with in the repository whose
+/// `.gitissuez` (at `HEAD`) is `config`: the label of the `[host]` naming
+/// `host`, else its hostname.
+pub fn labelOf(config: ?issuez.repo_config.RepoConfig, host: HostRepository) []const u8 {
+    const cfg = config orelse return host.hostname;
+    for (cfg.hosts) |h| if (h.hostRepository()) |r| if (r.eql(host)) return h.label();
+    return host.hostname;
+}
+
+/// `fc#12 is issue 3f9a1c2 (Crash on start)`, one line for each.
+pub fn report(w: *std.Io.Writer, label: []const u8, given: []const Given) std.Io.Writer.Error!void {
     for (given) |g| {
         const short = g.id[0..@min(7, g.id.len)];
-        try w.print("#{d} is issue {s} ({s})\n", .{ g.number, short, oneLine(g.title) });
+        try w.print("{s}#{d} is issue {s} ({s})\n", .{ label, g.number, short, oneLine(g.title) });
     }
 }
 
@@ -304,6 +345,8 @@ fn oneLine(title: []const u8) []const u8 {
 
 const testing = std.testing;
 const GitSim = issuez.backend.GitSim;
+
+const test_host: HostRepository = .{ .hostname = "issues.example.org", .repo = "p" };
 
 const Fx = struct {
     arena_state: std.heap.ArenaAllocator,
@@ -325,20 +368,26 @@ const Fx = struct {
     }
 
     fn numberer(fx: *Fx) Numberer(GitSim) {
-        return .init(&fx.sim);
+        return .init(&fx.sim, test_host);
     }
 
-    /// A new issue's ref name.
-    fn issue(fx: *Fx, title: []const u8, number: ?u64) ![]const u8 {
+    /// A new issue's ref name, with a Provider-ID if one is given.
+    fn issue(fx: *Fx, title: []const u8, provider_id: ?[]const u8) ![]const u8 {
         const arena = fx.arena_state.allocator();
-        const created = try fx.repo().create(arena, .{ .title = title, .number = number }, .{});
+        const created = try fx.repo().create(arena, .{
+            .title = title,
+            .original = .{ .provider_id = provider_id },
+        }, .{});
         return std.fmt.allocPrint(arena, "{s}{s}", .{ issue_prefix, created.id });
     }
 
+    /// The issue's number on the test host.
     fn numberOf(fx: *Fx, name: []const u8) !?u64 {
         const arena = fx.arena_state.allocator();
         const tip = (try fx.sim.resolveRef(name)).?;
-        return (try fx.repo().load(arena, .{ .name = name, .tip = tip })).number;
+        const i = try fx.repo().load(arena, .{ .name = name, .tip = tip });
+        for (i.provider_ids) |pid| if (test_host.numberOf(pid)) |n| return n;
+        return null;
     }
 };
 
@@ -367,7 +416,7 @@ test "numbers from 1, in order, and the counter goes on" {
     const first = try fx.issue("First", null);
     const second = try fx.issue("Second", null);
 
-    const r = try fx.numberer().numberRefs(arena, &.{ second, first, "refs/meta/other" }, .start);
+    const r = try fx.numberer().numberRefs(arena, &.{ second, first, "refs/meta/other" });
     try testing.expectEqual(2, r.given.len);
     try testing.expectEqual(0, r.missed.len);
     try testing.expectEqual(1, (try fx.numberOf(first)).?);
@@ -378,17 +427,21 @@ test "numbers from 1, in order, and the counter goes on" {
     const tip = (try fx.sim.resolveRef(first)).?;
     const obj = (try fx.sim.readObject(arena, tip)).?;
     const c = try object.Commit.parse(arena, .sha1, obj.data);
-    try testing.expectEqualStrings("Number the issue #1\n\nX-Number: 1\n", c.message);
+    try testing.expectEqualStrings(
+        "Number the issue #1 on issues.example.org\n\n" ++
+            "Provider-ID: issuez:issues.example.org/p#1\n",
+        c.message,
+    );
     try testing.expectEqual(1, c.parents.len);
 
     // Numbered issues are left alone.
-    const again = try fx.numberer().numberRefs(arena, &.{ first, second }, .counted);
+    const again = try fx.numberer().numberRefs(arena, &.{ first, second });
     try testing.expectEqual(0, again.given.len);
 
     var out: std.Io.Writer.Allocating = .init(arena);
-    try report(&out.writer, r.given);
-    const want = try std.fmt.allocPrint(arena, "#1 is issue {s} (First)\n" ++
-        "#2 is issue {s} (Second)\n", .{
+    try report(&out.writer, "fc", r.given);
+    const want = try std.fmt.allocPrint(arena, "fc#1 is issue {s} (First)\n" ++
+        "fc#2 is issue {s} (Second)\n", .{
         first[issue_prefix.len..][0..7], second[issue_prefix.len..][0..7],
     });
     try testing.expectEqualStrings(want, out.written());
@@ -400,36 +453,39 @@ test "a number is never given again" {
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
     const a = try fx.issue("A", null);
-    _ = try fx.numberer().numberAll(arena, .start);
+    _ = try fx.numberer().numberAll(arena);
     try testing.expectEqual(1, (try fx.numberOf(a)).?);
 
     // The issue goes (a purge removes its ref): #1 stays used.
     const gone = (try fx.sim.resolveRef(a)).?;
     try fx.sim.updateRefs(&.{.{ .name = a, .op = .{ .delete = gone } }});
     const b = try fx.issue("B", null);
-    _ = try fx.numberer().numberAll(arena, .start);
+    _ = try fx.numberer().numberAll(arena);
     try testing.expectEqual(2, (try fx.numberOf(b)).?);
 }
 
-test "the counter starts above the numbers there are, and moves above a client's" {
+test "the counter starts above this server's numbers; other sources count for nothing" {
     var fx: Fx = undefined;
     try fx.init();
     defer fx.deinit();
     const arena = fx.arena_state.allocator();
-    _ = try fx.issue("Imported", 7);
-    const new = try fx.issue("New", null);
-    _ = try fx.numberer().numberAll(arena, .start);
-    try testing.expectEqual(8, (try fx.numberOf(new)).?);
-    try testing.expectEqual(9, (try fx.numberer().readCounter(arena)).?);
-
-    // An admin numbered one #10: the next is #11.
-    _ = try fx.issue("Admin's", 10);
-    const later = try fx.issue("Later", null);
-    _ = try fx.numberer().numberRefs(arena, &.{later}, .counted);
-    try testing.expectEqual(11, (try fx.numberOf(later)).?);
+    // A forge's #40, another server's #30, and X-Number: none is this
+    // server's, so each still gets one.
+    const forge = try fx.issue("Forge's", "github:acme/app#40");
+    const other = try fx.issue("Other server's", "issuez:other.example/p#30");
+    const legacy = try fx.issue("Legacy", null);
+    _ = try issuez.engine.legacyNumberForTests(fx.repo(), arena, legacy[issue_prefix.len..], 50);
+    const mine = try fx.issue("Imported", "issuez:issues.example.org/p#7");
+    _ = try fx.numberer().numberAll(arena);
+    try testing.expectEqual(7, (try fx.numberOf(mine)).?);
+    const given = [_]?u64{
+        try fx.numberOf(forge), try fx.numberOf(other), try fx.numberOf(legacy),
+    };
+    for (given) |n| try testing.expect(n.? >= 8 and n.? <= 10);
+    try testing.expectEqual(11, (try fx.numberer().readCounter(arena)).?);
 }
 
-test "a counter that a crash left twice reads as the higher" {
+test "a counter that a crash left twice reads as the higher; a counter from before goes on" {
     var fx: Fx = undefined;
     try fx.init();
     defer fx.deinit();
@@ -438,7 +494,7 @@ test "a counter that a crash left twice reads as the higher" {
     try fx.sim.configAdd(counter_key, "5");
     try testing.expectEqual(5, (try fx.numberer().readCounter(arena)).?);
     const a = try fx.issue("A", null);
-    _ = try fx.numberer().numberAll(arena, .start);
+    _ = try fx.numberer().numberAll(arena);
     try testing.expectEqual(5, (try fx.numberOf(a)).?);
     const values = try fx.sim.configGetAll(arena, counter_key);
     try testing.expectEqual(1, values.len);
@@ -448,42 +504,6 @@ test "a counter that a crash left twice reads as the higher" {
     try testing.expectError(error.CounterInvalid, fx.numberer().readCounter(arena));
 }
 
-test "without the counter, only a start gives numbers" {
-    var fx: Fx = undefined;
-    try fx.init();
-    defer fx.deinit();
-    const arena = fx.arena_state.allocator();
-    _ = try fx.issue("Forge's", 16);
-    const a = try fx.issue("A", null);
-    const waiting = try fx.numberer().numberAll(arena, .counted);
-    try testing.expectEqual(0, waiting.given.len);
-    try testing.expectEqual(1, waiting.uncounted);
-    try testing.expectEqual(null, try fx.numberOf(a));
-    try testing.expectEqual(null, try fx.numberer().readCounter(arena));
-
-    // A start numbers it above the numbers there are, and makes the counter.
-    const started = try fx.numberer().numberAll(arena, .start);
-    try testing.expectEqual(17, (try fx.numberOf(a)).?);
-    try testing.expectEqual(0, started.uncounted);
-    const b = try fx.issue("B", null);
-    _ = try fx.numberer().numberAll(arena, .counted);
-    try testing.expectEqual(18, (try fx.numberOf(b)).?);
-}
-
-test "startCounter: from 1, and a counter that exists stays" {
-    var fx: Fx = undefined;
-    try fx.init();
-    defer fx.deinit();
-    const arena = fx.arena_state.allocator();
-    try fx.numberer().startCounter(arena);
-    try testing.expectEqual(1, (try fx.numberer().readCounter(arena)).?);
-    const a = try fx.issue("A", null);
-    _ = try fx.numberer().numberAll(arena, .counted);
-    try testing.expectEqual(1, (try fx.numberOf(a)).?);
-    try fx.numberer().startCounter(arena);
-    try testing.expectEqual(2, (try fx.numberer().readCounter(arena)).?);
-}
-
 test "deleted issues get no number" {
     var fx: Fx = undefined;
     try fx.init();
@@ -491,9 +511,34 @@ test "deleted issues get no number" {
     const arena = fx.arena_state.allocator();
     const a = try fx.issue("A", null);
     _ = try fx.repo().setDeleted(arena, a, .{ .deleted = true }, .{});
-    const r = try fx.numberer().numberAll(arena, .start);
+    const r = try fx.numberer().numberAll(arena);
     try testing.expectEqual(0, r.given.len);
     try testing.expectEqual(null, try fx.numberOf(a));
+    try testing.expectEqual(null, try fx.numberer().readCounter(arena));
+}
+
+test "hostName and hostRepository: Docker's default and bad names give none" {
+    try testing.expectEqualStrings("issues.example.org", judge("issues.example.org").ok);
+    try testing.expect(judge("3f9a1c2b4d5e") == .docker_default);
+    try testing.expect(judge("my_box") == .invalid);
+    try testing.expect(judge("3f9a1c2b4d5e").problem() != null);
+    const r = hostRepository("issues.example.org", "/data/repos/p.git").?;
+    try testing.expectEqualStrings("p", r.repo);
+    try testing.expectEqual(null, hostRepository("issues.example.org", "/data/repos/P.git"));
+}
+
+test labelOf {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const cfg = try issuez.repo_config.parse(arena_state.allocator(),
+        \\[host "flow"]
+        \\    url = issuez:Issues.example.org/p
+        \\    alias = fc
+    );
+    try testing.expectEqualStrings("fc", labelOf(cfg, test_host));
+    try testing.expectEqualStrings("issues.example.org", labelOf(null, test_host));
+    const other: HostRepository = .{ .hostname = "issues.example.org", .repo = "q" };
+    try testing.expectEqualStrings("issues.example.org", labelOf(cfg, other));
 }
 
 test enabled {

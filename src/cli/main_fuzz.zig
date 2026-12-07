@@ -2313,7 +2313,7 @@ const PushChecker = struct {
 
     fn policyOf(c: *PushChecker, arena: Allocator) Allocator.Error!issuez.push_check.Policy {
         const r = c.rand;
-        if (r.boolean()) return .{ .allow_numbers = true, .allow_purge = true };
+        if (r.boolean()) return .{ .allow_purge = true };
         var emails: std.ArrayList([]const u8) = .empty;
         if (!oneIn(r, 4)) try emails.append(
             arena,
@@ -2329,7 +2329,6 @@ const PushChecker = struct {
             .pusher_emails = emails.items,
             .pusher_ids = ids.items,
             .author_policy = @fromBackingInt(@intCast(r.uintLessThan(u8, 3))),
-            .allow_numbers = r.boolean(),
             .allow_purge = r.boolean(),
             // Now and then a budget for merges that runs out.
             .max_merge_work = if (oneIn(r, 4)) r.intRangeAtMost(u32, 1, 40) else 1_000_000,
@@ -2344,7 +2343,7 @@ const PushChecker = struct {
         honest: bool,
     ) CaseError!void {
         const engine_policy = try c.policyOf(arena);
-        const permissive = engine_policy.allow_numbers and engine_policy.allow_purge and
+        const permissive = engine_policy.allow_purge and
             engine_policy.author_policy == .any;
         const ups = try arena.alloc(issuez.push_check.Update, updates.len);
         const oups = try arena.alloc(oracle.push_check.Update, updates.len);
@@ -2371,7 +2370,6 @@ const PushChecker = struct {
             .pusher_emails = engine_policy.pusher_emails,
             .pusher_ids = engine_policy.pusher_ids,
             .authors = @fromBackingInt(@intCast(@backingInt(engine_policy.author_policy))),
-            .allow_numbers = engine_policy.allow_numbers,
             .allow_purge = engine_policy.allow_purge,
             .max_merge_work = engine_policy.max_merge_work,
         }) catch |e| switch (e) {
@@ -2475,7 +2473,6 @@ const PushChecker = struct {
         }
         countOutcome(if (g.accept) "(push check accepts)" else "(push check refuses)", true);
         if (g.touches_locked) countOutcome("(push check: touches locked)", true);
-        if (g.gives_number) countOutcome("(push check: gives a number)", true);
         if (g.kind == .tombstone and g.accept) countOutcome("(push check: tombstone in)", true);
         // The stats keep their keys: static names only.
         inline for (comptime std.meta.fieldNames(issuez.push_check.ProblemKind)) |f| {
@@ -2483,9 +2480,9 @@ const PushChecker = struct {
                 countOutcome("(push check: " ++ f ++ ")", true);
         }
         if (must_pass and !g.accept) {
-            // A number taken meanwhile, or what the hub already refused.
+            // What the hub already refused.
             const excused = for (g.problems) |p| {
-                if (!p.rejects or p.kind == .number_taken) continue;
+                if (!p.rejects) continue;
                 const cm = p.commit orelse break false;
                 if (!c.refused.contains(try problemKey(arena, p.kind, cm))) break false;
             } else true;

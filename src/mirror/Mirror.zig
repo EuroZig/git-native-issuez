@@ -239,7 +239,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
         };
 
-        /// `#n` of a forge's text to this repository's numbers.
+        /// `#n` of a forge's text to `<alias>#n`: its number, named by its
+        /// source.
         const RefIn = struct {
             ctx: *const Ctx,
             target: usize,
@@ -282,20 +283,16 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             fn map(
                 context: ?*const anyopaque,
                 arena: Allocator,
+                label: []const u8,
                 n: u64,
             ) Allocator.Error!?refs.Target {
+                // `gh#12` written on the forge stays as it is.
+                if (label.len > 0) return null;
+                // Whether the hub has it or not (a pull request): `gh#12`
+                // names it there, and goes back to the forge as `#12`.
                 const r: *const RefIn = @ptrCast(@alignCast(context.?));
-                const forge = r.ctx.self.targets[r.target].forge.repository();
-                // `#n` here is the default mirror's number (forge IDs).
-                const default = defaultRepository(r.ctx.self) orelse
-                    return .{ .text = try exporter.issueUrl(arena, forge, n) };
-                if (default.eql(forge)) return .{ .number = n };
-                for (r.ctx.hub) |h| if (numberOn(r.ctx, r.target, h) == n) {
-                    for (h.provider_ids) |pid| if (default.numberOf(pid)) |num|
-                        return .{ .number = num };
-                    break;
-                };
-                return .{ .text = try exporter.issueUrl(arena, forge, n) };
+                const alias = labelOf(r.ctx.self, r.target);
+                return .{ .text = try std.fmt.allocPrint(arena, "{s}#{d}", .{ alias, n }) };
             }
         };
 
@@ -321,15 +318,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return null;
         }
 
-        /// The configured default also supplies the hub's numbers when a
-        /// run selects only other mirrors. No default: keep source URLs.
-        fn defaultRepository(self: *const Self) ?ic.Repository {
-            if (self.config) |cfg| {
-                const m = cfg.defaultMirror() orelse return null;
-                return m.repository() catch null;
-            }
-            const i = defaultOf(self) orelse return null;
-            return self.targets[i].forge.repository();
+        /// What target `i`'s numbers are shown with: its alias in
+        /// `.gitissuez`, else its name.
+        fn labelOf(self: *const Self, i: usize) []const u8 {
+            const name = self.targets[i].name;
+            if (self.config) |cfg| if (cfg.mirror(name)) |m| return m.label();
+            return name;
+        }
+
+        /// The sources of numbers, `.gitissuez`'s, else the targets; the
+        /// configured ones also when a run selects only some mirrors.
+        fn sources(self: *const Self, arena: Allocator) Allocator.Error![]const repo_config.Mirror {
+            if (self.config) |cfg| return cfg.sources;
+            const out = try arena.alloc(repo_config.Mirror, self.targets.len);
+            for (self.targets, out) |t, *m| m.* = .{
+                .name = t.name,
+                .url = try t.forge.repository().canonical(arena),
+                .is_default = t.is_default,
+            };
+            return out;
         }
 
         /// `@login` of `from`'s forge, for `to`'s: the person's login there,
@@ -1497,7 +1504,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (self.targets, pushed, 0..) |t, *report, idx| {
                 if (ctx.export_stopped[idx]) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
-                const default_mirror = defaultRepository(self);
+                const all = try sources(self, arena);
                 const mo = try arena.create(MentionOut);
                 mo.* = .{ .ctx = ctx, .target = idx };
                 const io = try arena.create(ImageOut);
@@ -1506,7 +1513,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .mentions = .{ .context = mo, .call = MentionOut.call },
                     .images = .{ .context = io, .call = ImageOut.call },
                     .labels = ctx.label_map,
-                    .default_mirror = default_mirror,
+                    .sources = all,
+                    .default_source = repo_config.RepoConfig.defaultOf(all),
                     .repositories = repositories,
                     .dry_run = options.dry_run,
                     .budget = &ctx.budgets[idx],
@@ -2196,7 +2204,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const numbers = if (ctx.self.config) |cfg| blk: {
                 const m = cfg.commitNumbersMirror() orelse return false;
                 break :blk m.repository() catch return false;
-            } else defaultRepository(ctx.self) orelse return false;
+            } else ctx.self.targets[defaultOf(ctx.self) orelse return false].forge.repository();
             for (named) |n| for (h.provider_ids) |pid| {
                 if (numbers.numberOf(pid) == n) return false;
             };
@@ -3410,9 +3418,10 @@ test "mirror: #n references point at the same issue on every forge" {
     const two = for (hub) |h| {
         if (std.mem.eql(u8, h.title, "Second")) break h;
     } else return error.Missing;
-    // The hub's #n are the default's (GitHub's), its forge IDs.
+    // The hub's references name their source: GitHub's #3 is github#3
+    // (its alias, else its name).
     try testing.expectEqual(@as(?u64, second), World.numberOn(&w.gh, two));
-    try testing.expectEqualStrings("Blocks #3 here, see `#3` too.", two.description);
+    try testing.expectEqualStrings("Blocks github#3 here, see `#3` too.", two.description);
     // On Codeberg, #3 is GitHub's #3's copy there (#1); the code span stays.
     const on_cb = try w.copy(&w.cb, two.id);
     try testing.expectEqualStrings("Blocks #1 here, see `#3` too.", text.strip(on_cb.body).text);
@@ -3423,6 +3432,18 @@ test "mirror: #n references point at the same issue on every forge" {
     const on_gh = w.gh.get(second).?;
     const last = on_gh.comments.items[on_gh.comments.items.len - 1].body;
     try testing.expectEqualStrings("Same as #3", text.strip(last).text);
+    try w.quiet();
+    // A pull request, which the hub doesn't have: github#1 here, #1 back
+    // on GitHub, a link to it on Codeberg.
+    _ = try w.gh.commentBy(second, "ada", "Fixed by #1");
+    _ = try w.run(.{});
+    const back = on_gh.comments.items[on_gh.comments.items.len - 1].body;
+    try testing.expectEqualStrings("Fixed by #1", text.strip(back).text);
+    const cb_last = on_cb.comments.items[on_cb.comments.items.len - 1].body;
+    try testing.expectEqualStrings(
+        "Fixed by https://github.com/acme/app/issues/1",
+        text.strip(cb_last).text,
+    );
     try w.quiet();
 }
 
@@ -4053,22 +4074,29 @@ test "mirror: references keep their source without a default" {
     const cb1 = try w.copy(&w.cb, h1.id);
     const cb2 = try w.copy(&w.cb, h2.id);
     try testing.expectEqual(@as(u64, 1), cb1.number);
+    // The hub's text names the source (github#3), so Codeberg gets its
+    // own number for the same issue, default or not.
+    try testing.expectEqualStrings("See github#3 for details.", h2.description);
+    try testing.expectEqualStrings("See #1 for details.", text.strip(cb2.body).text);
     try testing.expectEqualStrings(
-        "See https://github.com/acme/app/issues/3 for details.",
-        text.strip(cb2.body).text,
-    );
-    try testing.expectEqualStrings(
-        "Same as https://github.com/acme/app/issues/3",
+        "Same as #1",
         text.strip(cb2.comments.items[cb2.comments.items.len - 1].body).text,
     );
     try w.quiet();
-    // The other direction preserves Codeberg's identity as well.
+    // The other direction as well.
     _ = try w.cb.commentBy(cb2.number, "carol", "See #1");
     _ = try w.run(.{});
     const gh2 = w.gh.get(second).?;
     try testing.expectEqualStrings(
-        "See https://codeberg.org/acme/app/issues/1",
+        "See #3",
         text.strip(gh2.comments.items[gh2.comments.items.len - 1].body).text,
+    );
+    // A bare #n written here names no source without a default: left.
+    _ = try w.repo.comment(w.arena, h2.id, .{ .text = "Bare #3" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqualStrings(
+        "Bare #3",
+        text.strip(cb2.comments.items[cb2.comments.items.len - 1].body).text,
     );
     try w.quiet();
 }
@@ -4105,8 +4133,33 @@ test "mirror: a selected mirror uses the configured default's numbers" {
     g.body = "Same as #1.";
     _ = try m.run(w.arena, .{});
     const changed = (try w.repo.find(w.arena, h.id)).?;
-    try testing.expectEqualStrings("Same as #3.", changed.description);
+    try testing.expectEqualStrings("Same as codeberg#1.", changed.description);
     try testing.expectEqualStrings("Same as #1.", text.strip(cb.body).text);
+    // With an issuez-host the default, a bare #n is its number: one the
+    // forge doesn't have stays named by the host's alias.
+    const hosted = try repo_config.parse(w.arena,
+        \\[mirrors]
+        \\    default = fc
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+        \\[host "flow"]
+        \\    url = issuez:flow-control.dev/app
+        \\    alias = fc
+    );
+    _ = try w.repo.recordExport(w.arena, h.id, .{
+        .forge = "flow-control.dev",
+        .number = 12,
+        .what = .{ .issue = "issuez:flow-control.dev/app#12" },
+    }, .{});
+    m.config = &hosted;
+    _ = try w.repo.edit(w.arena, h.id, .{ .description = "See #12 and #13, fc#12." }, .{});
+    _ = try m.run(w.arena, .{});
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(w.arena, "See #{d} and fc#13, #{d}.", .{ cb.number, cb.number }),
+        text.strip(cb.body).text,
+    );
 }
 
 test "mirror: a commit close without default numbering is not undone" {

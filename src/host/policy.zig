@@ -26,7 +26,6 @@
 //!     attachments     add, rename or remove attachments; for anonymous,
 //!                     upload their bytes before the first push registers
 //!     milestones      push milestones
-//!     numbers         give issue numbers (X-Number)
 //!     purge           push tombstones
 //!     refs            push refs outside the issue namespaces
 //!     all             every action
@@ -71,7 +70,6 @@ pub const Action = union(enum) {
     locked,
     attachments,
     milestones,
-    numbers,
     purge,
     refs,
     /// Only in rules.
@@ -420,7 +418,7 @@ test "the defaults" {
     try testing.expect(!p.allows(.user, .register, false));
 
     const admin_actions = [_]Action{
-        .create, .purge, .refs, .numbers, field("Labels"), .locked, .moderate,
+        .create, .purge, .refs, field("Labels"), .locked, .moderate,
     };
     for (admin_actions) |a| try testing.expect(p.allows(.admin, a, false));
 }

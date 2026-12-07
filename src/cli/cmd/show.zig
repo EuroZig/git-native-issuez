@@ -80,7 +80,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         json.issue(&s, arena, issue, .{
             .full = true,
             .projection = proj,
-            .mirrors = ctx.mirrors(),
+            .mirrors = ctx.sources(),
             .waiting = if (waiting_all) |w|
                 .{ .site = if (waiting != null) w.site else null }
             else
@@ -106,9 +106,9 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         waiting_all.?.site,
         if (x.new) "not mirrored yet" else "not all mirrored yet",
     }) catch {};
-    const forges = issuez.forge_ids.of(arena, ctx.mirrors(), issue.provider_ids) catch &.{};
+    const forges = issuez.forge_ids.of(arena, ctx.sources(), issue.provider_ids) catch &.{};
     for (forges, 0..) |f, k| w.print("{s}{f}", .{
-        if (k == 0) "Forges:  " else ", ",
+        if (k == 0) "Numbers: " else ", ",
         f,
     }) catch {};
     if (forges.len > 0) w.writeAll("\n") catch {};

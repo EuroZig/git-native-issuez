@@ -29,7 +29,6 @@ pub const help =
     \\   --authors <policy>       any (default), warn or enforce: new commits
     \\                            not by the pusher are let through, flagged
     \\                            or refused
-    \\   --allow-numbers          Let clients give X-Number
     \\   --allow-purge            Let the pusher push tombstones (admins only:
     \\                            a tombstone purges every clone)
     \\   -q, --quiet              Print nothing for accepted updates
@@ -46,7 +45,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var quiet = false;
     const flags = [_]common.Flag{
         .{ "--pusher-email", .{ .list = &emails } },
-        .{ "--allow-numbers", .{ .on = &policy.allow_numbers } },
         .{ "--allow-purge", .{ .on = &policy.allow_purge } },
         .{ "-q --quiet", .{ .on = &quiet } },
     };

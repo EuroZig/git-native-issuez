@@ -453,7 +453,7 @@ typedef enum issuez_opt {
     /* update: str, an issue's full UUID. The issue goes right before that one in your order, among the issues of its board column, its key (RANK) chosen to fit, with the other changes; not with RANK, a comment event, a reaction or DELETED */
     ISSUEZ_OPT_RANK_BEFORE = 266,
     ISSUEZ_OPT_RANK_AFTER = 267, /* update: str. As RANK_BEFORE, right after that issue */
-    /* writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit. How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea: and forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3") is written as given */
+    /* writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12", "issuez:<host>/<repo>#12"): the issue's number on that forge or issuez-host. On create on the root; alone in an update, a "Record export to <forge> #12" or "Number the issue #12 on <hostname>" commit. How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea:, forgejo: and issuez: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3") is written as given */
     ISSUEZ_OPT_PROVIDER_ID = 268,
     ISSUEZ_OPT_Q_DONE = 512, /* query: num 0 not done (default), 1 done, -1 any */
     ISSUEZ_OPT_Q_DELETED = 513, /* query: num 0 (default), 1, -1 */
@@ -493,14 +493,14 @@ typedef enum issuez_opt {
     ISSUEZ_OPT_PUSHER = 1280, /* push check: person; its user_id counts as pusher_user_id */
     ISSUEZ_OPT_PUSHER_EMAIL = 1281, /* push check: ADD str, the pusher's other verified emails */
     ISSUEZ_OPT_AUTHOR_POLICY = 1282, /* push check: num (issuez_author_policy) */
-    ISSUEZ_OPT_ALLOW_NUMBERS = 1283, /* push check: num 0/1 (default 0) */
-    ISSUEZ_OPT_OBJECT_DIR = 1284, /* push check: str, the quarantine's GIT_OBJECT_DIRECTORY */
+    /* push check: str, the quarantine's GIT_OBJECT_DIRECTORY (0x504: 0x503 was ALLOW_NUMBERS, gone with X-Number) */
+    ISSUEZ_OPT_OBJECT_DIR = 1284,
     ISSUEZ_OPT_ALTERNATE_OBJECT_DIRS = 1285, /* push check: str, GIT_ALTERNATE_OBJECT_DIRECTORIES */
     /* push check: num 0/1 (default 0), the pusher may push tombstones */
     ISSUEZ_OPT_ALLOW_PURGE = 1286,
     /* push check: ADD str, the pusher's UUIDs: under the author policy, a new commit's X-Author-Id must be one */
     ISSUEZ_OPT_PUSHER_USER_ID = 1287,
-    /* push check: str, the host's own repository as a forge ("forgejo:git.example.com/o/r"): its issue numbers are Provider-IDs naming it, which only the host writes unless ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet */
+    /* push check: str, the host's own repository ("issuez:<hostname>/<repo>"): its issue numbers are Provider-IDs naming it, which only the host writes; NEEDS_NUMBER says which issues have none yet */
     ISSUEZ_OPT_HOST_REPOSITORY = 1288,
 } issuez_opt;
 
@@ -1727,13 +1727,6 @@ static inline issuez_op issuez_opt_author_policy(issuez_author_policy policy) {
     o.verb = ISSUEZ_OP_SET;
     o.target = ISSUEZ_OPT_AUTHOR_POLICY;
     o.num = policy;
-    return o;
-}
-static inline issuez_op issuez_opt_allow_numbers(bool allow) {
-    issuez_op o = ISSUEZ_OP_INIT;
-    o.verb = ISSUEZ_OP_SET;
-    o.target = ISSUEZ_OPT_ALLOW_NUMBERS;
-    o.num = allow;
     return o;
 }
 static inline issuez_op issuez_opt_allow_purge(bool allow) {

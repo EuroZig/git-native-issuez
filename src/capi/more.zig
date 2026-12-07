@@ -586,10 +586,9 @@ pub fn parsePushOps(a: Allocator, ops: []const api.Op, problems: *rt.Problems) !
                 .enforce => policy.author_policy = .enforce,
                 else => try check.add(.unknown_target, "not an issuez_author_policy"),
             },
-            .allow_numbers => policy.allow_numbers = op.num != 0,
-            .host_repository => policy.host_repository = issuez.import.contract.Repository
-                .parseUrl(s) catch blk: {
-                try check.add(.bad_format, "not forge:host/owner/repo");
+            .host_repository => policy.host_repository = issuez.format.host_repository
+                .HostRepository.parse(s) catch blk: {
+                try check.add(.bad_format, "not issuez:<hostname>/<repo>");
                 break :blk null;
             },
             .allow_purge => policy.allow_purge = op.num != 0,
@@ -678,8 +677,7 @@ fn verdictProblem(a: Allocator, p: check_mod.Problem) !rt.ProblemSpec {
         .deleted => .ref_deleted,
         .invalid_history => .invalid_history,
         .format_version => .unsupported_format,
-        .number_set, .number_changed => .read_only_field,
-        .number_taken => .duplicate_number,
+        .number_set => .read_only_field,
         .author_mismatch => .author_mismatch,
         .purged => .purged,
         .purge_not_allowed => .purge_not_allowed,
@@ -690,7 +688,7 @@ fn verdictProblem(a: Allocator, p: check_mod.Problem) !rt.ProblemSpec {
     return .{
         .kind = kind,
         .field = switch (p.kind) {
-            .number_set, .number_changed, .number_taken => .number,
+            .number_set => .number,
             else => .unknown,
         },
         .value = value,

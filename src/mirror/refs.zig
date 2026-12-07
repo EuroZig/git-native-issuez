@@ -1,20 +1,29 @@
-//! `#12` in bodies and comments, from one numbering to another. Issue
-//! numbers differ between forges (pull requests use numbers too), so a
-//! mirror rewrites them: on push from this repository's numbers to the
-//! forge's, on pull from the forge's to this repository's. A reference to
-//! an issue the other side doesn't have becomes a full URL, so it never
-//! points at the wrong one. Code spans, fenced code blocks and URLs are
-//! left alone, as are `owner/repo#12` and `&#12;`.
+//! `#12` and `gh#12` in bodies and comments, from one numbering to
+//! another. Issue numbers differ between forges (pull requests use numbers
+//! too), so a mirror rewrites them: on pull a forge's `#12` becomes
+//! `<alias>#12`, its number named by its source; on push `gh#12`, and a
+//! bare `#12` of the default source, become the forge's number. A
+//! reference to an issue the other side doesn't have becomes a full URL,
+//! so it never points at the wrong one. Code spans, fenced code blocks and
+//! URLs are left alone, as are `owner/repo#12`, `@gh#12` and `&#12;`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// What `#n` becomes: a number there, or a text (a URL); null leaves it.
+/// What `#n` or `gh#n` becomes: a number there (`#7`), or a text (a URL,
+/// `gh#12`); null leaves it.
 pub const Target = union(enum) { number: u64, text: []const u8 };
 
 pub const Map = struct {
     context: ?*const anyopaque = null,
-    call: *const fn (context: ?*const anyopaque, arena: Allocator, n: u64) Allocator.Error!?Target,
+    /// `label` is the word before the `#` (`gh` of `gh#12`): a source's
+    /// alias or name, or anything else; "" for a bare `#12`.
+    call: *const fn (
+        context: ?*const anyopaque,
+        arena: Allocator,
+        label: []const u8,
+        n: u64,
+    ) Allocator.Error!?Target,
 };
 
 /// What `@login` becomes (`@ada-l`, or `ada (GitHub)`); null leaves it.
@@ -92,15 +101,17 @@ pub fn rewriteAll(
                 continue;
             }
         }
-        if (hashes and c == '#' and i + 1 < t.len and std.ascii.isDigit(t[i + 1]) and
-            boundaryBefore(t, i))
-        {
+        const label = if (hashes and c == '#') labelBefore(t, i) else null;
+        if (label != null and i + 1 < t.len and std.ascii.isDigit(t[i + 1])) {
             var end = i + 1;
             while (end < t.len and std.ascii.isDigit(t[end])) end += 1;
             const after_ok = end == t.len or !(std.ascii.isAlphanumeric(t[end]) or t[end] == '_');
-            if (after_ok and !inUrl(t, i)) {
+            const start = i - label.?.len;
+            if (after_ok and !inUrl(t, start)) {
                 const n = std.fmt.parseInt(u64, t[i + 1 .. end], 10) catch 0;
-                if (n > 0) if (try numbers.?.call(numbers.?.context, arena, n)) |target| {
+                if (n > 0) if (try numbers.?.call(numbers.?.context, arena, label.?, n)) |target| {
+                    // The label went out as it is: it is part of the reference.
+                    out.items.len -= label.?.len;
                     switch (target) {
                         .number => |m| try out.print(arena, "#{d}", .{m}),
                         .text => |x| try out.appendSlice(arena, x),
@@ -129,6 +140,19 @@ fn boundaryBefore(t: []const u8, i: usize) bool {
     return std.mem.findScalar(u8, "/&_-.", p) == null;
 }
 
+/// The label of a reference whose `#` is at `i`: "" for a bare `#12`, the
+/// word before it for `gh#12` (a letter, then letters, digits and `-`,
+/// itself at a boundary); null when the `#` starts none.
+fn labelBefore(t: []const u8, i: usize) ?[]const u8 {
+    if (boundaryBefore(t, i)) return "";
+    var k = i;
+    while (k > 0 and (std.ascii.isAlphanumeric(t[k - 1]) or t[k - 1] == '-')) k -= 1;
+    if (k == i or !std.ascii.isAlphabetic(t[k])) return null;
+    if (k > 0 and t[k - 1] == '@') return null;
+    if (!boundaryBefore(t, k)) return null;
+    return t[k..i];
+}
+
 /// Inside a URL: the word before it, up to a space, has `://`.
 fn inUrl(t: []const u8, i: usize) bool {
     var s = i;
@@ -141,7 +165,14 @@ fn inUrl(t: []const u8, i: usize) bool {
 
 const testing = std.testing;
 
-fn testMap(_: ?*const anyopaque, arena: Allocator, n: u64) Allocator.Error!?Target {
+fn testMap(
+    _: ?*const anyopaque,
+    arena: Allocator,
+    label: []const u8,
+    n: u64,
+) Allocator.Error!?Target {
+    if (std.mem.eql(u8, label, "gh")) return .{ .number = n + 100 };
+    if (label.len > 0) return null;
     return switch (n) {
         12 => .{ .number = 7 },
         3 => .{ .text = try std.fmt.allocPrint(arena, "https://github.com/o/r/issues/{d}", .{n}) },
@@ -165,6 +196,11 @@ test rewrite {
             "```\n#12\n```\n#12", map),
     );
     try testing.expectEqualStrings("# Heading 12", try rewrite(a, "# Heading 12", map));
+    // A label names the source: only one the map knows.
+    try testing.expectEqualStrings(
+        "#112, (#112), cb#12, x/gh#12, @gh#12, 9gh#12, `gh#12`, #7",
+        try rewrite(a, "gh#12, (gh#12), cb#12, x/gh#12, @gh#12, 9gh#12, `gh#12`, #12", map),
+    );
 }
 
 fn testMentions(

@@ -11,26 +11,52 @@ const gitconfig = @import("../format/gitconfig.zig");
 const contract = @import("../backend/contract.zig");
 const ic = @import("../import/contract.zig");
 const settings_mod = @import("settings.zig");
+const HostRepository = @import("../format/host_repository.zig").HostRepository;
 
 pub const file_name = ".gitissuez";
 
+/// A source of issue numbers: a forge a mirror sends the issues to
+/// (`[mirror "<name>"]`), or an issuez-host that serves them (`[host
+/// "<name>"]`).
 pub const Mirror = struct {
-    /// The subsection: `[mirror "codeberg"]`.
+    /// The subsection: `[mirror "codeberg"]`, `[host "fc"]`.
     name: []const u8,
-    /// `github:owner/repo`, `forgejo:owner/repo`, `gitea:owner/repo`; on
-    /// another instance than the forge's default, its host first:
-    /// `forgejo:git.example.com/owner/repo`.
+    /// A mirror's `github:owner/repo`, `forgejo:owner/repo`,
+    /// `gitea:owner/repo`; on another instance than the forge's default,
+    /// its host first: `forgejo:git.example.com/owner/repo`. A host's
+    /// `issuez:<hostname>/<repo>`.
     url: []const u8,
     /// A short name to show its issues' IDs by (`gh#40`) and to name it
-    /// by, like the name; unique among the names and aliases.
+    /// by, like the name; unique among the names and aliases, a host's
+    /// too.
     alias: ?[]const u8 = null,
     /// `[mirrors] default` names it (`primary`, its old name, too). The
-    /// only mirror is the default without it: see `defaultMirror`.
+    /// only mirror is the default without it: see `defaultMirror`. A host
+    /// can be the default too, for `#n` only: see `defaultOf`.
     is_default: bool = false,
+    kind: Kind = .forge,
 
-    /// The repository `url` names.
+    pub const Kind = enum { forge, host };
+
+    /// The forge repository `url` names; a host's is none.
     pub fn repository(m: Mirror) ic.Repository.ParseError!ic.Repository {
+        if (m.kind == .host) return error.InvalidProvider;
         return ic.Repository.parseUrl(m.url);
+    }
+
+    /// The issuez-host repository a host's `url` names.
+    pub fn hostRepository(m: Mirror) ?HostRepository {
+        if (m.kind != .host) return null;
+        return HostRepository.parse(m.url) catch null;
+    }
+
+    /// The number a `Provider-ID` gives in this source; null for another
+    /// source's, or with a `url` that doesn't parse.
+    pub fn numberOf(m: Mirror, provider_id: []const u8) ?u64 {
+        return switch (m.kind) {
+            .forge => (m.repository() catch return null).numberOf(provider_id),
+            .host => (m.hostRepository() orelse return null).numberOf(provider_id),
+        };
     }
 
     /// What its issues' IDs are shown with: the alias, else the name.
@@ -108,6 +134,12 @@ pub const Mirrors = struct {
 
 pub const RepoConfig = struct {
     mirrors: []const Mirror = &.{},
+    /// The issuez-hosts that serve the issues and number them (`[host]`),
+    /// `kind` `.host`.
+    hosts: []const Mirror = &.{},
+    /// Every source of numbers: the hosts, then the mirrors. An issue's
+    /// IDs are shown, and `<alias>#<n>` resolved, in this order.
+    sources: []const Mirror = &.{},
     settings: Mirrors = .{},
     people: []const Person = &.{},
     views: []const View = &.{},
@@ -122,6 +154,11 @@ pub const RepoConfig = struct {
         return null;
     }
 
+    pub fn host(c: RepoConfig, name: []const u8) ?Mirror {
+        for (c.hosts) |h| if (std.mem.eql(u8, h.name, name)) return h;
+        return null;
+    }
+
     /// By its name, or its alias ignoring case.
     pub fn byNameOrAlias(c: RepoConfig, name: []const u8) ?Mirror {
         if (c.mirror(name)) |m| return m;
@@ -130,18 +167,33 @@ pub const RepoConfig = struct {
     }
 
     /// The mirror issues go to when one has to be picked (sending without
-    /// push access, `#n`, links between forges): the only one, else the
-    /// one `[mirrors] default` names; null with none, or several and no
-    /// default.
+    /// push access, links between forges): the one `[mirrors] default`
+    /// names, else the only one; null with none, or several and no
+    /// default. A host as the default leaves the forges without one,
+    /// unless there is only one.
     pub fn defaultMirror(c: RepoConfig) ?Mirror {
         return defaultOf(c.mirrors);
     }
 
-    /// `defaultMirror` of a config's `mirrors`.
-    pub fn defaultOf(mirrors: []const Mirror) ?Mirror {
-        if (mirrors.len == 1) return mirrors[0];
-        for (mirrors) |m| if (m.is_default) return m;
-        return null;
+    /// The source whose numbers `#n` names: the one `[mirrors] default`
+    /// names, a mirror or a host; else the only mirror (a host is the
+    /// default only when named). Of `sources`, or of `mirrors` for
+    /// `defaultMirror`.
+    pub fn defaultOf(sources: []const Mirror) ?Mirror {
+        var only: ?Mirror = null;
+        var count: usize = 0;
+        for (sources) |m| {
+            if (m.is_default) return m;
+            if (m.kind != .forge) continue;
+            only = m;
+            count += 1;
+        }
+        return if (count == 1) only else null;
+    }
+
+    /// `defaultOf` the sources.
+    pub fn defaultSource(c: RepoConfig) ?Mirror {
+        return defaultOf(c.sources);
     }
 
     /// The mirror whose numbers commit messages use: `commitNumbers`,
@@ -180,6 +232,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     var problems: Problems = .empty;
     try problems.appendSlice(arena, p.problems);
     var mirrors: std.ArrayList(Mirror) = .empty;
+    var hosts: std.ArrayList(Mirror) = .empty;
     var people: std.ArrayList(Person) = .empty;
     var views: std.ArrayList(View) = .empty;
     var issue: std.ArrayList(contract.ConfigEntry) = .empty;
@@ -187,12 +240,13 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     // Keys that name a mirror, checked once every mirror is known.
     var names: std.ArrayList(gitconfig.Entry) = .empty;
     for (p.entries) |e| {
-        const Section = enum { mirror, mirrors, person, view, issue };
+        const Section = enum { mirror, mirrors, host, person, view, issue };
         const section = std.meta.stringToEnum(Section, e.section) orelse {
             try unknown(arena, &problems, e);
             continue;
         };
-        const named = section == .mirror or section == .person or section == .view;
+        const named = section == .mirror or section == .host or section == .person or
+            section == .view;
         if (named != (e.subsection != null)) {
             const msg = if (named) "this section needs a name" else "this section takes no name";
             try problems.append(arena, .{ .line = e.line, .message = msg });
@@ -200,6 +254,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
         }
         switch (section) {
             .mirror => try mirrorKey(arena, &problems, &mirrors, e),
+            .host => try hostKey(arena, &problems, &hosts, e),
             .mirrors => {
                 try mirrorsKey(arena, &problems, &out.settings, e);
                 if (std.mem.eql(u8, e.key, "default") or std.mem.eql(u8, e.key, "primary") or
@@ -215,6 +270,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
         try problems.append(arena, .{ .line = 0, .message = "a mirror without url" });
     try duplicateLogins(arena, &problems, people.items);
     try duplicateAliases(arena, &problems, mirrors.items);
+    const checked_hosts = try checkHosts(arena, &problems, hosts.items, mirrors.items);
     // `default` wins over `primary`, its old name, wherever they are.
     var has_default = false;
     for (names.items) |e| {
@@ -223,13 +279,22 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     out.settings.default = null;
     out.settings.commit_numbers = null;
     for (names.items) |e| {
+        // `default` can name a host too; commitNumbers only a mirror,
+        // whose forge reads commit messages.
+        const commit_numbers = std.mem.eql(u8, e.key, "commitnumbers");
         const m = for (mirrors.items) |*m| {
             if (m.isNamed(e.value)) break m;
+        } else for (checked_hosts) |*h| {
+            if (!commit_numbers and h.isNamed(e.value)) break h;
         } else {
-            try bad(arena, &problems, e, "the name of a [mirror]");
+            const what = if (commit_numbers)
+                "the name of a [mirror]"
+            else
+                "the name of a [mirror] or [host]";
+            try bad(arena, &problems, e, what);
             continue;
         };
-        if (std.mem.eql(u8, e.key, "commitnumbers")) {
+        if (commit_numbers) {
             out.settings.commit_numbers = m.name;
             out.settings.commit_numbers_written = e.value;
             continue;
@@ -239,11 +304,14 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
             if (has_default) continue;
         }
         for (mirrors.items) |*x| x.is_default = false;
+        for (checked_hosts) |*x| x.is_default = false;
         m.is_default = true;
         out.settings.default = m.name;
         out.settings.default_written = e.value;
     }
+    out.hosts = checked_hosts;
     out.mirrors = mirrors.items;
+    out.sources = try std.mem.concat(arena, Mirror, &.{ out.hosts, mirrors.items });
     out.people = people.items;
     out.views = views.items;
     out.issue = issue.items;
@@ -302,6 +370,70 @@ fn caseOnlyNames(
         });
         _ = mirrors.orderedRemove(i);
     }
+}
+
+fn hostKey(
+    arena: Allocator,
+    problems: *Problems,
+    list: *std.ArrayList(Mirror),
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    const h = for (list.items) |*x| {
+        if (std.mem.eql(u8, x.name, e.subsection.?)) break x;
+    } else blk: {
+        try list.append(arena, .{ .name = e.subsection.?, .url = "", .kind = .host });
+        break :blk &list.items[list.items.len - 1];
+    };
+    const Key = enum { url, alias };
+    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
+        .url => {
+            _ = HostRepository.parse(e.value) catch
+                return bad(arena, problems, e, "issuez:<hostname>/<repo>");
+            h.url = e.value;
+        },
+        .alias => {
+            if (!validMirrorName(e.value))
+                return bad(arena, problems, e, "a letter, then letters, digits and -");
+            h.alias = e.value;
+        },
+    }
+}
+
+/// The hosts with a `url`, each with a name and alias no other source has:
+/// a host whose name or alias is taken (by a mirror, or an earlier host)
+/// is left out.
+fn checkHosts(
+    arena: Allocator,
+    problems: *Problems,
+    hosts: []const Mirror,
+    mirrors: []const Mirror,
+) Allocator.Error![]Mirror {
+    var out: std.ArrayList(Mirror) = .empty;
+    for (hosts) |h| {
+        if (h.url.len == 0) {
+            try problems.append(arena, .{ .line = 0, .message = "a host without url" });
+            continue;
+        }
+        const label = h.label();
+        const taken = for (mirrors) |m| {
+            if (m.isNamed(label) or m.isNamed(h.name)) break m.name;
+        } else for (out.items) |o| {
+            if (o.isNamed(label) or o.isNamed(h.name)) break o.name;
+        } else null;
+        if (taken) |other| {
+            try problems.append(arena, .{
+                .line = 0,
+                .message = try std.fmt.allocPrint(
+                    arena,
+                    "[host \"{s}\"]: {s} names {s} already",
+                    .{ h.name, label, other },
+                ),
+            });
+            continue;
+        }
+        try out.append(arena, h);
+    }
+    return out.items;
 }
 
 /// An alias that is another mirror's name or alias: the later one loses
@@ -786,7 +918,9 @@ pub fn removeMirror(
     var out: std.ArrayList(Edit) = .empty;
     try out.append(arena, .{ .remove_section = .{ .section = "mirror", .subsection = name } });
     const names_it = if (cfg.settings.default) |d| std.mem.eql(u8, d, name) else false;
-    if (names_it or (cfg.settings.default != null and cfg.mirrors.len <= 2)) {
+    // A host as the default stays so.
+    const names_mirror = if (cfg.settings.default) |d| cfg.mirror(d) != null else false;
+    if (names_it or (names_mirror and cfg.mirrors.len <= 2)) {
         try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "default" } });
         if (cfg.settings.legacy_primary)
             try out.append(arena, .{ .unset = .{ .section = "mirrors", .key = "primary" } });
@@ -855,7 +989,9 @@ pub const Setting = enum {
 pub fn settingEdit(cfg: RepoConfig, s: Setting, value_in: []const u8) error{InvalidValue}!Edit {
     const value = std.mem.trim(u8, value_in, " \t");
     switch (s) {
-        .default_mirror, .commit_numbers => if (value.len > 0 and cfg.mirror(value) == null)
+        .default_mirror => if (value.len > 0 and cfg.mirror(value) == null and
+            cfg.host(value) == null) return error.InvalidValue,
+        .commit_numbers => if (value.len > 0 and cfg.mirror(value) == null)
             return error.InvalidValue,
         .deletions => if (!std.mem.eql(u8, value, "mirror") and !std.mem.eql(u8, value, "hub"))
             return error.InvalidValue,
@@ -1213,7 +1349,7 @@ test "parse: [mirrors] default and commitNumbers name a mirror" {
     try testing.expectEqual(@as(usize, 2), typo.problems.len);
     try testing.expectEqual(@as(u32, 2), typo.problems[0].line);
     try testing.expectEqualStrings(
-        "mirrors.default is the name of a [mirror]",
+        "mirrors.default is the name of a [mirror] or [host]",
         typo.problems[0].message,
     );
     // By alias too; `default` wins over `primary`, its old name.
@@ -1519,4 +1655,68 @@ test "parseAddress: a web URL, forge:host/owner/repo, an unknown host" {
     const given = try parseAddress(a, "https://git.example.com/acme/app", .gitea);
     try testing.expectEqual(ic.Forge.gitea, given.repository.forge);
     try testing.expectError(error.InvalidUrl, parseAddress(a, "gitlab:acme/app", null));
+}
+
+test "parse: [host], its alias, and aliases two sources share" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try parse(a,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+        \\[host "flow"]
+        \\    url = issuez:flow-control.dev/app
+        \\    alias = fc
+        \\[host "west"]
+        \\    url = issuez:west.example/app
+        \\[host "gh"]
+        \\    url = issuez:other.example/app
+        \\[host "again"]
+        \\    url = issuez:again.example/app
+        \\    alias = fc
+        \\[host "bad"]
+        \\    url = github:acme/app
+    );
+    try testing.expectEqual(@as(usize, 2), c.hosts.len);
+    try testing.expectEqualStrings("fc", c.hosts[0].label());
+    try testing.expectEqualStrings("west", c.hosts[1].label());
+    try testing.expectEqual(Mirror.Kind.host, c.hosts[0].kind);
+    // Hosts first, then mirrors; a host is the default only when named.
+    try testing.expectEqual(@as(usize, 3), c.sources.len);
+    try testing.expectEqualStrings("github", c.sources[2].name);
+    try testing.expectEqualStrings("github", c.defaultMirror().?.name);
+    try testing.expectEqualStrings("github", RepoConfig.defaultOf(c.sources).?.name);
+    try testing.expectEqual(7, c.hosts[0].numberOf("issuez:flow-control.dev/app#7").?);
+    try testing.expectEqual(null, c.hosts[0].numberOf("github:acme/app#7"));
+    try testing.expectEqual(null, c.sources[2].numberOf("issuez:flow-control.dev/app#7"));
+    // "gh" and "again"'s fc are taken, "bad"'s url is no host's, and it
+    // then has none.
+    try testing.expectEqual(@as(usize, 4), c.problems.len);
+}
+
+test "parse: [mirrors] default names a host, for #n; the forges keep the only one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try parse(a,
+        \\[mirrors]
+        \\    default = fc
+        \\    commitNumbers = fc
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\[host "flow"]
+        \\    url = issuez:flow-control.dev/app
+        \\    alias = fc
+    );
+    try testing.expectEqualStrings("flow", c.defaultSource().?.name);
+    try testing.expectEqualStrings("flow", c.settings.default.?);
+    // Sending and commit messages still need a forge: the only one.
+    try testing.expectEqualStrings("github", c.defaultMirror().?.name);
+    try testing.expectEqualStrings("github", c.commitNumbersMirror().?.name);
+    // commitNumbers names no host.
+    try testing.expectEqual(@as(usize, 1), c.problems.len);
+    // Removing the mirror leaves the host the default.
+    const edits = try removeMirror(a, c, "github");
+    for (edits) |e| try testing.expect(e != .unset or !std.mem.eql(u8, e.unset.key, "default"));
 }

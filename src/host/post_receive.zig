@@ -4,8 +4,8 @@
 //! numbers the updated issues that have no number (`numbers.zig`) and
 //! tells the pusher which numbers it gave. If it cannot, it warns and
 //! exits with success. The next push, or setup, numbers them. With
-//! `ISSUEZ_HOST_NUMBERS=off`, or in a repository without the counter, it
-//! does nothing.
+//! `ISSUEZ_HOST_NUMBERS=off` it does nothing; with a hostname that can't
+//! name the server (Docker's default) it warns.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -58,7 +58,7 @@ pub fn run(ctx: *Context, input: []const u8) u8 {
         return context.exit_ok;
     };
     if (!on) return context.exit_ok;
-    _ = numberRepo(ctx, ".", names, .counted) catch |e| switch (e) {
+    _ = numberRepo(ctx, ".", names) catch |e| switch (e) {
         error.OutOfMemory => return ctx.oom(),
         error.Reported => {},
     };
@@ -85,9 +85,25 @@ pub fn numberRepo(
     ctx: *Context,
     path: []const u8,
     names: ?[]const []const u8,
-    mode: numbers.Start,
 ) Error!numbers.Result {
     const arena = ctx.arena;
+    const name = try numbers.hostName(arena);
+    if (name.problem()) |why| {
+        ctx.err.print("warning: no numbers given: {s}\n", .{why}) catch {};
+        return error.Reported;
+    }
+    // The repository's own name, also for "." (the hooks run in it).
+    const full = if (std.fs.path.isAbsolute(path)) path else blk: {
+        const cwd = std.process.currentPathAlloc(ctx.io, arena) catch |e| {
+            _ = warn(ctx, "can't find the repository's directory: {t}", .{e});
+            return error.Reported;
+        };
+        break :blk try std.fs.path.resolve(arena, &.{ cwd, path });
+    };
+    const host = numbers.hostRepository(name.ok, full) orelse {
+        _ = warn(ctx, "{s} is no repository name", .{std.fs.path.basename(full)});
+        return error.Reported;
+    };
     // The server's own identity, and none of git's hook environment.
     const env = try registry_store.serverEnviron(arena, ctx.environ_map);
     const lock_path = try std.fs.path.join(arena, &.{ path, numbers.lock_file });
@@ -101,11 +117,8 @@ pub fn numberRepo(
         return error.Reported;
     };
     defer git.close();
-    const n = numbers.Numberer(GitProcess).init(&git);
-    const numbered = if (names) |list|
-        n.numberRefs(arena, list, mode)
-    else
-        n.numberAll(arena, mode);
+    const n = numbers.Numberer(GitProcess).init(&git, host);
+    const numbered = if (names) |list| n.numberRefs(arena, list) else n.numberAll(arena);
     const result = numbered catch |e| {
         switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -118,7 +131,9 @@ pub fn numberRepo(
         }
         return error.Reported;
     };
-    numbers.report(ctx.err, result.given) catch {};
+    // The alias of the repository's `.gitissuez` at HEAD, else the hostname.
+    const config = issuez.repo_config.load(GitProcess, arena, &git) catch null;
+    numbers.report(ctx.err, numbers.labelOf(config, host), result.given) catch {};
     if (result.failure) |e| _ = warn(ctx, "can't number every issue: {t}", .{e});
     for (result.missed) |id|
         ctx.err.print("warning: issue {s} has no number yet\n", .{id[0..@min(7, id.len)]}) catch {};

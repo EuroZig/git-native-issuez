@@ -634,7 +634,7 @@ fn open(
     };
     // Read once: the mirrors only name the forges an issue's IDs are on.
     if (issuez.repo_config.load(Backend, arena, &s.backend) catch null) |cfg|
-        r.mirrors = cfg.mirrors;
+        r.mirrors = cfg.sources;
     r.git_dir = try rt.dupeZ(arena, s.git.common_dir orelse r.open_path);
     r.putBack(s);
     rt.log(.info, .{ .operation = "repo.open", .repo_path = r.git_dir.slice() });

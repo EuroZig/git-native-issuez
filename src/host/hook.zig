@@ -131,7 +131,7 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
 
     // A first pass for the authors: format problems come in the second.
     const check = issuez.PushCheck(GitProcess).init(&served);
-    const first_policy: push_check.Policy = .{ .allow_numbers = true, .allow_purge = true };
+    const first_policy: push_check.Policy = .{ .allow_purge = true };
     const first = check.check(arena, updates, first_policy) catch |e|
         return ctx.fatal("can't read the push: {t}", .{e});
     const emails = authorEmails(arena, first) catch return ctx.oom();
@@ -204,7 +204,9 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
         );
     };
 
-    const check_policy = evaluator.pushCheckPolicy(policy, role, pusher_emails.items, relayer);
+    const host = servedHost(ctx) catch return ctx.oom();
+    const emails_in = pusher_emails.items;
+    const check_policy = evaluator.pushCheckPolicy(policy, role, emails_in, relayer, host);
     const verdicts = check.check(arena, updates, check_policy) catch |e|
         return ctx.fatal("can't check the push: {t}", .{e});
     var refused = printProblems(ctx, verdicts, relayer);
@@ -239,12 +241,20 @@ pub fn run(ctx: *Context, fingerprint: []const u8, input: []const u8) u8 {
     return finish(ctx, &store, &snap, created, id, fingerprint, emails);
 }
 
+/// This server's repository, `issuez:<hostname>/<name>`, whose numbers
+/// only the server gives: null when its hostname can't name it (it gives
+/// none then, `numbers.hostName`). The hook runs in the repository.
+fn servedHost(ctx: *Context) Allocator.Error!?issuez.format.host_repository.HostRepository {
+    const name = try numbers.hostName(ctx.arena);
+    if (name != .ok) return null;
+    const cwd = std.process.currentPathAlloc(ctx.io, ctx.arena) catch return null;
+    return numbers.hostRepository(name.ok, cwd);
+}
+
 /// The first push into a repository push-to-create made: a registry
 /// admin's, checked for the format only (its history has many authors),
-/// whose unclaimed authors get banned, as setup does. If none of its
-/// issues has a number, it starts the counter, so the server numbers them
-/// (post-receive). Numbers that are there can be a forge's: then the
-/// server gives none until `repo number`.
+/// whose unclaimed authors get banned, as setup does. Its numbers from
+/// this server, if any (a backup's), stay; post-receive numbers the rest.
 fn importPush(
     ctx: *Context,
     served: *GitProcess,
@@ -271,20 +281,9 @@ fn importPush(
     if (checkPushedPolicy(ctx, served, updates)) |code| return code;
     const why = "Ban the unclaimed authors of an import";
     if (banUnclaimed(ctx, store, snap, emails, why)) |code| return code;
-    const numbered = for (verdicts) |v| {
-        const issue = v.issue orelse continue;
-        if (issue.number != null) break true;
-    } else false;
-    if (!numbered) numbers.Numberer(GitProcess).init(served).startCounter(arena) catch |e|
-        return ctx.fatal("can't start the numbers: {t}", .{e});
     std.Io.Dir.cwd().deleteFile(ctx.io, repos.import_mark) catch |e|
         return ctx.fatal("can't clear the import mark: {t}", .{e});
     ctx.err.writeAll("Imported. From now on, pushes here are checked as usual.\n") catch {};
-    if (numbered) ctx.err.writeAll(
-        \\Its issues have numbers already, so the server gives no new ones. To
-        \\have it number new issues: ssh git@<host> repo number <name>
-        \\
-    ) catch {};
     return context.exit_ok;
 }
 

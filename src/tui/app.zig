@@ -788,8 +788,8 @@ pub fn App(comptime B: type) type {
             }) catch return s.fail("out of memory", .{});
             _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
-            s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
-            // Read: the hidden ones of mirrors gone go too.
+            s.setForges(cfg.sources, s.hidden_forges) catch s.fail("out of memory", .{});
+            // Read: the hidden ones of sources gone go too.
             if (read) |_| s.pruneHiddenForges() else |_| {}
         }
 

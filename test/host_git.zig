@@ -27,9 +27,7 @@ const Server = struct {
 
     /// Carol is ID 1 and the admin, from `issuez-host setup`. Nobody
     /// else is listed. `prepare` runs before setup, on the empty served
-    /// repository (to give it a history). Without it, the repository has
-    /// the counter, as after an import without numbers, so the server
-    /// numbers its issues.
+    /// repository (to give it a history).
     fn init() !Server {
         return initWith(null);
     }
@@ -45,9 +43,7 @@ const Server = struct {
         const host = try sb.exe(paths.issuez_host_exe);
 
         try sb.git(&.{ "init", "-q", "--bare", served });
-        if (prepare) |f| try f(&sb, served) else {
-            try sb.git(&.{ "-C", served, "config", "issuez-host.nextNumber", "1" });
-        }
+        if (prepare) |f| try f(&sb, served);
         const out = try sb.tool(paths.issuez_host_exe, &.{
             "--data",       data,
             "setup",        "--admin-email",
@@ -159,6 +155,19 @@ const User = struct {
         try expectSuccess(try u.run(&.{ "git", "fetch", "-q", "origin", spec }));
     }
 };
+
+/// The machine's hostname: what names the server in its numbers.
+fn hostName() []const u8 {
+    const S = struct {
+        var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    };
+    return std.posix.gethostname(&S.buf) catch unreachable;
+}
+
+/// `fmt` with `{0s}` the hostname, as the server's numbers have it.
+fn withHost(s: *Server, comptime fmt: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(s.sb.arena(), fmt, .{hostName()});
+}
 
 fn expectRefused(out: Sandbox.Output, why: []const u8) !void {
     if (out.code == 0 or std.mem.indexOf(u8, out.stderr, why) == null) {
@@ -421,20 +430,23 @@ test "relay: a mirror's key pushes the forge's issues, and their authors are ban
     try setPolicy(&carol, "admin mail:" ++ carol_email ++ "\n" ++
         "admin ssh:SHA256:mirror\nrelay ssh:SHA256:mirror\n");
 
-    // Its sync of the forge's issue passes, the issue keeps the forge's
-    // number (an admin's), and the authors no ID has are banned and listed.
+    // Its sync of the forge's issue passes, and the authors no ID has are
+    // banned and listed. The issue keeps the forge's number and gets the
+    // server's too: they are two sources.
     try importFrom(&mirror, &forge);
     const synced = try mirror.issue(&.{ "sync", "origin", "--no-send" });
     try expectSuccess(synced);
-    try expectLacks(synced.stderr, "is issue");
+    try expectContains(synced.stderr, try withHost(&s, "remote: {0s}#2 is issue "));
     try mirror.fetch();
-    try expectSuccess(try mirror.issue(&.{ "show", "#7" }));
-    // A relayed new issue without a number gets the next one.
+    const both = try mirror.issue(&.{ "show", "github:octo/demo#7" });
+    try expectSuccess(both);
+    try expectContains(both.stdout, try withHost(&s, "Numbers: {0s}#2\n"));
+    // A relayed new issue gets the next one.
     mirror.as("dave@example.org");
     _ = try mirror.create("Dave's");
     const numbered = try mirror.push();
     try expectSuccess(numbered);
-    try expectContains(numbered.stderr, "#8 is issue");
+    try expectContains(numbered.stderr, try withHost(&s, "{0s}#3 is issue"));
     try expectContains(synced.stderr, "these authors' emails had no ID, so they are banned");
     try expectContains(synced.stderr, "warning:   ada@users.noreply.github.com");
     try expectLacks(synced.stderr, "isn't the pusher");
@@ -576,9 +588,7 @@ test "setup: a repository with history gets the hook, a policy and bans" {
     const before = try s.sb.run(&count);
     const again = try s.sb.tool(paths.issuez_host_exe, &.{ "--data", s.data, "setup" });
     try expectSuccess(again);
-    try testing.expectEqualStrings("p.git: the server never numbered this repository, and " ++
-        "2 of its issues have no number. To number them: ssh git@<host> repo number p.git\n" ++
-        "Ready: 1 repositories\n", again.stdout);
+    try testing.expectEqualStrings("Ready: 1 repositories\n", again.stdout);
     try testing.expectEqualStrings(before.stdout, (try s.sb.run(&count)).stdout);
 }
 
@@ -742,20 +752,42 @@ test "numbers: the server numbers new issues after a push, and never twice" {
     _ = try alice.create("Second");
     const pushed = try alice.push();
     try expectSuccess(pushed);
-    try expectContains(pushed.stderr, "remote: #1 is issue ");
-    try expectContains(pushed.stderr, "remote: #2 is issue ");
+    try expectContains(pushed.stderr, try withHost(&s, "remote: {0s}#1 is issue "));
+    try expectContains(pushed.stderr, try withHost(&s, "remote: {0s}#2 is issue "));
 
-    // After a sync the client has them, and #2 names an issue.
+    // After a sync the client has them: <hostname>#2 names an issue, a
+    // bare #2 none (a number always has its source).
     try expectSuccess(try alice.issue(&.{ "sync", "origin" }));
-    const two = try alice.issue(&.{ "show", "#2" });
+    const two = try alice.issue(&.{ "show", try withHost(&s, "{0s}#2") });
     try expectSuccess(two);
-    try expectContains(two.stdout, "Number:  #2\n");
+    try expectContains(two.stdout, try withHost(&s, "Numbers: {0s}#2\n"));
+    try expectSuccess(try alice.issue(&.{ "show", try withHost(&s, "issuez:{0s}/p#2") }));
+    try expectRefused(try alice.issue(&.{ "show", "#2" }), "issue '#2' not found");
+
+    // A [host] in .gitissuez gives the server an alias, here and in what
+    // the server says once the repository's HEAD has it.
+    const config = try withHost(&s, "[host \"flow\"]\n    url = issuez:{0s}/p\n    alias = fc\n");
+    var carol = try s.user("carol", carol_email, carol_fp);
+    for ([_]*User{ &alice, &carol }) |u| {
+        const path = try std.fmt.allocPrint(s.sb.arena(), "{s}/.gitissuez", .{u.dir});
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = config });
+    }
+    const fc = try alice.issue(&.{ "show", "fc#2" });
+    try expectSuccess(fc);
+    try expectContains(fc.stdout, "Numbers: fc#2\n");
+    const head = try s.sb.run(&.{ "git", "-C", s.served, "symbolic-ref", "HEAD" });
+    try expectSuccess(head);
+    const branch = std.mem.trimEnd(u8, head.stdout, "\n");
+    try expectSuccess(try carol.run(&.{ "git", "add", ".gitissuez" }));
+    try expectSuccess(try carol.run(&.{ "git", "commit", "-q", "-m", "The server's alias" }));
+    const spec = try std.fmt.allocPrint(s.sb.arena(), "HEAD:{s}", .{branch});
+    try expectSuccess(try carol.run(&.{ "git", "push", "-q", "origin", spec }));
 
     // An edit made before the sync keeps the server's number in the merge.
     const third = try alice.create("Third");
     const numbered = try alice.issue(&.{ "sync", "origin" });
     try expectSuccess(numbered);
-    try expectContains(numbered.stderr, "remote: #3 is issue ");
+    try expectContains(numbered.stderr, "remote: fc#3 is issue ");
     try expectSuccess(try alice.issue(&.{ "comment", third, "-m", "Before the fetch" }));
     var bob = try s.user("bob", "bob@example.org", "SHA256:bob");
     try expectSuccess(try bob.issue(&.{ "sync", "origin" }));
@@ -764,7 +796,7 @@ test "numbers: the server numbers new issues after a push, and never twice" {
     try expectSuccess(try alice.issue(&.{ "sync", "origin" }));
     const merged = try alice.issue(&.{ "show", third });
     try expectSuccess(merged);
-    try expectContains(merged.stdout, "Number:  #3\n");
+    try expectContains(merged.stdout, "Numbers: fc#3\n");
     try expectContains(merged.stdout, "Meanwhile");
 
     // #3 goes, as a purge removes it: the next issue still gets #4.
@@ -774,28 +806,58 @@ test "numbers: the server numbers new issues after a push, and never twice" {
     _ = try alice.create("Fourth");
     const fourth = try alice.push();
     try expectSuccess(fourth);
-    try expectContains(fourth.stderr, "remote: #4 is issue ");
+    try expectContains(fourth.stderr, "remote: fc#4 is issue ");
 
-    // An admin numbers an issue #10: it keeps it, and the next is #11.
-    var carol = try s.user("carol", carol_email, carol_fp);
-    try expectSuccess(try carol.issue(&.{ "create", "By hand", "--number", "10" }));
-    const by_hand = try carol.push();
-    try expectSuccess(by_hand);
-    try testing.expect(std.mem.indexOf(u8, by_hand.stderr, "#10 is issue") == null);
+    // The server's number is the server's to give, even from an admin.
+    const by_hand = try carol.create("By hand");
+    const tree = try carol.run(&.{ "git", "hash-object", "-t", "tree", "-w", "/dev/null" });
+    const hand_ref = try issueRef(&carol, by_hand);
+    const claimed = try carol.run(&.{
+        "git",                                                       "commit-tree",
+        std.mem.trimEnd(u8, tree.stdout, "\n"),                      "-p",
+        hand_ref,                                                    "-m",
+        try withHost(&s, "Number\n\nProvider-ID: issuez:{0s}/p#10"),
+    });
+    try expectSuccess(claimed);
+    const claimed_tip = std.mem.trimEnd(u8, claimed.stdout, "\n");
+    try expectSuccess(try carol.run(&.{ "git", "update-ref", hand_ref, claimed_tip }));
+    try expectRefused(try carol.push(), "the host gives its numbers");
+
+    // X-Number, as clients before 0.8.0 wrote it, passes and does nothing:
+    // the issue gets the server's number.
+    const legacy = try carol.run(&.{
+        "git",                                                      "commit-tree",
+        std.mem.trimEnd(u8, tree.stdout, "\n"),                     "-p",
+        try std.fmt.allocPrint(s.sb.arena(), "{s}~1", .{hand_ref}), "-m",
+        "Number\n\nX-Number: 10",
+    });
+    try expectSuccess(legacy);
+    const legacy_tip = std.mem.trimEnd(u8, legacy.stdout, "\n");
+    try expectSuccess(try carol.run(&.{ "git", "update-ref", hand_ref, legacy_tip }));
+    const passed = try carol.push();
+    try expectSuccess(passed);
+    try expectContains(passed.stderr, "remote: fc#5 is issue ");
+
+    // A counter from before goes on: no number is given twice.
+    try expectSuccess(try s.sb.run(&.{
+        "git", "-C", s.served, "config", "issuez-host.nextNumber", "20",
+    }));
     _ = try alice.create("Fifth");
     const fifth = try alice.push();
     try expectSuccess(fifth);
-    try expectContains(fifth.stderr, "remote: #11 is issue ");
+    try expectContains(fifth.stderr, "remote: fc#20 is issue ");
     const counter = try s.sb.run(&.{ "git", "-C", s.served, "config", "issuez-host.nextNumber" });
-    try testing.expectEqualStrings("12\n", counter.stdout);
+    try testing.expectEqualStrings("21\n", counter.stdout);
 
-    // The number commit is the server's.
+    // The number commit is the server's. (First and Second came in the
+    // same second: either can be #1.)
     try alice.fetch();
     const shown = try alice.run(&.{
         "git", "log", "-1", "--format=%an <%ae>%n%B", try issueRef(&alice, first),
     });
     try expectSuccess(shown);
     try expectContains(shown.stdout, "issuez-host <issuez-host@invalid>\nNumber the issue #");
+    try expectContains(shown.stdout, try withHost(&s, " on {0s}\n\nProvider-ID: issuez:{0s}/p#"));
 }
 
 test "numbers: ISSUEZ_HOST_NUMBERS=off turns them off, and on again goes on" {
@@ -803,13 +865,13 @@ test "numbers: ISSUEZ_HOST_NUMBERS=off turns them off, and on again goes on" {
     defer s.deinit();
     var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
     _ = try alice.create("Numbered");
-    try expectContains((try alice.push()).stderr, "remote: #1 is issue ");
+    try expectContains((try alice.push()).stderr, try withHost(&s, "remote: {0s}#1 is issue "));
 
     try alice.env.put("ISSUEZ_HOST_NUMBERS", "off");
     const quiet = try alice.create("Not numbered");
     const pushed = try alice.push();
     try expectSuccess(pushed);
-    try testing.expect(std.mem.indexOf(u8, pushed.stderr, "is issue") == null);
+    try expectLacks(pushed.stderr, "is issue");
     // Setup gives none either.
     try s.sb.env.put("ISSUEZ_HOST_NUMBERS", "off");
     const setup = [_][]const u8{ "--data", s.data, "setup" };
@@ -817,7 +879,7 @@ test "numbers: ISSUEZ_HOST_NUMBERS=off turns them off, and on again goes on" {
     try alice.fetch();
     const shown = try alice.issue(&.{ "show", quiet });
     try expectSuccess(shown);
-    try testing.expect(std.mem.indexOf(u8, shown.stdout, "Number:") == null);
+    try expectLacks(shown.stdout, "Numbers:");
 
     // A value that is neither: setup refuses it.
     try s.sb.env.put("ISSUEZ_HOST_NUMBERS", "maybe");
@@ -829,51 +891,30 @@ test "numbers: ISSUEZ_HOST_NUMBERS=off turns them off, and on again goes on" {
     try s.sb.env.put("ISSUEZ_HOST_NUMBERS", "on");
     try expectSuccess(try s.sb.tool(paths.issuez_host_exe, &setup));
     try alice.fetch();
-    try expectContains((try alice.issue(&.{ "show", quiet })).stdout, "Number:  #2\n");
+    const again = try alice.issue(&.{ "show", quiet });
+    try expectContains(again.stdout, try withHost(&s, "Numbers: {0s}#2\n"));
 }
 
-test "numbers: only for a repository with the counter, which repo number starts" {
+test "numbers: every repository, one from before the server too; repo number is gone" {
     var s = try Server.initWith(&oldHistory);
     defer s.deinit();
-    // The repository was there before numbering: setup gives no numbers,
-    // and says so. Neither does a push.
+    // The repository was there before the server: setup numbered it.
     const setup = try s.sb.tool(paths.issuez_host_exe, &.{ "--data", s.data, "setup" });
     try expectSuccess(setup);
-    try expectContains(setup.stdout, "p.git: the server never numbered this repository, " ++
-        "and 1 of its issues have no number.");
+    try testing.expectEqualStrings("Ready: 1 repositories\n", setup.stdout);
     var carol = try s.user("carol", carol_email, carol_fp);
-    _ = try carol.create("Before");
-    const before = try carol.push();
-    try expectSuccess(before);
-    try expectLacks(before.stderr, "is issue");
-
-    // repo number is a registry admin's, and numbers the repository.
-    var alice = try s.user("alice", "alice@example.org", "SHA256:alice");
-    try expectRefused(try alice.ssh("repo number p.git"), "only registry admins");
-    const numbered = try carol.ssh("repo number p");
-    try expectSuccess(numbered);
-    try expectContains(numbered.stderr, "#1 is issue ");
-    try expectContains(numbered.stderr, "(Old bug)");
-    try expectContains(numbered.stderr, "#2 is issue ");
-    try testing.expectEqualStrings("Numbered 2 issues of p.git. " ++
-        "Its new issues get numbers from now on.\n", numbered.stdout);
-    try expectRefused(try carol.ssh("repo number nothing"), "repository 'nothing.git' not found");
-
-    // From now on, pushes and setup number it.
+    try carol.fetch();
+    const old = try carol.issue(&.{ "show", try withHost(&s, "{0s}#1") });
+    try expectSuccess(old);
+    try expectContains(old.stdout, "Old bug");
     _ = try carol.create("After");
-    try expectContains((try carol.push()).stderr, "remote: #3 is issue ");
-    const quiet = try s.sb.tool(paths.issuez_host_exe, &.{ "--data", s.data, "setup" });
-    try testing.expectEqualStrings("Ready: 1 repositories\n", quiet.stdout);
-
-    // With numbering off, repo number refuses.
-    try carol.env.put("ISSUEZ_HOST_NUMBERS", "off");
-    try expectRefused(try carol.ssh("repo number p"), "numbering is off on this server");
+    try expectContains((try carol.push()).stderr, try withHost(&s, "remote: {0s}#2 is issue "));
+    try expectRefused(try carol.ssh("repo number p"), "repo takes list or delete");
 }
 
-test "numbers: an import without numbers starts the counter, one with numbers keeps them" {
+test "numbers: an import is numbered, and keeps this server's numbers from a backup" {
     var s = try Server.init();
     defer s.deinit();
-    const a = s.sb.arena();
     var carol = try s.user("carol", carol_email, carol_fp);
     const push_to = struct {
         fn f(srv: *Server, u: *User, name: []const u8) !Sandbox.Output {
@@ -883,24 +924,30 @@ test "numbers: an import without numbers starts the counter, one with numbers ke
         }
     }.f;
 
-    // No numbers: the server numbers the issues, from #1.
-    try expectSuccess(try s.sb.tool(paths.git_issue_exe, &.{ "create", "Old bug" }));
-    const plain = try push_to(&s, &carol, "plain.git");
-    try expectSuccess(plain);
-    try expectContains(plain.stderr, "remote: #1 is issue ");
-    try expectLacks(plain.stderr, "numbers already");
-
-    // A number, as from a forge: it stays, the other issue gets none, and
-    // there is no counter.
-    const forge = [_][]const u8{ "create", "Forge's", "--number", "5" };
-    try expectSuccess(try s.sb.tool(paths.git_issue_exe, &forge));
-    const imported = try push_to(&s, &carol, "forge.git");
+    // The issue had #5 here before, as a backup's history has it: it keeps
+    // it, and the issue without one gets #6. A forge's number counts for
+    // nothing here.
+    const kept = try s.sb.tool(paths.git_issue_exe, &.{ "create", "Backed up" });
+    try expectSuccess(kept);
+    const id = std.mem.trimEnd(u8, kept.stdout["Created issue ".len..], "\n");
+    const listed = try s.sb.run(&.{ "git", "for-each-ref", "--format=%(refname)", "refs/issues/" });
+    const ref = std.mem.trimEnd(u8, listed.stdout, "\n");
+    try testing.expect(std.mem.indexOf(u8, ref, id) != null);
+    const tree = try s.sb.run(&.{ "git", "hash-object", "-t", "tree", "-w", "/dev/null" });
+    const numbered = try s.sb.run(&.{
+        "git",                                                           "commit-tree",
+        std.mem.trimEnd(u8, tree.stdout, "\n"),                          "-p",
+        ref,                                                             "-m",
+        try withHost(&s, "Number\n\nProvider-ID: issuez:{0s}/backup#5"),
+    });
+    try expectSuccess(numbered);
+    try s.sb.git(&.{ "update-ref", ref, std.mem.trimEnd(u8, numbered.stdout, "\n") });
+    try expectSuccess(try s.sb.tool(paths.git_issue_exe, &.{ "create", "Forge's" }));
+    const imported = try push_to(&s, &carol, "backup.git");
     try expectSuccess(imported);
-    try expectContains(imported.stderr, "Its issues have numbers already");
-    try expectLacks(imported.stderr, "is issue");
-    const served = try std.fmt.allocPrint(a, "{s}/repos/forge.git", .{s.data});
-    const counter = try s.sb.run(&.{ "git", "-C", served, "config", "issuez-host.nextNumber" });
-    try testing.expectEqual(1, counter.code);
+    try expectContains(imported.stderr, try withHost(&s, "remote: {0s}#6 is issue "));
+    try expectLacks(imported.stderr, "#5 is issue");
+    try expectLacks(imported.stderr, "#7 is issue");
 }
 
 test "repository names work without .git" {

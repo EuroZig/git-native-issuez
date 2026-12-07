@@ -13,11 +13,10 @@
 //!    milestones that no ID has. Otherwise anyone could claim a
 //!    maintainer's email with a first push and own their issues. An admin
 //!    lifts the bans, or gives the emails to their owners' IDs. Then it
-//!    numbers the issues that have no number (`numbers.zig`), if the
-//!    repository has the counter. A repository without it can follow a
-//!    forge's numbers, so setup only says how many issues have no number,
-//!    and that `repo number <name>` gives them. Nothing with
-//!    `ISSUEZ_HOST_NUMBERS=off`.
+//!    numbers the issues that have no number from this server
+//!    (`numbers.zig`). Nothing with `ISSUEZ_HOST_NUMBERS=off`, and nothing
+//!    when the hostname can't name the server (Docker's default): then it
+//!    says to start the container with `--hostname`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -49,10 +48,11 @@ pub const help =
     \\has is banned, so nobody can claim it with a first push. An admin
     \\lifts the bans as their owners register.
     \\
-    \\Issues that have no number get one, as after a push, unless
-    \\ISSUEZ_HOST_NUMBERS is off. A repository that the server never
-    \\numbered gets none: setup lists it, and a registry admin numbers it
-    \\with `ssh git@<host> repo number <name>`.
+    \\Issues that have no number from this server get one, as after a push,
+    \\unless ISSUEZ_HOST_NUMBERS is off. The numbers name the server by its
+    \\hostname (issuez:<hostname>/<repo>#12): give the container its public
+    \\name with `docker run --hostname`. Docker's default, the container's
+    \\ID, gives no numbers.
     \\
 ;
 
@@ -124,8 +124,12 @@ fn fatal(ctx: *Context, comptime fmt: []const u8, args: anytype) error{Reported}
 
 fn run(ctx: *Context, admin: ?Admin) Error!u8 {
     const arena = ctx.arena;
-    const numbering = numbers.enabled(ctx.environ_map) catch
+    const enabled = numbers.enabled(ctx.environ_map) catch
         return fatal(ctx, "{s} is on or off", .{numbers.env});
+    const host_name = try numbers.hostName(arena);
+    if (enabled) if (host_name.problem()) |why|
+        ctx.err.print("warning: no numbers given: {s}\n", .{why}) catch {};
+    const numbering = enabled and host_name == .ok;
     const l = ctx.layout;
     const cwd = std.Io.Dir.cwd();
     const repos = try l.repos(arena);
@@ -239,8 +243,6 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
     }.lt);
 
     var banned: std.ArrayList([]const u8) = .empty;
-    const Uncounted = struct { name: []const u8, issues: usize };
-    var uncounted: std.ArrayList(Uncounted) = .empty;
     for (names.items) |name| {
         const path = (try l.repo(arena, name)).?;
         try runTool(ctx, env, &.{ "git", "-C", path, "config", "core.hooksPath", hooks });
@@ -258,21 +260,11 @@ fn run(ctx: *Context, admin: ?Admin) Error!u8 {
             try banned.append(arena, a);
         }
         // A problem here is a warning: the next push or setup tries again.
-        if (numbering) {
-            const result = post_receive.numberRepo(ctx, path, null, .counted) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Reported => continue,
-            };
-            if (result.uncounted > 0)
-                try uncounted.append(arena, .{ .name = name, .issues = result.uncounted });
-        }
+        if (numbering) _ = post_receive.numberRepo(ctx, path, null) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Reported => continue,
+        };
     }
-    for (uncounted.items) |u| say(
-        ctx,
-        "{s}: the server never numbered this repository, and {d} of its issues " ++
-            "have no number. To number them: ssh git@<host> repo number {s}",
-        .{ u.name, u.issues, u.name },
-    );
     if (banned.items.len > 0) {
         const message = "Ban the unclaimed authors of the repositories";
         _ = store.saveRegistry(arena, snap, message) catch |e|

@@ -30,13 +30,17 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 ssh-keygen -q -t ed25519 -N '' -C alice -f "$work/alice"
 user=${SMOKE_USER:-git}
+# The server's numbers name it by its hostname: issuez:<hostname>/p#1.
+# Against a running server (SMOKE_PORT), SMOKE_HOSTNAME is its hostname.
 if [ -n "${SMOKE_PORT:-}" ]; then
     port=$SMOKE_PORT
+    host=${SMOKE_HOSTNAME:-'[^ ]*'}
     cp "$SMOKE_ADMIN_KEY" "$work/admin"
 else
+    host=issues.smoke.test
     ssh-keygen -q -t ed25519 -N '' -C admin -f "$work/admin"
     mkdir "$work/data"
-    container=$(docker run -d -p 127.0.0.1::22 -v "$work/data:/data" \
+    container=$(docker run -d --hostname "$host" -p 127.0.0.1::22 -v "$work/data:/data" \
         -e ISSUEZ_ADMIN_EMAIL=admin@example.org \
         -e ISSUEZ_ADMIN_KEY="$(cat "$work/admin.pub")" \
         "$image")
@@ -81,7 +85,7 @@ git_as admin admin@example.org git init -q "$work/admin-repo"
 out=$(cd "$work/admin-repo" && git_as admin admin@example.org \
     git push "$url/p.git" 'refs/issues/*:refs/issues/*' 2>&1) || fail "create by push: $out"
 echo "$out" | grep -q 'Created p.git' || fail "no 'Created': $out"
-echo "$out" | grep -q 'remote: #1 is issue' || fail "no number for the import: $out"
+echo "$out" | grep -q "remote: $host#1 is issue" || fail "no number for the import: $out"
 echo "ok: push-to-create, and the import gets numbers"
 
 # A user clones it; their first push registers their key.
@@ -92,7 +96,7 @@ git_as alice alice@example.org "$git_issue" create "Second" >/dev/null
 out=$(git_as alice alice@example.org git push origin 'refs/issues/*:refs/issues/*' 2>&1) ||
     fail "first push: $out"
 echo "$out" | grep -q 'Registered your key as ID 2' || fail "no registration: $out"
-echo "$out" | grep -q 'remote: #2 is issue' || fail "no number: $out"
+echo "$out" | grep -q "remote: $host#2 is issue" || fail "no number: $out"
 echo "ok: a first push registers, and its issue gets a number"
 
 # The policy: users don't push code.
