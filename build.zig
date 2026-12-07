@@ -134,24 +134,8 @@ pub fn build(b: *std.Build) void {
         "container-arch",
         "The CPU of the issuez-host image (default: this machine's)",
     ) orelse b.graph.host.result.cpu.arch;
-    const container_target = b.resolveTargetQuery(.{
-        .cpu_arch = container_arch,
-        .os_tag = .linux,
-        .abi = .musl,
-    });
-    const container_exe = b.addExecutable(.{
-        .name = "issuez-host",
-        .root_module = hostModule(b, container_target, .safe, b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = container_target,
-            .optimize = .safe,
-            .imports = &.{versionImport(b, version)},
-        })),
-    });
     const container_context = b.addWriteFiles();
-    _ = container_context.addCopyFile(container_exe.getEmittedBin(), "issuez-host");
-    for ([_][]const u8{ "Dockerfile", "sshd_config", "entrypoint.sh" }) |name|
-        _ = container_context.addCopyFile(b.path(b.fmt("container/{s}", .{name})), name);
+    addContainerFiles(b, container_context, version, &.{container_arch});
     const container = b.addSystemCommand(&.{
         "docker",
         "build",
@@ -164,6 +148,16 @@ pub fn build(b: *std.Build) void {
     container.has_side_effects = true;
     container.stdio = .inherit;
     b.step("container", "Build the issuez-host image (needs docker)").dependOn(&container.step);
+    // The context for every CPU the published image has, for CI's
+    // `docker buildx build --platform linux/amd64,linux/arm64`.
+    const published_context = b.addWriteFiles();
+    addContainerFiles(b, published_context, version, &.{ .x86_64, .aarch64 });
+    b.step("container-context", "Install the image's build context, amd64 and arm64")
+        .dependOn(&b.addInstallDirectory(.{
+        .source_dir = published_context.getDirectory(),
+        .install_dir = .prefix,
+        .install_subdir = "container",
+    }).step);
     const smoke = b.addSystemCommand(&.{ "sh", "container/smoke.sh" });
     smoke.setCwd(b.path("."));
     smoke.addArtifactArg(exe);
@@ -910,6 +904,32 @@ fn installManPages(b: *std.Build, exe: *std.Build.Step.Compile) void {
 
 /// The `version` import of `src/root.zig`, which is `issuez.version`.
 /// Docker's name for a CPU (`linux/<this>`).
+/// Into `context`: issuez-host for each of `arches`, static and Linux, as
+/// `<docker arch>/issuez-host` (the Dockerfile picks by TARGETARCH), and
+/// the Dockerfile's other files.
+fn addContainerFiles(
+    b: *std.Build,
+    context: *std.Build.Step.WriteFile,
+    version: []const u8,
+    arches: []const std.Target.Cpu.Arch,
+) void {
+    for (arches) |arch| {
+        const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = .musl });
+        const exe = b.addExecutable(.{
+            .name = "issuez-host",
+            .root_module = hostModule(b, target, .safe, b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .safe,
+                .imports = &.{versionImport(b, version)},
+            })),
+        });
+        _ = context.addCopyFile(exe.getEmittedBin(), b.fmt("{s}/issuez-host", .{dockerArch(arch)}));
+    }
+    for ([_][]const u8{ "Dockerfile", "sshd_config", "entrypoint.sh" }) |name|
+        _ = context.addCopyFile(b.path(b.fmt("container/{s}", .{name})), name);
+}
+
 fn dockerArch(arch: std.Target.Cpu.Arch) []const u8 {
     return switch (arch) {
         .x86_64 => "amd64",

@@ -13,11 +13,12 @@ versions may change the library API; the on-disk format only ever grows (see
 - `git issue sync` and `git issue push` show what the server says while it
   takes a push, its `remote:` lines, as `git push` does. A hook's notice,
   such as issuez-host's "Registered your key", was lost before.
-- `issuez-host` serves repositories over SSH, from a container (`zig build
-  container`). Anyone can read. A key's first push registers it with the one
-  email of its commits, and the pre-receive hook applies each repository's
-  policy to every push: who may create, comment, change which fields, and so
-  on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
+- `issuez-host` serves repositories over SSH, from a container:
+  `ghcr.io/eurozig/issuez-host` for amd64 and arm64 (`latest`, each
+  release's `X.Y.Z`, and `edge` from main), or `zig build container`.
+  Anyone can read. A key's first push registers it with the one email of
+  its commits, and the pre-receive hook applies each repository's policy to
+  every push: who may create, comment, change which fields, and so on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
   the client. People manage their keys and emails over ssh, and admins ban
   emails and domains. See [docs/hosting.md](docs/hosting.md).
 - `issuez-host` gives each new issue a number after it accepts a push, as

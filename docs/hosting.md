@@ -10,7 +10,17 @@ The server is a container: OpenSSH with one login, `git`, and
 
 ## Run the server
 
-1. Build the image. This needs docker:
+1. Get the image. Each release publishes it for amd64 and arm64:
+
+   ```
+   docker pull ghcr.io/eurozig/issuez-host:latest
+   ```
+
+   `latest` is the latest release, `X.Y.Z` a release, and `edge` the
+   latest commit on main. In the commands below, name it
+   `ghcr.io/eurozig/issuez-host` in place of `issuez-host`.
+
+   Or build it yourself. This needs docker:
 
    ```
    zig build container
