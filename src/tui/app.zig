@@ -1613,7 +1613,7 @@ pub fn App(comptime B: type) type {
             const ia = s.input_arena.allocator();
             const name = s.fmtInput("{s}", .{name_in});
             const url = s.fmtInput("{s}", .{url_in});
-            if (self.repoConfig(ia).mirror(name) != null) {
+            if (self.repoConfig(ia).byNameOrAlias(name) != null) {
                 mirror_setup.openNamePrompt(s, url, name);
                 return s.fail("a forge is named {s} already", .{name});
             }
@@ -1700,7 +1700,10 @@ pub fn App(comptime B: type) type {
             if (cfg.mirror(name) == null) return s.fail("no forge {s}", .{name});
             if (!rc.aliasFree(cfg, name, value) or std.ascii.eqlIgnoreCase(value, name))
                 return s.fail("{s} names another forge already, or is its name", .{value});
-            if (!self.editRepoConfig(ia, &.{rc.aliasEdit(name, value)})) return;
+            // `[mirrors]` settings naming the old alias follow it.
+            const edits = rc.aliasEdits(ia, cfg, name, value) catch
+                return s.fail("out of memory", .{});
+            if (!self.editRepoConfig(ia, edits)) return;
             // Its IDs show with it from now on.
             self.loadTeamViews();
             self.openMirrorSetup(.{ .mirror = name });
