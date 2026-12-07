@@ -3,7 +3,7 @@ url github:EuroZig/git-native-issuez
 host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
-cursor 1796547160
+cursor 1796668227
 lastrun 1796652853
 listed 1796652853
 full 1796652853
@@ -437,6 +437,14 @@ issue 25e5af07-e3fa-418a-a8c7-16dd9389336a 61 6824653295
  rtotal 0
  hubreact e3b0c44298fc1c149afbf4c8996fb924
  seen 1796585329 0
+issue 70e08d45-feb8-46cc-a568-ad1e87197180 63 6853353137
+ title 71fb40b3d958926f646d0a726efb9791
+ body e124bdedc763bfb2d0cfe434c86fdb10
+ state open
+ labels
+ assignees
+ header 53b161b23b8b8694854696a24e166451
+ seen 1796668227 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
 rel 16 1796498111 0 - -
