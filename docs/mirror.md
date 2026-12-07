@@ -62,10 +62,13 @@ looks in this order: the login their `[person]` has on that forge (found
 by email, or by the login another forge's noreply address names), the
 login that forge's noreply address names, the same login as on the
 forge whose noreply address gave them, since people mostly keep theirs
-and a forge assigns only people with access to the repository, else the
+and a forge assigns only people with access to the repository, then the
 login that forge's profile gave with their email (to an import, kept in
-the mirror state, or in the import's user cache). A `[person]` without a login
-on that forge isn't guessed. An assignee the forge won't take (not a
+the mirror state, or in the import's user cache), else the login another
+forge's profile gave with it, taken over like a noreply login: their
+`[person]`'s login on this forge, else the same login. A `[person]`
+without a login on that forge isn't guessed. Pulls go the same way, so
+unassigning someone on one forge unassigns them here and on the others. An assignee the forge won't take (not a
 collaborator) is left out and named in the output, and not tried again
 until the assignees change here.
 

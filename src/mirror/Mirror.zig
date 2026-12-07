@@ -1557,10 +1557,29 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
             fn loginOf(context: ?*anyopaque, email: []const u8) ?[]const u8 {
                 const l: *const LoginCtx = @ptrCast(@alignCast(context.?));
-                if (l.self.loginOn(l.target, email)) |x| return x;
-                return profileLogin(l.ctx, l.target, email);
+                return loginFor(l.ctx, l.target, email);
             }
         };
+
+        /// Someone's login on target `t`, by the email the hub has: as
+        /// `loginOn` finds it, else as a profile there gave it
+        /// (`profileLogin`), else as a profile on another forge did, mapped
+        /// like another forge's noreply login: by their `[person]` (none
+        /// there: none), else the same login.
+        fn loginFor(ctx: *const Ctx, t: usize, email: []const u8) ?[]const u8 {
+            const self = ctx.self;
+            if (self.loginOn(t, email)) |l| return l;
+            if (profileLogin(ctx, t, email)) |l| return l;
+            for (self.targets, 0..) |o, n| {
+                if (n == t) continue;
+                const l = profileLogin(ctx, n, email) orelse continue;
+                if (self.config) |cfg| if (cfg.personOn(o.name, l)) |p| {
+                    return p.loginOn(self.targets[t].name);
+                };
+                return l;
+            }
+            return null;
+        }
 
         /// The login on target `t` whose profile gave the hub `email`: as
         /// the mirror state notes it, this run's import read it, or an
@@ -2557,14 +2576,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         var have = false;
                         for (issue.assignees) |a| {
                             have = have or std.ascii.eqlIgnoreCase(a.email, sig.email);
-                            const l = ctx.self.loginOn(c.target, a.email) orelse continue;
+                            const l = loginFor(ctx, c.target, a.email) orelse continue;
                             have = have or std.ascii.eqlIgnoreCase(l, u.login);
                         }
                         if (!have) try add.append(arena, .byEmail(sig.email));
                     }
                     var remove: std.ArrayList([]const u8) = .empty;
                     for (v.remove) |login| for (issue.assignees) |a| {
-                        const l = ctx.self.loginOn(c.target, a.email) orelse continue;
+                        const l = loginFor(ctx, c.target, a.email) orelse continue;
                         if (std.ascii.eqlIgnoreCase(l, login)) try remove.append(arena, a.email);
                     };
                     if (add.items.len == 0 and remove.items.len == 0) return;
@@ -4185,4 +4204,41 @@ test "mirror: after an import, a first run keeps its profile-email assignees" {
     _ = try again.run(w.arena, .{ .full = true });
     try testing.expectEqual(before, w.gh.writes);
     try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
+}
+
+test "mirror: a person a profile names on one forge goes by their login on the other" {
+    for ([_]bool{ false, true }) |mapped| {
+        var w: World = .{};
+        defer w.fx.deinit();
+        try w.setUp(if (mapped) 97 else 96);
+        // Ada's GitHub profile has her email: the hub knows her by it.
+        w.gh.emails = &.{.{ "ada", "ada@example.org" }};
+        if (mapped) {
+            w.cb.collaborators = &.{ "ada-l", "mirror-bot" };
+            w.config = try repo_config.parse(w.arena,
+                \\[person "ada"]
+                \\    github = ada
+                \\    codeberg = ada-l
+            );
+        }
+        const login = if (mapped) "ada-l" else "ada";
+        const n = try w.gh.openBy("ada", "Crash", "");
+        w.gh.get(n).?.assignees = &.{"ada"};
+        _ = try w.run(.{});
+        var hub = (try w.repo.loadAll(w.arena))[0];
+        try testing.expectEqualStrings("ada@example.org", hub.assignees[0].email);
+        // On Codeberg by her login there: [person]'s, else the same.
+        const on_cb = try w.copy(&w.cb, hub.id);
+        try testing.expectEqual(@as(usize, 1), on_cb.assignees.len);
+        try testing.expectEqualStrings(login, on_cb.assignees[0]);
+        try w.quiet();
+        // Unassigned on Codeberg: gone here and on GitHub.
+        on_cb.assignees = &.{};
+        on_cb.updated += 5;
+        _ = try w.run(.{});
+        hub = (try w.repo.loadAll(w.arena))[0];
+        try testing.expectEqual(@as(usize, 0), hub.assignees.len);
+        try testing.expectEqual(@as(usize, 0), w.gh.get(n).?.assignees.len);
+        try w.quiet();
+    }
 }
