@@ -18,6 +18,10 @@ A provider is named as in [`.gitissuez`](config.md): `forge:owner/repo`,
 with another instance before the owner (`forgejo:git.example.com/owner/repo`),
 or the repository's web or git URL (another host's API says whether it runs
 Gitea or Forgejo). Upstream's `--url https://git.example.com` works too.
+Off the forge's default instance the IDs it writes name the instance
+(`forgejo:git.example.com/owner/repo#12`), so they aren't taken for
+Codeberg's; IDs upstream wrote there without it (`forgejo:owner/repo#12`)
+still link their issues.
 
 Sign in first: `git issue auth login`, or a token in `GH_TOKEN` (GitHub),
 `FORGEJO_TOKEN` (Forgejo, Codeberg) or `GITEA_TOKEN` (Gitea), or `--token`; upstream's

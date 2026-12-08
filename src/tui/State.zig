@@ -476,7 +476,24 @@ pub fn showForge(s: *State, name: []const u8, show: bool) void {
     s.info("{s}'s IDs {s} here", .{ name, if (show) "shown" else "hidden" });
 }
 
-/// The hidden mirrors, once after `showForge` changed them.
+/// Drops the hidden mirrors `.gitissuez` no longer has; saved by the
+/// program (`takeHiddenForges`).
+pub fn pruneHiddenForges(s: *State) void {
+    var kept: std.ArrayList([]const u8) = .empty;
+    const a = s.forge_arena.allocator();
+    for (s.hidden_forges) |h| {
+        for (s.forges) |m| if (std.mem.eql(u8, m.name, h)) {
+            kept.append(a, h) catch return s.fail("out of memory", .{});
+            break;
+        };
+    }
+    if (kept.items.len == s.hidden_forges.len) return;
+    s.hidden_forges = kept.items;
+    s.hidden_forges_changed = true;
+}
+
+/// The hidden mirrors, once after `showForge` or `pruneHiddenForges`
+/// changed them.
 pub fn takeHiddenForges(s: *State) ?[]const []const u8 {
     if (!s.hidden_forges_changed) return null;
     s.hidden_forges_changed = false;

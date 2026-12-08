@@ -103,7 +103,18 @@ func TestEdit_SetProviderID(t *testing.T) {
 	if i.Number != 40 || len(i.ForgeIDs) != 1 || i.ForgeIDs[0].String() != "gh#40" {
 		t.Fatalf("after SetProviderID: %d %v", i.Number, i.ForgeIDs)
 	}
-	if _, err := r.Update(ctx, w.ID, new(issuez.Edit).SetProviderID("not an ID"), ada); err == nil {
-		t.Error("a malformed Provider-ID was taken")
+	for _, bad := range []string{"not an ID", "github:acme/app", "forgejo:#3"} {
+		if _, err := r.Update(ctx, w.ID, new(issuez.Edit).SetProviderID(bad), ada); err == nil {
+			t.Errorf("update took a malformed Provider-ID %q", bad)
+		}
+		e := new(issuez.Edit).SetTitle("T").SetProviderID(bad)
+		if _, err := r.Create(ctx, e, ada); err == nil {
+			t.Errorf("create took a malformed Provider-ID %q", bad)
+		}
+	}
+	// Another tracker's ID is kept as it is.
+	e := new(issuez.Edit).SetTitle("Imported").SetProviderID("gitlab:group/app#3")
+	if _, err := r.Create(ctx, e, ada); err != nil {
+		t.Errorf("create refused another tracker's Provider-ID: %v", err)
 	}
 }

@@ -203,8 +203,12 @@ pub fn target(
             return null;
         };
     }
-    // Upstream's commands: upstream's IDs, also for another instance.
+    // Upstream's commands: upstream's IDs are theirs, also on another
+    // instance. An import writes the instance there, so its IDs aren't
+    // taken for the default instance's (a mirror's there, `codeberg#7`);
+    // export and sync write upstream's, so upstream finds what they made.
     r.upstream_ids = true;
+    r.hostless_ids = !std.mem.eql(u8, command, "import");
     return .{ .repository = r, .token = token };
 }
 

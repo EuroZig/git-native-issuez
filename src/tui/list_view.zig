@@ -66,12 +66,14 @@ const Column = enum {
 const Layout = struct {
     widths: std.EnumArray(Column, u16),
 
-    /// `forge`: the forge IDs' width, 0 without any shown.
+    /// The title's least width: the Forge column yields to it.
+    const title_min = 24;
+
+    /// `forge`: the widest forge IDs shown, 0 without any.
     fn of(total: u16, forge: u16) Layout {
         var w: std.EnumArray(Column, u16) = .initFill(0);
         w.set(.marker, 3);
         w.set(.id, 8);
-        if (total >= 64) w.set(.forge, forge);
         if (total >= 60) w.set(.updated, 6);
         if (total >= 72) w.set(.priority, 11);
         if (total >= 88) w.set(.workflow, 12);
@@ -80,7 +82,11 @@ const Layout = struct {
         if (total >= 140) w.set(.due, 11);
         var used: u16 = 0;
         for (std.enums.values(Column)) |c| used += w.get(c);
-        w.set(.title, total -| used -| 1);
+        // The IDs and a gap, or nothing if they don't fit.
+        const room = total -| used -| 1 -| title_min;
+        const fw = if (forge == 0) 0 else forge +| 1;
+        if (fw <= room) w.set(.forge, fw);
+        w.set(.title, total -| used -| w.get(.forge) -| 1);
         return .{ .widths = w };
     }
 };
@@ -166,8 +172,6 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
     if (l.rows.len > 0) l.selected_id = .of(snap.issues[l.rows[l.selected].issue].id);
 
     const head = win.child(.{ .height = 1 });
-    const lay = Layout.of(win.width, forgeWidth(s));
-    try drawHeader(f, head, lay, t.query);
     var q = t.query;
     q.utc_offset_s = s.utc_offset_s;
     const grouped = filter.grouped(q);
@@ -190,6 +194,10 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
         } else l.scroll = was;
         l.scroll = @min(l.scroll, l.max_scroll);
     }
+
+    // Sized to the rows in view: after the scroll settles.
+    const lay = Layout.of(win.width, try forgeWidth(s, f.arena, l, body.height));
+    try drawHeader(f, head, lay, t.query);
 
     if (t.pane) |p| try f.hit(body, .{ .mpane = p });
     // Where a dragged row lands in your order.
@@ -328,15 +336,15 @@ fn drawHeader(f: ui.Frame, head: ui.Window, lay: Layout, q: filter.Query) Alloca
     }
 }
 
-/// Room for `gh#12345 cb#123` of the mirrors shown here: each label with a
-/// number of up to five digits, at most 24 columns.
-fn forgeWidth(s: *const AppState) u16 {
+/// The widest forge IDs of the rows in view, 0 without any.
+fn forgeWidth(s: *const AppState, a: Allocator, l: *const State, height: u16) Allocator.Error!u16 {
+    if (s.forges.len == 0) return 0;
     var w: usize = 0;
-    for (s.forges) |m| {
-        if (s.forgeHidden(m.name)) continue;
-        w += m.label().len + "#12345 ".len;
+    const end = @min(l.rows.len, @as(usize, l.scroll) + height);
+    for (l.rows[@min(l.scroll, end)..end]) |r| {
+        w = @max(w, (try s.forgeIdText(a, r.issue)).len);
     }
-    return @intCast(@min(w, 24));
+    return @intCast(@min(w, std.math.maxInt(u16)));
 }
 
 /// The first row shown of its group: a divider above it.
@@ -657,4 +665,23 @@ pub fn click(s: *AppState, row: u32, double: bool) AppState.Action {
     // Held, it may be dragged to another place.
     s.drag = .{ .card = .{ .column = 0, .index = row }, .id = .of(id) };
     return .none;
+}
+
+test "Layout: the Forge column fits its IDs and yields to the title" {
+    // None shown: no column.
+    const none = Layout.of(72, 0);
+    try std.testing.expectEqual(@as(u16, 0), none.widths.get(.forge));
+    try std.testing.expectEqual(@as(u16, 43), none.widths.get(.title));
+    // `gh#40 cb#7`: its width and a gap.
+    const some = Layout.of(72, 10);
+    try std.testing.expectEqual(@as(u16, 11), some.widths.get(.forge));
+    try std.testing.expectEqual(@as(u16, 32), some.widths.get(.title));
+    // Too wide for the title's least width: gone.
+    const wide = Layout.of(72, 24);
+    try std.testing.expectEqual(@as(u16, 0), wide.widths.get(.forge));
+    try std.testing.expectEqual(@as(u16, 43), wide.widths.get(.title));
+    // Just fits: the title keeps its least width.
+    const fits = Layout.of(88, 22);
+    try std.testing.expectEqual(@as(u16, 23), fits.widths.get(.forge));
+    try std.testing.expectEqual(@as(u16, Layout.title_min), fits.widths.get(.title));
 }

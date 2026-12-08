@@ -20,6 +20,7 @@ const order_mod = @import("order.zig");
 const settings_mod = @import("settings.zig");
 const repo_config = @import("repo_config.zig");
 const ic = @import("../import/contract.zig");
+const forge_ids = @import("forge_ids.zig");
 const errors_mod = @import("errors.zig");
 const issue_model = @import("../model/issue.zig");
 
@@ -81,6 +82,21 @@ pub fn legacyNumberForTests(repo: anytype, arena: Allocator, id: []const u8, n: 
 /// What moves a ref to `new`: an update from `old`, or a create with none.
 pub fn moveOp(old: ?Oid, new: Oid) contract.RefUpdate.Op {
     return if (old) |o| .{ .update = .{ .new = new, .old = o } } else .{ .create = new };
+}
+
+/// Whether `op` moves a ref from `old` (null: creates it).
+fn sameOld(op: contract.RefUpdate.Op, old: ?Oid) bool {
+    return switch (op) {
+        .update => |u| sameTip(u.old, old),
+        .create => old == null,
+        else => false,
+    };
+}
+
+/// Two reads of a ref (null: absent) agree.
+fn sameTip(a: ?Oid, b: ?Oid) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.?.eql(b.?);
 }
 
 /// Every namespace of the library's refs, shared and local, as `dropAll`
@@ -998,7 +1014,9 @@ pub fn Repo(comptime B: type) type {
         /// directly, without listing every issue. A forge ID names the
         /// issues with it: `gh#40` (a mirror's alias or name, `mirrors`),
         /// `#40` (the default mirror's; nothing without one),
-        /// `github:acme/app#40` (a `Provider-ID`).
+        /// `github:acme/app#40` (a `Provider-ID`). Only an issue's live
+        /// number there counts (`forge_ids.liveNumber`); of several issues
+        /// with it, the deleted ones count only when all are.
         pub fn resolve(self: Self, arena: Allocator, prefix: []const u8) LoadError!Resolution {
             if (std.mem.findScalar(u8, prefix, '#')) |hash| {
                 const n = fields_fmt.parseNumber(prefix[hash + 1 ..]) orelse return .none;
@@ -1020,7 +1038,7 @@ pub fn Repo(comptime B: type) type {
                 return switch (owners.len) {
                     0 => .none,
                     1 => .{ .one = owners[0] },
-                    else => .{ .many = owners },
+                    else => self.liveOwners(arena, owners),
                 };
             }
             if (uuid_fmt.isCanonical(prefix)) {
@@ -1035,6 +1053,21 @@ pub fn Repo(comptime B: type) type {
                 0 => .none,
                 1 => .{ .one = matches.items[0] },
                 else => .{ .many = matches.items },
+            };
+        }
+
+        /// Several issues with one forge ID: the one not deleted, else
+        /// all of them.
+        fn liveOwners(self: Self, arena: Allocator, owners: []const IssueRef) LoadError!Resolution {
+            var live: std.ArrayList(IssueRef) = .empty;
+            for (owners) |o| {
+                const issue = (try self.loadReadable(arena, o)) orelse continue;
+                if (!issue.deleted) try live.append(arena, o);
+            }
+            return switch (live.items.len) {
+                0 => .{ .many = owners },
+                1 => .{ .one = live.items[0] },
+                else => .{ .many = live.items },
             };
         }
 
@@ -1456,6 +1489,7 @@ pub fn Repo(comptime B: type) type {
             const images: AttachmentChanges = .{ .add = spec.attachments };
             try images.trailerList(arena, &list);
             try checkOriginal(spec.original);
+            if (spec.original.provider_id) |pid| try checkProviderId(pid);
             try spec.original.trailerList(arena, &list);
             if (self.call.author_id) |id| {
                 if (!uuid_fmt.isCanonical(id)) return error.InvalidValue;
@@ -2336,29 +2370,24 @@ pub fn Repo(comptime B: type) type {
         /// &ops)` appends them on every attempt, `more.moved()` says
         /// whether a ref it expects moved after a conflict. A guard that
         /// read a ref `more` updates needs it at the update's old tip.
+        /// `more`'s verify lines are checked like the guards', and a guard
+        /// ref it moves isn't moved again. With `more.edits(arena)`, the
+        /// edits come from it, afresh on every attempt (`edits` unused),
+        /// and an `expect` that no longer holds retries instead of failing.
         pub fn editBatchWith(
             self: Self,
             arena: Allocator,
-            edits: []const BatchEdit,
+            edits_in: []const BatchEdit,
             more: anytype,
         ) Error![]EditResult {
             try self.checkLimits();
-            const out = try arena.alloc(EditResult, edits.len);
-            for (edits, 0..) |e, n| {
-                if (!std.mem.startsWith(u8, e.ref_name, issue_ref_prefix) or
-                    e.ref_name.len == issue_ref_prefix.len or
-                    !contract.isValidRefName(e.ref_name)) return error.InvalidIssueRef;
-                for (edits[0..n]) |prev| if (std.mem.eql(
-                    u8,
-                    prev.ref_name,
-                    e.ref_name,
-                )) return error.DuplicateEdit;
-                out[n].changes = try self.checkEdit(arena, e.spec);
-                try self.checkPolicyOf(arena, e.ref_name, .{ .edit = e.spec });
-            }
+            const fresh = @hasDecl(@TypeOf(more), "edits");
+            var out = try self.checkBatch(arena, if (fresh) &.{} else edits_in);
 
             var attempt: u8 = 0;
-            while (attempt < self.limits.cas_retries) : (attempt += 1) {
+            attempts: while (attempt < self.limits.cas_retries) : (attempt += 1) {
+                const edits = if (fresh) try more.edits(arena) else edits_in;
+                if (fresh) out = try self.checkBatch(arena, edits);
                 var ops: std.ArrayList(contract.RefUpdate) = .empty;
                 // Every commit first, each on its tip read once, so that the
                 // guards see the batch's issues as it leaves them.
@@ -2368,7 +2397,10 @@ pub fn Repo(comptime B: type) type {
                     const tip = (try self.backend.resolveRef(
                         e.ref_name,
                     )) orelse return error.IssueDisappeared;
-                    if (e.spec.expect) |want| if (!want.eql(tip)) return error.VersionMismatch;
+                    if (e.spec.expect) |want| if (!want.eql(tip)) {
+                        if (fresh) continue :attempts;
+                        return error.VersionMismatch;
+                    };
                     const commits = try self.loadCommits(arena, tip);
                     const ref: IssueRef = .{ .name = e.ref_name, .tip = tip };
                     current.* = try issue_model.materialize(arena, ref.id(), tip, commits);
@@ -2432,13 +2464,32 @@ pub fn Repo(comptime B: type) type {
                     }
                     if (guarded.parent_cache) |c| cache = c;
                 }
+                // `more`'s verify lines join the guards'. Two reads of a ref
+                // at different tips: it moved in between.
+                var stale = false;
+                const own = ops.items.len;
                 try more.ops(arena, &ops);
+                var i = own;
+                while (i < ops.items.len) {
+                    const o = ops.items[i];
+                    if (o.op != .verify) {
+                        i += 1;
+                        continue;
+                    }
+                    _ = ops.orderedRemove(i);
+                    const seen: ?bool = for (verify.items) |x| {
+                        if (std.mem.eql(u8, x.name, o.name))
+                            break sameTip(x.op.verify, o.op.verify);
+                    } else null;
+                    if (seen) |same| {
+                        if (!same) stale = true;
+                    } else try verify.append(arena, o);
+                }
                 if (ops.items.len == 0) return out;
                 // A ref the batch updates is checked by its update, when a
                 // guard read it at the update's old tip. Read at another,
                 // it moved in between: the attempt is stale.
                 const updates = ops.items.len;
-                var stale = false;
                 for (verify.items) |v| {
                     const same: ?bool = for (ops.items[0..updates]) |o| {
                         if (std.mem.eql(u8, o.name, v.name))
@@ -2451,6 +2502,23 @@ pub fn Repo(comptime B: type) type {
                     } else try ops.append(arena, v);
                 }
                 for (bumps.items) |b| {
+                    // Moved by `more` already: from where the guard read it.
+                    const moved: ?bool = for (ops.items[0..updates]) |o| {
+                        if (std.mem.eql(u8, o.name, b.name)) break sameOld(o.op, b.old);
+                    } else null;
+                    if (moved) |ok| {
+                        if (!ok) stale = true;
+                        continue;
+                    }
+                    // Read by `more` too: the move checks it, when at the same tip.
+                    var k = updates;
+                    while (k < ops.items.len) : (k += 1) {
+                        const o = ops.items[k];
+                        if (o.op != .verify or !std.mem.eql(u8, o.name, b.name)) continue;
+                        if (!sameTip(o.op.verify, b.old)) stale = true;
+                        _ = ops.orderedRemove(k);
+                        break;
+                    }
                     try ops.append(arena, .{ .name = b.name, .op = moveOp(b.old, out[0].tip) });
                 }
                 // Every check and guard ran; the commits are only hashed.
@@ -2464,7 +2532,7 @@ pub fn Repo(comptime B: type) type {
                     break :written false;
                 };
                 if (conflict) {
-                    for (edits) |e| if (e.spec.expect) |want| {
+                    if (!fresh) for (edits) |e| if (e.spec.expect) |want| {
                         const now = (try self.backend.resolveRef(e.ref_name)) orelse
                             return error.IssueDisappeared;
                         if (!now.eql(want)) return error.VersionMismatch;
@@ -2476,6 +2544,25 @@ pub fn Repo(comptime B: type) type {
                 return out;
             }
             return error.ConcurrentModification;
+        }
+
+        /// A batch's edits checked, before any attempt: their results,
+        /// with the changes each makes.
+        fn checkBatch(self: Self, arena: Allocator, edits: []const BatchEdit) Error![]EditResult {
+            const out = try arena.alloc(EditResult, edits.len);
+            for (edits, 0..) |e, n| {
+                if (!std.mem.startsWith(u8, e.ref_name, issue_ref_prefix) or
+                    e.ref_name.len == issue_ref_prefix.len or
+                    !contract.isValidRefName(e.ref_name)) return error.InvalidIssueRef;
+                for (edits[0..n]) |prev| if (std.mem.eql(
+                    u8,
+                    prev.ref_name,
+                    e.ref_name,
+                )) return error.DuplicateEdit;
+                out[n].changes = try self.checkEdit(arena, e.spec);
+                try self.checkPolicyOf(arena, e.ref_name, .{ .edit = e.spec });
+            }
+            return out;
         }
 
         /// What `edit` checks before writing; the changes for the subject.
@@ -2576,11 +2663,7 @@ pub fn Repo(comptime B: type) type {
                 try changes.append(arena, .attachments);
             }
             try checkOriginal(spec.original);
-            // A forge ID it is recorded with: an issue's, with its number.
-            if (spec.original.provider_id) |pid| {
-                const r = ic.Repository.fromProviderId(pid) orelse return error.InvalidValue;
-                if (r.numberOf(pid) == null) return error.InvalidValue;
-            }
+            if (spec.original.provider_id) |pid| try checkProviderId(pid);
             if (spec.comment) |text| {
                 if (spec.description != null or givenMessage(spec.message) != null)
                     return error.CommentNotAlone;
@@ -3420,9 +3503,10 @@ pub fn Repo(comptime B: type) type {
             };
         }
 
-        /// The issues whose number on forge `r` is `n` (a `Provider-ID` of
-        /// theirs), through the parents cache (refreshed when stale, best
-        /// effort). Several: two issues carry one remote issue.
+        /// The issues whose live number on forge `r` is `n`
+        /// (`forge_ids.liveNumber`: of their `Provider-ID`s there, the one
+        /// added last), through the parents cache (refreshed when stale,
+        /// best effort). Several: two issues carry one remote issue.
         pub fn findForge(
             self: Self,
             arena: Allocator,
@@ -3431,18 +3515,19 @@ pub fn Repo(comptime B: type) type {
         ) LoadError![]const IssueRef {
             const index = try self.childIndex(arena);
             if (index.refreshed) |c| self.writeParentCache(c);
-            return forgedWith(arena, index, r, n);
+            return forgedWith(arena, index, r, n, .live);
         }
 
-        /// `findForge`, without writing the cache: for checks that must
-        /// not write.
+        /// The issues with any `Provider-ID` giving them number `n` on
+        /// forge `r`, a superseded one too, without writing the cache: for
+        /// checks that must not write.
         pub fn forgeOwners(
             self: Self,
             arena: Allocator,
             r: ic.Repository,
             n: u64,
         ) LoadError![]const IssueRef {
-            return forgedWith(arena, try self.childIndex(arena), r, n);
+            return forgedWith(arena, try self.childIndex(arena), r, n, .any);
         }
 
         fn forgedWith(
@@ -3450,13 +3535,18 @@ pub fn Repo(comptime B: type) type {
             index: ChildIndex,
             r: ic.Repository,
             n: u64,
+            which: enum { live, any },
         ) Allocator.Error![]const IssueRef {
             var out: std.ArrayList(IssueRef) = .empty;
-            for (index.forged.items) |f| for (f.provider_ids) |pid| {
-                if (r.numberOf(pid) != n) continue;
-                try out.append(arena, f.ref);
-                break;
-            };
+            for (index.forged.items) |f| {
+                const has = switch (which) {
+                    .live => forge_ids.liveNumber(r, f.provider_ids) == n,
+                    .any => for (f.provider_ids) |pid| {
+                        if (r.numberOf(pid) == n) break true;
+                    } else false,
+                };
+                if (has) try out.append(arena, f.ref);
+            }
             return out.items;
         }
 
@@ -3822,6 +3912,23 @@ fn checkOriginal(o: Original) error{InvalidText}!void {
     };
 }
 
+/// A `Provider-ID` an issue is created or edited with: `tracker:...`,
+/// without spaces. One of our forges (`github:`, `gitea:`, `forgejo:`)
+/// names a repository and an issue number, `github:owner/repo#12`; another
+/// tracker's (`gitlab:group/app#3`) passes as it is.
+pub fn checkProviderId(pid: []const u8) error{InvalidValue}!void {
+    const colon = std.mem.findScalar(u8, pid, ':') orelse return error.InvalidValue;
+    if (colon == 0 or colon + 1 == pid.len) return error.InvalidValue;
+    for (pid[0..colon]) |c| switch (c) {
+        'a'...'z', '0'...'9', '-', '_' => {},
+        else => return error.InvalidValue,
+    };
+    if (std.mem.findAny(u8, pid, " \t") != null) return error.InvalidValue;
+    if (ic.Forge.parse(pid[0..colon]) == null) return;
+    const r = ic.Repository.fromProviderId(pid) orelse return error.InvalidValue;
+    if (r.numberOf(pid) == null) return error.InvalidValue;
+}
+
 fn assigneeTexts(
     arena: Allocator,
     list: []const fields_fmt.Assignee,
@@ -3838,12 +3945,13 @@ fn checkAssignee(v: []const u8) error{InvalidValue}!void {
 
 /// "Record export to Forgejo #12": the issue's ID on a forge (§9), like an
 /// export's record, for a host that numbers its issues.
+/// "Record export to GitHub #7"; another tracker's ID "Record gitlab:g/app#3".
 fn recordSubject(arena: Allocator, provider_id: []const u8) Allocator.Error![]const u8 {
-    const r = ic.Repository.fromProviderId(provider_id).?;
-    return std.fmt.allocPrint(arena, "Record export to {s} #{d}", .{
-        r.siteName(),
-        r.numberOf(provider_id).?,
-    });
+    const r = ic.Repository.fromProviderId(provider_id) orelse
+        return std.fmt.allocPrint(arena, "Record {s}", .{provider_id});
+    const n = r.numberOf(provider_id) orelse
+        return std.fmt.allocPrint(arena, "Record {s}", .{provider_id});
+    return std.fmt.allocPrint(arena, "Record export to {s} #{d}", .{ r.siteName(), n });
 }
 
 fn defaultEditSubject(arena: Allocator, changes: []const Change) Allocator.Error![]const u8 {
@@ -4269,6 +4377,54 @@ test "resolve: forge IDs, by mirror alias or name, the default's #n, a Provider-
     try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "west#7")).one.id());
 }
 
+test "resolve: a forge ID two issues carry names both; superseded numbers name none" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, var repo = try fx.open(9);
+    const cfg = try repo_config.parse(arena,
+        \\[mirror "github"]
+        \\    url = github:acme/app
+        \\    alias = gh
+    );
+    repo.mirrors = cfg.mirrors;
+    const a = try repo.create(arena, .{ .title = "one" }, .{});
+    const b = try repo.create(arena, .{ .title = "two" }, .{});
+    for ([_][]const u8{ a.id, b.id }) |id| _ = try repo.recordExport(arena, id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    for ([_][]const u8{ "gh#40", "#40", "github:acme/app#40" }) |input| {
+        const many = (try repo.resolve(arena, input)).many;
+        try testing.expectEqual(@as(usize, 2), many.len);
+    }
+    // Transferred, then exported again as #55: #40 is no longer b's.
+    _ = try repo.recordExport(arena, b.id, .{
+        .forge = "GitHub",
+        .number = 55,
+        .what = .{ .issue = "github:acme/app#55" },
+    }, .{});
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "gh#40")).one.id());
+    try testing.expectEqualStrings(b.id, (try repo.resolve(arena, "#55")).one.id());
+    // An ID restated counts where it was first added: still #55.
+    _ = try repo.recordExport(arena, b.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    try testing.expectEqualStrings(b.id, (try repo.resolve(arena, "#55")).one.id());
+    // Two again, one deleted: the other.
+    const c = try repo.create(arena, .{ .title = "three" }, .{});
+    _ = try repo.recordExport(arena, c.id, .{
+        .forge = "GitHub",
+        .number = 40,
+        .what = .{ .issue = "github:acme/app#40" },
+    }, .{});
+    try testing.expect(try repo.resolve(arena, "gh#40") == .many);
+    _ = try repo.setDeleted(arena, try refNameOf(arena, c.id), .{}, .{});
+    try testing.expectEqualStrings(a.id, (try repo.resolve(arena, "gh#40")).one.id());
+}
+
 test "comments that would read as trailers are refused" {
     var fx: TestRepo = .{};
     defer fx.deinit();
@@ -4679,6 +4835,29 @@ test "provider trailers of an import" {
         .text = "x",
         .original = .{ .provider_comment_id = "a\nb" },
     }, .{}));
+}
+
+test "Provider-ID: our forges' checked on create and edit, another tracker's kept" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(212);
+    for ([_][]const u8{ "github:o/r", "github:o/r#x", "forgejo:#3", "no ID", "gitlab:" }) |bad| {
+        try testing.expectError(error.InvalidValue, repo.create(arena, .{
+            .title = "T",
+            .original = .{ .provider_id = bad },
+        }, .{}));
+    }
+    const created = try repo.create(arena, .{
+        .title = "Imported",
+        .original = .{ .provider_id = "gitlab:group/app#3" },
+    }, .{});
+    const ref = try refNameOf(arena, created.id);
+    try testing.expectError(error.InvalidValue, repo.edit(arena, ref, .{
+        .original = .{ .provider_id = "gitea:o/r" },
+    }, .{}));
+    const tip = try repo.edit(arena, ref, .{ .original = .{ .provider_id = "jira:APP-1" } }, .{});
+    const issue = try repo.load(arena, .{ .name = ref, .tip = tip.tip });
+    try testing.expectEqualStrings("Record jira:APP-1", issue.comments[0].subject);
 }
 
 test "export records" {

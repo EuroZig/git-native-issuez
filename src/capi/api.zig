@@ -359,7 +359,9 @@ pub const Opt = enum(u32) {
     rank_after,
     /// writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that
     /// forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit.
-    /// How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY)
+    /// How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea: and
+    /// forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3")
+    /// is written as given
     provider_id,
 
     /// query: num 0 not done (default), 1 done, -1 any

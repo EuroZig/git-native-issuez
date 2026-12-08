@@ -304,6 +304,8 @@ pub const Pick = union(enum) {
     forge: ic.Repository,
     /// The mirror it would be, which this clone doesn't trust.
     untrusted: []const u8,
+    /// The mirror it would be, whose `url` names no repository on a forge.
+    bad_url: struct { name: []const u8, url: []const u8 },
     /// Several mirrors, no `[mirrors] default`, and none is the remote's.
     no_default,
     /// No mirror, and the remote isn't on a forge it knows.
@@ -338,8 +340,9 @@ pub fn pickTarget(
         const r = m.repository() catch continue;
         if (own) |o| if (r.eql(o)) break m;
     } else return .no_default;
+    const r = m.repository() catch return .{ .bad_url = .{ .name = m.name, .url = m.url } };
     if (!(repo_config.trusted(B, arena, backend, m) catch false)) return .{ .untrusted = m.name };
-    return .{ .forge = m.repository() catch return .unknown };
+    return .{ .forge = r };
 }
 
 /// Why `p` sends nowhere, for a message: "can't tell which forge to send
@@ -351,6 +354,13 @@ pub fn whyNoTarget(arena: Allocator, p: Pick) Allocator.Error![]const u8 {
             arena,
             "the forge {s} isn't trusted in this clone (git issue mirror trust {s})",
             .{ name, name },
+        ),
+        .bad_url => |m| std.fmt.allocPrint(
+            arena,
+            "the mirror {s}'s url '{s}' in `.gitissuez` names no repository on a forge: " ++
+                "write it as github:owner/repo or forgejo:host/owner/repo, or let " ++
+                "`git issue mirror add <web URL>` write it",
+            .{ m.name, m.url },
         ),
         .no_default => "`.gitissuez` names several forges, none of them the remote's, " ++
             "and no [mirrors] default",
@@ -1708,6 +1718,16 @@ test "target: no mirror, one, several with and without a default" {
     // Several, the remote on none of them: a default is needed.
     try b.configAdd("remote.other.url", "https://example.com/x.git");
     try testing.expect(pickTarget(GitSim, b, a, "other", &several) == .no_default);
+    // One whose url names no repository: said so, not that there's no forge.
+    const web = try repo_config.parse(a, "[mirror \"cb\"]\n\turl = https://codeberg.org/o/r\n");
+    const bad = pickTarget(GitSim, b, a, "origin", &web);
+    try testing.expectEqualStrings("https://codeberg.org/o/r", bad.bad_url.url);
+    try testing.expectEqualStrings(
+        "the mirror cb's url 'https://codeberg.org/o/r' in `.gitissuez` names no repository " ++
+            "on a forge: write it as github:owner/repo or forgejo:host/owner/repo, or let " ++
+            "`git issue mirror add <web URL>` write it",
+        try whyNoTarget(a, bad),
+    );
     // With a default: that one.
     const chosen = try repo_config.parse(a, "[mirrors]\n\tdefault = cb\n" ++
         "[mirror \"cb\"]\n\turl = forgejo:acme/app\n[mirror \"gh\"]\n\turl = github:acme/app\n");

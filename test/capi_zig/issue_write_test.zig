@@ -891,3 +891,55 @@ test "issuez_set_rank: a key, RANK_BEFORE and RANK_AFTER beside another issue, c
     try testing.expectEqual(@as(usize, 0), c.issuez_issue_info_of(i).*.rank.len);
     c.issuez_issue_free(i);
 }
+
+test "issuez_set_provider_id: our forges' IDs checked on create and update, others kept" {
+    var r = try fixture.Repo.init(.{});
+    defer r.deinit();
+    const h = r.handle;
+    const made = try fixture.titled(h, "Recorded");
+    const good = [_][]const u8{
+        "github:acme/app#40",
+        "forgejo:git.example.com/acme/app#3",
+        "gitlab:group/app#3",
+        "jira:PROJ-12",
+    };
+    const bad = [_][]const u8{
+        "github:acme/app",
+        "github:acme/app#x",
+        "gitea:not a repo#1",
+        "forgejo:#3",
+        "not an ID",
+        ":x",
+        "gitlab:",
+    };
+    for (good) |id| {
+        const pid = c.issuez_set_provider_id(fixture.str(id));
+        _ = try fixture.create(h, &.{ c.issuez_set_title(fixture.str("T")), pid });
+        _ = try fixture.update(h, made.idStr(), &.{pid});
+    }
+    for (bad, 0..) |id, i| {
+        const pid = c.issuez_set_provider_id(fixture.str(id));
+        const create = [_]c.issuez_op{ c.issuez_set_title(fixture.str("T")), pid };
+        var w: ?*c.issuez_write = null;
+        var err: ?*c.issuez_error = null;
+        expect.code(
+            c.ISSUEZ_E_INVALID_VALUE,
+            c.issuez_issue_create(h, &create, create.len, &fixture.ada, null, &w, &err),
+            err,
+        ) catch |e| {
+            std.debug.print("create case {d}\n", .{i});
+            return e;
+        };
+        c.issuez_error_free(err);
+        err = null;
+        expect.code(
+            c.ISSUEZ_E_INVALID_VALUE,
+            fixture.updateRc(h, made.idStr(), &.{pid}, &fixture.ada, null, &w, &err),
+            err,
+        ) catch |e| {
+            std.debug.print("update case {d}\n", .{i});
+            return e;
+        };
+        c.issuez_error_free(err);
+    }
+}

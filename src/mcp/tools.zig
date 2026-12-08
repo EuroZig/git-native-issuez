@@ -244,6 +244,24 @@ pub const StateChanged = struct {
 
 // Arguments.
 
+/// A removed argument: refused with `removed_number`, not ignored like
+/// unknown ones (blitzmcp parses tool arguments leniently).
+pub const Removed = struct {
+    pub const json_schema = "{\"not\":{}}";
+
+    pub fn jsonParseFromValue(
+        _: Allocator,
+        _: std.json.Value,
+        _: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Removed {
+        return .{};
+    }
+};
+
+const removed_number = "number is gone: issues have no numbers of their own since 0.8.0, " ++
+    "forges number them. Name an issue by a forge ID as id (gh#40, #40, a Provider-ID).";
+const removed_number_description = "Removed. Pass a forge ID (gh#40) as id instead.";
+
 pub const ListArgs = struct {
     state: ?[]const u8 = null,
     label: ?[]const u8 = null,
@@ -338,6 +356,7 @@ pub const CreateArgs = struct {
     fields: []const Field = &.{},
     original_author: ?[]const u8 = null,
     original_id: ?[]const u8 = null,
+    number: ?Removed = null,
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
@@ -363,6 +382,7 @@ pub const CreateArgs = struct {
         .fields = fields_description,
         .original_author = original_author_description,
         .original_id = original_id_description,
+        .number = removed_number_description,
         .repo = repo_description,
     };
 };
@@ -434,6 +454,7 @@ pub const EditArgs = struct {
     message: ?[]const u8 = null,
     comment: ?[]const u8 = null,
     expect_version: ?[]const u8 = null,
+    number: ?Removed = null,
     repo: ?[]const u8 = null,
 
     pub const descriptions = .{
@@ -470,6 +491,7 @@ pub const EditArgs = struct {
         .message = "The commit subject. Default: what changed.",
         .comment = comment_description ++ " Not with description or message.",
         .expect_version = expect_description,
+        .number = removed_number_description,
         .repo = repo_description,
     };
 };
@@ -977,6 +999,7 @@ pub fn Handler(comptime Repos: type) type {
 
         pub fn createIssue(h: *Self, ctx: *mcp.Context, args: CreateArgs) !Written {
             const arena = ctx.arena;
+            if (args.number != null) return ctx.fail(error.InvalidValue, removed_number, .{});
             const s = try h.open(ctx, args.repo);
             defer h.close(s);
 
@@ -1002,7 +1025,7 @@ pub fn Handler(comptime Repos: type) type {
                 .estimate_minutes = if (args.estimate) |e| try duration(ctx, e) else null,
                 .workflow = args.workflow,
                 .rank = args.rank,
-                .extra = args.fields,
+                .extra = try hostFields(ctx, args.fields),
                 .original = .{ .author = args.original_author, .id = args.original_id },
             }, .{}) catch |e| return s.fail(ctx, e);
             return .{
@@ -1029,6 +1052,7 @@ pub fn Handler(comptime Repos: type) type {
 
         pub fn editIssue(h: *Self, ctx: *mcp.Context, args: EditArgs) !Edited {
             const arena = ctx.arena;
+            if (args.number != null) return ctx.fail(error.InvalidValue, removed_number, .{});
             const s = try h.open(ctx, args.repo);
             defer h.close(s);
 
@@ -1051,7 +1075,7 @@ pub fn Handler(comptime Repos: type) type {
                 .rank = .fromInput(args.rank),
                 .message = args.message,
                 .comment = args.comment,
-                .extra = args.fields,
+                .extra = try hostFields(ctx, args.fields),
                 .expect = try expectVersion(ctx, s.backend, args.expect_version),
             };
             if (args.priority) |p| spec.priority = if (p.len == 0) .clear else .{
@@ -1305,6 +1329,11 @@ pub fn Handler(comptime Repos: type) type {
                         if (i > 0) try ids.appendSlice(ctx.arena, ", ");
                         try ids.appendSlice(ctx.arena, uuid.shortId(m.id()));
                     }
+                    if (issuez.forge_ids.isForgeId(prefix)) return ctx.fail(
+                        error.AmbiguousId,
+                        "'{s}' names {d} issues: {s}; name one by its ID",
+                        .{ prefix, matches.len, ids.items },
+                    );
                     return ctx.fail(
                         error.AmbiguousId,
                         "'{s}' matches several issues ({s}); give more of the ID",
@@ -1551,6 +1580,13 @@ fn people(
         ));
     }
     return out.items;
+}
+
+/// `fields`, after saying why a key can't be a host field.
+fn hostFields(ctx: *mcp.Context, fields: []const Field) ![]const Field {
+    for (fields) |f| if (issuez.model.issue.hostKeyRefusal(f.key)) |why|
+        return ctx.fail(error.InvalidValue, "field {s}: {s}", .{ f.key, why });
+    return fields;
 }
 
 fn duration(ctx: *mcp.Context, value: []const u8) !u32 {

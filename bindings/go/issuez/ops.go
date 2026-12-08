@@ -430,7 +430,9 @@ func (e *Edit) SetOriginal(author, id string) *Edit {
 // SetProviderID records the issue's number on a forge, a Provider-ID
 // ("forgejo:git.example.com/o/r#12"): on Create on the root; alone in an
 // Update, a "Record export to <forge> #12" commit. How a host numbers its
-// issues (PushPolicy.HostRepository, PushVerdict.NeedsNumber).
+// issues (PushPolicy.HostRepository, PushVerdict.NeedsNumber). A github:,
+// gitea: or forgejo: ID must name a repository and a number; another
+// tracker's ("gitlab:group/app#3") is written as given.
 func (e *Edit) SetProviderID(id string) *Edit {
 	return e.add(op{verb: VerbSet, target: targetProviderID, str: id})
 }

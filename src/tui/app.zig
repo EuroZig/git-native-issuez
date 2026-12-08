@@ -771,8 +771,8 @@ pub fn App(comptime B: type) type {
             var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
             defer arena_state.deinit();
             const a = arena_state.allocator();
-            const cfg = (issuez.repo_config.load(B, a, self.store.backend) catch null) orelse
-                issuez.repo_config.RepoConfig{};
+            const read = issuez.repo_config.load(B, a, self.store.backend);
+            const cfg = (read catch null) orelse issuez.repo_config.RepoConfig{};
             var team: std.ArrayList(custom_view.Saved) = .empty;
             for (cfg.views) |v| team.append(a, .{
                 .name = v.name,
@@ -789,6 +789,8 @@ pub fn App(comptime B: type) type {
             _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
+            // Read: the hidden ones of mirrors gone go too.
+            if (read) |_| s.pruneHiddenForges() else |_| {}
         }
 
         fn shareView(self: *Self, slot: u8) void {
@@ -1613,7 +1615,7 @@ pub fn App(comptime B: type) type {
             const ia = s.input_arena.allocator();
             const name = s.fmtInput("{s}", .{name_in});
             const url = s.fmtInput("{s}", .{url_in});
-            if (self.repoConfig(ia).mirror(name) != null) {
+            if (self.repoConfig(ia).byNameOrAlias(name) != null) {
                 mirror_setup.openNamePrompt(s, url, name);
                 return s.fail("a forge is named {s} already", .{name});
             }
@@ -1700,7 +1702,10 @@ pub fn App(comptime B: type) type {
             if (cfg.mirror(name) == null) return s.fail("no forge {s}", .{name});
             if (!rc.aliasFree(cfg, name, value) or std.ascii.eqlIgnoreCase(value, name))
                 return s.fail("{s} names another forge already, or is its name", .{value});
-            if (!self.editRepoConfig(ia, &.{rc.aliasEdit(name, value)})) return;
+            // `[mirrors]` settings naming the old alias follow it.
+            const edits = rc.aliasEdits(ia, cfg, name, value) catch
+                return s.fail("out of memory", .{});
+            if (!self.editRepoConfig(ia, edits)) return;
             // Its IDs show with it from now on.
             self.loadTeamViews();
             self.openMirrorSetup(.{ .mirror = name });

@@ -136,10 +136,14 @@ pub const Repository = struct {
     owner: []const u8,
     name: []const u8,
     /// Named the way upstream names it (`import`, `export`, provider
-    /// `sync`, with `--url` for an instance): its IDs are written without
-    /// the instance, as upstream writes them, and such IDs are its own on
-    /// any instance. A mirror's (`.gitissuez`) carry the instance.
+    /// `sync`, with `--url` for an instance): IDs without the instance,
+    /// as upstream writes them, are its own on any instance.
     upstream_ids: bool = false,
+    /// Off the default instance, writes its IDs without the instance too,
+    /// so upstream finds them (`export`, provider `sync`). Others carry
+    /// the instance there, so they can't be taken for the default
+    /// instance's (an import, a mirror's).
+    hostless_ids: bool = false,
 
     pub const ParseError = error{InvalidProvider};
 
@@ -233,7 +237,7 @@ pub const Repository = struct {
     }
 
     fn providerPrefix(r: Repository, arena: Allocator) Allocator.Error![]const u8 {
-        return if (r.upstream_ids or std.ascii.eqlIgnoreCase(r.host, r.forge.defaultHost()))
+        return if (r.hostless_ids or std.ascii.eqlIgnoreCase(r.host, r.forge.defaultHost()))
             std.fmt.allocPrint(arena, "{f}", .{r})
         else
             r.canonical(arena);
@@ -774,9 +778,15 @@ test "Repository: IDs with and without an instance" {
     try testing.expectEqual(@as(?u64, null), codeberg.numberOf("forgejo:acme/app#40"));
     try testing.expectEqual(@as(?u64, 41), codeberg.numberOf("forgejo:Acme/app#41"));
     try testing.expectEqual(@as(?u64, 3), codeberg.commentNumber("forgejo:Acme/app#comment-3"));
-    // Named as upstream names it (`--url`): upstream's IDs, either way.
+    // Named as upstream names it (`--url`): upstream's IDs read, either
+    // way; written with the instance unless asked for upstream's.
     var upstream = own;
     upstream.upstream_ids = true;
+    try testing.expectEqualStrings(
+        "forgejo:git.example.com:3000/acme/app#9",
+        try upstream.providerId(a, 9),
+    );
+    upstream.hostless_ids = true;
     try testing.expectEqualStrings("forgejo:acme/app#9", try upstream.providerId(a, 9));
     try testing.expectEqual(@as(?u64, 40), upstream.numberOf("forgejo:acme/app#40"));
     try testing.expectEqual(@as(?u64, 7), upstream.numberOf(id));

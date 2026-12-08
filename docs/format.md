@@ -174,9 +174,14 @@ Format-Version: 1
 - Wherever an ID is taken, a forge ID names an issue too: `gh#40` by the
   `Provider-ID`s (§9) on a mirror `.gitissuez` names, by its alias or
   name; `github:owner/repo#40` by a `Provider-ID` itself; `#40` on the
-  default mirror (the only one, or `[mirrors] default`). Several issues
-  can carry one forge ID (two imports of one remote issue): it names them
-  all.
+  default mirror (the only one, or `[mirrors] default`). An issue with
+  several `Provider-ID`s of one repository (exported again after a
+  transfer) has the one its history added last as its number there; the
+  earlier ones name nothing any more. Several issues can carry one forge
+  ID (two imports of one remote issue, or a `Provider-ID` anyone wrote):
+  it names them all, so a lookup by it fails and names them, and each is
+  reported as a problem (`duplicate_forge_id`, `ls --problems`). Deleted
+  issues don't count while another has it.
 - References (`X-Parent`, `X-Blocked-By`, `X-Milestone-Id`) are full UUIDs.
   Whether the target exists, cycles and depth are questions across issues,
   answered when reading (the projection, `ls --problems`, `tree`), never by
@@ -370,8 +375,9 @@ Writers that link a milestone also write `Milestone: <name>`, so upstream,
 which only knows `Milestone`, shows the name. Renaming the milestone
 restates it on every issue that links it with `X-Milestone-Id` and has
 another name written: a `Rename milestone` commit with `Milestone: <new
-name>`, in the same transaction as the milestone's. Issues that inherit
-have none to restate. Readers name a linked milestone by its catalog
+name>`, in the same transaction as the milestone's, also when it is
+completed at once. Renaming it to the name it has restates whatever still
+has another one. Issues that inherit have none to restate. Readers name a linked milestone by its catalog
 name either way, and use the `Milestone` text only where there is no
 link or it doesn't resolve. Clearing it
 (`none`, or `inherit` without an ID) writes `Milestone: ` empty. A plain
@@ -544,11 +550,13 @@ the next sync. Milestones have the same refs, with `milestones` in place of
   issue's root and `Provider-Comment-ID` (`github:owner/repo#comment-34`)
   on each imported comment, so each re-imports the other's imports
   without duplicates. They name no instance: `forgejo:owner/repo` is
-  codeberg.org's, or with upstream's `--url` another one's, as both tools
-  write it for import and export. A mirror off the default instance
-  ([mirror.md](mirror.md)) writes the instance into its IDs,
+  codeberg.org's, or with upstream's `--url` another one's, as upstream
+  writes it for import and export, and this tool for export there. This
+  tool's import and a mirror ([mirror.md](mirror.md)) off the default
+  instance write the instance into their IDs,
   `forgejo:git.example.com/owner/repo#12`, so two instances with the same
   repository can't be mixed up; upstream doesn't read those as its own.
+  An import with `--url` still reads upstream's IDs there as its own.
   An ID without an instance matches its owner and name as written
   (GitHub's ignoring case, as github.com does). This tool also restates
   `Provider-ID` on the state

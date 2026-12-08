@@ -306,7 +306,7 @@ pub fn open(s: *AppState, p: *MirrorSetup) Action {
     if (p.selected >= p.rows.len) return .none;
     switch (p.rows[p.selected]) {
         .add => return .{ .mirror_setup = .add_start },
-        .mirror => |m| openActions(s, m),
+        .mirror => |m| openActions(s, m, p.mirrorCount()),
         .setting => |st| openSetting(s, p, st),
         .add_people => return .{ .mirror_setup = .add_people },
         .add_person => modal.openPrompt(
@@ -458,33 +458,34 @@ fn issueDefault(st: rc.IssueSetting) []const u8 {
     return if (d.len > 0) d else "every day";
 }
 
-fn openActions(s: *AppState, m: MirrorSetup.Mirror) void {
+/// `count`: the forges; with one, it is the default anyway.
+fn openActions(s: *AppState, m: MirrorSetup.Mirror, count: usize) void {
     const name = s.fmtInput("{s}", .{m.name});
     const is_default = m.is_default;
     const trusted = m.trusted;
     const ids_shown = m.shown;
     s.closeModal();
     const a = s.modalArena();
-    const options = a.alloc(modal.Menu.Option, 6) catch return s.fail("out of memory", .{});
-    options[0] = .{
+    const all = a.alloc(modal.Menu.Option, 6) catch return s.fail("out of memory", .{});
+    all[0] = .{
         .label = if (is_default) "The default: issues go there" else "Make it the default",
         .value = "default",
         .current = is_default,
     };
-    options[1] = if (trusted)
+    all[1] = if (trusted)
         .{ .label = "Stop trusting it in this clone", .value = "untrust" }
     else
         .{ .label = "Trust it in this clone", .value = "trust" };
-    options[2] = .{ .label = "Change its URL…", .value = "url" };
-    options[3] = .{ .label = "Its alias (gh in gh#40)…", .value = "alias" };
-    options[4] = if (ids_shown)
+    all[2] = .{ .label = "Change its URL…", .value = "url" };
+    all[3] = .{ .label = "Its alias (gh in gh#40)…", .value = "alias" };
+    all[4] = if (ids_shown)
         .{ .label = "Hide its issue IDs here (v)", .value = "hide" }
     else
         .{ .label = "Show its issue IDs here (v)", .value = "show" };
-    options[5] = .{ .label = "Remove it…", .value = "remove" };
+    all[5] = .{ .label = "Remove it…", .value = "remove" };
     s.openModal(.{ .menu = .{
         .title = std.fmt.allocPrint(a, "Forge {s}", .{name}) catch "",
-        .options = options,
+        .options = if (count > 1) all else all[1..],
         .purpose = .{ .mirror = .{ .actions = a.dupe(u8, name) catch "" } },
     } });
 }

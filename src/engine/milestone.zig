@@ -16,6 +16,7 @@ const std = @import("std");
 const stableSort = @import("../sort.zig").stable;
 const Allocator = std.mem.Allocator;
 const object = @import("../backend/object.zig");
+const RefUpdate = @import("../backend/contract.zig").RefUpdate;
 const trailers = @import("../format/trailers.zig");
 const fields_fmt = @import("../format/fields.zig");
 const uuid_fmt = @import("../format/uuid.zig");
@@ -423,39 +424,35 @@ pub fn Catalog(comptime B: type) type {
                 break :blk try trailers.build(arena, split.subject, split.body, tl.items);
             };
             const name = try repo_mod.milestoneRefName(arena, id);
-            // Read before anything is written: a write lands whole or not.
-            const restate = if (spec.name) |n|
-                try self.restatements(arena, id, n, spec.author)
-            else
-                &.{};
-            if (spec.status == .completed) {
-                const tip = try self.repo.appendMilestone(
+            const new_name = spec.name orelse {
+                if (spec.status == .completed) return self.repo.appendMilestone(
                     arena,
                     name,
                     spec.author,
                     spec.expect,
                     CompleteBuilder{ .catalog = self, .id = id, .text = message },
                 );
-                // Completing and renaming at once: the issues right after,
-                // in a transaction of their own (the completion's guards
-                // pin the issues the restatements write).
-                if (restate.len > 0) _ = try self.restater().editBatch(arena, restate, .{});
-                return tip;
-            }
-            if (restate.len == 0) {
                 const fixed: R.FixedEdit = .{ .text = message };
                 return self.repo.appendMilestone(arena, name, spec.author, spec.expect, fixed);
-            }
+            };
+            // A rename, completing too or not: the milestone's commit and
+            // the issues' restatements in one transaction, the restatements
+            // found afresh on every attempt.
             var tip: Oid = undefined;
+            var guard: repo_mod.Guarded.Bump = undefined;
             const more: OneCommit = .{
                 .catalog = self,
+                .id = id,
                 .name = name,
                 .text = message,
                 .author = spec.author,
                 .expect = spec.expect,
+                .complete = spec.status == .completed,
+                .restate = new_name,
                 .tip = &tip,
+                .guard = &guard,
             };
-            _ = try self.restater().editBatchWith(arena, restate, more);
+            _ = try self.restater().editBatchWith(arena, &.{}, more);
             return tip;
         }
 
@@ -473,8 +470,8 @@ pub fn Catalog(comptime B: type) type {
         /// After a rename, `Milestone: <name>` on every issue that links
         /// the milestone and still has another name written, so upstream,
         /// which knows only that text, shows the new one (format.md §6).
-        /// Written with the rename, in one transaction (with a completion,
-        /// right after it).
+        /// Written with the rename, in one transaction. Each expects the
+        /// issue as read: a change in between retries the rename.
         fn restatements(
             self: Self,
             arena: Allocator,
@@ -494,40 +491,81 @@ pub fn Catalog(comptime B: type) type {
                         .milestone = .{ .text = name },
                         .message = "Rename milestone",
                         .author = author,
+                        .expect = issue.tip,
                     },
                 });
             }
             return edits.items;
         }
 
-        /// A milestone's commit in an issue batch's transaction.
+        /// A rename's commit in an issue batch's transaction, with the
+        /// restatements as the batch's edits and, completing too, the
+        /// completion's guards. Not written when it changes nothing.
         const OneCommit = struct {
             catalog: Self,
+            id: []const u8,
             name: []const u8,
             text: []const u8,
             author: ?repo_mod.Signature,
             expect: ?Oid,
+            complete: bool,
+            /// The new name, restated on the issues.
+            restate: []const u8,
             /// The new tip, of the last attempt.
             tip: *Oid,
+            /// The milestone's guard ref, read before the issues: an issue
+            /// linked after that moves it, and the attempt is retried.
+            guard: *repo_mod.Guarded.Bump,
+
+            pub fn edits(c: OneCommit, arena: Allocator) Error![]const R.BatchEdit {
+                c.guard.* = try c.catalog.repo.readGuardRef(arena, c.id);
+                return c.catalog.restatements(arena, c.id, c.restate, c.author);
+            }
 
             pub fn ops(
                 c: OneCommit,
                 arena: Allocator,
-                out: *std.ArrayList(@import("../backend/contract.zig").RefUpdate),
+                out: *std.ArrayList(RefUpdate),
             ) Error!void {
                 const repo = c.catalog.repo;
                 const tip = (try repo.backend.resolveRef(c.name)) orelse
                     return error.ReferenceNotFound;
                 if (c.expect) |want| if (!want.eql(tip)) return error.VersionMismatch;
                 // Loaded like any write's, for the history limits.
-                _ = try repo.load(arena, .{ .name = c.name, .tip = tip });
+                const commits = try repo.loadCommits(arena, tip);
+                const ref: repo_mod.IssueRef = .{ .name = c.name, .tip = tip };
+                const current = try issue_model.materialize(arena, ref.id(), tip, commits);
                 const message = try repo.stampAuthor(arena, c.text);
                 const who = try repo.identity(arena, c.author);
+                const guard = c.guard.*;
+                const pin: RefUpdate = .{ .name = guard.name, .op = .{ .verify = guard.old } };
+                c.tip.* = tip;
+                if (try issue_model.changesNothing(arena, commits, tip, .{
+                    .oid = .{ .object_format = tip.object_format, .bytes = @splat(0) },
+                    .parents = &.{tip},
+                    .author = who.author,
+                    .committer = who.committer,
+                    .message = message,
+                })) return out.append(arena, pin);
+                // Its issues pinned. Its own read of the guard ref is later
+                // than ours, which is the one moved below.
+                const members: []const RefUpdate = if (c.complete) (try (CompleteBuilder{
+                    .catalog = c.catalog,
+                    .id = c.id,
+                    .text = c.text,
+                }).guard(arena, current)).verify else &.{};
                 c.tip.* = try repo.writeCommit(arena, &.{tip}, who, message);
                 try out.append(
                     arena,
                     .{ .name = c.name, .op = .{ .update = .{ .new = c.tip.*, .old = tip } } },
                 );
+                try out.appendSlice(arena, members);
+                // Completing moves the guard ref, as `CompleteBuilder` does.
+                const move: RefUpdate = .{
+                    .name = guard.name,
+                    .op = repo_mod.moveOp(guard.old, c.tip.*),
+                };
+                try out.append(arena, if (c.complete) move else pin);
             }
 
             pub fn moved(c: OneCommit) Error!bool {
@@ -588,7 +626,7 @@ pub fn Catalog(comptime B: type) type {
             pub fn ops(
                 c: DueCommits,
                 arena: Allocator,
-                out: *std.ArrayList(@import("../backend/contract.zig").RefUpdate),
+                out: *std.ArrayList(RefUpdate),
             ) Error!void {
                 const repo = c.catalog.repo;
                 for (c.dues, c.tips) |d, *new| {
@@ -675,7 +713,7 @@ pub fn Catalog(comptime B: type) type {
                 }
                 const issues = try c.catalog.repo.loadForGuards(arena);
                 const proj = try c.catalog.projectWith(arena, issues, known, null);
-                var verify: std.ArrayList(@import("../backend/contract.zig").RefUpdate) = .empty;
+                var verify: std.ArrayList(RefUpdate) = .empty;
                 for (proj.issues, proj.milestone, 0..) |issue, m, i| {
                     if (issue.deleted) continue;
                     if (!std.mem.eql(u8, m orelse continue, c.id)) continue;
@@ -1012,12 +1050,105 @@ test "a rename restates Milestone under a policy that refuses milestone edits" {
     const cat = Catalog(GitSim).fromRepo(repo);
     _ = try cat.edit(arena, v1.id, .{ .name = "v1.0" }, .{});
     try testing.expectEqualStrings("v1.0", (try loadIssue(repo, arena, a.id)).field("Milestone").?);
-    // Renamed and completed at once: the issues right after.
+    // Renamed and completed at once: in the same transaction.
     _ = try cat.edit(arena, done.id, .{ .name = "shipped", .status = .completed }, .{});
     try testing.expectEqualStrings(
         "shipped",
         (try loadIssue(repo, arena, b.id)).field("Milestone").?,
     );
+}
+
+const RacingSim = @import("racing_sim.zig").RacingSim;
+
+fn milestoneText(repo: anytype, a: Allocator, id: []const u8) ![]const u8 {
+    return (try loadIssue(repo, a, id)).field("Milestone") orelse "";
+}
+
+test "a rename finds its restatements again when an issue is linked or relinked meanwhile" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(55);
+    const cat0 = Catalog(GitSim).init(sim);
+    const v1 = try cat0.create(arena, .{ .name = "v1" }, .{});
+    const w = try cat0.create(arena, .{ .name = "w" }, .{});
+    const a = try repo.create(arena, .{ .title = "A", .milestone = .linked(v1.id) }, .{});
+    const b = try repo.create(arena, .{ .title = "B" }, .{});
+
+    // B is linked between the rename's read and its write, with the old
+    // name: the guard ref moved, the retry restates B too.
+    var racing: RacingSim = .{ .sim = sim, .race = .{
+        .ref = try refOf(arena, b.id),
+        .message = "",
+        .link_to = v1.id,
+    } };
+    const cat = Catalog(RacingSim).init(&racing);
+    _ = try cat.edit(arena, v1.id, .{ .name = "v1.0" }, .{});
+    try testing.expect(racing.race == null);
+    const lb = try loadIssue(repo, arena, b.id);
+    try testing.expectEqualStrings(v1.id, lb.milestone_id.?);
+    try testing.expectEqualStrings("v1.0", lb.field("Milestone").?);
+    try testing.expectEqualStrings("v1.0", (try loadIssue(repo, arena, a.id)).field("Milestone").?);
+
+    // A moves to w meanwhile: the retry leaves it alone, named for w.
+    racing.race = .{ .ref = try refOf(arena, a.id), .message = "", .link_to = w.id };
+    _ = try cat.edit(arena, v1.id, .{ .name = "v1.1" }, .{});
+    try testing.expect(racing.race == null);
+    const la = try loadIssue(repo, arena, a.id);
+    try testing.expectEqualStrings(w.id, la.milestone_id.?);
+    try testing.expectEqualStrings("w", la.field("Milestone").?);
+    try testing.expectEqualStrings("v1.1", (try loadIssue(repo, arena, b.id)).field("Milestone").?);
+    try testing.expectEqualStrings("v1.1", (try cat0.find(arena, v1.id)).?.name);
+}
+
+test "rename and complete: one transaction, retried from fresh state" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(56);
+    const cat0 = Catalog(GitSim).init(sim);
+    const v1 = try cat0.create(arena, .{ .name = "v1" }, .{});
+    const a = try repo.create(arena, .{ .title = "A", .milestone = .linked(v1.id) }, .{});
+    const b = try repo.create(arena, .{ .title = "B" }, .{});
+    const open = try repo.create(arena, .{ .title = "Open" }, .{});
+    for ([_][]const u8{ a.id, b.id }) |id| {
+        _ = try repo.setState(arena, try refOf(arena, id), .{ .state = .closed }, .{});
+    }
+
+    // Open work linked meanwhile: neither the completion nor the rename
+    // nor any restatement is written.
+    const before = try loadIssue(repo, arena, a.id);
+    var racing: RacingSim = .{ .sim = sim, .race = .{
+        .ref = try refOf(arena, open.id),
+        .message = "",
+        .link_to = v1.id,
+    } };
+    const cat = Catalog(RacingSim).init(&racing);
+    try testing.expectError(
+        error.OpenWorkInMilestone,
+        cat.edit(arena, v1.id, .{ .name = "shipped", .status = .completed }, .{}),
+    );
+    const m = (try cat0.find(arena, v1.id)).?;
+    try testing.expectEqualStrings("v1", m.name);
+    try testing.expectEqual(fields_fmt.MilestoneStatus.open, m.status);
+    try testing.expect((try loadIssue(repo, arena, a.id)).tip.eql(before.tip));
+
+    // Closed work linked meanwhile: restated with the rest.
+    _ = try repo.edit(arena, try refOf(arena, open.id), .{ .milestone = .{ .link = .none } }, .{});
+    racing.race = .{ .ref = try refOf(arena, b.id), .message = "", .link_to = v1.id };
+    _ = try cat.edit(arena, v1.id, .{ .name = "shipped", .status = .completed }, .{});
+    try testing.expect(racing.race == null);
+    const done = (try cat0.find(arena, v1.id)).?;
+    try testing.expectEqualStrings("shipped", done.name);
+    try testing.expectEqual(fields_fmt.MilestoneStatus.completed, done.status);
+    for ([_][]const u8{ a.id, b.id }) |id| {
+        try testing.expectEqualStrings("shipped", try milestoneText(repo, arena, id));
+    }
+
+    // A rerun repairs a text left behind, here written by hand.
+    _ = try repo.edit(arena, try refOf(arena, a.id), .{ .milestone = .{ .text = "old" } }, .{});
+    const tip = done.tip;
+    _ = try cat0.edit(arena, v1.id, .{ .name = "shipped", .status = .completed }, .{});
+    try testing.expectEqualStrings("shipped", try milestoneText(repo, arena, a.id));
+    try testing.expect((try cat0.find(arena, v1.id)).?.tip.eql(tip)); // nothing to change there
 }
 
 test "milestone guards: retired, inherited work, damaged issues" {

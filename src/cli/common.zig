@@ -515,7 +515,14 @@ pub fn resolveOne(
             return null;
         },
         .many => |matches| {
-            err.print("error: ambiguous issue prefix '{s}', matches:\n", .{prefix}) catch {};
+            // Two issues claim one forge issue: more of it can't tell them apart.
+            if (issuez.forge_ids.isForgeId(prefix)) err.print(
+                "error: '{s}' names {d} issues; name one by its ID:\n",
+                .{ prefix, matches.len },
+            ) catch {} else err.print(
+                "error: ambiguous issue prefix '{s}', matches:\n",
+                .{prefix},
+            ) catch {};
             for (matches) |m| {
                 const title = if (repo.load(arena, m)) |issue| issue.title else |_| "?";
                 err.print("  {s}  {s}\n", .{ issuez.format.uuid.shortId(m.id()), title }) catch {};
@@ -750,6 +757,10 @@ pub const Extras = struct {
                 err.writeAll("error: --field value must be one line\n") catch {};
                 return null;
             }
+            if (issuez.model.issue.hostKeyRefusal(v[0..eq])) |why| {
+                err.print("error: --field {s}: {s}\n", .{ v[0..eq], why }) catch {};
+                return null;
+            }
             x.fields.append(arena, .{ .key = v[0..eq], .value = v[eq + 1 ..] }) catch return null;
             return true;
         }
@@ -765,3 +776,20 @@ pub const Extras = struct {
         return false;
     }
 };
+
+test "Extras: --field takes host fields; X-Number is retired" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&buffer);
+    var x: Extras = .{};
+    var args: Args = .{ .list = &.{ "X-Team=core", "X-Number=5" } };
+    try std.testing.expect(x.parse(arena.allocator(), &err, &args, "--field").?);
+    try std.testing.expect(x.parse(arena.allocator(), &err, &args, "--field") == null);
+    try std.testing.expectEqual(@as(usize, 1), x.fields.items.len);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        err.buffered(),
+        "error: --field X-Number: X-Number is retired",
+    ));
+}
