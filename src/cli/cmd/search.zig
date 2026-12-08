@@ -66,7 +66,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         }) catch return common.oom(ctx.err);
         if (lines.len == 0) continue;
         if (as_json) {
-            writeMatch(&s, arena, issue, lines, repo.doneStates(), ctx.mirrors()) catch |e|
+            writeMatch(&s, arena, issue, lines, repo.doneStates(), ctx.sources()) catch |e|
                 return json.failed(ctx.err, e);
             continue;
         }

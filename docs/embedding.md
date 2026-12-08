@@ -70,8 +70,10 @@ for (size_t k = 0; k < issuez_issue_label_count(issue); k++) { /* ... */ }
 Fields may be added at the end of the record in later versions, which is
 safe because the library owns the memory: read through the pointer and
 never copy or allocate one. An absent string is `{NULL, 0}`, an absent date
-zero; the others say so (`has_number`, `has_estimate_minutes`, `closed_by`
-NULL, `has_status_changed`).
+zero; the others say so (`has_estimate_minutes`, `closed_by` NULL,
+`has_status_changed`). An issue's numbers are a list,
+`issuez_issue_number_count` and `issuez_issue_number_at`: each an
+`issuez_number`, a `Provider-ID`'s `provider` and `number`.
 
 For an external image store, open with `issuez_opt_attachment_store(0)`,
 then prepare an image:

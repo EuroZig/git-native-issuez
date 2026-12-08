@@ -97,6 +97,6 @@ func Example_query() {
 		Limit:     50,
 	})
 	for _, i := range page.Issues {
-		fmt.Println(i.Number, i.Title)
+		fmt.Println(i.ID[:7], i.Title)
 	}
 }

@@ -73,7 +73,6 @@ func run() error {
 	defer r.Close()
 
 	policy := issuez.PushPolicy{
-		AllowNumbers:        config("allowNumbers") == "true",
 		HostRepository:      config("hostRepository"),
 		AllowPurge:          config("allowPurge") == "true",
 		ObjectDir:           os.Getenv("GIT_OBJECT_DIRECTORY"),

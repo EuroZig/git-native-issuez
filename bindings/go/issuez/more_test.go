@@ -231,10 +231,12 @@ func TestRepo_PushCheck(t *testing.T) {
 		{
 			name: "client number",
 			setup: func(t *testing.T, f *pushFix) ([]issuez.RefUpdate, issuez.PushPolicy) {
-				// X-Number, as clients before 0.8.0 wrote it.
+				// The host's number, given by the client.
 				w := create(t, f.client, "Numbered")
-				trailerCommit(t, f.clientDir, w.ID, "Number\n\nX-Number: 5")
-				return []issuez.RefUpdate{f.update(t, issueRef(w.ID))}, f.policy()
+				trailerCommit(t, f.clientDir, w.ID, "Number\n\nProvider-ID: issuez:issues.example.org/app#5")
+				p := f.policy()
+				p.HostRepository = "issuez:issues.example.org/app"
+				return []issuez.RefUpdate{f.update(t, issueRef(w.ID))}, p
 			},
 			want: []verdict{{Action: issuez.PushCreate, Kind: issuez.KindIssue, Problem: issuez.ProblemReadOnlyField}},
 		},
@@ -311,7 +313,7 @@ func TestRepo_PushCheck(t *testing.T) {
 		w := create(t, f.client, "Heated")
 		write(t, f.client, w.ID, new(issuez.Edit).SetLocked(true, "heated"), ada)
 		hosted := f.policy()
-		hosted.HostRepository = "forgejo:git.example.com/acme/app"
+		hosted.HostRepository = "issuez:issues.example.org/app"
 		vs, err := f.server.PushCheck(ctx, []issuez.RefUpdate{f.update(t, issueRef(w.ID))}, hosted)
 		if err != nil || !vs[0].NeedsNumber || vs[0].CommitCount != 2 || len(vs[0].Entries) != 2 ||
 			vs[0].Entries[0].Kind != issuez.EntryCreated || vs[0].ID != w.ID {
@@ -323,13 +325,12 @@ func TestRepo_PushCheck(t *testing.T) {
 		if err != nil || !vs[0].TouchesLocked || vs[0].CommitCount != 1 {
 			t.Errorf("locked issue: %v %+v", err, vs)
 		}
-		p := f.policy()
-		p.AllowNumbers = true
+		// X-Number, as clients before 0.8.0 wrote it: passes, and does nothing.
 		n := create(t, f.client, "Numbered")
 		trailerCommit(t, f.clientDir, n.ID, "Number\n\nX-Number: 7")
-		vs, err = f.server.PushCheck(ctx, []issuez.RefUpdate{f.update(t, issueRef(n.ID))}, p)
-		if err != nil || vs[0].NeedsNumber {
-			t.Errorf("numbered by the client: %v %+v", err, vs)
+		vs, err = f.server.PushCheck(ctx, []issuez.RefUpdate{f.update(t, issueRef(n.ID))}, hosted)
+		if err != nil || !vs[0].Accept || len(vs[0].Problems) != 0 || !vs[0].NeedsNumber {
+			t.Errorf("X-Number: %v %+v", err, vs)
 		}
 		if vs, err := f.server.PushCheck(ctx, nil, f.policy()); err != nil || len(vs) != 0 {
 			t.Errorf("empty push: %v %+v", err, vs)

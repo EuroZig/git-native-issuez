@@ -40,9 +40,9 @@ Conventions:
 {
   "id": "bd787fc5-d633-489d-b44f-c93a8f1dba8a",
   "short_id": "bd787fc",
-  "forge_ids": [
-    { "mirror": "github", "label": "gh", "id": "gh#40", "number": 40,
-      "url": "https://github.com/acme/app/issues/40" }
+  "numbers": [
+    { "provider": "issuez:flow-control.dev/app", "number": 12 },
+    { "provider": "github:acme/app", "number": 40 }
   ],
   "title": "Login broken",
   "state": "open",
@@ -80,13 +80,21 @@ Conventions:
 }
 ```
 
-- `forge_ids` are the issue's IDs on the forges `.gitissuez` mirrors it to
-  ([config.md](config.md)), from the `Provider-ID`s in its history, in the
-  order `.gitissuez` lists the mirrors: `mirror` is the mirror's name,
-  `label` its alias or else its name, `id` the two as shown (`gh#40`),
-  `number` the issue's number there and `url` its page: of several
-  `Provider-ID`s of one repository, the one added last. Empty without
-  `.gitissuez` or when the issue isn't on a mirror yet.
+- `numbers` are the issue's numbers on forges and issuez-hosts: each
+  `Provider-ID` in its history (format.md §9), once, split at the `#`,
+  `provider` as written. They are the same in every clone: `.gitissuez`
+  ([config.md](config.md)) only orders them, its sources first (hosts,
+  then mirrors, each in its order), then the others in the order of the
+  history. No source is left out, and no alias appears: `gh#40` is for
+  display, and a script that wants it maps `provider` to a source's `url`.
+  Empty when the issue has none. A forge's `provider` names its instance
+  (`forgejo:git.example.com/acme/app`) unless the instance is the forge's
+  default: `forgejo:acme/app` is Codeberg's, `gitea:acme/app` gitea.com's,
+  as a mirror's `url` and an import write them. The exception is an export
+  or `sync <provider>` with `--url`: it writes IDs without the instance,
+  as upstream does, so the history doesn't say which instance they are
+  on. Two such instances with the same `owner/repo` give the same
+  `provider`.
 - `assignee` is the email, also for the `<uuid> <email>` form.
   `assignees` lists everyone assigned, by email (format.md §3); `assignee`
   is one of them, usually the first, `null` when there are none.
@@ -95,10 +103,9 @@ Conventions:
   (a rename before 0.8.0, or one a client before it made). Without a link, or one that names no milestone, it
   is the text as written. `effective_milestone_id` follows `inherit` up the
   parent chain, and `effective_milestone` is its name.
-- `number` is the issue's number on the default mirror's forge (the only
-  mirror in `.gitissuez`, or `[mirrors] default`), what `#n` names; `null`
-  when it isn't there or there is no default. `forge_ids` has every
-  forge's. `X-Number`, which clients before 0.8.0 wrote, isn't read for it.
+- `X-Number`, which clients before 0.8.0 wrote, isn't one of the
+  `numbers`. `number` and `forge_ids`, which 0.8.0 gave, are gone: they
+  depended on each clone's `.gitissuez`.
   `locked`, `lock_reason` and `ref` are `X-Locked`,
   `X-Lock-Reason` and `X-Ref`.
 - `rank` is `X-Rank`, the issue's key in an order set by hand, as on the

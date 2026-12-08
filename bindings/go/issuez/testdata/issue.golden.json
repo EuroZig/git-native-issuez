@@ -1,8 +1,7 @@
 {
   "ID": "<issue>",
   "Tip": "<oid>",
-  "Number": 0,
-  "ForgeIDs": null,
+  "Numbers": null,
   "FormatVersion": "1",
   "CommitCount": 5,
   "Title": "Golden",

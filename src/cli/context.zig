@@ -50,6 +50,12 @@ pub fn Context(comptime B: type) type {
             return if (ctx.repo_config) |c| c.mirrors else &.{};
         }
 
+        /// `.gitissuez`'s sources of numbers, its hosts then its mirrors:
+        /// what an issue's IDs are shown with.
+        pub fn sources(ctx: *const Self) []const @import("issuez").repo_config.Mirror {
+            return if (ctx.repo_config) |c| c.sources else &.{};
+        }
+
         /// A date as typed (`2026-12-01`, `today`, `+3d`, `fri`, `eom`).
         /// Null when it isn't one.
         pub fn date(ctx: *Self, text: []const u8) ?@import("issuez").format.fields.Date {

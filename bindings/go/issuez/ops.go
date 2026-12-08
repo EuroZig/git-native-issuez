@@ -328,7 +328,7 @@ func (e *Edit) RankAfter(id string) *Edit {
 func (e *Edit) SetDeleted(deleted bool) *Edit { return e.num(VerbSet, FieldDeleted, b2i(deleted)) }
 
 // SetNumber is refused (ProblemReadOnlyField): X-Number isn't written any
-// more; an issue's numbers are its forge IDs (Issue.ForgeIDs).
+// more; an issue's numbers are its Provider-IDs (Issue.Numbers).
 //
 // Deprecated: kept so code that calls it builds.
 func (e *Edit) SetNumber(n uint64) *Edit { return e.num(VerbSet, FieldNumber, int64(n)) }
@@ -427,11 +427,12 @@ func (e *Edit) SetOriginal(author, id string) *Edit {
 	return e.add(op{verb: VerbSet, target: targetOriginalID, str: id})
 }
 
-// SetProviderID records the issue's number on a forge, a Provider-ID
-// ("forgejo:git.example.com/o/r#12"): on Create on the root; alone in an
-// Update, a "Record export to <forge> #12" commit. How a host numbers its
+// SetProviderID records the issue's number on a forge or an issuez-host, a
+// Provider-ID ("forgejo:git.example.com/o/r#12", "issuez:<hostname>/<repo>#12"):
+// on Create on the root; alone in an Update, a "Record export to <forge> #12"
+// commit, or "Number the issue #12 on <hostname>". How a host numbers its
 // issues (PushPolicy.HostRepository, PushVerdict.NeedsNumber). A github:,
-// gitea: or forgejo: ID must name a repository and a number; another
+// gitea:, forgejo: or issuez: ID must name a repository and a number; another
 // tracker's ("gitlab:group/app#3") is written as given.
 func (e *Edit) SetProviderID(id string) *Edit {
 	return e.add(op{verb: VerbSet, target: targetProviderID, str: id})

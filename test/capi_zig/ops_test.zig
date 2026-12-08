@@ -134,7 +134,7 @@ test "issuez_ops_validate: each kind of mistake, at its op" {
         const good = switch (case[0]) {
             c.ISSUEZ_LIST_QUERY => c.issuez_q_done(1),
             c.ISSUEZ_LIST_OPEN => c.issuez_opt_pool_size(2),
-            c.ISSUEZ_LIST_PUSH_CHECK => c.issuez_opt_allow_numbers(true),
+            c.ISSUEZ_LIST_PUSH_CHECK => c.issuez_opt_allow_purge(true),
             c.ISSUEZ_LIST_MILESTONE_CREATE => c.issuez_set_name(fixture.str("v1")),
             else => c.issuez_add_label(fixture.str("ok")),
         };

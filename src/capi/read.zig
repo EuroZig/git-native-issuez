@@ -55,7 +55,7 @@ pub const IssueObj = struct {
     labels: []const Str,
     assignees: []const api.Person,
     blockers: []const Str,
-    forge_ids: []const api.ForgeId,
+    numbers: []const api.Number,
     extra: []const ExtraField,
     problems: *rt.ProblemList,
     comments: []const CommentObj,
@@ -111,7 +111,8 @@ fn priorityOf(issue: Issue) api.Priority {
     return if (issue.priority) |p| rt.mirrored(api.Priority, p) else .unknown;
 }
 
-/// Its number on the default mirror's forge (`forge_ids`), if it is there.
+/// Its number on the default source, what `#n` names, if it is there:
+/// `ISSUEZ_SORT_NUMBER`'s key.
 pub fn numberOf(issue: Issue, ctx: Context) ?u64 {
     return issuez.forge_ids.numberOnDefault(ctx.mirrors, issue.provider_ids);
 }
@@ -297,8 +298,6 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .info = .{
             .id = try rt.dupeZ(a, issue.id),
             .tip = rt.oidOf(issue.tip),
-            .has_number = numberOf(issue, ctx) != null,
-            .number = numberOf(issue, ctx) orelse 0,
             .format_version = try rt.optZ(a, issue.format_version),
             .commit_count = @intCast(issue.commit_count),
             .title = try rt.dupeZ(a, issue.title),
@@ -338,7 +337,7 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .labels = try rt.strs(a, issue.labels),
         .assignees = assignees,
         .blockers = try rt.strs(a, issue.blocked_by),
-        .forge_ids = try forgeIdsOf(a, issue, ctx),
+        .numbers = try numbersOf(a, issue, ctx),
         .extra = extra.items,
         .problems = try rt.borrowedProblems(a, problems.items),
         .comments = comments.items,
@@ -349,15 +348,10 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
     };
 }
 
-fn forgeIdsOf(a: Allocator, issue: Issue, ctx: Context) Allocator.Error![]const api.ForgeId {
-    const ids = try issuez.forge_ids.of(a, ctx.mirrors, issue.provider_ids);
-    const out = try a.alloc(api.ForgeId, ids.len);
-    for (ids, out) |x, *o| o.* = .{
-        .mirror = try rt.dupeZ(a, x.mirror),
-        .label = try rt.dupeZ(a, x.label),
-        .number = x.number,
-        .url = try rt.dupeZ(a, x.url),
-    };
+fn numbersOf(a: Allocator, issue: Issue, ctx: Context) Allocator.Error![]const api.Number {
+    const ns = try issuez.forge_ids.numbers(a, ctx.mirrors, issue.provider_ids);
+    const out = try a.alloc(api.Number, ns.len);
+    for (ns, out) |x, *o| o.* = .{ .provider = try rt.dupeZ(a, x.provider), .number = x.number };
     return out;
 }
 
@@ -456,8 +450,8 @@ pub const issuez_issue_assignee_count = IssueReads.count("assignees");
 pub const issuez_issue_assignee_at = IssueReads.refAt("assignees");
 pub const issuez_issue_blocker_count = IssueReads.count("blockers");
 pub const issuez_issue_blocker_at = IssueReads.at("blockers");
-pub const issuez_issue_forge_id_count = IssueReads.count("forge_ids");
-pub const issuez_issue_forge_id_at = IssueReads.refAt("forge_ids");
+pub const issuez_issue_number_count = IssueReads.count("numbers");
+pub const issuez_issue_number_at = IssueReads.refAt("numbers");
 pub const issuez_issue_extra_count = IssueReads.count("extra");
 pub fn issuez_issue_extra_at(
     i: ?*const api.Issue,

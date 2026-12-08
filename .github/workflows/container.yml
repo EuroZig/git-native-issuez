@@ -1,0 +1,93 @@
+# The issuez-host image (container/, docs/hosting.md) for linux/amd64 and
+# linux/arm64, published to the GitHub container registry as
+# ghcr.io/<owner>/issuez-host:
+#
+#   - a push to main: `edge` and `sha-<commit>`;
+#   - a `vX.Y.Z` tag: `X.Y.Z`, `X.Y` and `latest` (a prerelease,
+#     `vX.Y.Z-rc.1`, only its version).
+#
+# A pull request builds and tests the image, and publishes nothing. Every
+# run first drives the amd64 image over real ssh (`zig build
+# test-container`); only then is the image for both CPUs built, from the
+# context `zig build container-context` writes. arm64's `apk add` runs
+# under QEMU; issuez-host itself is cross-compiled by Zig.
+
+name: container
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels its run; main and tags run every push.
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # No Zig cache for a tag: nothing built elsewhere goes into a release.
+      - uses: ./.github/actions/setup
+        with:
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Test the image over ssh
+        run: zig build test-container --summary line
+
+      - name: Write the build context
+        run: zig build container-context --summary line
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          # On the index too: the registry shows the index's.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/issuez-host
+          tags: |
+            type=edge,branch=main
+            type=sha,format=long,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.title=issuez-host
+            org.opencontainers.image.description=issuez repositories over SSH
+          annotations: |
+            org.opencontainers.image.title=issuez-host
+            org.opencontainers.image.description=issuez repositories over SSH
+
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: zig-out/container
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}

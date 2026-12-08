@@ -31,9 +31,10 @@ pub const instructions =
     \\Issues of the git repository, stored in git refs (refs/issues/*) in the
     \\git-native-issue format and shared with `git issue` and every clone.
     \\Issue IDs are UUIDs; a unique prefix (the 7-character short_id, say) is
-    \\enough. An issue's forge ID names it too, wherever an ID is taken: gh#40
-    \\(a .gitissuez mirror's alias or name, as in forge_ids), #40 on the
-    \\default mirror, or a full Provider-ID. Every change is a commit, nothing
+    \\enough. An issue's number names it too, wherever an ID is taken: gh#40
+    \\(a .gitissuez mirror's or host's alias or name), #40 on the default
+    \\source, or a full Provider-ID (an issue's numbers are its provider and
+    \\number pairs). Every change is a commit, nothing
     \\is rewritten. Writes take an optional expect_version (an issue's
     \\`version`): if the issue changed since, the write fails instead of
     \\overwriting. Sync with remotes is not done
@@ -49,16 +50,11 @@ pub const instructions =
 
 pub const Person = struct { name: []const u8, email: []const u8 };
 
-/// An issue's ID on a mirror's forge.
-pub const ForgeId = struct {
-    /// The mirror's name in `.gitissuez`.
-    mirror: []const u8,
-    /// Its alias, else its name.
-    label: []const u8,
-    /// `gh#40`.
-    id: []const u8,
+/// An issue's number on one source: its `Provider-ID`, split at the `#`.
+pub const Number = struct {
+    /// `github:acme/app`, `issuez:flow-control.dev/app`.
+    provider: []const u8,
     number: u64,
-    url: []const u8,
 };
 
 pub const Conflict = struct {
@@ -103,11 +99,9 @@ pub const Issue = struct {
     assignee: ?[]const u8 = null,
     /// Everyone assigned, by email; `assignee` is the first.
     assignees: []const []const u8 = &.{},
-    /// Its number on the default mirror's forge (`forge_ids`), when it
-    /// is there. Kept for scripts; `forge_ids` has every forge's.
-    number: ?u64 = null,
-    /// Its IDs on the forges `.gitissuez` mirrors it to (`gh#40`).
-    forge_ids: []const ForgeId = &.{},
+    /// Every number it has, on forges and issuez-hosts: `.gitissuez`'s
+    /// sources first, in its order.
+    numbers: []const Number = &.{},
     locked: bool = false,
     lock_reason: ?[]const u8 = null,
     /// The branch or tag it is about.
@@ -763,13 +757,13 @@ pub fn Handler(comptime Repos: type) type {
             }
             const cfg = issuez.repo_config.load(B, ctx.arena, backend) catch null;
             // `gh#40` and `#40` name issues by their forge IDs.
-            if (cfg) |c| repo.mirrors = c.mirrors;
+            if (cfg) |c| repo.mirrors = c.sources;
             return .{
                 .backend = backend,
                 .repo = repo,
                 .settings = settings,
                 .policy = policy,
-                .mirrors = if (cfg) |c| c.mirrors else &.{},
+                .mirrors = if (cfg) |c| c.sources else &.{},
             };
         }
 
@@ -1364,19 +1358,16 @@ pub fn Handler(comptime Repos: type) type {
                 );
         }
 
-        fn forgeIds(
+        fn numbersOf(
             arena: Allocator,
-            mirrors: []const issuez.repo_config.Mirror,
+            sources: []const issuez.repo_config.Mirror,
             provider_ids: []const []const u8,
-        ) ![]const ForgeId {
-            const ids = try issuez.forge_ids.of(arena, mirrors, provider_ids);
-            const out = try arena.alloc(ForgeId, ids.len);
-            for (ids, out) |f, *o| o.* = .{
-                .mirror = try text(arena, f.mirror),
-                .label = try text(arena, f.label),
-                .id = try std.fmt.allocPrint(arena, "{f}", .{f}),
-                .number = f.number,
-                .url = try text(arena, f.url),
+        ) ![]const Number {
+            const ns = try issuez.forge_ids.numbers(arena, sources, provider_ids);
+            const out = try arena.alloc(Number, ns.len);
+            for (ns, out) |n, *o| o.* = .{
+                .provider = try text(arena, n.provider),
+                .number = n.number,
             };
             return out;
         }
@@ -1401,8 +1392,7 @@ pub fn Handler(comptime Repos: type) type {
                     if (i.assignee) |a| a.email else i.field("Assignee"),
                 ),
                 .assignees = try emails(arena, i.assignees),
-                .number = issuez.forge_ids.numberOnDefault(s.mirrors, i.provider_ids),
-                .forge_ids = try forgeIds(arena, s.mirrors, i.provider_ids),
+                .numbers = try numbersOf(arena, s.mirrors, i.provider_ids),
                 .locked = i.locked,
                 .lock_reason = try optionalText(arena, i.lock_reason),
                 .ref = try optionalText(arena, i.ref),

@@ -170,10 +170,13 @@ func create(t *testing.T, dir, title string, args ...string) string {
 
 // shown is the part of `git issue show --json` the tests read.
 type shown struct {
-	ID       string  `json:"id"`
-	Title    string  `json:"title"`
-	State    string  `json:"state"`
-	Number   *uint64 `json:"number"`
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	State   string `json:"state"`
+	Numbers []struct {
+		Provider string `json:"provider"`
+		Number   uint64 `json:"number"`
+	} `json:"numbers"`
 	Comments []struct {
 		Subject string `json:"subject"`
 		Text    string `json:"text"`

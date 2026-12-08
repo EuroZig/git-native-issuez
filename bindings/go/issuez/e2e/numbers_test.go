@@ -12,13 +12,13 @@ import (
 	"github.com/EuroZig/git-native-issuez/bindings/go/issuez"
 )
 
-// The hub as a forge: its numbers are Provider-IDs naming it.
-const hubRepository = "forgejo:git.example.com/acme/app"
+// The hub as an issuez-host: its numbers are Provider-IDs naming it.
+const hubRepository = "issuez:hub.example.org/app"
 
 // TestNumbersAfterReceive: with the host's repository in the policy, the
 // hook reports new issues as needing a number; once the push is in, the
 // host records each one's (SetProviderID), and clients that name the hub
-// in .gitissuez see and resolve #N after their next sync.
+// in .gitissuez see and resolve hub#N after their next sync.
 func TestNumbersAfterReceive(t *testing.T) {
 	hub := newHub(t)
 	installHook(t, hub, map[string]string{"hostRepository": hubRepository})
@@ -60,9 +60,11 @@ func TestNumbersAfterReceive(t *testing.T) {
 	for _, c := range []string{ada, bob} {
 		cli(t, c, "sync", "origin")
 		for _, id := range []string{first, second} {
-			s := show(t, c, "#"+strconv.FormatUint(numbers[id], 10))
-			if s.ID != id || s.Number == nil || *s.Number != numbers[id] {
-				t.Errorf("#%d in %s: %+v", numbers[id], filepath.Base(c), s)
+			want := "hub#" + strconv.FormatUint(numbers[id], 10)
+			s := show(t, c, want)
+			if s.ID != id || len(s.Numbers) != 1 || s.Numbers[0].Provider != hubRepository ||
+				s.Numbers[0].Number != numbers[id] {
+				t.Errorf("%s in %s: %+v", want, filepath.Base(c), s)
 			}
 		}
 	}
@@ -90,11 +92,11 @@ func TestNumbersAfterReceive(t *testing.T) {
 	}
 }
 
-// mirrorHub names the hub as the client's only forge in .gitissuez, so
-// #N is the hub's number.
+// mirrorHub names the hub as the client's issuez-host in .gitissuez, so
+// hub#N is the hub's number.
 func mirrorHub(t *testing.T, dir string) {
 	t.Helper()
-	cfg := "[mirror \"hub\"]\n\turl = " + hubRepository + "\n"
+	cfg := "[host \"hub\"]\n\turl = " + hubRepository + "\n"
 	if err := os.WriteFile(filepath.Join(dir, ".gitissuez"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}

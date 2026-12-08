@@ -800,6 +800,17 @@ fn dec(arena: Allocator, s: []const u8) State.ParseError![]const u8 {
     return out.items;
 }
 
+/// A mirror's name, as `refs/issuez-mirror/<name>` takes it.
+pub fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_name) return false;
+    if (name[0] == '.' or name[0] == '-') return false;
+    for (name) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
+        else => return false,
+    };
+    return !std.mem.endsWith(u8, name, ".lock") and std.mem.find(u8, name, "..") == null;
+}
+
 /// `refs/issuez-mirror/<name>` on a backend: load, and save by
 /// compare-and-swap.
 pub fn Store(comptime B: type) type {
@@ -822,16 +833,6 @@ pub fn Store(comptime B: type) type {
         pub fn init(backend: *B, name: []const u8) Error!Self {
             if (!validName(name)) return error.InvalidMirrorName;
             return .{ .backend = backend, .name = name };
-        }
-
-        pub fn validName(name: []const u8) bool {
-            if (name.len == 0 or name.len > max_name) return false;
-            if (name[0] == '.' or name[0] == '-') return false;
-            for (name) |c| switch (c) {
-                'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
-                else => return false,
-            };
-            return !std.mem.endsWith(u8, name, ".lock") and std.mem.find(u8, name, "..") == null;
         }
 
         /// `refs/issuez-mirror/<name>`.

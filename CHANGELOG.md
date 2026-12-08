@@ -8,8 +8,76 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `git issue sync` and `git issue push` show what the server says while it
+  takes a push, its `remote:` lines, as `git push` does. A hook's notice,
+  such as issuez-host's "Registered your key", was lost before.
+- `issuez-host` serves repositories over SSH, from a container:
+  `ghcr.io/eurozig/issuez-host` for amd64 and arm64 (`latest`, each
+  release's `X.Y.Z`, and `edge` from main), or `zig build container`.
+  Anyone can read. A key's first push registers it with the one email of
+  its commits, and the pre-receive hook applies each repository's policy to
+  every push: who may create, comment, change which fields, and so on. Attachments travel over the same ssh, with git-lfs 3.0 or later on
+  the client. People manage their keys and emails over ssh, and admins ban
+  emails and domains. See [docs/hosting.md](docs/hosting.md).
+- `issuez-host` gives each new issue a number after it accepts a push, as
+  `Provider-ID: issuez:<hostname>/<repo>#12`, a source of its own beside
+  the forges' numbers: a repository with a mirror is numbered too, and the
+  two never collide. The pusher sees `remote: issues.example.org#12 is
+  issue 3f9a1c2 (Crash on start)`, and the next `git issue sync` fetches
+  the number. A number is never used again, not even after its issue is
+  purged, and nobody else, not even an admin, can push one. The hostname
+  names the server for good: start the container with `--hostname <public
+  name>`. With Docker's default hostname the server gives no numbers.
+  `-e ISSUEZ_HOST_NUMBERS=off` turns numbering off on the whole server.
+- `.gitissuez` names an issuez-host in `[host "<name>"]`, with `url =
+  issuez:<hostname>/<repo>` and an optional `alias` (the section's name
+  without one): its numbers show as `fc#12`, and `git issue show fc#12`, the
+  TUI, MCP and the C API take them wherever an ID is taken. A host's
+  numbers without a section show and resolve by its hostname
+  (`flow-control.dev#12`). `[mirrors] default` can name a host, whose
+  numbers `#12` then names. `show` lists every number, hosts first, as
+  `Numbers:` (it said `Forges:`).
+- `issuez-host`: a `relay ssh:<fingerprint>` or `relay mail:<email>` line in
+  a repository's policy names a relayer, usually a mirror's key, that can
+  push commits by other authors, such as the issues a mirror brings from a
+  forge. The policy applies for the relayer's role, and the authors' emails
+  that no ID has are banned, as after an import. The role and the relayer
+  test come from the key and the ID's own emails only, never from the
+  push's. A merge other than sync's needs the actions for what it changes
+  against its parents, so a merge cannot carry a change past the policy.
+  Restating the resolved values, as upstream git-native-issue's merges do,
+  needs none.
+
 ### Changed
 
+- An issue's numbers are `numbers: [{provider, number}]`, every
+  `Provider-ID` of its history as written, the same in every clone, in
+  `--json`, MCP, the C API and Go. `.gitissuez` only orders them (its
+  hosts, then its mirrors, then the others), and gives no names: 0.8.0's
+  `forge_ids` (`{mirror, label, id, number, url}`) and `number` (the
+  default mirror's) left out every forge `.gitissuez` doesn't list, and
+  changed with the reader's aliases and default. In the C API
+  `issuez_issue_number_count` and `issuez_issue_number_at` (an
+  `issuez_number`: `provider`, `number`) replace `issuez_forge_id` and its
+  functions, and `issuez_issue_info` loses `has_number` and `number`. In
+  Go, `Issue.Numbers` (`issuez.Number`, whose `String` is the
+  Provider-ID) replaces `Issue.Number` and `Issue.ForgeIDs`.
+  `ISSUEZ_SORT_NUMBER` still sorts by the default's number. This breaks
+  the ABI: the next release is a minor one, 0.9.0, with a new
+  `ISSUEZ_ABI_VERSION`.
+- `X-Number` does nothing in a push: `git issue push-check` accepts it, and
+  `--allow-numbers` goes. A `Provider-ID` naming the host's own repository
+  (C API `ISSUEZ_OPT_HOST_REPOSITORY`, Go `PushPolicy.HostRepository`, now
+  `issuez:<hostname>/<repo>`) is refused from anyone. The C API's
+  `ISSUEZ_OPT_ALLOW_NUMBERS` and the Go binding's `PushPolicy.AllowNumbers`
+  go; the push check's options after it keep their values.
+- A mirror's pull writes a forge's `#12` as `gh#12`, named by its source
+  (the mirror's alias, else its name), and its push turns `gh#12`, a
+  host's `fc#12` and a bare `#12` (the default source's) into the forge's
+  number, or a link. Before, a pull rewrote `#12` into the default
+  mirror's number, and without a default into a URL.
 - An import from a forge instance other than the provider's default
   (`import --url`, `forgejo:git.example.com/...`) writes the instance into
   its Provider-IDs, as the mirrors already do, so they no longer show as an
@@ -24,8 +92,19 @@ versions may change the library API; the on-disk format only ever grows (see
 - The TUI's Forge column is as wide as the IDs in view, none when no row
   has one, and gives way before the title gets narrower than 24 columns.
 
+
 ### Fixed
 
+- `git issue push-check` refused every push of a mirror's state,
+  `refs/issuez-mirror/<name>`, which sync pushes to its git remote after a
+  mirror run, so a host that checks pushes refused it from everyone. It
+  accepts a create or a fast-forward now, if every new commit holds one
+  file, `state`. The host decides who may push it. On `issuez-host`, the
+  `refs` action decides, which only admins have by default. In the C API,
+  such a verdict's kind is `ISSUEZ_KIND_UNKNOWN`.
+- When a server's hook refused a push, the TUI's status line showed git's
+  "failed to push some refs" and hid the hook's reasons. It shows the
+  server's `remote: error:` lines now.
 - After a transfer or re-export, an issue's newest Provider-ID on a forge
   is its forge ID there; the old number no longer shows or names it.
 - A forge ID two issues carry (`gh#40`) is refused as ambiguous with both
@@ -47,6 +126,7 @@ versions may change the library API; the on-disk format only ever grows (see
   URL, the sync panel's help has its keys, a single mirror isn't offered
   "Make it the default", and hidden Forge columns of removed mirrors are
   dropped from `tui.zon`.
+
 
 ## [0.8.0] - 2026-12-06
 

@@ -277,9 +277,9 @@ func (r *Repo) ResolveOne(ctx context.Context, kind Kind, input string) (string,
 }
 
 // ResolveNumber is the UUID of the issue numbered n on the default
-// mirror's forge (.gitissuez: the only mirror, or [mirrors] default), as
-// "#n" names it: ErrNotFound when there is none. ResolveOne takes
-// "gh#40" for another mirror.
+// source (.gitissuez: [mirrors] default, a mirror or a host, else the only
+// mirror), as "#n" names it: ErrNotFound when there is none. ResolveOne
+// takes "gh#40" for another source, and a Provider-ID (Number.String).
 func (r *Repo) ResolveNumber(ctx context.Context, n uint64) (string, error) {
 	return r.ResolveOne(ctx, KindIssue, "#"+strconv.FormatUint(n, 10))
 }

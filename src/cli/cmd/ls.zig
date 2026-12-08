@@ -144,7 +144,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     const waiting = common.waiting(B, ctx, repo);
     if (as_json) {
         var s = json.begin(ctx.out);
-        writeJson(&s, arena, listed, proj.?, waiting, ctx.mirrors()) catch |e|
+        writeJson(&s, arena, listed, proj.?, waiting, ctx.sources()) catch |e|
             return json.failed(ctx.err, e);
         json.end(&s) catch |e| return json.failed(ctx.err, e);
         return common.exit_ok;

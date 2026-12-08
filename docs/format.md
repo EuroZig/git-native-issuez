@@ -20,7 +20,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-sync/<remote>/<kind>/{issues,milestones,attachments}/<uuid>` | sync bookkeeping, local only (§8) |
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
-| `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
+| `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote, fast-forward only, so hosts that mirror share it (§11, [mirror.md](mirror.md)) |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -167,21 +167,25 @@ Format-Version: 1
 - A lock is information for hosts, which decide who may still comment;
   this tool doesn't refuse writes to a locked issue.
 - `X-Number` is no longer written, and isn't an issue's number: issues are
-  numbered by the forges they are on, their `Provider-ID`s (§9). Readers
+  numbered by their sources, the forges they are on and the issuez-hosts
+  that serve them, their `Provider-ID`s (§9). Readers
   keep an old `X-Number` out of the host fields; merges and purges still
   restate it as below (§4, §10), so clones of every version write the same
   commits, and hosts still check it (§11).
-- Wherever an ID is taken, a forge ID names an issue too: `gh#40` by the
-  `Provider-ID`s (§9) on a mirror `.gitissuez` names, by its alias or
-  name; `github:owner/repo#40` by a `Provider-ID` itself; `#40` on the
-  default mirror (the only one, or `[mirrors] default`). An issue with
-  several `Provider-ID`s of one repository (exported again after a
-  transfer) has the one its history added last as its number there; the
-  earlier ones name nothing any more. Several issues can carry one forge
-  ID (two imports of one remote issue, or a `Provider-ID` anyone wrote):
-  it names them all, so a lookup by it fails and names them, and each is
-  reported as a problem (`duplicate_forge_id`, `ls --problems`). Deleted
-  issues don't count while another has it.
+- Wherever an ID is taken, a number names an issue too: `gh#40`, `fc#12`
+  by the `Provider-ID`s (§9) of a source `.gitissuez` names, a mirror by
+  its alias or name, an issuez-host (`[host]`) by its alias or name;
+  `flow-control.dev#12` by an issuez-host's hostname, when no source is
+  named so; `github:owner/repo#40` and `issuez:flow-control.dev/app#12`
+  by a `Provider-ID` itself; `#40` on the default source (`[mirrors]
+  default`, a mirror or a host, else the only mirror). An issue with
+  several `Provider-ID`s of one source (exported again after a transfer)
+  has the one its history added last as its number there; the earlier
+  ones name nothing any more. Several issues can carry one number (two
+  imports of one remote issue, or a `Provider-ID` anyone wrote): it names
+  them all, so a lookup by it fails and names them, and each is reported
+  as a problem (`duplicate_forge_id`, `ls --problems`). Deleted issues
+  don't count while another has it.
 - References (`X-Parent`, `X-Blocked-By`, `X-Milestone-Id`) are full UUIDs.
   Whether the target exists, cycles and depth are questions across issues,
   answered when reading (the projection, `ls --problems`, `tree`), never by
@@ -569,6 +573,13 @@ the next sync. Milestones have the same refs, with `milestones` in place of
   `Provider-ID` of each in its history; this tool reads them all as the
   issue's forge IDs, and two `Provider-ID` values on concurrent branches
   are no conflict. `Parent-ID` is kept and never written here.
+- An issuez-host ([hosting.md](hosting.md)) numbers the issues it serves
+  with a `Provider-ID` of its own, `issuez:<hostname>/<repo>#12` (the
+  hostname compared ignoring case), in a commit after the root by the host
+  only: `Number the issue #12 on <hostname>`. Its numbers are a source like
+  a forge's: an issue can have one of each, and they never collide. Upstream
+  ignores a `Provider-ID` on a later commit, and this one names no provider
+  it knows.
 - A mirror ([mirror.md](mirror.md)) writes nothing else into the format:
   changes it takes from a forge are ordinary commits by their author (a
   description edit whose editor the forge doesn't name carries
@@ -701,10 +712,15 @@ and nothing is written. A push is accepted when every update is.
 
 Each update `<old> <new> <ref>` gets a verdict:
 - refs outside `refs/issues/`, `refs/milestones/`, `refs/attachments/` and
-  `refs/issuez-*` are ignored: they are the host's business;
-- the local-only refs (`refs/issuez-*` other than `refs/issuez-purged/`)
-  and names under these prefixes that aren't a canonical UUID are
-  rejected;
+  `refs/issuez-*` are ignored: they are the host's business. `issuez-host`
+  keeps a repository's policy in one, `refs/meta/public-policy`
+  ([hosting.md](hosting.md));
+- the local-only refs (`refs/issuez-*` other than `refs/issuez-purged/`
+  and `refs/issuez-mirror/`) are rejected. So are names under these
+  prefixes that aren't a canonical UUID, and names under
+  `refs/issuez-mirror/` that aren't a mirror's name: 1 to 64 of
+  `A-Za-z0-9-_.`, not starting with `.` or `-`, without `..`, and not
+  ending in `.lock`;
 - a delete, and an update whose old tip isn't an ancestor of the new one,
   are rejected, except for purges (below).
 
@@ -713,18 +729,14 @@ An issue or milestone update is rejected when the new tip fails `fsck`
 `Format-Version`), when the history can't be read within the limits, or
 when the root's `Format-Version` isn't `1`. Then, for the *new* commits,
 those the old tip doesn't have:
-- **Numbers.** A host that numbers its issues names its own repository as
-  a forge (`forgejo:git.example.com/owner/repo`): its numbers are
-  `Provider-ID`s naming it (§9), written by the host (on the root of an
-  issue created there, or in a `Record export to Forgejo #12` commit once
-  a pushed one is in). A new commit with a `Provider-ID` naming the host's
-  repository, other than restating the issue's own, is rejected unless
-  the host lets clients number; then the number may not be another
-  issue's in the repo. The verdict says when an issue has no number on the
-  host, so the host can give it one once the push is in. `X-Number`,
-  which clients before 0.8.0 wrote, is checked as before: a new one is
-  rejected unless the host lets clients number, and then may not change
-  or be taken.
+- **Numbers.** A host that numbers its issues names its own repository,
+  `issuez:<hostname>/<repo>`: its numbers are `Provider-ID`s naming it
+  (§9), which only the host writes, once a push is in. A new commit with a
+  `Provider-ID` naming the host's repository, other than restating the
+  issue's own, is rejected, from anyone. The verdict says when an issue
+  has no number on the host, so the host can give it one once the push is
+  in. `X-Number`, which clients before 0.8.0 wrote, is accepted and does
+  nothing.
 - **Authors.** Under the host's author policy `warn` a new commit whose
   author email isn't one of the pusher's (compared ignoring case) is
   flagged, under `enforce` rejected; `any` checks nothing. So is a new
@@ -778,3 +790,11 @@ a tip a replaced history dropped. So no other commit, an issue's own
 included, can ride along under a derived tip. A derived ref's history is
 checked against the tombstones like an issue's. The LFS
 bytes are not checked: they are the host's LFS server's.
+
+An update of `refs/issuez-mirror/<name>` must be a create or a
+fast-forward. Every new commit has a tree with one entry, `state`, a blob
+with mode `100644`, as a mirror run writes it. The check does not read the
+blob. A state that does not parse is no state, and the next run rebuilds
+it. The commits' authors are not checked, because they are a run's
+bookkeeping and not anyone's issues. Who may push a mirror's state is the
+host's to decide.

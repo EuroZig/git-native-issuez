@@ -366,7 +366,7 @@ pub fn openRepo(comptime B: type, ctx: *context.Context(B)) ?engine.Repo(B) {
     };
     ctx.settings = settings;
     // `gh#40` and `#40` name issues by their forge IDs.
-    if (repo_config) |rc| repo.mirrors = rc.mirrors;
+    if (repo_config) |rc| repo.mirrors = rc.sources;
     // One listing of the issues per command, until a write.
     repo.call.listing = ctx.arena.create(engine.Repo(B).Listing) catch {
         _ = oom(ctx.err);

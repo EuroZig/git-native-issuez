@@ -137,11 +137,9 @@ or `forgejo` says what runs a host it doesn't know.
 With one forge, issues go there. With several, the default is where
 they go when one has to be picked (sending without push access, `#n`):
 adding the second makes the first the default, unless `--default` says
-otherwise. `primary`, its old name, is still read.
-
-With several mirrors and no default, references imported from a forge
-keep their source URL. Selecting only another mirror for a run still
-uses the configured default's numbers for references.
+otherwise. `primary`, its old name, is still read. `[mirrors] default`
+can also name an issuez-host ([config.md](config.md)): then a bare `#n`
+is the host's number, and sending uses the only mirror.
 
 ```
 git issue mirror add https://github.com/acme/app --alias gh
@@ -226,7 +224,10 @@ What a forge showed when a run last looked is kept per mirror in
 it). A change on a forge is what differs from that snapshot. A run adds one
 commit to it, and none when nothing changed, so a cron job every few
 minutes doesn't grow it (or the remote it is pushed to) by itself. Its
-time of the last run is that of the last run that changed something.
+time of the last run is that of the last run that changed something. A host
+that runs `git issue push-check` accepts it as a create or a fast-forward,
+and decides who may push it: on `issuez-host`, admins
+([hosting.md](hosting.md)).
 
 A run lists only the issues updated on each forge since the last listing
 (with ten minutes of overlap, for clocks a little apart): a run with
@@ -282,9 +283,14 @@ An issue opened here says `_Opened by **Ada Lovelace** · also on
 When the issue reaches another forge, the line on the earlier copies gets
 its link. Text read back from a forge loses marker and line again.
 `@login` mentions become the person's login on each forge (or their name,
-where they have none), and `#12` the issue's number there: numbers differ
-between forges, so a reference to an issue a forge doesn't have becomes a
-URL.
+where they have none). Numbers differ between forges, so a reference
+names its source: a forge's `#12` comes in as `gh#12` (the mirror's alias,
+else its name), whether this repository has that issue or not (a pull
+request). Going out, `gh#12`, `fc#12` (a host's) and a bare `#12` (the
+default source's) become the issue's number on that forge; a reference
+to an issue the forge doesn't have becomes a link to it on its own forge,
+or stays `fc#12` for a host's. A renamed alias leaves the old references
+as text. Commit messages keep the forges' plain numbers.
 
 ### What is mirrored
 

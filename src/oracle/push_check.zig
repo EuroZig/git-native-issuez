@@ -18,7 +18,6 @@ pub const Policy = struct {
     /// The pusher's host UUIDs, for `X-Author-Id`.
     pusher_ids: []const []const u8 = &.{},
     authors: Authors = .any,
-    allow_numbers: bool = false,
     allow_purge: bool = false,
     /// Commits of history the push may walk for merges (format.md §11).
     max_merge_work: usize = 1_000_000,
@@ -86,7 +85,16 @@ fn lessText(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-const Ours = enum { other, issue, milestone, attachments, tombstone, local, bad_name };
+const Ours = enum {
+    other,
+    issue,
+    milestone,
+    attachments,
+    tombstone,
+    mirror_state,
+    local,
+    bad_name,
+};
 
 fn classify(ref: []const u8) struct { Ours, []const u8 } {
     const ours = [_]struct { []const u8, Ours }{
@@ -99,8 +107,23 @@ fn classify(ref: []const u8) struct { Ours, []const u8 } {
         const id = ref[o[0].len..];
         return .{ if (isUuid(id)) o[1] else .bad_name, id };
     };
+    if (std.mem.startsWith(u8, ref, "refs/issuez-mirror/")) {
+        const name = ref["refs/issuez-mirror/".len..];
+        return .{ if (isMirrorName(name)) .mirror_state else .bad_name, name };
+    }
     if (std.mem.startsWith(u8, ref, "refs/issuez-")) return .{ .local, "" };
     return .{ .other, "" };
+}
+
+/// format.md §11: 1 to 64 of `A-Za-z0-9-_.`, not starting with `.` or
+/// `-`, without `..`, not ending in `.lock`.
+fn isMirrorName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64 or s[0] == '.' or s[0] == '-') return false;
+    for (s) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.';
+        if (!ok) return false;
+    }
+    return std.mem.find(u8, s, "..") == null and !std.mem.endsWith(u8, s, ".lock");
 }
 
 /// Lowercase hex, hyphenated 8-4-4-4-12: what an `X-Author-Id` must be
@@ -149,8 +172,6 @@ const Run = struct {
     policy: Policy,
     updates: []const Update,
     tombs: std.StringHashMapUnmanaged(purge.Tomb) = .empty,
-    /// Per update index: the number it newly gives.
-    given: []?[]const u8,
     merge_work_left: usize,
     /// What any tombstone purged, as hex: comments as they were, and the
     /// roots of purged issues.
@@ -167,10 +188,8 @@ pub fn expect(
         .c = c,
         .policy = policy,
         .updates = updates,
-        .given = try arena.alloc(?[]const u8, updates.len),
         .merge_work_left = policy.max_merge_work,
     };
-    @memset(run.given, null);
     for (c.clone.refs) |r| {
         if (!std.mem.startsWith(u8, r.name, purge.prefix)) continue;
         const id = r.name[purge.prefix.len..];
@@ -197,7 +216,7 @@ pub fn expect(
         for (t.comments) |x| try run.purged.put(arena, x, {});
         for (t.roots) |x| try run.purged.put(arena, x, {});
     }
-    for (updates, out, 0..) |u, *e, i| {
+    for (updates, out) |u, *e| {
         const kind, const id = classify(u.ref);
         e.* = switch (kind) {
             .tombstone => continue,
@@ -207,32 +226,11 @@ pub fn expect(
                 try k.add(if (kind == .local) "local_ref" else "bad_ref_name");
                 break :blk try k.done(try actionOf(c, u));
             },
-            .issue, .milestone => try issueOrMilestone(&run, u, kind, id, i),
+            .issue, .milestone => try issueOrMilestone(&run, u, kind, id),
             .attachments => try attachments(&run, u, id),
+            .mirror_state => try mirrorState(&run, u, id),
         };
     }
-    // Two issues newly given one number in the same push.
-    if (policy.allow_numbers) for (run.given, 0..) |g, i| {
-        const n = g orelse continue;
-        const own = classify(updates[i].ref)[1];
-        for (run.given, 0..) |h, j| {
-            if (i == j) continue;
-            const m = h orelse continue;
-            if (!std.mem.eql(
-                u8,
-                n,
-                m,
-            ) or std.mem.eql(u8, own, classify(updates[j].ref)[1])) continue;
-            out[i].accept = false;
-            if (!commands.containsText(out[i].kinds, "number_taken")) {
-                const taken: []const []const u8 = &.{"number_taken"};
-                const with = try std.mem.concat(arena, []const u8, &.{ out[i].kinds, taken });
-                stableSort([]const u8, with, {}, lessText);
-                out[i].kinds = with;
-            }
-            break;
-        }
-    };
     return out;
 }
 
@@ -472,6 +470,41 @@ fn tombstone(r: *Run, u: Update) Allocator.Error!Expect {
     return e;
 }
 
+/// format.md §11: a create or a fast-forward whose new commits each hold
+/// one file, `state` (a blob, mode 100644), and nothing else.
+fn mirrorState(r: *Run, u: Update, name: []const u8) Allocator.Error!Expect {
+    const c = r.c;
+    if (u.new == null) return deleteOf(r, .mirror_state, name);
+    var k: Kinds = .{ .arena = c.arena };
+    const action = try actionOf(c, u);
+    const h = (try history(c, u.new.?)) orelse {
+        try k.add("invalid_history");
+        return k.done(action);
+    };
+    if (std.mem.eql(u8, action, "rewrite")) try k.add("non_fast_forward");
+    const base = if (u.old) |o| if (try history(
+        c,
+        o,
+    )) |oh| try keysOf(c.arena, oh) else null else null;
+    const fresh = try freshOf(r, h, base);
+    for (fresh) |f| if (!try holdsState(c, f.commit)) try k.add("invalid_history");
+    var e = try k.done(action);
+    e.new_count = fresh.len;
+    return e;
+}
+
+fn holdsState(c: commands.Clone, cm: object.Commit) Allocator.Error!bool {
+    const t = c.objects.get(try cm.tree.hexAlloc(c.arena)) orelse return false;
+    if (t.kind != .tree) return false;
+    // `100644 state\0` and the blob's ID: the whole tree.
+    const head = "100644 state\x00";
+    if (t.data.len != head.len + c.format.byteLen()) return false;
+    if (!std.mem.startsWith(u8, t.data, head)) return false;
+    const entries = object.Tree.parse(c.arena, c.format, t.data) catch return false;
+    const blob = c.objects.get(try entries[0].oid.hexAlloc(c.arena)) orelse return false;
+    return blob.kind == .blob;
+}
+
 fn isPurge(c: commands.Clone, cm: object.Commit) Allocator.Error!bool {
     if (cm.parents.len >= 2) {
         const subject = std.mem.sliceTo(cm.message, '\n');
@@ -499,18 +532,11 @@ fn rootOf(h: std.array_hash_map.String(object.Commit)) struct { usize, ?object.C
     return .{ n, root };
 }
 
-/// The number as written, when it is a valid one.
-fn numberOf(c: commands.Clone, tip: []const u8) commands.RuleError!?[]const u8 {
-    const n = try c.naive(tip);
-    return if (commands.validNumber(n.number)) n.number else null;
-}
-
 fn issueOrMilestone(
     r: *Run,
     u: Update,
     kind: Ours,
     id: []const u8,
-    index: usize,
 ) (Allocator.Error || error{NoRule})!Expect {
     const c = r.c;
     const a = c.arena;
@@ -580,38 +606,9 @@ fn issueOrMilestone(
     var needs_number = false;
     var touches_locked = false;
     if (kind == .issue) {
-        const old_number = if (u.old) |o| try numberOf(c, o) else null;
-        const new_number = try numberOf(c, new);
-        if (!r.policy.allow_numbers) {
-            for (fresh) |f| {
-                const block = try commands.trailersOf(a, f.commit.message);
-                for (block.trailers) |t| {
-                    if (!std.ascii.eqlIgnoreCase(t.key, "X-Number")) continue;
-                    const same = if (old_number) |n| std.mem.eql(u8, n, t.value) else false;
-                    if (!same) try k.addAt("number_set", f.hex, true);
-                }
-            }
-        } else if (new_number) |n| {
-            if (old_number != null and !std.mem.eql(u8, old_number.?, n)) {
-                try k.add("number_changed");
-            } else if (old_number == null) {
-                r.given[index] = n;
-                for (c.clone.refs) |ref| {
-                    if (!std.mem.startsWith(u8, ref.name, "refs/issues/")) continue;
-                    if (std.mem.eql(u8, ref.name["refs/issues/".len..], id)) continue;
-                    const other = numberOf(c, ref.oid) catch |e| switch (e) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.NoRule => continue,
-                    };
-                    if (other != null and std.mem.eql(u8, other.?, n)) {
-                        try k.add("number_taken");
-                        break;
-                    }
-                }
-            }
-        }
+        // X-Number does nothing (format.md §3): a pushed one passes.
         // Only with a host repository (format.md §11), which the worlds
-        // don't name: X-Number is no longer a number to give.
+        // don't name.
         needs_number = false;
         if (fresh.len > 0) if (u.old) |o| {
             const n = try c.naive(o);

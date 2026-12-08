@@ -141,7 +141,8 @@ pub const IssueOptions = struct {
     /// repository when what was sent isn't back yet, else null. Left out
     /// (no key) elsewhere.
     waiting: ?struct { site: ?[]const u8 } = null,
-    /// `.gitissuez`'s mirrors, for `"forge_ids"`; none: an empty list.
+    /// `.gitissuez`'s sources (`RepoConfig.sources`), which order
+    /// `"numbers"`; none: the history's order.
     mirrors: []const issuez.repo_config.Mirror = &.{},
 };
 
@@ -167,18 +168,13 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     try s.beginObject();
     try field(s, "id", i.id);
     try field(s, "short_id", issuez.format.uuid.shortId(i.id));
-    // The default mirror's number, as `#n` names it; `forge_ids` has all.
-    try s.objectField("number");
-    try s.write(issuez.forge_ids.numberOnDefault(options.mirrors, i.provider_ids));
-    try s.objectField("forge_ids");
+    // Every number as the history has it; `.gitissuez` only orders them.
+    try s.objectField("numbers");
     try s.beginArray();
-    for (try issuez.forge_ids.of(arena, options.mirrors, i.provider_ids)) |f| {
+    for (try issuez.forge_ids.numbers(arena, options.mirrors, i.provider_ids)) |n| {
         try s.beginObject();
-        try field(s, "mirror", f.mirror);
-        try field(s, "label", f.label);
-        try field(s, "id", try std.fmt.allocPrint(arena, "{f}", .{f}));
-        try field(s, "number", f.number);
-        try field(s, "url", f.url);
+        try field(s, "provider", n.provider);
+        try field(s, "number", n.number);
         try s.endObject();
     }
     try s.endArray();
@@ -445,12 +441,12 @@ test "the documented keys, in order" {
     // docs/json.md promises these. Adding a key means adding it here and
     // there; renaming or removing one breaks scripts.
     const issue_keys = [_][]const u8{
-        "id",           "short_id", "number",     "forge_ids",   "title",       "state",
-        "deleted",      "labels",   "assignee",   "assignees",   "priority",    "milestone",
-        "milestone_id", "parent",   "blocked_by", "start",       "due",         "estimate_minutes",
-        "workflow",     "rank",     "locked",     "lock_reason", "ref",         "author",
-        "created",      "updated",  "fields",     "conflicts",   "attachments", "reactions",
-        "closed",
+        "id",          "short_id",         "numbers",     "title",      "state",
+        "deleted",     "labels",           "assignee",    "assignees",  "priority",
+        "milestone",   "milestone_id",     "parent",      "blocked_by", "start",
+        "due",         "estimate_minutes", "workflow",    "rank",       "locked",
+        "lock_reason", "ref",              "author",      "created",    "updated",
+        "fields",      "conflicts",        "attachments", "reactions",  "closed",
     };
     const projection_keys = [_][]const u8{
         "effective_milestone_id", "effective_milestone", "effective_workflow", "progress",

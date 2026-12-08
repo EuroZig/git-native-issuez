@@ -12,10 +12,10 @@ pub const help =
     \\
     \\For a server's pre-receive hook: may this push be accepted? Reads the
     \\hook's input (<old> <new> <ref> per line) from stdin, or the updates
-    \\from the arguments, and checks the issues, milestones, attachment refs
-    \\and tombstones they bring (docs/format.md §11). Other refs are left to
-    \\the host. Run it inside the hook so git's quarantine is in the
-    \\environment; it writes nothing.
+    \\from the arguments, and checks the issues, milestones, attachment refs,
+    \\tombstones and mirror states they bring (docs/format.md §11). Other refs
+    \\are left to the host. Run it inside the hook so git's quarantine is in
+    \\the environment; it writes nothing.
     \\
     \\Exits 1 and says why on stderr when any update is refused, e.g.
     \\
@@ -29,7 +29,6 @@ pub const help =
     \\   --authors <policy>       any (default), warn or enforce: new commits
     \\                            not by the pusher are let through, flagged
     \\                            or refused
-    \\   --allow-numbers          Let clients give X-Number
     \\   --allow-purge            Let the pusher push tombstones (admins only:
     \\                            a tombstone purges every clone)
     \\   -q, --quiet              Print nothing for accepted updates
@@ -46,7 +45,6 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var quiet = false;
     const flags = [_]common.Flag{
         .{ "--pusher-email", .{ .list = &emails } },
-        .{ "--allow-numbers", .{ .on = &policy.allow_numbers } },
         .{ "--allow-purge", .{ .on = &policy.allow_purge } },
         .{ "-q --quiet", .{ .on = &quiet } },
     };

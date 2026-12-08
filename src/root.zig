@@ -36,6 +36,8 @@ pub const format = struct {
     pub const time = @import("format/time.zig");
     pub const rank = @import("format/rank.zig");
     pub const gitconfig = @import("format/gitconfig.zig");
+    /// An issuez-host's repository, `issuez:<hostname>/<repo>`.
+    pub const host_repository = @import("format/host_repository.zig");
 };
 
 pub const model = struct {
@@ -179,6 +181,7 @@ test {
     _ = format.time;
     _ = format.rank;
     _ = format.gitconfig;
+    _ = format.host_repository;
     _ = repo_config;
     _ = forge_ids;
     _ = model.issue;

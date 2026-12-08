@@ -357,11 +357,12 @@ pub const Opt = enum(u32) {
     rank_before,
     /// update: str. As RANK_BEFORE, right after that issue
     rank_after,
-    /// writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that
-    /// forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit.
-    /// How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea: and
-    /// forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3")
-    /// is written as given
+    /// writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12", "issuez:<host>/<repo>#12"):
+    /// the issue's number on that forge or issuez-host. On create on the root; alone in an update,
+    /// a "Record export to <forge> #12" or "Number the issue #12 on <hostname>" commit. How a host
+    /// numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea:, forgejo: and issuez:
+    /// IDs must name a repository and a number; another tracker's ("gitlab:g/app#3") is written
+    /// as given
     provider_id,
 
     /// query: num 0 not done (default), 1 done, -1 any
@@ -434,10 +435,9 @@ pub const Opt = enum(u32) {
     pusher_email,
     /// push check: num (issuez_author_policy)
     author_policy,
-    /// push check: num 0/1 (default 0)
-    allow_numbers,
-    /// push check: str, the quarantine's GIT_OBJECT_DIRECTORY
-    object_dir,
+    /// push check: str, the quarantine's GIT_OBJECT_DIRECTORY (0x504: 0x503 was ALLOW_NUMBERS,
+    /// gone with X-Number)
+    object_dir = 0x504,
     /// push check: str, GIT_ALTERNATE_OBJECT_DIRECTORIES
     alternate_object_dirs,
     /// push check: num 0/1 (default 0), the pusher may push tombstones
@@ -445,9 +445,9 @@ pub const Opt = enum(u32) {
     /// push check: ADD str, the pusher's UUIDs: under the author policy, a new commit's X-Author-Id
     /// must be one
     pusher_user_id,
-    /// push check: str, the host's own repository as a forge ("forgejo:git.example.com/o/r"):
-    /// its issue numbers are Provider-IDs naming it, which only the host writes unless
-    /// ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet
+    /// push check: str, the host's own repository ("issuez:<hostname>/<repo>"): its issue
+    /// numbers are Provider-IDs naming it, which only the host writes; NEEDS_NUMBER says which
+    /// issues have none yet
     host_repository,
     _,
 
@@ -533,7 +533,8 @@ pub const Sort = enum(u32) {
     unknown = 0,
     created,
     updated,
-    /// the number on the default mirror's forge (issuez_issue_info.number)
+    /// the number on the default source (.gitissuez: [mirrors] default, a mirror or a
+    /// host, else the only mirror), what #n names; none sorts as 0
     number,
     priority,
     due_date,
@@ -714,10 +715,6 @@ pub const IssueInfo = extern struct {
     id: Str,
     /// pass as expect
     tip: Oid,
-    /// its number on the default mirror's forge (.gitissuez: the only mirror,
-    /// or [mirrors] default), what #n names; false and 0 when it isn't there
-    has_number: bool,
-    number: u64,
     format_version: Str,
     commit_count: u32,
     title: Str,
@@ -769,17 +766,13 @@ pub const IssueInfo = extern struct {
     pub const type_kind: TypeKind = .record;
 };
 
-pub const ForgeId = extern struct {
-    /// the mirror's name in .gitissuez
-    mirror: Str,
-    /// what it is shown with: the mirror's alias, else its name (gh in gh#40)
-    label: Str,
-    /// the issue's number on that forge
+pub const Number = extern struct {
+    /// the Provider-ID before the #: "github:acme/app", "issuez:flow-control.dev/app"
+    provider: Str,
+    /// the issue's number there
     number: u64,
-    /// the issue's page there
-    url: Str,
 
-    pub const c_name = "issuez_forge_id";
+    pub const c_name = "issuez_number";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -1578,14 +1571,14 @@ pub const items = [_]Item{
     ),
     f("issuez_issue_blocker_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f("issuez_issue_blocker_at", fn (?*const Issue, usize) callconv(.c) Str, &.{ "i", "k" }, ""),
-    .{ .prose = "An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its " ++
-        "Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors are read " ++
-        "when the repo is opened." },
-    .{ .type = ForgeId },
-    f("issuez_issue_forge_id_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    .{ .prose = "An issue's numbers, on forges and issuez-hosts: its Provider-ID trailers, " ++
+        "each once, as written. Those on .gitissuez's sources come first, in its order (hosts, " ++
+        "then mirrors; read when the repo is opened), then the others; none is left out." },
+    .{ .type = Number },
+    f("issuez_issue_number_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f(
-        "issuez_issue_forge_id_at",
-        fn (?*const Issue, usize) callconv(.c) ?*const ForgeId,
+        "issuez_issue_number_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const Number,
         &.{ "i", "k" },
         "Borrowed from i. NULL out of range.",
     ),
@@ -2074,7 +2067,6 @@ pub const helpers = [_]Helper{
     h(.set, "pusher", .person, .{}),
     h(.add, "pusher_email", .str, .{}),
     h(.set, "author_policy", .num, .{ .num_type = "issuez_author_policy", .param = "policy" }),
-    h(.set, "allow_numbers", .num, .{ .num_type = "bool", .param = "allow" }),
     h(.set, "allow_purge", .num, .{ .num_type = "bool", .param = "allow" }),
     h(.add, "pusher_user_id", .str, .{}),
     h(.set, "host_repository", .str, .{}),

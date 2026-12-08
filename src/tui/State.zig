@@ -446,6 +446,7 @@ pub fn setForges(
         .url = try a.dupe(u8, m.url),
         .alias = if (m.alias) |x| try a.dupe(u8, x) else null,
         .is_default = m.is_default,
+        .kind = m.kind,
     };
     const hs = try a.alloc([]const u8, hidden.len);
     for (hidden, hs) |h, *o| o.* = try a.dupe(u8, h);
@@ -507,7 +508,6 @@ pub fn forgeIds(
     a: Allocator,
     i: u32,
 ) Allocator.Error![]const issuez.forge_ids.ForgeId {
-    if (s.forges.len == 0) return &.{};
     var shown: std.ArrayList(issuez.repo_config.Mirror) = .empty;
     for (s.forges) |m| if (!s.forgeHidden(m.name)) try shown.append(a, m);
     return issuez.forge_ids.of(a, shown.items, s.snap.issues[i].provider_ids);

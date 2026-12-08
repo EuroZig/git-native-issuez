@@ -55,7 +55,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .arena = ctx.arena,
         .proj = proj,
         .all = all,
-        .mirrors = ctx.mirrors(),
+        .mirrors = ctx.sources(),
         .shown = Printer.visibility(ctx.arena, proj, all) catch return common.oom(ctx.err),
     };
     const top = printer.topNodes(start) catch return common.oom(ctx.err);
