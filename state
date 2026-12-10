@@ -4,7 +4,7 @@ host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
 cursor 1796683915
-lastrun 1796855741
+lastrun 1796891402
 listed 1796836985
 full 1796836985
 issue 187dbaa9-37bf-440e-8011-022434405f46 16 6692049432
@@ -452,7 +452,7 @@ issue 70e08d45-feb8-46cc-a568-ad1e87197180 63 6853353137
  hubreact e3b0c44298fc1c149afbf4c8996fb924
  seen 1796668227 0
 issue ab1a4bd9-1b9d-4540-9a1f-81431328b5f8 65 6907364003
- title 7676da9f6db74e735727af9099f47d4f
+ title 54734a87237fd399305b72bbaf455fdb
  body e3b0c44298fc1c149afbf4c8996fb924
  state open
  labels
@@ -460,9 +460,10 @@ issue ab1a4bd9-1b9d-4540-9a1f-81431328b5f8 65 6907364003
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
  hubreact e3b0c44298fc1c149afbf4c8996fb924
- seen 1796855727 0
+ seen 1796891381 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
+person brodo julian.dax@posteo.de
 rel 16 1796498111 0 - -
 rel 17 1796411064 0 - -
 rel 19 1796378772 0 - -
@@ -503,4 +504,4 @@ rel 58 1796498183 0 - -
 rel 60 1796683915 0 - -
 rel 61 1796585329 0 - -
 rel 63 1796668227 0 - -
-rel 65 1796855727 0 - -
+rel 65 1796891381 0 - -
