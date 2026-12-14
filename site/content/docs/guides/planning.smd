@@ -33,6 +33,17 @@ default; `git config issue.workflowStates` sets your own. An open issue
 without one is in the first. Closing keeps the state as written, but a done
 issue is in none: `show` leaves it out and `ls --workflow` doesn't list it.
 
+# [Branches and tags]($heading.id('branches-and-tags'))
+
+```console
+$ git issue create --ref fix/login --ref fix/login-tests "Login fails"
+$ git issue edit a7f3 --add-ref v1.0.1 --remove-ref fix/login-tests
+```
+
+An issue names the branches and tags its work is on: `show` prints them,
+`--json` has `refs`, and the terminal UI's Refs field edits them. `edit
+--ref` sets the only one. Clients before 0.9 see the first.
+
 # [Milestones]($heading.id('milestones'))
 
 ```console

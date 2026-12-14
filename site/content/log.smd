@@ -16,7 +16,7 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
-# [v0.9.0]($section.id('v0.9.0').data('date','2026-12-13'))
+# [v0.9.0]($section.id('v0.9.0').data('date','2026-12-14'))
 
 - **Milestones in order:** a milestone can wait for others
   (`git issue milestone edit v1.1 --blocked-by v1.0`, `b` in the terminal
@@ -27,6 +27,12 @@ only ever grows.
   Refs field. Older clients show the first (#66, suggested by Julian Dax).
 - **`edit --field`** sets, changes or clears a host field, as `create
   --field` does (#65, reported by Julian Dax).
+- **`.gitissuez` from programs:** the C API and the Go binding read
+  every section and edit it as `git issue` does, keeping the file's
+  comments.
+- **Patches are coming:** their keys are reserved, and an issue of another
+  kind goes to no forge, so this version never mirrors a later version's
+  patches as issues.
 - markdownz now comes from its new home, EuroZig/markdownz.
 
 # [v0.8.0]($section.id('v0.8.0').data('date','2026-12-06'))

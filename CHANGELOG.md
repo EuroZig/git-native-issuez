@@ -8,7 +8,7 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-12-13
+## [0.9.0] - 2026-12-14
 
 Milestones that wait for others, issues about several branches, and `edit
 --field`. The C API and the Go binding grow (no breaking change), and the
