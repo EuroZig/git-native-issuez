@@ -14,16 +14,18 @@ zon=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
 [ "$zon" = "$version" ] || error build.zig.zon "the version is $zon, not $version"
 
 # HEAD's day, from the earliest time zone (UTC-12) to the latest (UTC+14).
+# The two can be two days apart, with UTC's day between them.
 t=$(git log -1 --format=%ct HEAD)
 day() { TZ=$1 date -d "@$t" +%F 2>/dev/null || TZ=$1 date -r "$t" +%F; }
 earliest=$(day Etc/GMT+12)
+utc=$(day UTC)
 latest=$(day Etc/GMT-14)
 
 check_date() { # file, date found
     if [ -z "$2" ]; then
         error "$1" "no entry for $version"
-    elif [ "$2" != "$earliest" ] && [ "$2" != "$latest" ]; then
-        error "$1" "$version is dated $2; HEAD was committed on $earliest or $latest"
+    elif [ "$2" != "$earliest" ] && [ "$2" != "$utc" ] && [ "$2" != "$latest" ]; then
+        error "$1" "$version is dated $2; HEAD was committed on $earliest to $latest"
     fi
 }
 check_date CHANGELOG.md \
