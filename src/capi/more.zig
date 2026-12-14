@@ -138,6 +138,7 @@ const Milestone = issuez.milestone.Milestone;
 pub const MilestoneObj = struct {
     arena: ?*std.heap.ArenaAllocator = null,
     info: api.MilestoneInfo,
+    blockers: []const Str,
     problems: *rt.ProblemList,
 };
 
@@ -162,7 +163,9 @@ fn buildMilestone(a: Allocator, m: Milestone) !MilestoneObj {
             .has_status_changed = m.status_changed != null,
             .status_changed = .{ .unix_seconds = m.status_changed orelse 0 },
             .author = try rt.newPerson(a, m.author, m.author_id),
+            .blocked = m.blocked,
         },
+        .blockers = try rt.strs(a, m.blocked_by),
         .problems = try rt.borrowedProblems(a, problems.items),
     };
 }
@@ -250,6 +253,8 @@ pub fn issuez_milestone_list_at(
 pub const issuez_milestone_list_free = MilestoneListReads.free();
 const MilestoneReads = rt.Reads(api.Milestone, MilestoneObj);
 pub const issuez_milestone_info_of = MilestoneReads.ref("info");
+pub const issuez_milestone_blocker_count = MilestoneReads.count("blockers");
+pub const issuez_milestone_blocker_at = MilestoneReads.at("blockers");
 pub fn issuez_milestone_problems(m: ?*const api.Milestone) callconv(.c) ?*const api.Problems {
     const o = getM(m) orelse return null;
     return @ptrCast(o.problems);
@@ -480,6 +485,7 @@ fn fsckReportObj(a: Allocator, report: Fsck.Report) !FsckReportObj {
                 p.subject.id,
             },
             .milestone_status => |m| .{ .milestone_status, .milestone, m.id },
+            .milestone_blocker => |m| .{ .milestone_blocker, .milestone, m.id },
             .attachment_trailer => |t| .{ .attachment_trailer, .issue, t.id },
             .attachment_missing => |m| .{ .attachment_missing, .issue, m.id },
             .attachment_corrupt => |m| .{ .attachment_corrupt, .issue, m.id },

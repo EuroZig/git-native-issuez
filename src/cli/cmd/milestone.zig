@@ -17,11 +17,11 @@ pub const help =
     \\retired one by its ID only).
     \\
     \\Subcommands:
-    \\   create <name>       Create a milestone (--due, -m)
-    \\   ls                  List open milestones (--all: completed and retired too)
+    \\   create <name>       Create a milestone (--due, -m, --blocked-by)
+    \\   ls                  List open milestones, blockers first (--all: every one)
     \\   show <milestone>    Show a milestone, its progress and its issues
-    \\   edit <milestone>    Rename (--name), change --due / --no-due or --description
-    \\   complete <milestone>  Mark it completed (all its issues must be closed)
+    \\   edit <milestone>    Rename (--name), --due / --no-due, --description, blockers
+    \\   complete <milestone>  Mark it completed (its issues closed, blockers done)
     \\   reopen <milestone>  Mark a completed or retired milestone open again
     \\   retire <milestone>  Retire it: no new issues can be added
     \\
@@ -30,6 +30,8 @@ pub const help =
     \\   --due <date>          Due date: YYYY-MM-DD, today, +3d, fri, eom (create, edit)
     \\   --no-due              Clear the due date (edit)
     \\   --description <text>  The description (create), or replace it (edit)
+    \\   --blocked-by <milestone>  A milestone to reach first (create, edit; repeatable)
+    \\   --unblock <milestone>  It no longer blocks this one (edit; repeatable)
     \\   -m, --message <text>  Description (create) or commit message
     \\   -a, --all             Include completed and retired milestones (ls)
     \\   --json                As JSON (ls, show; docs/json.md)
@@ -58,6 +60,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var message: ?[]const u8 = null;
     var all = false;
     var as_json = false;
+    var blocked_by: std.ArrayList([]const u8) = .empty;
+    var unblock: std.ArrayList([]const u8) = .empty;
     if (common.parseArgs(ctx, argv[1..], .{
         .command = "milestone",
         .help = help,
@@ -67,6 +71,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             .{ "--due", .{ .text = &due } },
             .{ "--no-due", .{ .constant = .{ &due, "" } } },
             .{ "--description", .{ .text = &description } },
+            .{ "--blocked-by", .{ .list = &blocked_by } },
+            .{ "--unblock", .{ .list = &unblock } },
             .{ "-m --message", .{ .text = &message } },
             .{ "-a --all", .{ .on = &all } },
             .{ "--json", .{ .on = &as_json } },
@@ -86,6 +92,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         return common.missing(ctx.err, "milestone", "--no-due goes with edit");
     if (description != null and sub != .create and sub != .edit)
         return common.missing(ctx.err, "milestone", "--description goes with create and edit");
+    if (blocked_by.items.len > 0 and sub != .create and sub != .edit)
+        return common.missing(ctx.err, "milestone", "--blocked-by goes with create and edit");
+    if (unblock.items.len > 0 and sub != .edit)
+        return common.missing(ctx.err, "milestone", "--unblock goes with edit");
     if (message != null and (sub == .ls or sub == .show))
         return common.missing(ctx.err, "milestone", "-m doesn't go with ls and show");
     if (sub == .create and description != null and message != null)
@@ -104,6 +114,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     };
     const cat = issuez.Catalog(B).fromRepo(repo);
     const w = ctx.out;
+    const blockers = resolveAll(B, ctx, cat, blocked_by.items) orelse return common.exit_error;
+    const unblocked = resolveAll(B, ctx, cat, unblock.items) orelse return common.exit_error;
 
     switch (sub) {
         .create => {
@@ -113,6 +125,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 .name = text,
                 .due = due_date,
                 .description = description orelse message orelse "",
+                .blocked_by = blockers,
             }, .{}) catch |e| return common.repoFailed(B, ctx, e);
             w.print("Created milestone {s}: {s}\n", .{ issuez.shortId(created.id), text }) catch {};
         },
@@ -128,6 +141,14 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 if (!all and m.status != .open) continue;
                 w.print("{s} [{t}] {s}", .{ uuid.shortId(m.id), m.status, m.name }) catch {};
                 if (m.due) |d| w.print("  (due {f})", .{d}) catch {};
+                if (m.blocked) {
+                    w.writeAll("  (blocked by") catch {};
+                    for (m.blocked_by) |id| {
+                        const b = issuez.milestone.findIn(list, id) orelse continue;
+                        if (b.status == .open) w.print(" {s}", .{b.name}) catch {};
+                    }
+                    w.writeAll(")") catch {};
+                }
                 w.writeAll("\n") catch {};
             }
         },
@@ -154,6 +175,18 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                     w.writeAll(@as([60]u8, @splat('=')) ++ "\n") catch {};
                     w.print("Name:    {s}\n", .{m.name}) catch {};
                     if (m.due) |d| w.print("Due:     {f}\n", .{d}) catch {};
+                    for (m.blocked_by) |id| {
+                        const found = cat.find(arena, id) catch |e|
+                            return common.repoFailed(B, ctx, e);
+                        const b = found orelse {
+                            w.print("Blocked by: {s} (not found)\n", .{uuid.shortId(id)}) catch {};
+                            continue;
+                        };
+                        w.print(
+                            "Blocked by: {s} [{t}] {s}\n",
+                            .{ uuid.shortId(b.id), b.status, b.name },
+                        ) catch {};
+                    }
                     for (m.conflicts) |c| w.print(
                         "Conflict: {f} was edited concurrently; kept '{s}', not '{s}'\n",
                         .{ c.target, c.value, c.lost },
@@ -178,7 +211,9 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                     }
                 },
                 .edit => {
-                    if (name == null and due == null and description == null) {
+                    const nothing = name == null and due == null and description == null and
+                        blockers.len == 0 and unblocked.len == 0;
+                    if (nothing) {
                         return common.missing(ctx.err, "milestone", "nothing to edit");
                     }
                     _ = cat.edit(arena, m.id, .{
@@ -190,6 +225,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                         else
                             null,
                         .description = description,
+                        .add_blocked_by = blockers,
+                        .remove_blocked_by = unblocked,
                         .message = message,
                     }, .{}) catch |e| return common.repoFailed(B, ctx, e);
                     w.print("Updated milestone {s}\n", .{short}) catch {};
@@ -213,4 +250,22 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         },
     }
     return common.exit_ok;
+}
+
+/// Each by ID prefix or name, as full IDs; null after reporting one that
+/// names none or several.
+fn resolveAll(
+    comptime B: type,
+    ctx: *context.Context(B),
+    cat: issuez.Catalog(B),
+    keys: []const []const u8,
+) ?[]const []const u8 {
+    const out = ctx.arena.alloc([]const u8, keys.len) catch {
+        _ = common.oom(ctx.err);
+        return null;
+    };
+    for (keys, out) |key, *id| {
+        id.* = (ext_flags.findMilestone(B, ctx, cat, key) orelse return null).id;
+    }
+    return out;
 }

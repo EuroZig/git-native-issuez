@@ -115,6 +115,17 @@ without one it takes a free tab.
 Anything else is reported and ignored. The file is repository content:
 it can't run anything, can't hold tokens, and can't name programs.
 
+## From a program
+
+The library reads it with `repo_config.load` and edits it with
+`repo_config.editFile` and the helpers beside them (`addMirrorEdits`,
+`urlEdit`, `settingEdits`, `issueSettingEdit`, `addPerson`, `viewEdits`,
+...), keeping the file's comments and order. The C API has
+`issuez_repo_config_load` and an `issuez_repo_config_*` write for each
+edit, and the Go binding `Repo.Config` and a method for each; both check
+what they write as `git issue` does. A program writes the work tree's
+file; committing it is up to you.
+
 ## Trust
 
 A pull request could point a mirror at someone else's repository and so

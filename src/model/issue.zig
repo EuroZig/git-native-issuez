@@ -258,8 +258,12 @@ pub const Extensions = struct {
     /// `X-Locked`: the host limits who may comment (its policy, not ours).
     locked: bool = false,
     lock_reason: ?[]const u8 = null,
-    /// `X-Ref`: the branch or tag the issue is about.
+    /// `X-Ref`: the branch or tag the issue is about, the first of `refs`
+    /// (format.md §3).
     ref: ?[]const u8 = null,
+    /// Every branch and tag it is about, in order: `X-Refs`, which a plain
+    /// `X-Ref` (a writer before 0.9) sets to that one.
+    refs: []const []const u8 = &.{},
     parent: ?[]const u8 = null,
     blocked_by: []const []const u8 = &.{},
     /// Every member as written, invalid ones included, in set order.
@@ -277,7 +281,9 @@ pub const Extensions = struct {
 };
 
 pub const Issue = struct {
-    /// The history contains a write explicitly marked not for forge delivery.
+    /// The history contains a write explicitly marked not for forge delivery,
+    /// or it is of a kind the forges don't take as an issue (`X-Kind`, a
+    /// patch: format.md §3).
     has_local_only: bool = false,
     id: []const u8,
     tip: Oid,
@@ -322,8 +328,12 @@ pub const Issue = struct {
     /// `X-Locked`: the host limits who may comment (its policy, not ours).
     locked: bool = false,
     lock_reason: ?[]const u8 = null,
-    /// `X-Ref`: the branch or tag the issue is about.
+    /// `X-Ref`: the branch or tag the issue is about, the first of `refs`
+    /// (format.md §3).
     ref: ?[]const u8 = null,
+    /// Every branch and tag it is about, in order: `X-Refs`, which a plain
+    /// `X-Ref` (a writer before 0.9) sets to that one.
+    refs: []const []const u8 = &.{},
     parent: ?[]const u8 = null,
     blocked_by: []const []const u8 = &.{},
     /// Every member as written, invalid ones included, in set order.
@@ -482,7 +492,7 @@ const AttachmentCell = struct {
     }
 };
 
-pub const set_keys = [_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees" };
+pub const set_keys = [_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees", "X-Refs" };
 
 fn setKey(key: []const u8) ?[]const u8 {
     for (set_keys) |k| if (std.ascii.eqlIgnoreCase(k, key)) return k;
@@ -792,15 +802,17 @@ pub fn materialize(
 
     const labels = try setMembers(arena, final, "Labels");
     const blocked_by = try setMembers(arena, final, "X-Blocked-By");
+    const refs = try setMembers(arena, final, "X-Refs");
     for ([_]struct { []const u8, usize }{
         .{ "Labels", labels.len },
         .{ "X-Blocked-By", blocked_by.len },
+        .{ "X-Refs", refs.len },
     }) |set| if (set[1] == 0 and final.sets.contains(set[0])) try cleared.append(arena, set[0]);
     stableSort([]const u8, cleared.items, {}, lessThan);
 
     const state_value = core_fmt.State.parse(nonEmpty(final.scalars.get("State")) orelse "open");
 
-    const ext = try extensions(arena, final, blocked_by, assignee, assignees);
+    const ext = try extensions(arena, final, blocked_by, assignee, assignees, refs);
     var issue: Issue = .{
         .has_local_only = for (nodes) |n| {
             if (trailers.lastValue(n.block, local_only_key)) |v| {
@@ -846,6 +858,9 @@ pub fn materialize(
         .commit_count = nodes.len,
     };
     issue.setExtensions(ext);
+    if (issue.field("X-Kind")) |kind| {
+        if (!std.ascii.eqlIgnoreCase(kind, "issue")) issue.has_local_only = true;
+    }
     issue.provider_ids = try providerIds(arena, root_node.block, issue.comments);
     issue.origin_provider_id = trailers.lastValue(root_node.block, provider_id_key);
     issue.priority = core_fmt.Priority.parse(issue.field("Priority") orelse "");
@@ -1098,9 +1113,19 @@ pub fn isHostKey(key: []const u8) bool {
 }
 
 /// Why `key` can't be a host field, for the message; null when it can.
+/// Keys patches will use (format.md §3): not for host fields.
+const reserved_keys = [_][]const u8{
+    "X-Kind",      "X-Base",            "X-Head",     "X-Draft",
+    "X-Revision",  "X-Revision-Base",   "X-Reply-To", "X-Closes",
+    "X-Reviewers", "X-Merged-Revision",
+};
+
 pub fn hostKeyRefusal(key: []const u8) ?[]const u8 {
     if (std.ascii.eqlIgnoreCase(key, "X-Number")) return "X-Number is retired: an issue's " ++
         "numbers are its forge IDs (Provider-ID), written by import, export and the mirrors";
+    for (reserved_keys) |k| if (std.ascii.eqlIgnoreCase(key, k))
+        return "reserved for patches (format.md)";
+    if (std.ascii.startsWithIgnoreCase(key, "X-Review")) return "reserved for patches (format.md)";
     if (!trailers.isValidKey(key)) return "not a field name";
     if (!isHostKey(key)) return "a host field is an X- key the format doesn't use";
     return null;
@@ -1112,6 +1137,26 @@ test hostKeyRefusal {
     try std.testing.expect(hostKeyRefusal("X-Parent") != null);
     try std.testing.expect(hostKeyRefusal("Team") != null);
     try std.testing.expect(hostKeyRefusal("X Team") != null);
+    try std.testing.expect(std.mem.startsWith(u8, hostKeyRefusal("x-kind").?, "reserved"));
+    try std.testing.expect(std.mem.startsWith(u8, hostKeyRefusal("X-Review-Path").?, "reserved"));
+    try std.testing.expect(hostKeyRefusal("X-Reviewed") != null);
+}
+
+test "an issue of another kind (a patch) never goes to a forge" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const patch = try d.issue(try d.add(
+        &.{},
+        100,
+        "P\n\nState: open\nX-Kind: patch\nFormat-Version: 1\n",
+    ));
+    try std.testing.expect(patch.has_local_only);
+    const plain = try d.issue(try d.add(
+        &.{},
+        100,
+        "I\n\nState: open\nX-Kind: issue\nFormat-Version: 1\n",
+    ));
+    try std.testing.expect(!plain.has_local_only);
 }
 
 fn isPerCommitKey(key: []const u8) bool {
@@ -1138,6 +1183,10 @@ fn applyTrailers(
             n.block,
             "Assignee",
         )) |v| try applySet(arena, s, "X-Assignees", v, setter);
+    }
+    // The same for `X-Ref` without `X-Refs`, as writers before 0.9 write it.
+    if (!is_merge and trailers.lastValue(n.block, "X-Refs") == null) {
+        if (trailers.lastValue(n.block, "X-Ref")) |v| try applySet(arena, s, "X-Refs", v, setter);
     }
     // Within a commit the last occurrence of a key wins, like git's
     // %(trailers:key=...).
@@ -1464,6 +1513,7 @@ fn extensions(
     blocked_by: []const []const u8,
     assignee: ?[]const u8,
     assignees: []const []const u8,
+    refs: []const []const u8,
 ) Allocator.Error!Extensions {
     var ext: Extensions = .{};
     var invalid: std.ArrayList(Field) = .empty;
@@ -1491,13 +1541,13 @@ fn extensions(
             try invalid.append(arena, .{ .key = "X-Parent", .value = v });
         }
     }
-    var refs: std.ArrayList([]const u8) = .empty;
+    var blockers: std.ArrayList([]const u8) = .empty;
     for (blocked_by) |b| {
-        if (uuid_fmt.isCanonical(b)) try refs.append(arena, b) else {
+        if (uuid_fmt.isCanonical(b)) try blockers.append(arena, b) else {
             try invalid.append(arena, .{ .key = "X-Blocked-By", .value = b });
         }
     }
-    ext.blocked_by = refs.items;
+    ext.blocked_by = blockers.items;
     ext.blocked_by_written = blocked_by;
     inline for (.{ .{ "X-Start-Date", "start_date" }, .{ "X-Due-Date", "due_date" } }) |d| {
         if (value(s, d[0])) |v| {
@@ -1538,11 +1588,24 @@ fn extensions(
         }
     }
     ext.lock_reason = value(s, "X-Lock-Reason");
-    if (value(s, "X-Ref")) |v| {
-        if (fields_fmt.isRefName(v)) ext.ref = v else {
-            try invalid.append(arena, .{ .key = "X-Ref", .value = v });
+    const newest_ref = value(s, "X-Ref");
+    if (newest_ref) |v| if (!fields_fmt.isRefName(v))
+        try invalid.append(arena, .{ .key = "X-Ref", .value = v });
+    var valid_refs: std.ArrayList([]const u8) = .empty;
+    for (refs) |r| {
+        if (fields_fmt.isRefName(r)) try valid_refs.append(arena, r) else {
+            // A plain `X-Ref` put it there; reported as that once.
+            const same = newest_ref != null and std.mem.eql(u8, newest_ref.?, r);
+            if (!same) try invalid.append(arena, .{ .key = "X-Refs", .value = r });
         }
     }
+    ext.refs = valid_refs.items;
+    // As the assignee: the newest `X-Ref` while it is one of them, else
+    // the first.
+    if (newest_ref) |v| if (labels_fmt.contains(ext.refs, v)) {
+        ext.ref = v;
+    };
+    if (ext.ref == null and ext.refs.len > 0) ext.ref = ext.refs[0];
     if (value(s, "X-Workflow-State")) |v| {
         if (fields_fmt.isSlug(v)) ext.workflow = v else {
             try invalid.append(arena, .{ .key = "X-Workflow-State", .value = v });
@@ -2466,6 +2529,41 @@ test "an X-Ref git refuses reads as invalid, kept as written" {
     try testing.expect(i.ref == null);
     try testing.expectEqualStrings("X-Ref", i.invalid_fields[0].key);
     try testing.expectEqualStrings("a/.b", i.field("X-Ref").?);
+}
+
+test "X-Refs: several refs; a plain X-Ref sets them to one; merges add" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const root = try d.add(
+        &.{},
+        100,
+        "T\n\nState: open\nX-Ref: main\nX-Refs: main, feature/x\nFormat-Version: 1\n",
+    );
+    const i = try d.issue(root);
+    try testing.expectEqualStrings("main", i.ref.?);
+    try testing.expectEqual(@as(usize, 2), i.refs.len);
+    try testing.expectEqualStrings("feature/x", i.refs[1]);
+    // A writer before 0.9 changes the ref: that one alone.
+    const old = try d.add(&.{root}, 200, "Ref\n\nX-Ref: v1\n");
+    const o = try d.issue(old);
+    try testing.expectEqualStrings("v1", o.ref.?);
+    try testing.expectEqual(@as(usize, 1), o.refs.len);
+    const added = try d.add(&.{root}, 300, "Ref\n\nX-Ref: main\nX-Refs: main, feature/x, fix\n");
+    // Concurrently a 0.9 writer adds one: the merge keeps it, and the
+    // removal of the ones it didn't touch.
+    const merged = try d.issue(try d.add(&.{ old, added }, 400, "Merge issue\n"));
+    try testing.expectEqual(@as(usize, 2), merged.refs.len);
+    try testing.expect(labels_fmt.contains(merged.refs, "v1"));
+    try testing.expect(labels_fmt.contains(merged.refs, "fix"));
+    // The newest X-Ref, main, isn't one of them any more: the first.
+    try testing.expectEqualStrings(merged.refs[0], merged.ref.?);
+    const cleared = try d.issue(try d.add(&.{old}, 500, "Ref\n\nX-Ref:\n"));
+    try testing.expect(cleared.ref == null and cleared.refs.len == 0);
+    // An X-Ref git refuses: no valid one left, reported once.
+    const bad = try d.issue(try d.add(&.{old}, 600, "Ref\n\nX-Ref: a b\n"));
+    try testing.expect(bad.ref == null and bad.refs.len == 0);
+    try testing.expectEqual(@as(usize, 1), bad.invalid_fields.len);
+    try testing.expectEqualStrings("X-Ref", bad.invalid_fields[0].key);
 }
 
 test "blocked-by merges per member" {

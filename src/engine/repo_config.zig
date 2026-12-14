@@ -69,6 +69,8 @@ pub const Person = struct {
     }
 };
 
+/// As `parse` reads it: what the file leaves out is the view's default
+/// (`viewDefaults`).
 pub const View = struct {
     name: []const u8,
     key: ?u8 = null,
@@ -116,6 +118,12 @@ pub const RepoConfig = struct {
     issue: []const contract.ConfigEntry = &.{},
     /// What was skipped, by line.
     problems: []const gitconfig.Problem = &.{},
+
+    /// The `[issue]` settings it sets, parsed, without git config's (which
+    /// `settings.read` lays over them).
+    pub fn issueSettings(c: RepoConfig, arena: Allocator) Allocator.Error!settings_mod.Settings {
+        return settings_mod.fromConfig(arena, c.issue);
+    }
 
     pub fn mirror(c: RepoConfig, name: []const u8) ?Mirror {
         for (c.mirrors) |m| if (std.mem.eql(u8, m.name, name)) return m;
@@ -245,6 +253,18 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     }
     out.mirrors = mirrors.items;
     out.people = people.items;
+    // What the file leaves out is the view's own default (`viewDefaults`):
+    // a timeline's sub-issues go under their parents unless `tree` says.
+    for (views.items) |*v| {
+        const d = viewDefaults(v.view);
+        if (v.sort.len == 0) v.sort = d.sort;
+        const tree_written = for (p.entries) |e| {
+            const here = e.subsection != null and std.mem.eql(u8, e.subsection.?, v.name);
+            if (std.mem.eql(u8, e.section, "view") and here and std.mem.eql(u8, e.key, "tree"))
+                break true;
+        } else false;
+        if (!tree_written) v.tree = d.tree;
+    }
     out.views = views.items;
     out.issue = issue.items;
     out.problems = problems.items;
@@ -778,6 +798,56 @@ pub fn aliasFree(cfg: RepoConfig, name: []const u8, alias: []const u8) bool {
 /// A `[mirror]` to remove, and what names it: `[mirrors]` default and
 /// commitNumbers, the people's logins on it. With one mirror left, no
 /// default is needed: that one is.
+/// Why a mirror can't be added as given (`checkNewMirror`).
+pub const NewMirrorError = error{
+    /// Not a letter, then letters, digits and `-`, at most 64.
+    InvalidName,
+    /// Not a valid name, or another mirror's name or alias, or its own name.
+    InvalidAlias,
+    /// A mirror has that name or alias already.
+    NameTaken,
+};
+
+/// The checks `git issue mirror add` makes before `addMirrorEdits`.
+pub fn checkNewMirror(cfg: RepoConfig, name: []const u8, alias: ?[]const u8) NewMirrorError!void {
+    if (!validMirrorName(name)) return error.InvalidName;
+    if (alias) |a| if (!aliasFree(cfg, name, a) or std.ascii.eqlIgnoreCase(a, name))
+        return error.InvalidAlias;
+    if (cfg.byNameOrAlias(name) != null) return error.NameTaken;
+}
+
+pub const UrlError = error{
+    MirrorNotFound,
+    /// Not a repository's address: a web or git URL, or `github:owner/repo`.
+    InvalidUrl,
+    /// A host no forge is known for: give it as `forgejo:host/owner/repo`.
+    UnknownInstance,
+    /// Another mirror is that repository.
+    RepositoryTaken,
+};
+
+/// A mirror's `url` set to the repository `input` names (any form
+/// `parseAddress` takes), written in `.gitissuez`'s form. Null: it is that
+/// one already. The mirror keeps its name, state and people; a clone that
+/// trusted the old URL has to trust it again.
+pub fn urlEdit(
+    arena: Allocator,
+    cfg: RepoConfig,
+    name: []const u8,
+    input: []const u8,
+) (Allocator.Error || UrlError)!?Edit {
+    if (cfg.mirror(name) == null) return error.MirrorNotFound;
+    const url = switch (try proposeMirror(arena, cfg, input, null)) {
+        .mirror => |m| m.url,
+        .already => |other| {
+            if (std.mem.eql(u8, other, name)) return null;
+            return error.RepositoryTaken;
+        },
+        .which_forge => return error.UnknownInstance,
+    };
+    return .{ .set = .{ .section = "mirror", .subsection = name, .key = "url", .value = url } };
+}
+
 pub fn removeMirror(
     arena: Allocator,
     cfg: RepoConfig,
@@ -1019,6 +1089,82 @@ pub fn personLogins(
         .value = l,
     } });
     return out.items;
+}
+
+/// The views `[view "<name>"]` can be.
+pub const view_names = [_][]const u8{ "list", "board", "milestones", "timeline" };
+
+/// What a view is with nothing set, so what `.gitissuez` leaves out: each
+/// key a reader takes when the file doesn't say. `view` unknown: a list's.
+pub fn viewDefaults(view: []const u8) View {
+    const is = struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    }.f;
+    if (is(view, "board")) return .{ .name = "", .view = "board", .sort = "rank" };
+    if (is(view, "timeline"))
+        return .{ .name = "", .view = "timeline", .sort = "start", .tree = true };
+    if (is(view, "milestones")) return .{ .name = "", .view = "milestones", .sort = "due" };
+    return .{ .name = "", .view = "list", .sort = "updated" };
+}
+
+/// A view's name: one line of at most 32 bytes, not blank, no tab.
+pub fn validViewName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32) return false;
+    if (std.mem.trim(u8, name, " \t").len == 0) return false;
+    return std.mem.findAny(u8, name, "\r\n\t") == null;
+}
+
+/// `[view "<name>"]` as `v` has it, in place of what is there: `view`
+/// always, `key` when set, the rest only where they differ from
+/// `viewDefaults` (an empty `sort` is the view's own). InvalidValue: not
+/// a view of `view_names`, a key other than `5`-`9` or `0`, or a name
+/// `validViewName` refuses.
+pub fn viewEdits(arena: Allocator, v: View) (Allocator.Error || error{InvalidValue})![]const Edit {
+    if (!validViewName(v.name)) return error.InvalidValue;
+    for (view_names) |n| {
+        if (std.mem.eql(u8, n, v.view)) break;
+    } else return error.InvalidValue;
+    if (v.key) |k| if (!(k == '0' or (k >= '5' and k <= '9'))) return error.InvalidValue;
+    for ([_][]const u8{ v.filter, v.scope, v.sort, v.then }) |t| {
+        if (std.mem.findAny(u8, t, "\r\n") != null) return error.InvalidValue;
+    }
+    const d = viewDefaults(v.view);
+    const sort = if (v.sort.len == 0) d.sort else v.sort;
+    const Row = struct { []const u8, ?[]const u8 };
+    const flag = struct {
+        fn f(x: bool, default: bool) ?[]const u8 {
+            return if (x == default) null else if (x) "true" else "false";
+        }
+    }.f;
+    const text = struct {
+        fn f(x: []const u8, default: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, x, default)) null else x;
+        }
+    }.f;
+    const key: ?[]const u8 = if (v.key) |k| try arena.dupe(u8, &.{k}) else null;
+    const rows = [_]Row{
+        .{ "view", v.view },
+        .{ "key", key },
+        .{ "filter", text(v.filter, d.filter) },
+        .{ "scope", text(v.scope, d.scope) },
+        .{ "sort", text(sort, d.sort) },
+        .{ "reverse", flag(v.reverse, d.reverse) },
+        .{ "then", text(v.then, d.then) },
+        .{ "thenReverse", if (v.then.len == 0) null else flag(v.then_reverse, false) },
+        .{ "tree", flag(v.tree, d.tree) },
+    };
+    var out: std.ArrayList(Edit) = .empty;
+    for (rows) |r| try out.append(arena, if (r[1]) |value|
+        .{ .set = .{ .section = "view", .subsection = v.name, .key = r[0], .value = value } }
+    else
+        .{ .unset = .{ .section = "view", .subsection = v.name, .key = r[0] } });
+    return out.items;
+}
+
+pub fn removeView(name: []const u8) Edit {
+    return .{ .remove_section = .{ .section = "view", .subsection = name } };
 }
 
 pub fn removePerson(person: []const u8) Edit {
@@ -1519,4 +1665,73 @@ test "parseAddress: a web URL, forge:host/owner/repo, an unknown host" {
     const given = try parseAddress(a, "https://git.example.com/acme/app", .gitea);
     try testing.expectEqual(ic.Forge.gitea, given.repository.forge);
     try testing.expectError(error.InvalidUrl, parseAddress(a, "gitlab:acme/app", null));
+}
+
+test "viewEdits: what differs from the view's defaults, in place of what was there" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "# shared views\n[view \"Bugs\"]\n\tview = list\n\tfilter = old\n\ttree = true\n";
+    // A board, sorted as boards are: only view, key and filter written.
+    const board: View = .{ .name = "Bugs", .key = '5', .view = "board", .filter = "label:bug" };
+    const out = try gitconfig.edit(a, text, try viewEdits(a, board));
+    try testing.expect(std.mem.startsWith(u8, out, "# shared views\n"));
+    const c = try parse(a, out);
+    try testing.expectEqual(@as(usize, 0), c.problems.len);
+    try testing.expectEqual(@as(usize, 1), c.views.len);
+    const v = c.views[0];
+    try testing.expectEqualStrings("board", v.view);
+    try testing.expectEqualStrings("label:bug", v.filter);
+    try testing.expectEqual(@as(?u8, '5'), v.key);
+    try testing.expect(!v.tree);
+    try testing.expect(std.mem.indexOf(u8, out, "sort") == null);
+    // Another sort and a reverse are written; removing it drops the section.
+    const sorted = try gitconfig.edit(a, out, try viewEdits(a, .{
+        .name = "Bugs",
+        .view = "board",
+        .sort = "due",
+        .reverse = true,
+    }));
+    const s = (try parse(a, sorted)).views[0];
+    try testing.expectEqualStrings("due", s.sort);
+    try testing.expect(s.reverse and s.key == null);
+    const gone = try parse(a, try gitconfig.edit(a, sorted, &.{removeView("Bugs")}));
+    try testing.expectEqual(@as(usize, 0), gone.views.len);
+    for ([_]View{
+        .{ .name = "x", .view = "kanban" },
+        .{ .name = "x", .key = '3' },
+        .{ .name = "" },
+        .{ .name = "x", .filter = "a\nb" },
+    }) |bad_view| try testing.expectError(error.InvalidValue, viewEdits(a, bad_view));
+}
+
+test "urlEdit, checkNewMirror, issueSettings" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "[issue]\n\tworkflowStates = todo,doing\n\thoursPerDay = 6\n" ++
+        "[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" ++
+        "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n";
+    const cfg = try parse(a, text);
+    const moved = (try urlEdit(a, cfg, "github", "https://github.com/acme/other")).?;
+    const c = try parse(a, try gitconfig.edit(a, text, &.{moved}));
+    try testing.expectEqualStrings("github:acme/other", c.mirror("github").?.url);
+    try testing.expect(try urlEdit(a, cfg, "github", "github:acme/app") == null);
+    try testing.expectError(error.RepositoryTaken, urlEdit(a, cfg, "github", "forgejo:acme/app"));
+    try testing.expectError(error.MirrorNotFound, urlEdit(a, cfg, "nope", "github:a/b"));
+    try testing.expectError(error.InvalidUrl, urlEdit(a, cfg, "github", "not a url"));
+    try testing.expectError(
+        error.UnknownInstance,
+        urlEdit(a, cfg, "github", "https://example.com/a/b"),
+    );
+
+    try checkNewMirror(cfg, "gitea", "gt");
+    try testing.expectError(error.InvalidName, checkNewMirror(cfg, "1x", null));
+    try testing.expectError(error.InvalidAlias, checkNewMirror(cfg, "gitea", "gh"));
+    try testing.expectError(error.InvalidAlias, checkNewMirror(cfg, "gitea", "gitea"));
+    try testing.expectError(error.NameTaken, checkNewMirror(cfg, "GH", null));
+
+    const st = try cfg.issueSettings(a);
+    try testing.expectEqual(@as(usize, 2), st.workflow_states.len);
+    try testing.expectEqual(@as(u8, 6), st.hours_per_day);
 }

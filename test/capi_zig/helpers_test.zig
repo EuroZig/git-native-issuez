@@ -114,6 +114,7 @@ var sample_oid: c.issuez_oid = blk: {
 // covers: issuez_opt_pusher_email, issuez_opt_author_policy, issuez_opt_allow_numbers
 // covers: issuez_opt_allow_purge, issuez_opt_object_dir, issuez_opt_alternate_object_dirs
 // covers: issuez_opt_pusher_user_id, issuez_set_ref, issuez_clear_ref, issuez_set_locked
+// covers: issuez_add_ref, issuez_remove_ref
 // covers: issuez_add_attachment, issuez_remove_attachment, issuez_set_original_author
 // covers: issuez_set_original_id, issuez_edit_comment, issuez_expect_edits, issuez_delete_comment
 // covers: issuez_restore_comment, issuez_add_reaction, issuez_remove_reaction
@@ -266,6 +267,8 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         },
         strRow("set_ref", "main", set, "FIELD_REF", update),
         row("clear_ref", .{}, clear, "FIELD_REF", update, .{}),
+        strRow("add_ref", "feature/x", add, "FIELD_REF", update),
+        strRow("remove_ref", "feature/x", remove, "FIELD_REF", update),
         strRow("set_rank", "m", set, "FIELD_RANK", update),
         row("clear_rank", .{}, clear, "FIELD_RANK", update, .{}),
         strRow("rank_before", sample_uuid, set, "OPT_RANK_BEFORE", update),

@@ -1379,6 +1379,10 @@ fn checkEdit(
     );
     for (x.fields) |f| if (!commands.hostFieldOk(f))
         return report.fail("edit succeeded with field '{s}'", .{f});
+    for (x.add_refs) |r| {
+        const bad = !issuez.format.fields.isRefName(r) or std.mem.findScalar(u8, r, ',') != null;
+        if (bad) return report.fail("edit succeeded with --add-ref '{s}'", .{r});
+    }
     if (x.comment.len == 0 and (try refChanges(arena, b, a)).len == 0) {
         const name = (try targetRef(b, x.id, report, "edit")) orelse return;
         const previous = try b.naive(b.ref(name).?);

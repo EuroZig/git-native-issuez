@@ -22,6 +22,7 @@ pub const help =
     \\   --original-id <id>        Imported: its ID in the other tracker
     \\   -p, --priority <level>    low, medium, high or critical
     \\   --milestone <name>        Set the milestone
+    \\   --ref <ref>               A branch or tag it is about (repeatable)
     \\
 ++ ext_flags.help_create ++
     \\   --local                   Here only, though this clone sends through a forge
@@ -40,12 +41,14 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var extras: common.Extras = .{};
     var priority: ?core.Priority = null;
     var milestone: ?[]const u8 = null;
+    var refs: std.ArrayList([]const u8) = .empty;
     var ext: ext_flags.Flags = .{};
 
     const flags = [_]common.Flag{
         .{ "-m --message", .{ .list = &body } },
         .{ "-l --label", .{ .label = &labels } },
         .{ "--milestone", .{ .line = .{ &milestone, "milestone" } } },
+        .{ "--ref", .{ .list = &refs } },
     } ++ ext.table();
     var parser = common.argParser(ctx, argv, .{
         .command = "create",
@@ -83,6 +86,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         "error: title must not contain newlines\n",
     );
 
+    if (!common.validateRefs(ctx.err, "--ref", refs.items, refs.items.len > 1))
+        return common.exit_error;
     const repo = common.openRepoForWrite(B, ctx) orelse return common.exit_fatal;
     const body_text = std.mem.join(arena, "\n\n", body.items) catch return common.oom(ctx.err);
     const x = ext.resolve(B, ctx, repo) orelse return common.exit_error;
@@ -108,6 +113,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .estimate_minutes = x.estimate,
         .workflow = x.workflow,
         .rank = x.rank,
+        .refs = refs.items,
     }, .{}) catch |e| return common.repoFailed(B, ctx, e);
     ctx.out.print("Created issue {s}\n", .{issuez.shortId(created.id)}) catch {};
     return common.exit_ok;

@@ -63,6 +63,7 @@ Conventions:
   "locked": false,
   "lock_reason": null,
   "ref": null,
+  "refs": [],
   "author": { "name": "Ada", "email": "ada@example.com" },
   "created": "2026-10-20T20:55:58+05:30",
   "updated": "2026-10-21T09:12:03+05:30",
@@ -99,8 +100,9 @@ Conventions:
   mirror in `.gitissuez`, or `[mirrors] default`), what `#n` names; `null`
   when it isn't there or there is no default. `forge_ids` has every
   forge's. `X-Number`, which clients before 0.8.0 wrote, isn't read for it.
-  `locked`, `lock_reason` and `ref` are `X-Locked`,
-  `X-Lock-Reason` and `X-Ref`.
+  `locked` and `lock_reason` are `X-Locked` and `X-Lock-Reason`. `refs`
+  are the branches and tags it is about, in order (`X-Refs`, format.md §3),
+  and `ref` is the one `X-Ref` names, null for none.
 - `rank` is `X-Rank`, the issue's key in an order set by hand, as on the
   board: keys compare as bytes; null when it has none, and those come after.
 - `workflow` is as written, also on a done issue. `effective_workflow`
@@ -374,9 +376,15 @@ budget, 1 otherwise).
   "status": "open",
   "due": "2026-12-01",
   "description": "",
+  "blocked_by": ["0b3e2a4c-5d6f-4a1b-9c8d-7e6f5a4b3c2d"],
+  "blocked": true,
   "conflicts": []
 }
 ```
+
+`blocked_by` are the milestones to reach first (format.md §6), and
+`blocked` says one of them is still open. `milestone ls --json` lists each
+after the ones that block it.
 
 `milestone show --json` adds `"progress": { "closed", "total" }` (the leaf
 issues) and `"issues"`, the IDs of every issue in the milestone. That

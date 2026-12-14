@@ -1,6 +1,6 @@
 .{
     .name = .git_native_issuez,
-    .version = "0.8.0",
+    .version = "0.9.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x7bba8a1d2cbb8815,
     // What the release archives link is in THIRD_PARTY_LICENSES: keep it current.
@@ -16,7 +16,7 @@
         // A markdownz main commit on Zig 0.17; fetched for git-issue, not
         // for projects that only use the library.
         .markdownz = .{
-            .url = "git+https://github.com/StaffinityAI/markdownz#49a0cefd6c23387cdbf0b2ee8b424ddcc1408ae3",
+            .url = "git+https://github.com/EuroZig/markdownz#49a0cefd6c23387cdbf0b2ee8b424ddcc1408ae3",
             .hash = "markdown-0.1.0-B0nUV6Q8AwBbBCNd7pWUPws9rQWHq9c9zSQohEQOyT8y",
             .lazy = true,
         },

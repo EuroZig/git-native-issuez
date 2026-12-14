@@ -33,6 +33,17 @@ default; `git config issue.workflowStates` sets your own. An open issue
 without one is in the first. Closing keeps the state as written, but a done
 issue is in none: `show` leaves it out and `ls --workflow` doesn't list it.
 
+# [Branches and tags]($heading.id('branches-and-tags'))
+
+```console
+$ git issue create --ref fix/login --ref fix/login-tests "Login fails"
+$ git issue edit a7f3 --add-ref v1.0.1 --remove-ref fix/login-tests
+```
+
+An issue names the branches and tags its work is on: `show` prints them,
+`--json` has `refs`, and the terminal UI's Refs field edits them. `edit
+--ref` sets the only one. Clients before 0.9 see the first.
+
 # [Milestones]($heading.id('milestones'))
 
 ```console
@@ -44,6 +55,10 @@ $ git issue milestone show v1.0          # its issues and progress
 - An issue is in a milestone directly or through its parent. `git issue
   milestone complete v1.0` marks a milestone completed, once all of its
   issues are closed.
+- A milestone can wait for others: `git issue milestone edit v1.1
+  --blocked-by v1.0` (`--unblock` takes it back). `milestone ls` lists it
+  after v1.0, and it can't be completed while v1.0 is open. Its issues
+  aren't blocked by it.
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
 

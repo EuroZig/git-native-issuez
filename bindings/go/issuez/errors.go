@@ -181,6 +181,7 @@ const (
 	ProblemPurgeNotAllowed   ProblemKind = C.ISSUEZ_PROBLEM_PURGE_NOT_ALLOWED
 	ProblemNotAPurge         ProblemKind = C.ISSUEZ_PROBLEM_NOT_A_PURGE
 	ProblemNotDerived        ProblemKind = C.ISSUEZ_PROBLEM_NOT_DERIVED
+	ProblemMilestoneBlocked  ProblemKind = C.ISSUEZ_PROBLEM_MILESTONE_BLOCKED
 )
 
 // Problem is one thing wrong with a value, a write or stored data.

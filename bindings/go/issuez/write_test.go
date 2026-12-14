@@ -318,6 +318,57 @@ func TestRepo_UpdateMilestone(t *testing.T) {
 	}
 }
 
+// covers: Edit_AddRef, Edit_RemoveRef
+func TestEdit_Refs(t *testing.T) {
+	ctx := t.Context()
+	r := newRepo(t)
+	w, err := r.Create(ctx, new(issuez.Edit).SetTitle("Refs").SetRef("main").AddRef("feature/x"), ada)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := r.Load(ctx, w.ID); i.Ref != "main" || len(i.Refs) != 2 || i.Refs[1] != "feature/x" {
+		t.Errorf("created: %+v", i)
+	}
+	if _, err := r.Update(ctx, w.ID, new(issuez.Edit).RemoveRef("main").AddRef("v1"), ada); err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := r.Load(ctx, w.ID); i.Ref != "feature/x" || len(i.Refs) != 2 || i.Refs[1] != "v1" {
+		t.Errorf("updated: %+v", i)
+	}
+	if _, err := r.Update(ctx, w.ID, new(issuez.Edit).AddRef("a,b"), ada); !errors.Is(err, issuez.ErrInvalidValue) {
+		t.Errorf("comma: %v", err)
+	}
+}
+
+// covers: MilestoneEdit_AddBlocker, MilestoneEdit_RemoveBlocker
+func TestRepo_MilestoneBlockers(t *testing.T) {
+	ctx := t.Context()
+	r := newRepo(t)
+	first, err := r.CreateMilestone(ctx, new(issuez.MilestoneEdit).SetName("First"), ada)
+	if err != nil {
+		t.Fatal(err)
+	}
+	then, err := r.CreateMilestone(ctx, new(issuez.MilestoneEdit).SetName("Then").AddBlocker(first.ID), ada)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := r.LoadMilestone(ctx, then.ID); !m.Blocked || len(m.BlockedBy) != 1 || m.BlockedBy[0] != first.ID {
+		t.Errorf("blockers: %+v", m)
+	}
+	_, err = r.UpdateMilestone(ctx, then.ID, new(issuez.MilestoneEdit).SetStatus(issuez.MilestoneCompleted), ada)
+	var e *issuez.Error
+	if !errors.As(err, &e) || e.Code != issuez.CodeGuard || len(e.Problems) == 0 ||
+		e.Problems[0].Kind != issuez.ProblemMilestoneBlocked {
+		t.Errorf("complete while blocked: %v", err)
+	}
+	if _, err := r.UpdateMilestone(ctx, then.ID, new(issuez.MilestoneEdit).RemoveBlocker(first.ID), ada); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := r.LoadMilestone(ctx, then.ID); m.Blocked || len(m.BlockedBy) != 0 {
+		t.Errorf("after remove: %+v", m)
+	}
+}
+
 func TestRepo_LoadMilestone(t *testing.T) {
 	ctx := t.Context()
 	r := newRepo(t)

@@ -18,6 +18,11 @@ header's preamble covers errors, ownership and threads. `zig build
 example-c-quickstart` runs
 [examples/c/quickstart.c](https://github.com/EuroZig/git-native-issuez/blob/main/examples/c/quickstart.c).
 
+`issuez_repo_config_load` reads `.gitissuez` (mirrors, settings, people,
+views), and `issuez_repo_config_add_mirror`, `_set_view` and the others
+edit it as `git issue` does, keeping the file's comments
+([docs/config.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/config.md)).
+
 >[]($block.attrs('warning'))
 >Before 1.0, the header and the library must have the same minor version.
 
@@ -27,5 +32,6 @@ example-c-quickstart` runs
 $ go get github.com/EuroZig/git-native-issuez-go/issuez
 ```
 
-The module comes with the release's libraries. See
+The module comes with the release's libraries. `Repo.Config` reads
+`.gitissuez`, and `AddMirror`, `SetView` and the others edit it. See
 [bindings/go](https://github.com/EuroZig/git-native-issuez/blob/main/bindings/go/README.md).

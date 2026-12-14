@@ -161,7 +161,7 @@ supports it); `r` in an issue shows them as written. `git issue show` does
 the same on a terminal, and prints the text as written into a pipe or a
 file, or with `--raw`; `--color never` or `NO_COLOR` leaves the styling
 out, `--color always` renders into a pipe too. The Markdown is
-[markdownz](https://github.com/StaffinityAI/markdownz)'s: no raw HTML,
+[markdownz](https://github.com/EuroZig/markdownz)'s: no raw HTML,
 entities or bare URLs. In the TUI, image attachments the text links
 (also as GitHub's `<img>` tags) are drawn in place where the terminal has
 the kitty graphics protocol (Ghostty, kitty, WezTerm), PNGs for now.

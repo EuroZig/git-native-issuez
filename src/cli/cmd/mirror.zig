@@ -959,19 +959,20 @@ fn add(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 
         .url = proposed.url,
         .alias = alias,
     };
-    if (!repo_config.validMirrorName(m.name)) return common.fail(
-        ctx.err,
-        "error: --name: a letter, then letters, digits and -, at most 64\n",
-    );
-    if (alias) |a| if (!repo_config.aliasFree(cfg, m.name, a) or std.ascii.eqlIgnoreCase(a, m.name))
-        return common.fail(ctx.err, "error: --alias: a letter, then letters, digits and -, " ++
-            "and no other mirror's name or alias\n");
-    if (cfg.byNameOrAlias(m.name) != null) {
-        ctx.err.print("error: .gitissuez names a mirror '{s}' already; --name another\n", .{
-            m.name,
-        }) catch {};
-        return exit_setup;
-    }
+    repo_config.checkNewMirror(cfg, m.name, alias) catch |e| switch (e) {
+        error.InvalidName => return common.fail(
+            ctx.err,
+            "error: --name: a letter, then letters, digits and -, at most 64\n",
+        ),
+        error.InvalidAlias => return common.fail(ctx.err, "error: --alias: a letter, then " ++
+            "letters, digits and -, and no other mirror's name or alias\n"),
+        error.NameTaken => {
+            ctx.err.print("error: .gitissuez names a mirror '{s}' already; --name another\n", .{
+                m.name,
+            }) catch {};
+            return exit_setup;
+        },
+    };
     const edits = repo_config.addMirrorEdits(arena, cfg, m.name, m.url, alias, make_default) catch
         return common.oom(ctx.err);
     if (!editConfig(B, ctx, repo, edits)) return common.exit_error;

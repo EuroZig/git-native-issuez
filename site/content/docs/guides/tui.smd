@@ -101,7 +101,8 @@ terminal (OSC 52), so it works over ssh too, where the terminal allows it.
 
 Milestones (`3`) shows every milestone with its progress, due date and
 health; Enter opens its issues, where `m`, `[` and `]` move work between
-milestones. The timeline (`4`) draws milestones, issues and blockers over
+milestones. `b` makes a milestone wait for another (`⧗ waits`), `B` stops
+it. The timeline (`4`) draws milestones, issues and blockers over
 the days. In its edit mode (`E`), bars move and stretch with the keys or
 the mouse, and nothing is written until `ctrl+s` applies every change at
 once.

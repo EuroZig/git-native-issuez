@@ -221,6 +221,8 @@ pub const ProblemKind = enum(u32) {
     not_a_purge,
     /// an attachments commit that isn't derived (push check)
     not_derived,
+    /// completing a milestone that an open milestone blocks
+    milestone_blocked,
     _,
 
     pub const c_name = "issuez_problem_kind";
@@ -548,6 +550,53 @@ pub const Sort = enum(u32) {
     pub const c_prefix = "ISSUEZ_SORT_";
 };
 
+/// A `[mirrors]` key of `.gitissuez`.
+pub const ConfigSetting = enum(u32) {
+    unknown = 0,
+    /// default: where issues go when one forge has to be picked
+    default_mirror,
+    /// commitNumbers: the mirror whose numbers commit messages use
+    commit_numbers,
+    /// deletions: mirror or hub
+    deletions,
+    /// maxDeletes
+    max_deletes,
+    /// maxWrites
+    max_writes,
+    /// priorityLabel
+    priority_label,
+    /// workflowLabel
+    workflow_label,
+    _,
+
+    pub const c_name = "issuez_config_setting";
+    pub const c_prefix = "ISSUEZ_CONFIG_";
+};
+
+/// An `[issue]` key of `.gitissuez`.
+pub const IssueSetting = enum(u32) {
+    unknown = 0,
+    workflow_states,
+    done_states,
+    work_days,
+    hours_per_day,
+    _,
+
+    pub const c_name = "issuez_issue_setting";
+    pub const c_prefix = "ISSUEZ_ISSUE_SETTING_";
+};
+
+/// A `[person]`'s identity key.
+pub const PersonField = enum(u32) {
+    unknown = 0,
+    name,
+    email,
+    _,
+
+    pub const c_name = "issuez_person_field";
+    pub const c_prefix = "ISSUEZ_PERSON_";
+};
+
 pub const MilestoneStatus = enum(u32) {
     unknown = 0,
     open,
@@ -583,6 +632,8 @@ pub const FsckKind = enum(u32) {
     quarantined,
     /// note: a hierarchy or blocker problem across issues
     projection,
+    /// note: a milestone blocked by one that isn't there, itself, or a loop
+    milestone_blocker,
     _,
 
     pub const c_name = "issuez_fsck_kind";
@@ -657,6 +708,7 @@ pub const MilestoneList = Handle("issuez_milestone_list");
 pub const FsckReport = Handle("issuez_fsck_report");
 pub const PushVerdicts = Handle("issuez_push_verdicts");
 pub const PurgeResult = Handle("issuez_purge_result");
+pub const RepoConfig = Handle("issuez_repo_config");
 
 // ─── Records ───────────────────────────────────────────────────────────
 
@@ -783,6 +835,88 @@ pub const ForgeId = extern struct {
     pub const type_kind: TypeKind = .record;
 };
 
+pub const ConfigMirror = extern struct {
+    /// the section's subsection, its name for good
+    name: Str,
+    /// github:owner/repo, forgejo:host/owner/repo, ...
+    url: Str,
+    /// {NULL,0}: none
+    alias: Str,
+    /// [mirrors] default names it, or it is the only mirror
+    is_default: bool,
+
+    pub const c_name = "issuez_config_mirror";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ConfigSettings = extern struct {
+    /// the mirror's name; {NULL,0}: none set
+    default_mirror: Str,
+    /// the mirror's name; {NULL,0}: the default mirror's
+    commit_numbers: Str,
+    /// mirror or hub
+    deletions: Str,
+    max_deletes: u32,
+    max_writes: u32,
+    priority_label: Str,
+    workflow_label: Str,
+
+    pub const c_name = "issuez_config_settings";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ConfigPerson = extern struct {
+    /// the section's subsection
+    key: Str,
+    /// {NULL,0}: not set
+    name: Str,
+    email: Str,
+    /// see issuez_repo_config_login_at
+    login_count: usize,
+
+    pub const c_name = "issuez_config_person";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ConfigLogin = extern struct {
+    /// the mirror's name, lowercase as git reads keys
+    mirror: Str,
+    login: Str,
+
+    pub const c_name = "issuez_config_login";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ConfigView = extern struct {
+    /// the section's subsection: one line, at most 32 bytes
+    name: Str,
+    /// the tab's digit, '5' to '9' or '0'; 0: none
+    key: u8,
+    /// list, board, milestones or timeline
+    view: Str,
+    filter: Str,
+    scope: Str,
+    /// {NULL,0}: the view's own
+    sort: Str,
+    reverse: bool,
+    /// {NULL,0}: none
+    then: Str,
+    then_reverse: bool,
+    tree: bool,
+
+    pub const c_name = "issuez_config_view";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ConfigProblem = extern struct {
+    /// the line of .gitissuez
+    line: u32,
+    message: Str,
+
+    pub const c_name = "issuez_config_problem";
+    pub const type_kind: TypeKind = .record;
+};
+
 pub const MilestoneInfo = extern struct {
     id: Str,
     tip: Oid,
@@ -802,6 +936,8 @@ pub const MilestoneInfo = extern struct {
     status_changed: Time,
     /// who created it
     author: ?*const Person,
+    /// a milestone it is blocked by (issuez_milestone_blocker_at) is open
+    blocked: bool,
 
     pub const c_name = "issuez_milestone_info";
     pub const type_kind: TypeKind = .record;
@@ -1578,6 +1714,13 @@ pub const items = [_]Item{
     ),
     f("issuez_issue_blocker_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f("issuez_issue_blocker_at", fn (?*const Issue, usize) callconv(.c) Str, &.{ "i", "k" }, ""),
+    f("issuez_issue_ref_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_ref_at",
+        fn (?*const Issue, usize) callconv(.c) Str,
+        &.{ "i", "k" },
+        "Every branch and tag it is about, in order (X-Refs); info.ref is the one X-Ref names.",
+    ),
     .{ .prose = "An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its " ++
         "Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors are read " ++
         "when the repo is opened." },
@@ -1843,6 +1986,13 @@ pub const items = [_]Item{
         &.{"m"},
         "Borrowed from m. NULL for a NULL handle.",
     ),
+    f("issuez_milestone_blocker_count", fn (?*const Milestone) callconv(.c) usize, &.{"m"}, ""),
+    f(
+        "issuez_milestone_blocker_at",
+        fn (?*const Milestone, usize) callconv(.c) Str,
+        &.{ "m", "k" },
+        "The UUID of a milestone to reach first (X-Blocked-By).",
+    ),
     f(
         "issuez_milestone_problems",
         fn (?*const Milestone) callconv(.c) ?*const Problems,
@@ -1854,12 +2004,172 @@ pub const items = [_]Item{
         fn (?*Repo, OpsPtr, usize, ?*const Actor, Can, ?*?*Write, Err) callconv(.c) Code,
         &.{ "repo", "ops", "n", "actor", "cancel", "out", "err" },
         "Fields: NAME (required on create), DESCRIPTION, DUE_DATE, MILESTONE_STATUS " ++
-            "(COMPLETED is a GUARD problem while issues are open), plus ISSUEZ_OPT_EXPECT.",
+            "(COMPLETED is a GUARD problem while issues are open or a blocker is), " ++
+            "BLOCKED_BY (ADD; on update REMOVE too: full milestone UUIDs), plus ISSUEZ_OPT_EXPECT.",
     ),
     f(
         "issuez_milestone_update",
         fn (?*Repo, Str, OpsPtr, usize, ?*const Actor, Can, ?*?*Write, Err) callconv(.c) Code,
         &.{ "repo", "id", "ops", "n", "actor", "cancel", "out", "err" },
+        "",
+    ),
+
+    .{ .section = .{
+        "Repository config",
+        "The repository's .gitissuez: its mirrors, [mirrors] settings, [issue] settings, " ++
+            "people and views (docs/config.md). Read from the work tree, else HEAD. Every write " ++
+            "edits the work tree's file in place, keeping its comments and order, checks what " ++
+            "it is given as git issue does, and, when out is not NULL, gives the config as " ++
+            "written. A bare clone has none to write: UNSUPPORTED. The repo's forge IDs keep " ++
+            "the mirrors it was opened with.",
+    } },
+    .{ .handles = &.{RepoConfig} },
+    .{ .type = ConfigSetting },
+    .{ .type = IssueSetting },
+    .{ .type = PersonField },
+    f(
+        "issuez_repo_config_load",
+        fn (?*Repo, Can, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "cancel", "out", "err" },
+        "An empty config without a .gitissuez.",
+    ),
+    f("issuez_repo_config_free", fn (?*RepoConfig) callconv(.c) void, &.{"c"}, ""),
+    .{ .type = ConfigMirror },
+    f("issuez_repo_config_mirror_count", fn (?*const RepoConfig) callconv(.c) usize, &.{"c"}, ""),
+    f(
+        "issuez_repo_config_mirror_at",
+        fn (?*const RepoConfig, usize) callconv(.c) ?*const ConfigMirror,
+        &.{ "c", "k" },
+        "Borrowed from c, in the file's order. NULL out of range.",
+    ),
+    .{ .type = ConfigSettings },
+    f(
+        "issuez_repo_config_settings",
+        fn (?*const RepoConfig) callconv(.c) ?*const ConfigSettings,
+        &.{"c"},
+        "[mirrors], defaults filled in. Borrowed from c.",
+    ),
+    f(
+        "issuez_repo_config_issue_setting",
+        fn (?*const RepoConfig, u32) callconv(.c) Str,
+        &.{ "c", "setting" },
+        "An [issue] key as written (issuez_issue_setting); {NULL,0} when unset.",
+    ),
+    .{ .type = ConfigPerson },
+    f("issuez_repo_config_person_count", fn (?*const RepoConfig) callconv(.c) usize, &.{"c"}, ""),
+    f(
+        "issuez_repo_config_person_at",
+        fn (?*const RepoConfig, usize) callconv(.c) ?*const ConfigPerson,
+        &.{ "c", "k" },
+        "Borrowed from c. NULL out of range.",
+    ),
+    .{ .type = ConfigLogin },
+    f(
+        "issuez_repo_config_login_at",
+        fn (?*const RepoConfig, usize, usize) callconv(.c) ?*const ConfigLogin,
+        &.{ "c", "person", "k" },
+        "The person's k-th login (issuez_config_person.login_count). NULL out of range.",
+    ),
+    .{ .type = ConfigView },
+    f("issuez_repo_config_view_count", fn (?*const RepoConfig) callconv(.c) usize, &.{"c"}, ""),
+    f(
+        "issuez_repo_config_view_at",
+        fn (?*const RepoConfig, usize) callconv(.c) ?*const ConfigView,
+        &.{ "c", "k" },
+        "Borrowed from c. NULL out of range.",
+    ),
+    .{ .type = ConfigProblem },
+    f(
+        "issuez_repo_config_problem_count",
+        fn (?*const RepoConfig) callconv(.c) usize,
+        &.{"c"},
+        "",
+    ),
+    f(
+        "issuez_repo_config_problem_at",
+        fn (?*const RepoConfig, usize) callconv(.c) ?*const ConfigProblem,
+        &.{ "c", "k" },
+        "What the file has that was skipped. Borrowed from c. NULL out of range.",
+    ),
+    f(
+        "issuez_repo_config_add_mirror",
+        fn (?*Repo, Str, Str, Str, bool, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "name", "url", "alias", "make_default", "out", "err" },
+        "url: any form git issue mirror add takes (a web or git URL, " ++
+            "github:owner/repo,). name {NULL,0}: one from its host; alias {NULL,0}: " ++
+            "none. INVALID_VALUE for a bad name, alias or URL, an instance no forge " ++
+            "is known for, or a repository that is a mirror already. A second " ++
+            "mirror makes the first the default unless make_default.",
+    ),
+    f(
+        "issuez_repo_config_remove_mirror",
+        fn (?*Repo, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "name", "out", "err" },
+        "NOT_FOUND without it. Settings naming it go too.",
+    ),
+    f(
+        "issuez_repo_config_set_mirror_alias",
+        fn (?*Repo, Str, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "name", "alias", "out", "err" },
+        "alias {NULL,0} removes it; settings naming the mirror by its old alias follow.",
+    ),
+    f(
+        "issuez_repo_config_set_mirror_url",
+        fn (?*Repo, Str, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "name", "url", "out", "err" },
+        "The repository url names, in any form add_mirror takes; the mirror " ++
+            "keeps its name. Clones that trusted the old URL must trust it again.",
+    ),
+    f(
+        "issuez_repo_config_set_setting",
+        fn (?*Repo, u32, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "setting", "value", "out", "err" },
+        "setting: issuez_config_setting. value {NULL,0} or the default unsets it.",
+    ),
+    f(
+        "issuez_repo_config_set_issue_setting",
+        fn (?*Repo, u32, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "setting", "value", "out", "err" },
+        "setting: issuez_issue_setting, as git config issue.* takes it. value " ++
+            "{NULL,0} or the default unsets it.",
+    ),
+    f(
+        "issuez_repo_config_add_person",
+        fn (?*Repo, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "name", "out", "err" },
+        "A person with this name, keyed from its first word: the config's last person.",
+    ),
+    f(
+        "issuez_repo_config_set_person_field",
+        fn (?*Repo, Str, u32, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "key", "field", "value", "out", "err" },
+        "field: issuez_person_field. value {NULL,0} unsets it.",
+    ),
+    f(
+        "issuez_repo_config_set_person_logins",
+        fn (?*Repo, Str, Str, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "key", "mirror", "logins", "out", "err" },
+        "In place of the logins there: words, any separator; the first is the " ++
+            "one written to. {NULL,0} removes them.",
+    ),
+    f(
+        "issuez_repo_config_remove_person",
+        fn (?*Repo, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "key", "out", "err" },
+        "",
+    ),
+    f(
+        "issuez_repo_config_set_view",
+        fn (?*Repo, ?*const ConfigView, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "view", "out", "err" },
+        "In place of the view of that name: only what differs from the view's " ++
+            "defaults is written. INVALID_VALUE for an unknown view, a key other " ++
+            "than 5 to 9 or 0, or a bad name.",
+    ),
+    f(
+        "issuez_repo_config_remove_view",
+        fn (?*Repo, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
+        &.{ "repo", "name", "out", "err" },
         "",
     ),
 
@@ -2082,6 +2392,8 @@ pub const helpers = [_]Helper{
     h(.set, "alternate_object_dirs", .str, .{}),
     h(.set, "ref", .str, .{}),
     h(.clear, "ref", .none, .{}),
+    h(.add, "ref", .str, .{}),
+    h(.remove, "ref", .str, .{}),
     h(.set, "rank", .str, .{}),
     h(.clear, "rank", .none, .{}),
     h(.set, "rank_before", .str, .{ .name = "issuez_rank_before" }),

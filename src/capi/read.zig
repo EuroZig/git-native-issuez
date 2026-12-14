@@ -55,6 +55,7 @@ pub const IssueObj = struct {
     labels: []const Str,
     assignees: []const api.Person,
     blockers: []const Str,
+    refs: []const Str,
     forge_ids: []const api.ForgeId,
     extra: []const ExtraField,
     problems: *rt.ProblemList,
@@ -77,7 +78,7 @@ const known_keys = [_][]const u8{
     "X-Workflow-State", "X-Deleted",      "X-Attachment",     "X-Attachment-Removed",
     "X-Event",          "X-Comment",      "Format-Version",   "X-Number",
     "X-Locked",         "X-Lock-Reason",  "X-Ref",            "Provider-Comment-ID",
-    "Exported-Commit",  "X-Rank",
+    "Exported-Commit",  "X-Rank",         "X-Refs",
 };
 
 fn isKnown(key: []const u8) bool {
@@ -338,6 +339,7 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .labels = try rt.strs(a, issue.labels),
         .assignees = assignees,
         .blockers = try rt.strs(a, issue.blocked_by),
+        .refs = try rt.strs(a, issue.refs),
         .forge_ids = try forgeIdsOf(a, issue, ctx),
         .extra = extra.items,
         .problems = try rt.borrowedProblems(a, problems.items),
@@ -456,6 +458,8 @@ pub const issuez_issue_assignee_count = IssueReads.count("assignees");
 pub const issuez_issue_assignee_at = IssueReads.refAt("assignees");
 pub const issuez_issue_blocker_count = IssueReads.count("blockers");
 pub const issuez_issue_blocker_at = IssueReads.at("blockers");
+pub const issuez_issue_ref_count = IssueReads.count("refs");
+pub const issuez_issue_ref_at = IssueReads.at("refs");
 pub const issuez_issue_forge_id_count = IssueReads.count("forge_ids");
 pub const issuez_issue_forge_id_at = IssueReads.refAt("forge_ids");
 pub const issuez_issue_extra_count = IssueReads.count("extra");

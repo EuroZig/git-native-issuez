@@ -110,8 +110,9 @@ pub const Issue = struct {
     forge_ids: []const ForgeId = &.{},
     locked: bool = false,
     lock_reason: ?[]const u8 = null,
-    /// The branch or tag it is about.
+    /// The branch or tag it is about, the first of `refs`.
     ref: ?[]const u8 = null,
+    refs: []const []const u8 = &.{},
     priority: ?[]const u8 = null,
     milestone: ?[]const u8 = null,
     milestone_id: ?[]const u8 = null,
@@ -205,6 +206,9 @@ pub const Milestone = struct {
     status: []const u8,
     due: ?[]const u8 = null,
     description: []const u8,
+    /// The milestones to reach first, and whether one of them is open.
+    blocked_by: []const []const u8 = &.{},
+    blocked: bool = false,
     progress: Progress,
 };
 
@@ -353,6 +357,7 @@ pub const CreateArgs = struct {
     estimate: ?[]const u8 = null,
     workflow: ?[]const u8 = null,
     rank: ?[]const u8 = null,
+    refs: []const []const u8 = &.{},
     fields: []const Field = &.{},
     original_author: ?[]const u8 = null,
     original_id: ?[]const u8 = null,
@@ -379,6 +384,7 @@ pub const CreateArgs = struct {
         .workflow = "A workflow state from git config issue.workflowStates (default backlog, " ++
             "ready, in-progress, review).",
         .rank = rank_description,
+        .refs = "The branches and tags it is about, the first the main one.",
         .fields = fields_description,
         .original_author = original_author_description,
         .original_id = original_id_description,
@@ -436,6 +442,8 @@ pub const EditArgs = struct {
     locked: ?bool = null,
     lock_reason: ?[]const u8 = null,
     ref: ?[]const u8 = null,
+    add_refs: []const []const u8 = &.{},
+    remove_refs: []const []const u8 = &.{},
     priority: ?[]const u8 = null,
     milestone: ?[]const u8 = null,
     milestone_id: ?[]const u8 = null,
@@ -469,7 +477,9 @@ pub const EditArgs = struct {
         .remove_assignees = "Emails to unassign.",
         .locked = "Lock (true) or unlock (false) the conversation.",
         .lock_reason = "With locked true: why.",
-        .ref = "The branch or tag it is about. Empty clears it.",
+        .ref = "The branch or tag it is about, the only one. Empty clears them all.",
+        .add_refs = "Branches or tags it is about as well.",
+        .remove_refs = "Branches or tags it is no longer about.",
         .priority = "low, medium, high or critical. Empty clears it.",
         .milestone = milestone_description ++ " Empty clears it, and stops inheriting one.",
         .milestone_id = milestone_id_description,
@@ -991,6 +1001,8 @@ pub fn Handler(comptime Repos: type) type {
                     .status = @tagName(m.status),
                     .due = if (m.due) |d| try std.fmt.allocPrint(arena, "{f}", .{d}) else null,
                     .description = try text(arena, m.description),
+                    .blocked_by = m.blocked_by,
+                    .blocked = m.blocked,
                     .progress = try proj.milestoneProgress(arena, m.id),
                 });
             }
@@ -1025,6 +1037,7 @@ pub fn Handler(comptime Repos: type) type {
                 .estimate_minutes = if (args.estimate) |e| try duration(ctx, e) else null,
                 .workflow = args.workflow,
                 .rank = args.rank,
+                .refs = args.refs,
                 .extra = try hostFields(ctx, args.fields),
                 .original = .{ .author = args.original_author, .id = args.original_id },
             }, .{}) catch |e| return s.fail(ctx, e);
@@ -1069,6 +1082,8 @@ pub fn Handler(comptime Repos: type) type {
                 .locked = args.locked,
                 .lock_reason = args.lock_reason,
                 .ref = .fromInput(args.ref),
+                .add_refs = args.add_refs,
+                .remove_refs = args.remove_refs,
                 .start_date = try h.dateEdit(ctx, s, "start", args.start),
                 .due_date = try h.dateEdit(ctx, s, "due", args.due),
                 .workflow = .fromInput(args.workflow),
@@ -1406,6 +1421,7 @@ pub fn Handler(comptime Repos: type) type {
                 .locked = i.locked,
                 .lock_reason = try optionalText(arena, i.lock_reason),
                 .ref = try optionalText(arena, i.ref),
+                .refs = try texts(arena, i.refs),
                 .priority = try optionalText(arena, i.field("Priority")),
                 // The linked milestone's name now, not the copy written.
                 .milestone = try optionalText(arena, if (proj.find(i.id)) |x|
@@ -1499,7 +1515,7 @@ pub fn Server(comptime Repos: type, comptime version: []const u8) type {
                 .name = "list_milestones",
                 .title = "List milestones",
                 .description = "The milestone catalog with each milestone's progress (done and " ++
-                    "total leaf issues).",
+                    "total leaf issues), each after the milestones that block it.",
                 .annotations = read_only,
                 .call = H.listMilestones,
             },

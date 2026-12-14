@@ -21,6 +21,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
 | `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
+| `refs/patches/<uuid>/<oid>`, `refs/issuez-drafts/<uuid>` | reserved for patches: a revision's commit, and review drafts (local only) |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -129,6 +130,7 @@ Format-Version: 1
 | `X-Locked` | scalar | `true` or `false` |
 | `X-Lock-Reason` | scalar | text, why it is locked; cleared when unlocking |
 | `X-Ref` | scalar | the branch or tag the issue is about (`main`, `refs/tags/v1`): a ref name `git check-ref-format --allow-onelevel` accepts, not starting with `-` |
+| `X-Refs` | set | every branch and tag it is about, each as `X-Ref` and without a comma, comma-separated |
 | `X-Assignees` | set | several assignees, each as `Assignee`, comma-separated |
 | `Priority` | scalar | `low`, `medium`, `high`, `critical` |
 | `Milestone` | scalar | free text |
@@ -147,6 +149,11 @@ Format-Version: 1
 | `X-Event`, `X-Comment` | event | §5 |
 
 - Keys match case-insensitively, as in git.
+- Reserved for patches, issues that propose a change: `X-Kind`, `X-Base`,
+  `X-Head`, `X-Draft`, `X-Revision`, `X-Revision-Base`, `X-Merged-Revision`,
+  `X-Reply-To`, `X-Closes`, `X-Reviewers` and every key starting `X-Review`.
+  They are no host fields. An issue whose `X-Kind` is set to anything but
+  `issue` goes to no forge (mirrors, export, sending), as `X-Local-Only`.
 - A value that doesn't follow its grammar is ignored on read and reported
   (`fsck`, `ls --problems`).
 - The assignees are the members of `X-Assignees`, in order. A commit that
@@ -161,6 +168,12 @@ Format-Version: 1
   none. Concurrent edits can remove the newest one from the assignees (an
   upstream edit on one side, `X-Assignees` on the other); merges restate
   `Assignee` with the assignee, so upstream shows one of them too.
+- The refs work the same way: they are the members of `X-Refs`, in order.
+  A commit that isn't a merge and writes `X-Ref` without `X-Refs`, as
+  clients before 0.9 do, sets them to that one, or to none when it is
+  empty. Writers write `X-Ref` with the first and `X-Refs` with all of them
+  only when there are two or more, so 0.8 shows the first. The ref is the
+  newest `X-Ref` while it is one of them, else the first.
 - An `Assignee` whose first word isn't a UUID is an email as a whole, as
   format 1 reads it. The UUID form names a person independently of their
   address; upstream shows the whole value.
@@ -214,7 +227,10 @@ Writers keep the hierarchy sound. This tool refuses a write that would:
   restore, move) into a completed milestone, directly or through a parent.
   Moving, relinking or restoring a closed issue counts as putting its open
   sub-issues there;
-- complete a milestone that still has open issues (§6).
+- complete a milestone that still has open issues, or that an open
+  milestone blocks (§6);
+- block a milestone by itself, by a missing milestone, or close a loop of
+  milestone blockers (§6).
 
 Each issue or milestone a guard reads is pinned in the same ref
 transaction (git's `update-ref` `verify`), so a concurrent change to any of
@@ -344,6 +360,7 @@ Everything for the first release.
 Name: v1.0
 X-Due-Date: 2026-12-01
 X-Milestone-Status: open
+X-Blocked-By: 0b3e2a4c-5d6f-4a1b-9c8d-7e6f5a4b3c2d
 Format-Version: 1
 ```
 
@@ -355,6 +372,12 @@ Format-Version: 1
 - `X-Due-Date` is a date as for issues. An empty value clears it.
 - `X-Milestone-Status` is `open`, `completed` or `retired`. A missing or
   unknown value reads as `open`, and `fsck` notes an unknown one.
+- `X-Blocked-By` is a set of milestone UUIDs, as on issues (§3): the
+  milestones reached first. Lists put a milestone after the ones that block
+  it, and it can't be completed while one of them is open (a completed or
+  retired one doesn't block). Its issues aren't blocked by it. `fsck` notes
+  a blocker that is missing, the milestone itself, or part of a loop;
+  ordering then skips it.
 - Merge commits are `Merge milestone` with no trailers, with the same
   parents, identity and date as issue merges (§4). Only this tool reads
   milestones, so nothing is restated.

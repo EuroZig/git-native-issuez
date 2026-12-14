@@ -166,6 +166,9 @@ pub const MilestoneEdit = struct {
     due: ?issuez.engine.EditSpec.DateEdit = null,
     description: ?[]const u8 = null,
     status: ?issuez.format.fields.MilestoneStatus = null,
+    /// A milestone to reach first, or one that no longer blocks it.
+    block: ?Id = null,
+    unblock: ?Id = null,
     /// Null: the tip the snapshot shows.
     expect: ?Oid = null,
 };
@@ -671,6 +674,8 @@ pub fn Store(comptime B: type) type {
                 .due = e.due,
                 .description = e.description,
                 .status = e.status,
+                .add_blocked_by = if (e.block) |*b| &.{b.slice()} else &.{},
+                .remove_blocked_by = if (e.unblock) |*b| &.{b.slice()} else &.{},
                 .expect = expected,
             }, .{});
             self.reloadAfterWrite();

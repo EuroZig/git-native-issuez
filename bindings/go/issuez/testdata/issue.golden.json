@@ -44,6 +44,9 @@
   },
   "Estimate": 5400000000000,
   "Ref": "v2",
+  "Refs": [
+    "v2"
+  ],
   "Rank": "",
   "OriginalAuthor": "octo@github",
   "OriginalID": "gh-12",
@@ -384,8 +387,8 @@
         },
         {
           "Field": 17,
-          "Key": "X-Ref",
-          "Op": 1,
+          "Key": "X-Refs",
+          "Op": 3,
           "Old": "",
           "New": "v2",
           "OldPerson": null,

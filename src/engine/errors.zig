@@ -93,8 +93,8 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.ParentCycle => "that parent is the issue itself or one of its descendants " ++
             "(the hierarchy would loop)",
         error.TooDeep => "the hierarchy would be nested deeper than the depth limit",
-        error.BlocksItself => "an issue can't block itself",
-        error.BlockerCycle => "that issue is (transitively) blocked by this one; " ++
+        error.BlocksItself => "an issue or milestone can't block itself",
+        error.BlockerCycle => "that one is (transitively) blocked by this one; " ++
             "blocking it back would be a cycle",
         error.OpenDescendants => "the issue has open sub-issues; close them first",
         error.NotAllowedHere => "the forge this clone sends through wouldn't take that from you",
@@ -110,6 +110,8 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.MilestoneRetired => "the milestone is retired; pick another one",
         error.OpenWorkInMilestone => "the milestone still has open issues; close or move them " ++
             "first",
+        error.BlockedMilestone => "a milestone it is blocked by is still open; complete that " ++
+            "one first",
         // Attachments.
         error.AttachmentsUnsupported => "this backend has no attachment store",
         error.LfsUnavailable => "attachments need git-lfs, which isn't installed " ++

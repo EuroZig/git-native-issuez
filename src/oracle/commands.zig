@@ -49,10 +49,17 @@ pub const NaiveIssue = struct {
     reactions: []const []const u8 = &.{},
     /// `host_keys` as written, "" when unset.
     host: [host_keys.len][]const u8 = @splat(""),
-    /// `X-Locked`, `X-Lock-Reason` and `X-Ref` as written, "" when unset.
+    /// `X-Locked` and `X-Lock-Reason` as written, "" when unset.
     locked: []const u8 = "",
     lock_reason: []const u8 = "",
+    /// The newest `X-Ref` when it is a ref name among `refs`, "" when none
+    /// of them is one.
     ref: []const u8 = "",
+    /// `X-Refs` as written, by the oracle's own reading of format.md §3.
+    refs: []const []const u8 = &.{},
+    /// The newest `X-Ref` isn't a ref name among `refs`: any one that is
+    /// stands for it (`isRef`), as for the assignee.
+    ref_any: bool = false,
     priority: []const u8,
     milestone: []const u8,
     /// As written, "" when never set.
@@ -261,9 +268,18 @@ pub const Clone = struct {
                 std.ascii.eqlIgnoreCase(t.key, "X-Comment") or
                 std.ascii.eqlIgnoreCase(t.key, "X-Message") or
                 std.ascii.startsWithIgnoreCase(t.key, "X-Original-")) return error.NoRule;
-            const is_set = for ([_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees" }) |k| {
+            const is_set = for (change_sets) |k| {
                 if (std.ascii.eqlIgnoreCase(k, t.key)) break true;
             } else false;
+            // A plain `X-Ref` lists the refs too (format.md §3): that one.
+            const plain_ref = std.ascii.eqlIgnoreCase(t.key, "X-Ref") and for (want) |o| {
+                if (std.ascii.eqlIgnoreCase(o.key, "X-Refs")) break false;
+            } else true;
+            if (plain_ref) {
+                const have = try dag.set("X-Refs");
+                const given: []const []const u8 = if (t.value.len == 0) &.{} else &.{t.value};
+                if (!sameSet(have, given)) return false;
+            }
             if (is_set) {
                 const have = try dag.set(t.key);
                 const given = try splitLabels(c.arena, t.value);
@@ -294,7 +310,7 @@ pub const change_scalars = [_][]const u8{
     "X-Number",         "X-Locked",       "X-Lock-Reason",    "X-Ref",
     "X-Rank",
 };
-pub const change_sets = [_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees" };
+pub const change_sets = [_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees", "X-Refs" };
 
 const Values = struct {
     scalars: [change_scalars.len]?[]const u8 = @splat(null),
@@ -523,12 +539,14 @@ const Dag = struct {
     /// Labels, X-Blocked-By.
     /// The value a commit lists for a set. For `X-Assignees`, a commit
     /// that isn't a merge and writes `Assignee` without it lists that one
-    /// (format.md §3).
+    /// (format.md §3); for `X-Refs`, `X-Ref` likewise.
     fn listed(d: Dag, i: usize, key: []const u8) ?[]const u8 {
         const n = d.commits[i];
         if (lastOf(n.block, key)) |v| return v;
-        if (!std.mem.eql(u8, key, "X-Assignees") or n.parents.len > 1) return null;
-        return lastOf(n.block, "Assignee");
+        if (n.parents.len > 1) return null;
+        if (std.mem.eql(u8, key, "X-Assignees")) return lastOf(n.block, "Assignee");
+        if (std.mem.eql(u8, key, "X-Refs")) return lastOf(n.block, "X-Ref");
+        return null;
     }
 
     fn set(d: Dag, key: []const u8) Allocator.Error![]const []const u8 {
@@ -624,6 +642,14 @@ const Dag = struct {
         else
             "";
         if (assignees.len == 0 and newest != null) try cleared.append(d.arena, "Assignee");
+        // The refs the same way, counting only ref names.
+        const refs = try d.set("X-Refs");
+        const newest_ref = (try d.scalar("X-Ref")) orelse "";
+        const refName = issuez.format.fields.isRefName;
+        const ref_is_one = refName(newest_ref) and contains(refs, newest_ref);
+        const any_ref = for (refs) |one| {
+            if (refName(one)) break true;
+        } else false;
         return .{
             .cleared = cleared.items,
             .title = if (title != null and title.?.len > 0) title.? else try trailers.subject(
@@ -639,7 +665,9 @@ const Dag = struct {
             .number = (try d.scalar("X-Number")) orelse "",
             .locked = (try d.scalar("X-Locked")) orelse "",
             .lock_reason = (try d.scalar("X-Lock-Reason")) orelse "",
-            .ref = (try d.scalar("X-Ref")) orelse "",
+            .ref = if (ref_is_one) newest_ref else "",
+            .refs = refs,
+            .ref_any = !ref_is_one and any_ref,
             .reactions = try d.reactions(),
             .host = blk: {
                 var h: [host_keys.len][]const u8 = undefined;
@@ -788,6 +816,12 @@ const Dag = struct {
         return out.items;
     }
 };
+
+/// Whether `got` is the ref `n` resolves to.
+pub fn isRef(n: NaiveIssue, got: []const u8) bool {
+    if (n.ref_any) return issuez.format.fields.isRefName(got) and contains(n.refs, got);
+    return std.mem.eql(u8, got, n.ref);
+}
 
 /// Whether `got`, as written, is the assignee `n` resolves to.
 pub fn isAssignee(n: NaiveIssue, got: []const u8) bool {
@@ -1222,7 +1256,28 @@ pub fn expectedEditTrailers(
         if (reason.len > 0 or previous.lock_reason.len > 0)
             try list.append(arena, .{ .key = "X-Lock-Reason", .value = reason });
     }
-    if (a.ref) |v| try list.append(arena, .{ .key = "X-Ref", .value = v });
+    if (a.ref != null or a.add_refs.len > 0 or a.remove_refs.len > 0) {
+        // format.md §3: from the refs it has, or the one --ref gives.
+        const refName = issuez.format.fields.isRefName;
+        var had: std.ArrayList([]const u8) = .empty;
+        for (previous.refs) |r| if (refName(r)) try had.append(arena, r);
+        const base: []const []const u8 = if (a.ref) |v|
+            (if (v.len == 0) &.{} else &.{v})
+        else
+            had.items;
+        var next: std.ArrayList([]const u8) = .empty;
+        for ([_][]const []const u8{ base, a.add_refs }) |part| for (part) |r| {
+            if (!contains(a.remove_refs, r) and !contains(next.items, r)) try next.append(arena, r);
+        };
+        if (next.items.len > 0 or a.ref != null or had.items.len > 0) try list.append(
+            arena,
+            .{ .key = "X-Ref", .value = if (next.items.len > 0) next.items[0] else "" },
+        );
+        if (next.items.len > 1) try list.append(
+            arena,
+            .{ .key = "X-Refs", .value = try std.mem.join(arena, ", ", next.items) },
+        );
+    }
     for (a.fields) |f| {
         const eq = std.mem.findScalar(u8, f, '=').?;
         try list.append(arena, .{ .key = f[0..eq], .value = f[eq + 1 ..] });
@@ -1344,7 +1399,7 @@ const format_keys = [_][]const u8{
     "X-Attachment-Removed", "X-Event",           "X-Comment",      "X-Assignees",
     "X-Number",             "X-Locked",          "X-Lock-Reason",  "X-Ref",
     "X-Message",            "X-Original-Author", "X-Original-Id",  "Provider-Comment-ID",
-    "Exported-Commit",      "X-Author-Id",       "X-Rank",
+    "Exported-Commit",      "X-Author-Id",       "X-Rank",         "X-Refs",
 };
 
 /// format.md §2: a host field is an `X-` key the format doesn't use, made

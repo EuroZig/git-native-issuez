@@ -120,6 +120,15 @@ pub const Backend = struct {
     pub fn repoFile(self: *Self, arena: Allocator, path: []const u8) Error!?[]const u8 {
         return self.traced("git.repo-file", GitProcess.repoFile, .{ arena, path });
     }
+    /// The work tree's file; false in a bare clone.
+    pub fn writeRepoFile(
+        self: *Self,
+        arena: Allocator,
+        path: []const u8,
+        data: []const u8,
+    ) Error!bool {
+        return self.traced("git.write-repo-file", GitProcess.writeRepoFile, .{ arena, path, data });
+    }
     pub fn remoteNames(self: *Self, arena: Allocator) Error![]const []const u8 {
         return self.traced("git.remote", GitProcess.remoteNames, .{arena});
     }

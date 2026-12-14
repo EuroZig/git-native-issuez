@@ -70,21 +70,22 @@ pub const Field = enum {
 
     pub fn ofKey(key: []const u8) Field {
         const keys = .{
-            .{ "Title", .title },                         .{ "Description", .description },
-            .{ "Comment", .comment },                     .{ "State", .state },
-            .{ "X-Workflow-State", .workflow_state },     .{ "Labels", .labels },
-            .{ "Assignee", .assignees },                  .{ "X-Assignees", .assignees },
-            .{ "Priority", .priority },                   .{ "X-Milestone-Id", .milestone },
-            .{ "Milestone", .milestone },                 .{ "X-Milestone-Mode", .milestone },
-            .{ "X-Parent", .parent },                     .{ "X-Blocked-By", .blocked_by },
-            .{ "X-Start-Date", .start_date },             .{ "X-Due-Date", .due_date },
-            .{ "X-Estimate-Minutes", .estimate },         .{ "X-Number", .number },
-            .{ "X-Locked", .locked },                     .{ "X-Lock-Reason", .lock_reason },
-            .{ "X-Ref", .ref },                           .{ "X-Deleted", .deleted },
-            .{ "Fixed-By", .fixed_by },                   .{ "Release", .release },
-            .{ "Reason", .reason },                       .{ "X-Attachment", .attachments },
-            .{ "X-Reaction", .reactions },                .{ "Name", .name },
-            .{ "X-Milestone-Status", .milestone_status }, .{ "X-Rank", .rank },
+            .{ "Title", .title },                     .{ "Description", .description },
+            .{ "Comment", .comment },                 .{ "State", .state },
+            .{ "X-Workflow-State", .workflow_state }, .{ "Labels", .labels },
+            .{ "Assignee", .assignees },              .{ "X-Assignees", .assignees },
+            .{ "Priority", .priority },               .{ "X-Milestone-Id", .milestone },
+            .{ "Milestone", .milestone },             .{ "X-Milestone-Mode", .milestone },
+            .{ "X-Parent", .parent },                 .{ "X-Blocked-By", .blocked_by },
+            .{ "X-Start-Date", .start_date },         .{ "X-Due-Date", .due_date },
+            .{ "X-Estimate-Minutes", .estimate },     .{ "X-Number", .number },
+            .{ "X-Locked", .locked },                 .{ "X-Lock-Reason", .lock_reason },
+            .{ "X-Ref", .ref },                       .{ "X-Refs", .ref },
+            .{ "X-Deleted", .deleted },               .{ "Fixed-By", .fixed_by },
+            .{ "Release", .release },                 .{ "Reason", .reason },
+            .{ "X-Attachment", .attachments },        .{ "X-Reaction", .reactions },
+            .{ "Name", .name },                       .{ "X-Milestone-Status", .milestone_status },
+            .{ "X-Rank", .rank },
         };
         inline for (keys) |k| if (std.ascii.eqlIgnoreCase(k[0], key)) return k[1];
         return .extra;
@@ -142,9 +143,13 @@ pub fn changes(
     list: []const issue_model.Change,
     cx: *ChangeContext,
 ) Allocator.Error![]const Change {
-    // `Assignee` restates a member of `X-Assignees` when both are written.
+    // `Assignee` restates a member of `X-Assignees` when both are written,
+    // `X-Ref` one of `X-Refs`.
     const has_set = for (list) |c| {
         if (std.ascii.eqlIgnoreCase(c.key, "X-Assignees")) break true;
+    } else false;
+    const has_refs = for (list) |c| {
+        if (std.ascii.eqlIgnoreCase(c.key, "X-Refs")) break true;
     } else false;
     for (list) |c| if (Field.ofKey(c.key) == .lock_reason) {
         cx.lock_reason = c.new;
@@ -154,6 +159,7 @@ pub fn changes(
         const field = Field.ofKey(c.key);
         if (has_set and field == .assignees and std.ascii.eqlIgnoreCase(c.key, "Assignee"))
             continue;
+        if (has_refs and std.ascii.eqlIgnoreCase(c.key, "X-Ref")) continue;
         var o: Change = .{ .field = field, .key = c.key, .op = c.op, .old = c.old, .new = c.new };
         switch (field) {
             .title => {

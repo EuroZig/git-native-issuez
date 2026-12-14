@@ -365,6 +365,41 @@ test "milestones by name, as text and cleared" {
     try testing.expect(issue.get("milestone") == null or issue.get("milestone").? == .null);
 }
 
+test "refs: create_issue refs, edit_issue add_refs and remove_refs" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const arena = h.arena;
+    const created = try h.ok("create_issue", "{\"title\":\"R\",\"refs\":[\"main\",\"feature/x\"]}");
+    const id = str(created, "id");
+    const show = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{id});
+    var issue = (try h.ok("show_issue", show)).get("issue").?.object;
+    try testing.expectEqualStrings("main", str(issue, "ref"));
+    try testing.expectEqual(@as(usize, 2), issue.get("refs").?.array.items.len);
+    _ = try h.ok("edit_issue", try std.fmt.allocPrint(
+        arena,
+        "{{\"id\":\"{s}\",\"add_refs\":[\"v1\"],\"remove_refs\":[\"main\"]}}",
+        .{id},
+    ));
+    issue = (try h.ok("show_issue", show)).get("issue").?.object;
+    try testing.expectEqualStrings("feature/x", str(issue, "ref"));
+    try testing.expectEqualStrings("v1", issue.get("refs").?.array.items[1].string);
+}
+
+test "list_milestones: blockers first, with blocked_by and blocked" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const arena = h.arena;
+    const cat = issuez.Catalog(GitSim).init(&h.sim);
+    const look = try cat.create(arena, .{ .name = "Look" }, .{});
+    _ = try cat.create(arena, .{ .name = "Alpha", .blocked_by = &.{look.id} }, .{});
+    const list = (try h.ok("list_milestones", "{}")).get("milestones").?.array.items;
+    try testing.expectEqual(@as(usize, 2), list.len);
+    try testing.expectEqualStrings("Look", str(list[0].object, "name"));
+    const alpha = list[1].object;
+    try testing.expect(alpha.get("blocked").?.bool);
+    try testing.expectEqualStrings(look.id, alpha.get("blocked_by").?.array.items[0].string);
+}
+
 test "resources: list, templates, read" {
     const h = try Harness.create();
     defer h.destroy();

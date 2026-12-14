@@ -312,3 +312,50 @@ test "issuez_milestone_problems: two clones renamed it differently" {
     defer c.issuez_milestone_free(pl);
     try testing.expectEqual(@as(usize, 0), c.issuez_problems_len(c.issuez_milestone_problems(pl)));
 }
+
+// covers: issuez_milestone_blocker_count, issuez_milestone_blocker_at
+test "milestone blockers: ADD and REMOVE, blocked, and completing waits for them" {
+    var r = try fixture.Repo.init(.{});
+    defer r.deinit();
+    const h = r.handle;
+    const first = try fixture.milestone(h, "First");
+    const then = try create(h, &.{
+        c.issuez_set_name(fixture.str("Then")),
+        c.issuez_add_blocker(first.idStr()),
+    });
+    const then_id = then.idStr();
+    {
+        const m = try load(h, then_id);
+        defer c.issuez_milestone_free(m);
+        try testing.expect(c.issuez_milestone_info_of(m).*.blocked);
+        try testing.expectEqual(@as(usize, 1), c.issuez_milestone_blocker_count(m));
+        try expect.str(first.id[0..36], c.issuez_milestone_blocker_at(m, 0));
+        try expect.str("", c.issuez_milestone_blocker_at(m, 1));
+    }
+    var w: ?*c.issuez_write = null;
+    var err: ?*c.issuez_error = null;
+    const complete = [_]c.issuez_op{c.issuez_set_milestone_status(c.ISSUEZ_MILESTONE_COMPLETED)};
+    try expect.code(
+        c.ISSUEZ_E_GUARD,
+        c.issuez_milestone_update(h, then_id, &complete, 1, &fixture.ada, null, &w, &err),
+        err,
+    );
+    try testing.expectEqual(
+        @as(u32, c.ISSUEZ_PROBLEM_MILESTONE_BLOCKED),
+        c.issuez_problems_at(c.issuez_error_problems(err), 0).*.kind,
+    );
+    c.issuez_error_free(err);
+    // Blocking it back would be a loop.
+    try testing.expectEqual(
+        @as(c.issuez_code, c.ISSUEZ_E_GUARD),
+        update(h, first.idStr(), &.{c.issuez_add_blocker(then_id)}),
+    );
+    try testing.expectEqual(
+        @as(c.issuez_code, c.ISSUEZ_OK),
+        update(h, then_id, &.{c.issuez_remove_blocker(first.idStr())}),
+    );
+    const m = try load(h, then_id);
+    defer c.issuez_milestone_free(m);
+    try testing.expect(!c.issuez_milestone_info_of(m).*.blocked);
+    try testing.expectEqual(@as(usize, 0), c.issuez_milestone_blocker_count(m));
+}

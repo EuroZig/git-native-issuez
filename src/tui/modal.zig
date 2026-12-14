@@ -43,6 +43,7 @@ pub const Field = enum {
     start,
     due,
     estimate,
+    refs,
 
     pub fn label(f: Field) []const u8 {
         return switch (f) {
@@ -57,6 +58,7 @@ pub const Field = enum {
             .start => "Start",
             .due => "Due",
             .estimate => "Estimate",
+            .refs => "Refs",
         };
     }
 };
@@ -93,6 +95,9 @@ pub const Purpose = union(enum) {
     stage_ms_due: Id,
     stage_milestone: Id,
     stage_unblock: Id,
+    /// A milestone this one waits for, or one it no longer waits for.
+    milestone_block: Id,
+    milestone_unblock: Id,
     /// A name for the filter and sort shown, as a view of the user's.
     view_name,
     /// The key for the view named so, in the modal arena.
@@ -127,6 +132,7 @@ pub const Purpose = union(enum) {
             .comment, .sort, .then_sort, .milestones, .milestone_sort, .milestone => null,
             .move, .pane_pick, .quick_add, .add_to, .adopt => null,
             .stage_date, .stage_estimate, .stage_ms_due, .stage_milestone, .stage_unblock => null,
+            .milestone_block, .milestone_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
             .import_source, .import, .token, .mirror, .copy, .context, .theme => null,
         };
@@ -672,6 +678,10 @@ pub fn editField(s: *AppState, i: u32, field: Field) void {
         .estimate => .{
             "like 90m, 2h or 1h30m; empty clears",
             if (issue.estimate_minutes) |m| durationText(s, m) else "",
+        },
+        .refs => .{
+            "branches or tags, space-separated; empty clears",
+            std.mem.join(a, " ", issue.refs) catch "",
         },
     };
     openPrompt(s, field.label(), hint, value, purpose, false);
@@ -1262,6 +1272,12 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
         .stage_unblock => |id| return .{
             .stage = .{ .remove_blocker = .{ .id = id, .blocker = .of(o.value) } },
         },
+        .milestone_block => |id| return .{
+            .edit_milestone = .{ .id = id, .edit = .{ .block = .of(o.value) } },
+        },
+        .milestone_unblock => |id| return .{
+            .edit_milestone = .{ .id = id, .edit = .{ .unblock = .of(o.value) } },
+        },
         .pane_pick => {
             const v = &s.milestone;
             v.other = if (std.mem.eql(u8, o.value, link_none)) .none else .{ .id = .of(o.value) };
@@ -1513,6 +1529,18 @@ fn fieldAction(s: *AppState, a: Allocator, id: Id, field: Field, t: []const u8) 
             if (t.len == 0) return edit(id, .{ .estimate_minutes = .clear });
             const m = durationOrFail(s, t) orelse return .none;
             return edit(id, .{ .estimate_minutes = .{ .set = m } });
+        },
+        .refs => {
+            var refs: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.tokenizeAny(u8, t, " \t");
+            while (it.next()) |r| {
+                const ok = fields_fmt.isRefName(r) and std.mem.findScalar(u8, r, ',') == null;
+                if (!ok) return s.failed("'{s}' isn't a branch or tag name", .{r});
+                refs.append(a, r) catch return .none;
+            }
+            // The first is the only one, then the rest added: exactly these.
+            if (refs.items.len == 0) return edit(id, .{ .ref = .clear });
+            return edit(id, .{ .ref = .{ .set = refs.items[0] }, .add_refs = refs.items[1..] });
         },
         .state, .workflow, .priority => unreachable,
     }
@@ -2539,6 +2567,7 @@ const help_lines = [_]HelpLine{
     helpBinding("e  r", "edit / rename"),
     helpBinding("d", "due date"),
     helpBinding("c  R  o", "complete / retire / reopen"),
+    helpBinding("b  B", "wait for another milestone / stop waiting"),
     helpBinding("s  S", "sort / reverse"),
     helpBinding("f", "open, completed, retired, all"),
     helpBinding("w", "progress bars show work in progress too"),

@@ -705,6 +705,9 @@ fn generateEdit(
         if (rand.boolean()) x.lock_reason = pick(rand, &reasons);
     }
     if (oneIn(rand, 6)) x.ref = pick(rand, &.{ "main", "refs/tags/v1", "a b", "" });
+    const branches = [_][]const u8{ "main", "feature/x", "refs/tags/v1", "a,b", "a b" };
+    if (oneIn(rand, 5)) x.add_refs = try pickSome(arena, rand, 2, &branches);
+    if (oneIn(rand, 6)) x.remove_refs = try pickSome(arena, rand, 2, &branches);
     if (oneIn(rand, 5)) x.fields = try pickSome(arena, rand, 2, &field_pool);
     if (oneIn(rand, 8)) x.original_author = pick(rand, &original_pool);
     if (oneIn(rand, 3)) x.priority = pick(rand, &priority_pool);
@@ -1527,7 +1530,15 @@ fn checkJson(
         // `tree` may show an issue under each of its places; `ls` once.
         if ((try seen.fetchPut(arena, id, {})) != null and !std.mem.eql(u8, verb, "tree"))
             return j.bad("an issue twice");
-        const n = (try j.naiveIssue(id)) orelse return j.bad("an issue that isn't there");
+        var n = (try j.naiveIssue(id)) orelse return j.bad("an issue that isn't there");
+        // json.md: `milestone` is the name of the milestone the issue
+        // links, as it is now (a rewrite can rename it without restating).
+        if (n.milestone_id.len > 0) {
+            const catalog = j.clone.milestones() catch |err| return noRule(err);
+            for (catalog) |m| if (std.mem.eql(u8, m.id, n.milestone_id)) {
+                n.milestone = m.name;
+            };
+        }
         if (!try sameAsNaive(arena, o, n)) {
             std.debug.print("  {s}: issue {s} differs from the oracle's reading\n", .{ shown, id });
             return j.bad("a wrong issue");
@@ -1958,12 +1969,16 @@ fn sameAsNaive(
         } else if (!try isUtf8(arena, v, f[1])) return false;
     }
     for ([_]Pair{
-        .{ "parent", n.parent },     .{ "start", n.start }, .{ "due", n.due },
-        .{ "workflow", n.workflow }, .{ "ref", n.ref },     .{ "milestone_id", n.milestone_id },
+        .{ "parent", n.parent },     .{ "start", n.start },               .{ "due", n.due },
+        .{ "workflow", n.workflow }, .{ "milestone_id", n.milestone_id },
     }) |f| {
         const v = o.get(f[0]) orelse return false;
         if (v != .null and !try isUtf8(arena, v, f[1])) return false;
     }
+    const ref = o.get("ref") orelse return false;
+    if (ref == .string and !commands.isRef(n, ref.string)) return false;
+    if (ref != .null and ref != .string) return false;
+    if (ref == .null and (n.ref.len > 0 or n.ref_any)) return false;
     for ([_]Pair{ .{ "locked", n.locked }, .{ "deleted", n.deleted } }) |f| {
         const v = o.get(f[0]) orelse return false;
         if (v != .bool or v.bool != std.mem.eql(u8, f[1], "true")) return false;

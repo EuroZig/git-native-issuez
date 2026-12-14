@@ -585,6 +585,8 @@ pub fn reportEngineError(err: *std.Io.Writer, e: anyerror) void {
             "       (does the remote have an LFS server? see 'git lfs env')\n",
         error.OpenWorkInMilestone => "error: the milestone still has open issues; close or " ++
             "move them first (see 'git issue milestone show')\n",
+        error.BlockedMilestone => "error: a milestone it is blocked by is still open; complete " ++
+            "that one first (see 'git issue milestone show')\n",
         error.NothingToEdit => "error: at least one edit option is required\n",
         // Its own messages say which value; this is the rest.
         error.InvalidValue => "error: invalid value\n",
@@ -724,6 +726,30 @@ pub fn priorityOf(err: *std.Io.Writer, value: []const u8) ?issuez.format.core.Pr
         err.writeAll("error: priority must be low, medium, high, or critical\n") catch {};
         return null;
     };
+}
+
+/// Each a ref name git takes, and without a comma when `in_set`. False
+/// after saying which isn't.
+pub fn validateRefs(
+    err: *std.Io.Writer,
+    flag: []const u8,
+    refs: []const []const u8,
+    in_set: bool,
+) bool {
+    for (refs) |r| {
+        if (!issuez.format.fields.isRefName(r)) {
+            err.print("error: {s} takes a branch or tag name, not '{s}'\n", .{ flag, r }) catch {};
+            return false;
+        }
+        if (in_set and std.mem.findScalar(u8, r, ',') != null) {
+            err.print(
+                "error: {s} '{s}': refs with a comma can't be one of several\n",
+                .{ flag, r },
+            ) catch {};
+            return false;
+        }
+    }
+    return true;
 }
 
 pub fn hasNewline(s: []const u8) bool {
