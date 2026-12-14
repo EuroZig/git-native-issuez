@@ -65,6 +65,88 @@ test "identity from the environment needs no config" {
     ) != null);
 }
 
+/// A host field from `show --json`'s `fields`, null when unset.
+fn hostField(sb: *Sandbox, id: []const u8, key: []const u8) !?[]const u8 {
+    const out = try gitIssue(sb, &.{ "show", id, "--json" });
+    try expectSuccess(out);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, sb.arena(), out.stdout, .{});
+    const value = parsed.object.get("fields").?.object.get(key) orelse return null;
+    return value.string;
+}
+
+test "edit --field sets, changes and clears a host field" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const id = try createdId(try gitIssue(&sb, &.{ "create", "Fields", "--field", "X-Team=core" }));
+    try expectSuccess(try gitIssue(&sb, &.{
+        "edit", id, "--field", "X-Team=infra", "--field", "X-Area=cli",
+    }));
+    try testing.expectEqualStrings("infra", (try hostField(&sb, id, "X-Team")).?);
+    try testing.expectEqualStrings("cli", (try hostField(&sb, id, "X-Area")).?);
+    try expectSuccess(try gitIssue(&sb, &.{ "edit", id, "--field", "X-Team=" }));
+    try testing.expect(try hostField(&sb, id, "X-Team") == null);
+    try expectFailure(
+        try gitIssue(&sb, &.{ "edit", id, "--field", "Priority=high" }),
+        1,
+        "error: --field Priority: a host field is an X- key the format doesn't use\n",
+    );
+}
+
+test "milestone --blocked-by and --unblock: order, show, complete" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    try expectSuccess(try gitIssue(&sb, &.{ "milestone", "create", "Look" }));
+    try expectSuccess(try gitIssue(&sb, &.{
+        "milestone", "create", "Alpha", "--blocked-by", "Look",
+    }));
+    const ls = try gitIssue(&sb, &.{ "milestone", "ls" });
+    try expectSuccess(ls);
+    // By name Alpha would come first; its blocker goes before it.
+    const look_at = std.mem.find(u8, ls.stdout, "Look\n").?;
+    const alpha_at = std.mem.find(u8, ls.stdout, "Alpha  (blocked by Look)\n").?;
+    try testing.expect(look_at < alpha_at);
+    const show = try gitIssue(&sb, &.{ "milestone", "show", "Alpha" });
+    try expectSuccess(show);
+    try testing.expect(std.mem.find(u8, show.stdout, "Blocked by: ") != null);
+    try expectFailure(
+        try gitIssue(&sb, &.{ "milestone", "complete", "Alpha" }),
+        1,
+        "error: a milestone it is blocked by is still open; complete that one first " ++
+            "(see 'git issue milestone show')\n",
+    );
+    try expectSuccess(try gitIssue(&sb, &.{ "milestone", "edit", "Alpha", "--unblock", "Look" }));
+    try expectSuccess(try gitIssue(&sb, &.{ "milestone", "complete", "Alpha" }));
+}
+
+test "create --ref, edit --add-ref, --remove-ref and --ref" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const id = try createdId(try gitIssue(&sb, &.{
+        "create", "Refs", "--ref", "main", "--ref", "feature/x",
+    }));
+    const shown = try gitIssue(&sb, &.{ "show", id });
+    try expectSuccess(shown);
+    try testing.expect(std.mem.find(u8, shown.stdout, "Refs:    main, feature/x\n") != null);
+    try expectSuccess(try gitIssue(&sb, &.{
+        "edit", id, "--add-ref", "v1", "--remove-ref", "main",
+    }));
+    const out = try gitIssue(&sb, &.{ "show", id, "--json" });
+    try expectSuccess(out);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, sb.arena(), out.stdout, .{});
+    const refs = parsed.object.get("refs").?.array.items;
+    try testing.expectEqual(@as(usize, 2), refs.len);
+    try testing.expectEqualStrings("feature/x", parsed.object.get("ref").?.string);
+    try testing.expectEqualStrings("v1", refs[1].string);
+    try expectFailure(
+        try gitIssue(&sb, &.{ "edit", id, "--add-ref", "a,b" }),
+        1,
+        "error: --add-ref 'a,b': refs with a comma can't be one of several\n",
+    );
+    try expectSuccess(try gitIssue(&sb, &.{ "edit", id, "--ref", "only" }));
+    const one = try gitIssue(&sb, &.{ "show", id });
+    try testing.expect(std.mem.find(u8, one.stdout, "Ref:     only\n") != null);
+}
+
 test "init remotes" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

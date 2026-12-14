@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const repo_mod = @import("repo.zig");
 const issue_model = @import("../model/issue.zig");
 const projection_mod = @import("projection.zig");
+const milestone_mod = @import("milestone.zig");
 const fields_fmt = @import("../format/fields.zig");
 const uuid_fmt = @import("../format/uuid.zig");
 const errors_mod = @import("errors.zig");
@@ -31,6 +32,8 @@ pub fn Fsck(comptime B: type) type {
     return struct {
         pub const Problem = Repo.Problem;
 
+        pub const BlockerProblem = enum { missing, itself, loop };
+
         pub const Subject = struct {
             kind: enum { issue, milestone },
             id: []const u8,
@@ -44,6 +47,14 @@ pub fn Fsck(comptime B: type) type {
             /// A note: an `X-Milestone-Status` no reader takes; it reads
             /// as open.
             milestone_status: struct { id: []const u8, value: []const u8 },
+            /// A note: a milestone's `X-Blocked-By` names no milestone, the
+            /// milestone itself, or one that leads back to it (concurrent
+            /// edits or another tool). Ordering skips it.
+            milestone_blocker: struct {
+                id: []const u8,
+                blocker: []const u8,
+                why: BlockerProblem,
+            },
             /// A note: an attachment trailer the fold ignored.
             attachment_trailer: struct { id: []const u8, problem: issue_model.AttachmentProblem },
             /// A note: the bytes aren't in this repository.
@@ -83,6 +94,14 @@ pub fn Fsck(comptime B: type) type {
                         "X-Milestone-Status '{s}' is not valid and reads as open",
                         .{m.value},
                     ),
+                    .milestone_blocker => |m| try w.print("blocked by milestone {s}, {s}", .{
+                        uuid_fmt.shortId(m.blocker),
+                        switch (m.why) {
+                            .missing => "which isn't there",
+                            .itself => "itself",
+                            .loop => "which is blocked by this one in turn",
+                        },
+                    }),
                     .attachment_trailer => |a| try w.print(
                         "commit {s}: {s} attachment trailer ignored: {s}",
                         .{ a.problem.oid.hex().short(), a.problem.kind.text(), a.problem.value },
@@ -133,6 +152,28 @@ pub fn Fsck(comptime B: type) type {
             }
         };
 
+        fn milestoneBlockers(
+            arena: Allocator,
+            all: []const milestone_mod.Milestone,
+            out: *std.ArrayList(Event),
+        ) Allocator.Error!void {
+            for (all) |m| for (m.blocked_by) |blocker| {
+                const why: BlockerProblem = if (std.mem.eql(u8, blocker, m.id))
+                    .itself
+                else if (milestone_mod.findIn(all, blocker) == null)
+                    .missing
+                else if (try milestone_mod.reaches(arena, all, blocker, m.id))
+                    .loop
+                else
+                    continue;
+                try out.append(arena, .{ .milestone_blocker = .{
+                    .id = m.id,
+                    .blocker = blocker,
+                    .why = why,
+                } });
+            };
+        }
+
         pub fn run(
             arena: Allocator,
             repo: Repo,
@@ -170,6 +211,7 @@ pub fn Fsck(comptime B: type) type {
                         .{ .milestone_status = .{ .id = ref.id(), .value = status } },
                     );
             }
+            try milestoneBlockers(arena, try Catalog.fromRepo(repo).list(arena), &out);
             try checkAttachments(arena, repo, att, refs, options, &out);
             try quarantine(arena, repo, &out);
             const issues = repo.loadAll(arena) catch null;
@@ -283,6 +325,46 @@ pub fn Fsck(comptime B: type) type {
 }
 
 const testing = std.testing;
+
+test "Fsck: milestone blockers that are missing, itself or loop" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const GitSim = @import("../backend/GitSim.zig");
+    var world: GitSim.World = .{ .seed = 80, .clones = &.{.{ .name = "a" }} };
+    var sim = try GitSim.init(arena, &world, 0);
+    const repo: repo_mod.Repo(GitSim) = .init(&sim);
+    const cat = @import("milestone.zig").Catalog(GitSim).fromRepo(repo);
+    const a = try cat.create(arena, .{ .name = "a" }, .{});
+    const b = try cat.create(arena, .{ .name = "b", .blocked_by = &.{a.id} }, .{});
+    const c = try cat.create(arena, .{ .name = "c" }, .{});
+    // As another tool or two concurrent edits could write them.
+    const gone = "00000000-0000-4000-8000-000000000000";
+    const both = try std.fmt.allocPrint(arena, "{s}, {s}", .{ gone, c.id });
+    for ([_][2][]const u8{ .{ a.id, b.id }, .{ c.id, both } }) |w| {
+        const text = try std.fmt.allocPrint(arena, "Edit\n\nX-Blocked-By: {s}\n", .{w[1]});
+        _ = try repo.appendMilestone(arena, w[0], null, null, repo_mod.Repo(GitSim).FixedEdit{
+            .text = text,
+        });
+    }
+    const report = try Fsck(GitSim).run(arena, repo, .{});
+    var notes: std.ArrayList([]const u8) = .empty;
+    for (report.events) |e| if (e == .milestone_blocker) {
+        const m = e.milestone_blocker;
+        const who = if (std.mem.eql(u8, m.id, a.id)) "a" else if (std.mem.eql(u8, m.id, b.id))
+            "b"
+        else
+            "c";
+        try notes.append(arena, try std.fmt.allocPrint(arena, "{s} {t}", .{ who, m.why }));
+    };
+    try testing.expectEqual(@as(usize, 4), notes.items.len);
+    for ([_][]const u8{ "a loop", "b loop", "c missing", "c itself" }) |want| {
+        for (notes.items) |n| {
+            if (std.mem.eql(u8, n, want)) break;
+        } else return error.TestExpectedNote;
+    }
+    try testing.expectEqual(@as(usize, 0), report.errors());
+}
 
 test "Fsck: ok, a bad root, a note for a milestone status" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

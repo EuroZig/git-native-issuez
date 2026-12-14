@@ -237,6 +237,9 @@ pub const CreateSpec = struct {
     lock_reason: ?[]const u8 = null,
     /// `X-Ref`, a branch or tag.
     ref: ?[]const u8 = null,
+    /// More branches and tags it is about, after `ref` (`X-Refs`). With
+    /// several, none may contain a comma.
+    refs: []const []const u8 = &.{},
     /// Host fields, as `extra` in `EditSpec`.
     extra: []const HostField = &.{},
     /// Images on the root commit, e.g. the description's.
@@ -532,8 +535,12 @@ pub const EditSpec = struct {
     /// `X-Locked`, with `lock_reason` (unlocking clears the reason).
     locked: ?bool = null,
     lock_reason: ?[]const u8 = null,
-    /// `X-Ref`, a branch or tag.
+    /// `X-Ref`, a branch or tag: the only one, or none (`X-Refs` too).
     ref: ?TextEdit = null,
+    /// Branches and tags it is about besides, or no longer, after `ref`
+    /// applies. With several, none may contain a comma.
+    add_refs: []const []const u8 = &.{},
+    remove_refs: []const []const u8 = &.{},
     /// Host fields (`X-Forgejo-...`): `X-` keys the format doesn't use.
     extra: []const HostField = &.{},
     /// Images added or removed in this commit, beside a comment, a new
@@ -577,7 +584,8 @@ pub const EditSpec = struct {
             spec.rank == null and spec.description == null and
             spec.state == null and spec.comment == null and
             spec.original.provider_id == null and
-            spec.locked == null and spec.ref == null and spec.extra.len == 0 and
+            spec.locked == null and spec.ref == null and spec.add_refs.len == 0 and
+            spec.remove_refs.len == 0 and spec.extra.len == 0 and
             spec.attachments.isEmpty();
     }
 };
@@ -908,6 +916,8 @@ pub fn Repo(comptime B: type) type {
             MilestoneRetired,
             /// Completing a milestone with open work.
             OpenWorkInMilestone,
+            /// Completing a milestone that an open milestone blocks.
+            BlockedMilestone,
             /// `Repo.policy` refused it: in a clone that sends through a
             /// forge, something the forge wouldn't take from you there.
             /// `diagnostics` has the field and why.
@@ -1473,9 +1483,13 @@ pub fn Repo(comptime B: type) type {
                 if (spec.lock_reason) |v| if (v.len > 0)
                     try list.append(arena, .{ .key = "X-Lock-Reason", .value = v });
             }
-            if (spec.ref) |v| {
-                if (!fields_fmt.isRefName(v)) return error.InvalidValue;
-                try list.append(arena, .{ .key = "X-Ref", .value = v });
+            if (spec.ref != null or spec.refs.len > 0) {
+                var all: std.ArrayList([]const u8) = .empty;
+                if (spec.ref) |v| try all.append(arena, v);
+                for (spec.refs) |v| {
+                    if (!labels_fmt.contains(all.items, v)) try all.append(arena, v);
+                }
+                try appendRefs(arena, &list, all.items, false);
             }
             try checkHostFields(spec.extra);
             for (spec.extra) |f| if (f.value.len > 0) try list.append(
@@ -2652,8 +2666,10 @@ pub fn Repo(comptime B: type) type {
             }
             if (spec.ref) |v| {
                 if (v == .set and !fields_fmt.isRefName(v.set)) return error.InvalidValue;
-                try changes.append(arena, .ref);
             }
+            for (spec.add_refs) |v| if (!fields_fmt.isRefName(v)) return error.InvalidValue;
+            if (spec.ref != null or spec.add_refs.len > 0 or spec.remove_refs.len > 0)
+                try changes.append(arena, .ref);
             try checkHostFields(spec.extra);
             for (spec.extra) |f| try self.checkText(f.value, self.limits.max_trailer_value_bytes);
             if (spec.extra.len > 0) try changes.append(arena, .fields);
@@ -3010,8 +3026,20 @@ pub fn Repo(comptime B: type) type {
                     if (reason.len > 0 or current.lock_reason != null)
                         try list.append(arena, .{ .key = "X-Lock-Reason", .value = reason });
                 }
-                if (EditSpec.textOf(spec.ref)) |v|
-                    try list.append(arena, .{ .key = "X-Ref", .value = v });
+                if (spec.ref != null or spec.add_refs.len > 0 or spec.remove_refs.len > 0) {
+                    // From the fresh state, like labels.
+                    var next: std.ArrayList([]const u8) = .empty;
+                    const base: []const []const u8 = if (spec.ref) |v| switch (v) {
+                        .set => |t| &.{t},
+                        .clear => &.{},
+                    } else current.refs;
+                    for ([_][]const []const u8{ base, spec.add_refs }) |part| for (part) |r| {
+                        if (labels_fmt.contains(spec.remove_refs, r)) continue;
+                        if (!labels_fmt.contains(next.items, r)) try next.append(arena, r);
+                    };
+                    const clear = spec.ref != null or current.refs.len > 0;
+                    try appendRefs(arena, &list, next.items, clear);
+                }
                 for (spec.extra) |f| try list.append(arena, .{ .key = f.key, .value = f.value });
                 try spec.attachments.trailerList(arena, &list);
                 if (spec.description) |d| {
@@ -3896,6 +3924,24 @@ fn appendAssignees(
         .key = "X-Assignees",
         .value = try labels_fmt.join(arena, set),
     });
+}
+
+/// `X-Ref` with the first, and `X-Refs` with all of them when there are
+/// several, as the assignees (format.md §3): one alone reads back as that
+/// one in 0.8 too. `clear` writes an empty `X-Ref` for none. A set's members
+/// can't contain its separator.
+fn appendRefs(
+    arena: Allocator,
+    list: *std.ArrayList(trailers.Trailer),
+    set: []const []const u8,
+    clear: bool,
+) (Allocator.Error || error{InvalidValue})!void {
+    for (set) |r| if (!fields_fmt.isRefName(r)) return error.InvalidValue;
+    if (set.len == 0 and !clear) return;
+    try list.append(arena, .{ .key = "X-Ref", .value = if (set.len > 0) set[0] else "" });
+    if (set.len < 2) return;
+    for (set) |r| if (std.mem.findScalar(u8, r, ',') != null) return error.InvalidValue;
+    try list.append(arena, .{ .key = "X-Refs", .value = try labels_fmt.join(arena, set) });
 }
 
 fn checkHostFields(list: []const HostField) error{ InvalidValue, InvalidText }!void {
@@ -4790,6 +4836,49 @@ test "lock and ref" {
         error.InvalidValue,
         repo.edit(arena, ref, .{ .title = "t", .lock_reason = "x" }, .{}),
     );
+}
+
+test "several refs: create, add, remove, set one, commas refused" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(12);
+    const made = try repo.create(arena, .{
+        .title = "Refs",
+        .ref = "main",
+        .refs = &.{ "feature/x", "main" },
+    }, .{});
+    const ref = try refNameOf(arena, made.id);
+    var issue = try repo.load(arena, .{ .name = ref, .tip = made.tip });
+    try testing.expectEqual(@as(usize, 2), issue.refs.len);
+    try testing.expectEqualStrings("main", issue.ref.?);
+
+    const added = try repo.edit(arena, ref, .{
+        .add_refs = &.{"v1"},
+        .remove_refs = &.{"main"},
+    }, .{});
+    issue = try repo.load(arena, .{ .name = ref, .tip = added.tip });
+    try testing.expectEqualStrings("feature/x", issue.ref.?);
+    try testing.expectEqualStrings("v1", issue.refs[1]);
+    // One left: X-Ref alone, as 0.8 writes it.
+    const one = try repo.edit(arena, ref, .{ .remove_refs = &.{"v1"} }, .{});
+    const commit = (try fx.sim.readObject(arena, one.tip)).?;
+    try testing.expect(std.mem.indexOf(u8, commit.data, "X-Refs") == null);
+    // --ref sets exactly one.
+    _ = try repo.edit(arena, ref, .{ .add_refs = &.{ "a", "b" } }, .{});
+    const set = try repo.edit(arena, ref, .{ .ref = .{ .set = "main" } }, .{});
+    issue = try repo.load(arena, .{ .name = ref, .tip = set.tip });
+    try testing.expectEqual(@as(usize, 1), issue.refs.len);
+    try testing.expectError(
+        error.InvalidValue,
+        repo.edit(arena, ref, .{ .add_refs = &.{"a,b"} }, .{}),
+    );
+    try testing.expectError(
+        error.InvalidValue,
+        repo.edit(arena, ref, .{ .add_refs = &.{"a b"} }, .{}),
+    );
+    const cleared = try repo.edit(arena, ref, .{ .ref = .clear }, .{});
+    issue = try repo.load(arena, .{ .name = ref, .tip = cleared.tip });
+    try testing.expect(issue.ref == null and issue.refs.len == 0);
 }
 
 test "provider trailers of an import" {

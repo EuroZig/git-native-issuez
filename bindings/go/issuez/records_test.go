@@ -67,7 +67,30 @@ var handWritten = map[string]map[string]string{
 		"due_date": "Milestone.DueDate (nil for none)", "created": "Milestone.Created",
 		"updated": "Milestone.Updated", "has_status_changed": "Milestone.StatusChanged (nil for none)",
 		"status_changed": "Milestone.StatusChanged", "author": "Milestone.Author",
+		"blocked": "Milestone.Blocked",
 	},
+	"issuez_config_mirror": {
+		"name": "ConfigMirror.Name", "url": "ConfigMirror.URL", "alias": "ConfigMirror.Alias",
+		"is_default": "ConfigMirror.IsDefault",
+	},
+	"issuez_config_settings": {
+		"default_mirror": "ConfigSettings.DefaultMirror", "commit_numbers": "ConfigSettings.CommitNumbers",
+		"deletions": "ConfigSettings.Deletions", "max_deletes": "ConfigSettings.MaxDeletes",
+		"max_writes": "ConfigSettings.MaxWrites", "priority_label": "ConfigSettings.PriorityLabel",
+		"workflow_label": "ConfigSettings.WorkflowLabel",
+	},
+	"issuez_config_person": {
+		"key": "ConfigPerson.Key", "name": "ConfigPerson.Name", "email": "ConfigPerson.Email",
+		"login_count": "ConfigPerson.Logins",
+	},
+	"issuez_config_login": {"mirror": "ConfigLogin.Mirror", "login": "ConfigLogin.Login"},
+	"issuez_config_view": {
+		"name": "ConfigView.Name", "key": "ConfigView.Key", "view": "ConfigView.View",
+		"filter": "ConfigView.Filter", "scope": "ConfigView.Scope", "sort": "ConfigView.Sort",
+		"reverse": "ConfigView.Reverse", "then": "ConfigView.Then",
+		"then_reverse": "ConfigView.ThenReverse", "tree": "ConfigView.Tree",
+	},
+	"issuez_config_problem": {"line": "ConfigProblem.Line", "message": "ConfigProblem.Message"},
 	"issuez_comment": {
 		"id": "Comment.ID", "author": "Comment.Author", "created": "Comment.Created",
 		"updated": "Comment.Updated", "text": "Comment.Text", "edited": "Comment.Edited",

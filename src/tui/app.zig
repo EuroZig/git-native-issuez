@@ -1730,29 +1730,25 @@ pub fn App(comptime B: type) type {
             const ia = s.input_arena.allocator();
             const name = s.fmtInput("{s}", .{name_in});
             const in = s.fmtInput("{s}", .{input});
-            const p = rc.proposeMirror(ia, self.repoConfig(ia), in, null) catch {
+            const made = rc.urlEdit(ia, self.repoConfig(ia), name, in) catch |e| {
                 self.openMirrorSetup(.{ .mirror = name });
-                return s.fail("not a repository's URL: like https://codeberg.org/acme/app", .{});
+                return switch (e) {
+                    error.OutOfMemory => s.fail("out of memory", .{}),
+                    error.MirrorNotFound => s.fail("no forge {s}", .{name}),
+                    error.InvalidUrl => s.fail(
+                        "not a repository's URL: like https://codeberg.org/acme/app",
+                        .{},
+                    ),
+                    error.RepositoryTaken => s.fail("another forge is that repository", .{}),
+                    error.UnknownInstance => s.fail("an instance not known: " ++
+                        "forgejo:host/owner/repo or gitea:host/owner/repo", .{}),
+                };
             };
-            const url = switch (p) {
-                .mirror => |m| m.url,
-                .already => |other| {
-                    self.openMirrorSetup(.{ .mirror = name });
-                    if (std.mem.eql(u8, other, name)) return s.info("unchanged", .{});
-                    return s.fail("that repository is the forge {s} already", .{other});
-                },
-                .which_forge => {
-                    self.openMirrorSetup(.{ .mirror = name });
-                    return s.fail("an instance not known: forgejo:host/owner/repo or " ++
-                        "gitea:host/owner/repo", .{});
-                },
+            const edit = made orelse {
+                self.openMirrorSetup(.{ .mirror = name });
+                return s.info("unchanged", .{});
             };
-            const edit: rc.Edit = .{ .set = .{
-                .section = "mirror",
-                .subsection = name,
-                .key = "url",
-                .value = url,
-            } };
+            const url = edit.set.value;
             if (!self.editRepoConfig(ia, &.{edit})) return;
             if (self.repoConfig(ia).mirror(name)) |m| {
                 _ = rc.trust(B, ia, self.store.backend, m) catch {};

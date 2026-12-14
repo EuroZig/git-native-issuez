@@ -235,6 +235,9 @@ pub const Edit = struct {
     lock: ?bool = null,
     lock_reason: ?[]const u8 = null,
     ref: ?[]const u8 = null,
+    /// `--add-ref` and `--remove-ref` each.
+    add_refs: []const []const u8 = &.{},
+    remove_refs: []const []const u8 = &.{},
     fields: []const []const u8 = &.{},
     original_author: ?[]const u8 = null,
     original_id: ?[]const u8 = null,
@@ -256,7 +259,8 @@ pub const Edit = struct {
             x.remove.len > 0 or x.assignee != null or x.priority != null or
             x.milestone != null or !x.ext.isEmpty() or x.state != null or
             x.add_assignees.len > 0 or x.unassign.len > 0 or
-            x.lock != null or x.ref != null or x.fields.len > 0;
+            x.lock != null or x.ref != null or x.add_refs.len > 0 or x.remove_refs.len > 0 or
+            x.fields.len > 0;
     }
 
     fn render(x: Edit, out: *Argv) Allocator.Error!void {
@@ -271,6 +275,8 @@ pub const Edit = struct {
         if (x.lock) |l| try out.word(if (l) "--lock" else "--unlock");
         try out.opt("--lock-reason", x.lock_reason);
         try out.opt("--ref", x.ref);
+        try out.each("--add-ref", x.add_refs);
+        try out.each("--remove-ref", x.remove_refs);
         try out.each("--field", x.fields);
         try out.opt("--original-author", x.original_author);
         try out.opt("--original-id", x.original_id);

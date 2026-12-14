@@ -61,6 +61,9 @@ type Issue struct {
 	DueDate     *Date
 	Estimate    time.Duration // whole minutes; 0: none
 	Ref         string
+	// Refs are every branch and tag it is about, in order (X-Refs); Ref is
+	// the one X-Ref names.
+	Refs []string
 	// Rank is its key in your order (X-Rank), "" for none: keys compare
 	// as bytes, and issues without one come after.
 	Rank string
@@ -311,6 +314,7 @@ func goIssue(i *C.issuez_issue, history bool) *Issue {
 	}
 	out.Labels = goStrs(C.issuez_issue_label_count(i), func(k C.size_t) C.issuez_str { return C.issuez_issue_label_at(i, k) })
 	out.BlockedBy = goStrs(C.issuez_issue_blocker_count(i), func(k C.size_t) C.issuez_str { return C.issuez_issue_blocker_at(i, k) })
+	out.Refs = goStrs(C.issuez_issue_ref_count(i), func(k C.size_t) C.issuez_str { return C.issuez_issue_ref_at(i, k) })
 	out.ForgeIDs = goList(C.issuez_issue_forge_id_count(i), func(k C.size_t) ForgeID {
 		f := C.issuez_issue_forge_id_at(i, k)
 		return ForgeID{Mirror: goStr(f.mirror), Label: goStr(f.label), Number: uint64(f.number), URL: goStr(f.url)}

@@ -436,7 +436,6 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
     {
         var parts: std.ArrayList([]const u8) = .empty;
         if (issue.lock_reason) |r| try parts.append(f.arena, f.fmt("locked: {s}", .{r}));
-        if (issue.ref) |r| try parts.append(f.arena, f.fmt("ref {s}", .{r}));
         if (issue.original_author) |a| try parts.append(f.arena, if (issue.original_id) |oid|
             f.fmt("imported from {s} ({s})", .{ a, oid })
         else
@@ -984,6 +983,10 @@ fn drawField(c: *Canvas, cell: ui.Window, i: u32, field: Field, focused: bool) v
         .estimate => {
             const m = issue.estimate_minutes;
             _ = fieldValue(v, if (m) |minutes| ui.duration(f, minutes) else null, plain, empty);
+        },
+        .refs => {
+            const shown = std.mem.join(f.arena, ", ", issue.refs) catch "";
+            _ = fieldValue(v, if (shown.len > 0) shown else null, plain, empty);
         },
     }
 }

@@ -135,7 +135,7 @@ extern "C" {
 /* ---------------------------------------- Version and init --------------------------------- */
 
 #define ISSUEZ_VERSION_MAJOR 0
-#define ISSUEZ_VERSION_MINOR 8
+#define ISSUEZ_VERSION_MINOR 9
 #define ISSUEZ_VERSION_PATCH 0
 /* Major in the high 16 bits, minor in the low 16. The library accepts a
  * header with the same major and a minor <= its own; before 1.0 the minor
@@ -339,6 +339,8 @@ typedef enum issuez_problem_kind {
     ISSUEZ_PROBLEM_PURGE_NOT_ALLOWED = 34, /* a purge without ISSUEZ_OPT_ALLOW_PURGE (push check) */
     ISSUEZ_PROBLEM_NOT_A_PURGE = 35, /* a tombstone commit that doesn't read as one (push check) */
     ISSUEZ_PROBLEM_NOT_DERIVED = 36, /* an attachments commit that isn't derived (push check) */
+    /* completing a milestone that an open milestone blocks */
+    ISSUEZ_PROBLEM_MILESTONE_BLOCKED = 37,
 } issuez_problem_kind;
 
 typedef enum issuez_field {
@@ -805,6 +807,14 @@ size_t issuez_issue_blocker_count(const issuez_issue *i);
 
 issuez_str issuez_issue_blocker_at(const issuez_issue *i, size_t k);
 
+size_t issuez_issue_ref_count(const issuez_issue *i);
+
+/*
+ * Every branch and tag it is about, in order (X-Refs); info.ref is the one
+ * X-Ref names.
+ */
+issuez_str issuez_issue_ref_at(const issuez_issue *i, size_t k);
+
 /*
  * An issue's IDs on the forges .gitissuez mirrors it to (gh#40), from its
  * Provider-ID trailers, in the order .gitissuez lists the mirrors. The mirrors
@@ -1174,6 +1184,7 @@ typedef struct issuez_milestone_info {
     /* when the status it has was set, by the last commit after the root that set it: a completed milestone's closing time */
     issuez_time status_changed;
     const issuez_person *author; /* who created it */
+    bool blocked; /* a milestone it is blocked by (issuez_milestone_blocker_at) is open */
 } issuez_milestone_info;
 
 /*
@@ -1181,11 +1192,20 @@ typedef struct issuez_milestone_info {
  */
 const issuez_milestone_info *issuez_milestone_info_of(const issuez_milestone *m);
 
+size_t issuez_milestone_blocker_count(const issuez_milestone *m);
+
+/*
+ * The UUID of a milestone to reach first (X-Blocked-By).
+ */
+issuez_str issuez_milestone_blocker_at(const issuez_milestone *m, size_t k);
+
 const issuez_problems *issuez_milestone_problems(const issuez_milestone *m);
 
 /*
  * Fields: NAME (required on create), DESCRIPTION, DUE_DATE, MILESTONE_STATUS
- * (COMPLETED is a GUARD problem while issues are open), plus ISSUEZ_OPT_EXPECT.
+ * (COMPLETED is a GUARD problem while issues are open or a blocker is),
+ * BLOCKED_BY (ADD; on update REMOVE too: full milestone UUIDs), plus
+ * ISSUEZ_OPT_EXPECT.
  */
 issuez_code issuez_milestone_create(issuez_repo *repo, const issuez_op *ops, size_t n,
                                     const issuez_actor *actor, issuez_cancel *cancel,
@@ -1194,6 +1214,229 @@ issuez_code issuez_milestone_create(issuez_repo *repo, const issuez_op *ops, siz
 issuez_code issuez_milestone_update(issuez_repo *repo, issuez_str id, const issuez_op *ops,
                                     size_t n, const issuez_actor *actor, issuez_cancel *cancel,
                                     issuez_write **out, issuez_error **err);
+
+
+/* ---------------------------------------- Repository config -------------------------------- */
+/*
+ * The repository's .gitissuez: its mirrors, [mirrors] settings, [issue]
+ * settings, people and views (docs/config.md). Read from the work tree, else
+ * HEAD. Every write edits the work tree's file in place, keeping its comments
+ * and order, checks what it is given as git issue does, and, when out is not
+ * NULL, gives the config as written. A bare clone has none to write:
+ * UNSUPPORTED. The repo's forge IDs keep the mirrors it was opened with.
+ */
+
+typedef struct issuez_repo_config issuez_repo_config;
+
+typedef enum issuez_config_setting {
+    ISSUEZ_CONFIG_UNKNOWN = 0,
+    ISSUEZ_CONFIG_DEFAULT_MIRROR = 1, /* default: where issues go when one forge has to be picked */
+    /* commitNumbers: the mirror whose numbers commit messages use */
+    ISSUEZ_CONFIG_COMMIT_NUMBERS = 2,
+    ISSUEZ_CONFIG_DELETIONS = 3, /* deletions: mirror or hub */
+    ISSUEZ_CONFIG_MAX_DELETES = 4, /* maxDeletes */
+    ISSUEZ_CONFIG_MAX_WRITES = 5, /* maxWrites */
+    ISSUEZ_CONFIG_PRIORITY_LABEL = 6, /* priorityLabel */
+    ISSUEZ_CONFIG_WORKFLOW_LABEL = 7, /* workflowLabel */
+} issuez_config_setting;
+
+typedef enum issuez_issue_setting {
+    ISSUEZ_ISSUE_SETTING_UNKNOWN = 0,
+    ISSUEZ_ISSUE_SETTING_WORKFLOW_STATES = 1,
+    ISSUEZ_ISSUE_SETTING_DONE_STATES = 2,
+    ISSUEZ_ISSUE_SETTING_WORK_DAYS = 3,
+    ISSUEZ_ISSUE_SETTING_HOURS_PER_DAY = 4,
+} issuez_issue_setting;
+
+typedef enum issuez_person_field {
+    ISSUEZ_PERSON_UNKNOWN = 0,
+    ISSUEZ_PERSON_NAME = 1,
+    ISSUEZ_PERSON_EMAIL = 2,
+} issuez_person_field;
+
+/*
+ * An empty config without a .gitissuez.
+ */
+issuez_code issuez_repo_config_load(issuez_repo *repo, issuez_cancel *cancel,
+                                    issuez_repo_config **out, issuez_error **err);
+
+void issuez_repo_config_free(issuez_repo_config *c);
+
+typedef struct issuez_config_mirror {
+    issuez_str name; /* the section's subsection, its name for good */
+    issuez_str url; /* github:owner/repo, forgejo:host/owner/repo, ... */
+    issuez_str alias; /* {NULL,0}: none */
+    bool is_default; /* [mirrors] default names it, or it is the only mirror */
+} issuez_config_mirror;
+
+size_t issuez_repo_config_mirror_count(const issuez_repo_config *c);
+
+/*
+ * Borrowed from c, in the file's order. NULL out of range.
+ */
+const issuez_config_mirror *issuez_repo_config_mirror_at(const issuez_repo_config *c, size_t k);
+
+typedef struct issuez_config_settings {
+    issuez_str default_mirror; /* the mirror's name; {NULL,0}: none set */
+    issuez_str commit_numbers; /* the mirror's name; {NULL,0}: the default mirror's */
+    issuez_str deletions; /* mirror or hub */
+    uint32_t max_deletes;
+    uint32_t max_writes;
+    issuez_str priority_label;
+    issuez_str workflow_label;
+} issuez_config_settings;
+
+/*
+ * [mirrors], defaults filled in. Borrowed from c.
+ */
+const issuez_config_settings *issuez_repo_config_settings(const issuez_repo_config *c);
+
+/*
+ * An [issue] key as written (issuez_issue_setting); {NULL,0} when unset.
+ */
+issuez_str issuez_repo_config_issue_setting(const issuez_repo_config *c, uint32_t setting);
+
+typedef struct issuez_config_person {
+    issuez_str key; /* the section's subsection */
+    issuez_str name; /* {NULL,0}: not set */
+    issuez_str email;
+    size_t login_count; /* see issuez_repo_config_login_at */
+} issuez_config_person;
+
+size_t issuez_repo_config_person_count(const issuez_repo_config *c);
+
+/*
+ * Borrowed from c. NULL out of range.
+ */
+const issuez_config_person *issuez_repo_config_person_at(const issuez_repo_config *c, size_t k);
+
+typedef struct issuez_config_login {
+    issuez_str mirror; /* the mirror's name, lowercase as git reads keys */
+    issuez_str login;
+} issuez_config_login;
+
+/*
+ * The person's k-th login (issuez_config_person.login_count). NULL out of
+ * range.
+ */
+const issuez_config_login *issuez_repo_config_login_at(
+    const issuez_repo_config *c, size_t person, size_t k);
+
+typedef struct issuez_config_view {
+    issuez_str name; /* the section's subsection: one line, at most 32 bytes */
+    uint8_t key; /* the tab's digit, '5' to '9' or '0'; 0: none */
+    issuez_str view; /* list, board, milestones or timeline */
+    issuez_str filter;
+    issuez_str scope;
+    issuez_str sort; /* {NULL,0}: the view's own */
+    bool reverse;
+    issuez_str then; /* {NULL,0}: none */
+    bool then_reverse;
+    bool tree;
+} issuez_config_view;
+
+size_t issuez_repo_config_view_count(const issuez_repo_config *c);
+
+/*
+ * Borrowed from c. NULL out of range.
+ */
+const issuez_config_view *issuez_repo_config_view_at(const issuez_repo_config *c, size_t k);
+
+typedef struct issuez_config_problem {
+    uint32_t line; /* the line of .gitissuez */
+    issuez_str message;
+} issuez_config_problem;
+
+size_t issuez_repo_config_problem_count(const issuez_repo_config *c);
+
+/*
+ * What the file has that was skipped. Borrowed from c. NULL out of range.
+ */
+const issuez_config_problem *issuez_repo_config_problem_at(const issuez_repo_config *c, size_t k);
+
+/*
+ * url: any form git issue mirror add takes (a web or git URL,
+ * github:owner/repo,). name {NULL,0}: one from its host; alias {NULL,0}: none.
+ * INVALID_VALUE for a bad name, alias or URL, an instance no forge is known
+ * for, or a repository that is a mirror already. A second mirror makes the
+ * first the default unless make_default.
+ */
+issuez_code issuez_repo_config_add_mirror(
+    issuez_repo *repo, issuez_str name, issuez_str url, issuez_str alias, bool make_default,
+    issuez_repo_config **out, issuez_error **err);
+
+/*
+ * NOT_FOUND without it. Settings naming it go too.
+ */
+issuez_code issuez_repo_config_remove_mirror(
+    issuez_repo *repo, issuez_str name, issuez_repo_config **out, issuez_error **err);
+
+/*
+ * alias {NULL,0} removes it; settings naming the mirror by its old alias
+ * follow.
+ */
+issuez_code issuez_repo_config_set_mirror_alias(
+    issuez_repo *repo, issuez_str name, issuez_str alias, issuez_repo_config **out,
+    issuez_error **err);
+
+/*
+ * The repository url names, in any form add_mirror takes; the mirror keeps its
+ * name. Clones that trusted the old URL must trust it again.
+ */
+issuez_code issuez_repo_config_set_mirror_url(
+    issuez_repo *repo, issuez_str name, issuez_str url, issuez_repo_config **out,
+    issuez_error **err);
+
+/*
+ * setting: issuez_config_setting. value {NULL,0} or the default unsets it.
+ */
+issuez_code issuez_repo_config_set_setting(
+    issuez_repo *repo, uint32_t setting, issuez_str value, issuez_repo_config **out,
+    issuez_error **err);
+
+/*
+ * setting: issuez_issue_setting, as git config issue.* takes it. value {NULL,0}
+ * or the default unsets it.
+ */
+issuez_code issuez_repo_config_set_issue_setting(
+    issuez_repo *repo, uint32_t setting, issuez_str value, issuez_repo_config **out,
+    issuez_error **err);
+
+/*
+ * A person with this name, keyed from its first word: the config's last person.
+ */
+issuez_code issuez_repo_config_add_person(
+    issuez_repo *repo, issuez_str name, issuez_repo_config **out, issuez_error **err);
+
+/*
+ * field: issuez_person_field. value {NULL,0} unsets it.
+ */
+issuez_code issuez_repo_config_set_person_field(
+    issuez_repo *repo, issuez_str key, uint32_t field, issuez_str value, issuez_repo_config **out,
+    issuez_error **err);
+
+/*
+ * In place of the logins there: words, any separator; the first is the one
+ * written to. {NULL,0} removes them.
+ */
+issuez_code issuez_repo_config_set_person_logins(
+    issuez_repo *repo, issuez_str key, issuez_str mirror, issuez_str logins,
+    issuez_repo_config **out, issuez_error **err);
+
+issuez_code issuez_repo_config_remove_person(
+    issuez_repo *repo, issuez_str key, issuez_repo_config **out, issuez_error **err);
+
+/*
+ * In place of the view of that name: only what differs from the view's defaults
+ * is written. INVALID_VALUE for an unknown view, a key other than 5 to 9 or 0,
+ * or a bad name.
+ */
+issuez_code issuez_repo_config_set_view(
+    issuez_repo *repo, const issuez_config_view *view, issuez_repo_config **out,
+    issuez_error **err);
+
+issuez_code issuez_repo_config_remove_view(
+    issuez_repo *repo, issuez_str name, issuez_repo_config **out, issuez_error **err);
 
 
 /* ---------------------------------------- Fsck --------------------------------------------- */
@@ -1219,6 +1462,8 @@ typedef enum issuez_fsck_kind {
     ISSUEZ_FSCK_ORPHANS = 9, /* note: stored objects no issue references (failed writes) */
     ISSUEZ_FSCK_QUARANTINED = 10, /* note: remote versions a merge refused, subject the remote */
     ISSUEZ_FSCK_PROJECTION = 11, /* note: a hierarchy or blocker problem across issues */
+    /* note: a milestone blocked by one that isn't there, itself, or a loop */
+    ISSUEZ_FSCK_MILESTONE_BLOCKER = 12,
 } issuez_fsck_kind;
 
 typedef struct issuez_fsck_finding {
@@ -1782,6 +2027,20 @@ static inline issuez_op issuez_clear_ref(void) {
     issuez_op o = ISSUEZ_OP_INIT;
     o.verb = ISSUEZ_OP_CLEAR;
     o.target = ISSUEZ_FIELD_REF;
+    return o;
+}
+static inline issuez_op issuez_add_ref(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_ADD;
+    o.target = ISSUEZ_FIELD_REF;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_remove_ref(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_REMOVE;
+    o.target = ISSUEZ_FIELD_REF;
+    o.str = v;
     return o;
 }
 static inline issuez_op issuez_set_rank(issuez_str v) {

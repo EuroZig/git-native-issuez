@@ -65,12 +65,14 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
     if (milestone) return switch (f) {
         .name, .description, .milestone_status => set_only,
         .due_date => set_clear,
+        .blocked_by => if (list == .milestone_update) add_remove else &.{.add},
         else => null,
     };
     return switch (f) {
         .title, .description, .comment, .state, .fixed_by, .release, .reason => set_only,
         .locked, .deleted, .number, .extra => set_only,
-        .ref, .workflow_state, .priority, .estimate, .parent, .start_date, .due_date => set_clear,
+        .ref => if (update) &.{ .set, .clear, .add, .remove } else &.{ .set, .add },
+        .workflow_state, .priority, .estimate, .parent, .start_date, .due_date => set_clear,
         .rank => set_clear,
         .labels, .blocked_by, .assignees => &.{ .add, .remove, .clear },
         .milestone => &.{ .set, .clear, .inherit },
@@ -130,8 +132,11 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
                 s,
                 "workflow states are lowercase letters, digits and '-'",
             ),
-            .ref => if (!fields_fmt.isRefName(s))
-                try check.addValue(.bad_format, s, "not a branch or tag name"),
+            .ref => if (!fields_fmt.isRefName(s)) {
+                try check.addValue(.bad_format, s, "not a branch or tag name");
+            } else if (verb == .add and std.mem.findScalar(u8, s, ',') != null) {
+                try check.addValue(.bad_format, s, "refs with a comma can't be one of several");
+            },
             .rank => if (!issuez.format.rank.valid(s)) try check.addValue(
                 .bad_format,
                 s,
@@ -284,6 +289,8 @@ const Plan = struct {
     labels: SetEdit([]const u8) = .{},
     blockers: SetEdit([]const u8) = .{},
     assignees: SetEdit(fields_fmt.Assignee) = .{},
+    /// ADD and REMOVE of REF; SET and CLEAR go to `edit.ref`.
+    refs: SetEdit([]const u8) = .{},
     extra: std.ArrayList(issuez.engine.HostField) = .empty,
     has_fields: bool = false,
     has_state: bool = false,
@@ -399,6 +406,7 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                     2 => .completed,
                     else => .retired,
                 },
+                .blocked_by => try p.blockers.apply(a, verb, s, s),
                 else => unreachable,
             }
             continue;
@@ -474,7 +482,10 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                 both(&p.edit.locked, &p.create.locked, op.num != 0);
                 if (op.num != 0 and s.len > 0) both(&p.edit.lock_reason, &p.create.lock_reason, s);
             },
-            .ref => setText(&p.edit.ref, &p.create.ref, verb, s),
+            .ref => if (verb == .add or verb == .remove)
+                try p.refs.apply(a, verb, s, s)
+            else
+                setText(&p.edit.ref, &p.create.ref, verb, s),
             .rank => setText(&p.edit.rank, &p.create.rank, verb, s),
             .extra => try p.extra.append(a, .{ .key = op.name.slice(), .value = s }),
             .reactions => {
@@ -862,7 +873,11 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.TooManyBlockers, error.BlocksItself, error.BlockerCycle => .blocked_by,
         error.ParentIsSelf, error.ParentCycle, error.TooDeep, error.ParentDeleted => .parent,
         error.UnknownWorkflowState, error.InvalidWorkflowStates => .workflow_state,
-        error.MilestoneCompleted, error.MilestoneRetired, error.OpenWorkInMilestone => .milestone,
+        error.MilestoneCompleted,
+        error.MilestoneRetired,
+        error.OpenWorkInMilestone,
+        error.BlockedMilestone,
+        => .milestone,
         error.OpenDescendants, error.ClosedAncestor => if (p.has_state) .state else .parent,
         error.ActiveChildren => .deleted,
         error.UnsupportedType,
@@ -993,6 +1008,9 @@ fn applySets(p: *Plan) void {
         p.edit.remove_blocked_by = p.blockers.remove.items;
     }
     p.create.blocked_by = p.blockers.add.items;
+    p.edit.add_refs = p.refs.add.items;
+    p.edit.remove_refs = p.refs.remove.items;
+    p.create.refs = p.refs.add.items;
     const touched = p.assignees.replace or p.assignees.add.items.len > 0 or
         p.assignees.remove.items.len > 0;
     if (p.assignees.replace) {
@@ -1235,6 +1253,7 @@ pub fn issuez_milestone_create(
         .due = p.milestone.due,
         .author = w.author,
         .status = p.milestone.status orelse .open,
+        .blocked_by = p.blockers.add.items,
     }, .{}) catch |e| return writeFailed(&c, err, e, p, "");
     var changes: std.ArrayList(api.Change) = .empty;
     changes.append(a, .{
@@ -1286,7 +1305,8 @@ pub fn issuez_milestone_update(
         .current_tip = rt.oidOf(before.tip),
     }, "the milestone changed since it was read", .{});
     const nothing = p.milestone.name == null and p.milestone.description == null and
-        p.milestone.due == null and !p.milestone.clear_due and p.milestone.status == null;
+        p.milestone.due == null and !p.milestone.clear_due and p.milestone.status == null and
+        p.blockers.add.items.len == 0 and p.blockers.remove.items.len == 0;
     const tip: ?Oid = if (nothing) null else catalog.edit(a, ident, .{
         .name = p.milestone.name,
         .due = if (p.milestone.clear_due)
@@ -1297,6 +1317,8 @@ pub fn issuez_milestone_update(
             null,
         .status = p.milestone.status,
         .description = p.milestone.description,
+        .add_blocked_by = p.blockers.add.items,
+        .remove_blocked_by = p.blockers.remove.items,
         .message = p.subject,
         .author = w.author,
         .expect = p.expect orelse before.tip,
@@ -1325,6 +1347,23 @@ pub fn issuez_milestone_update(
             .op = @backingInt(if (value.len == 0) Verb.clear else Verb.set),
             .old_value = Str.of(old),
             .new_value = Str.of(value),
+        }) catch {};
+    };
+    if (tip != null) for ([_]struct { Verb, []const []const u8 }{
+        .{ .add, p.blockers.add.items },
+        .{ .remove, p.blockers.remove.items },
+    }) |row| for (row[1]) |blocker| {
+        // Only what changed: a blocker it had already, or never had, isn't one.
+        const had = for (before.blocked_by) |x| {
+            if (std.mem.eql(u8, x, blocker)) break true;
+        } else false;
+        if (had == (row[0] == .add)) continue;
+        changes.append(a, .{
+            .field = @backingInt(Field.blocked_by),
+            .key = Str.of(Field.blocked_by.key()),
+            .op = @backingInt(row[0]),
+            .old_value = .{},
+            .new_value = Str.of(blocker),
         }) catch {};
     };
 

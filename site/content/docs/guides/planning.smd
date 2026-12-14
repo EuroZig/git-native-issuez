@@ -44,6 +44,10 @@ $ git issue milestone show v1.0          # its issues and progress
 - An issue is in a milestone directly or through its parent. `git issue
   milestone complete v1.0` marks a milestone completed, once all of its
   issues are closed.
+- A milestone can wait for others: `git issue milestone edit v1.1
+  --blocked-by v1.0` (`--unblock` takes it back). `milestone ls` lists it
+  after v1.0, and it can't be completed while v1.0 is open. Its issues
+  aren't blocked by it.
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
 

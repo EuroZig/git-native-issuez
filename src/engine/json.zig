@@ -208,6 +208,7 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     try field(s, "locked", i.locked);
     try optional(s, "lock_reason", i.lock_reason);
     try optional(s, "ref", i.ref);
+    try field(s, "refs", i.refs);
     try person(s, "author", i.author);
     try time(s, "created", i.created, i.author.tz_offset_minutes);
     try time(s, "updated", i.updated, i.updated_tz_offset_minutes);
@@ -376,6 +377,9 @@ fn milestoneFields(s: *Stringify, m: issuez.milestone.Milestone) Error!void {
     try field(s, "status", @tagName(m.status));
     try date(s, "due", m.due);
     try field(s, "description", m.description);
+    try s.objectField("blocked_by");
+    try s.write(m.blocked_by);
+    try field(s, "blocked", m.blocked);
     try conflicts(s, m.conflicts);
 }
 
@@ -445,12 +449,12 @@ test "the documented keys, in order" {
     // docs/json.md promises these. Adding a key means adding it here and
     // there; renaming or removing one breaks scripts.
     const issue_keys = [_][]const u8{
-        "id",           "short_id", "number",     "forge_ids",   "title",       "state",
-        "deleted",      "labels",   "assignee",   "assignees",   "priority",    "milestone",
-        "milestone_id", "parent",   "blocked_by", "start",       "due",         "estimate_minutes",
-        "workflow",     "rank",     "locked",     "lock_reason", "ref",         "author",
-        "created",      "updated",  "fields",     "conflicts",   "attachments", "reactions",
-        "closed",
+        "id",           "short_id", "number",     "forge_ids",   "title",     "state",
+        "deleted",      "labels",   "assignee",   "assignees",   "priority",  "milestone",
+        "milestone_id", "parent",   "blocked_by", "start",       "due",       "estimate_minutes",
+        "workflow",     "rank",     "locked",     "lock_reason", "ref",       "refs",
+        "author",       "created",  "updated",    "fields",      "conflicts", "attachments",
+        "reactions",    "closed",
     };
     const projection_keys = [_][]const u8{
         "effective_milestone_id", "effective_milestone", "effective_workflow", "progress",
@@ -470,7 +474,8 @@ test "the documented keys, in order" {
         "id", "name", "media_type", "size", "sha256", "added_in", "added_by", "availability",
     };
     const milestone_keys = [_][]const u8{
-        "id", "short_id", "name", "status", "due", "description", "conflicts",
+        "id",          "short_id",   "name",    "status",    "due",
+        "description", "blocked_by", "blocked", "conflicts",
     };
     const problem_keys = [_][]const u8{ "kind", "other", "key", "value", "description" };
 

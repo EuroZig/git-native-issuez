@@ -8,7 +8,72 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-13
+
+Milestones that wait for others, issues about several branches, and `edit
+--field`. The C API and the Go binding grow (no breaking change), and the
+on-disk format gains `X-Blocked-By` on milestones and `X-Refs`.
+
+### Added
+
+- `.gitissuez` from the library, the C API and Go: read every section
+  (mirrors, `[mirrors]` and `[issue]` settings, people with their logins,
+  views, what was skipped) and edit each, checked as `git issue` checks it
+  and written in place with the file's comments kept. Library:
+  `repo_config.viewEdits`, `removeView`, `viewDefaults`, `urlEdit`,
+  `checkNewMirror`, `RepoConfig.issueSettings` beside the helpers there
+  were. C API: `issuez_repo_config_load` and its readers,
+  `issuez_repo_config_add_mirror`, `_remove_mirror`, `_set_mirror_alias`,
+  `_set_mirror_url`, `_set_setting`, `_set_issue_setting`, `_add_person`,
+  `_set_person_field`, `_set_person_logins`, `_remove_person`, `_set_view`,
+  `_remove_view`. Go: `Repo.Config` and `AddMirror`, `RemoveMirror`,
+  `SetMirrorAlias`, `SetMirrorURL`, `SetConfigSetting`, `SetIssueSetting`,
+  `AddPerson`, `SetPersonField`, `SetPersonLogins`, `RemovePerson`,
+  `SetView`, `RemoveView` (docs/config.md).
+
+- A milestone can be blocked by other milestones (GH #63):
+  `git issue milestone create|edit --blocked-by <milestone>`, `edit
+  --unblock`. `milestone ls` lists each after the ones that block it and
+  says which open ones do, `show` prints `Blocked by:`, and `complete`
+  refuses while one of them is open. Their issues aren't blocked by it.
+  JSON has `blocked_by` and `blocked`; `fsck` notes a blocker that is
+  missing, itself or in a loop. Stored as `X-Blocked-By` on the milestone,
+  which only this tool reads (docs/format.md §6).
+- TUI milestones view: `b` makes the selected milestone wait for another
+  (only open ones that don't wait for it in turn are offered), `B` stops
+  it; a waiting milestone shows `⧗ waits`.
+- MCP `list_milestones` gives `blocked_by` and `blocked`, in blocker order.
+  C API: `issuez_milestone_blocker_count`/`_at`, `issuez_milestone_info.blocked`,
+  BLOCKED_BY ops on milestone create (ADD) and update (ADD, REMOVE), the
+  problem `ISSUEZ_PROBLEM_MILESTONE_BLOCKED` and the fsck kind
+  `ISSUEZ_FSCK_MILESTONE_BLOCKER`. Go: `Milestone.BlockedBy`, `Blocked`,
+  `MilestoneEdit.AddBlocker`/`RemoveBlocker`, `ProblemMilestoneBlocked`,
+  `FsckMilestoneBlocker`.
+- An issue can be about several branches and tags (GH #66): `create --ref`
+  (repeatable), `edit --add-ref`, `--remove-ref`; `edit --ref` still sets
+  the only one. `show` prints `Refs:`, JSON has `refs` beside `ref`.
+  Stored as `X-Refs` beside `X-Ref`, which keeps the first, so 0.8 shows
+  that one; a 0.8 client's `--ref` sets them to that one (docs/format.md
+  §3). Refs with a comma can't be one of several.
+- TUI: the detail view's fields have `Refs`, every branch and tag the issue
+  is about (instead of `ref` in its header line); editing it takes them
+  space-separated.
+- MCP: `create_issue` takes `refs`, `edit_issue` `add_refs` and
+  `remove_refs`; issues show `refs`. C API: `issuez_issue_ref_count`/`_at`,
+  `issuez_add_ref`, `issuez_remove_ref` (ADD on create, ADD and REMOVE on
+  update). Go: `Issue.Refs`, `Edit.AddRef`, `RemoveRef`. In the timeline a
+  ref change is a change of `X-Refs`, as one of the assignees is of
+  `X-Assignees`.
+- `git issue edit --field KEY=VALUE` sets, changes or (`KEY=`) clears a
+  host field, as `create --field` and MCP `edit_issue` already do (GH #65).
+
 ### Changed
+
+- Patches, issues that propose a change, are coming (docs/format.md): their
+  keys (`X-Kind`, `X-Base`, `X-Head`, `X-Review…`, ...) are reserved and no
+  longer taken as host fields by `--field`, MCP or the C API, and an issue
+  whose `X-Kind` isn't `issue` goes to no forge, so this version never
+  mirrors a later version's patches as issues.
 
 - An import from a forge instance other than the provider's default
   (`import --url`, `forgejo:git.example.com/...`) writes the instance into
@@ -23,8 +88,14 @@ versions may change the library API; the on-disk format only ever grows (see
   mapped through `[person]` like a noreply login (docs/mirror.md).
 - The TUI's Forge column is as wide as the IDs in view, none when no row
   has one, and gives way before the title gets narrower than 24 columns.
+- markdownz is fetched from its new home, github.com/EuroZig/markdownz
+  (the same commit).
 
 ### Fixed
+
+- A shared timeline view that leaves `tree` out (its default) shows
+  sub-issues under their parents, as the view it was shared from did;
+  `.gitissuez`'s views read with each view's own defaults.
 
 - After a transfer or re-export, an issue's newest Provider-ID on a forge
   is its forge ID there; the old number no longer shows or names it.

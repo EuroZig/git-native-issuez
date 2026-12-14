@@ -116,7 +116,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         if (issue.lock_reason != null) ": " else "",
         issue.lock_reason orelse "",
     }) catch {};
-    if (issue.ref) |r| w.print("Ref:     {s}\n", .{r}) catch {};
+    if (issue.refs.len > 1) {
+        const all = std.mem.join(ctx.arena, ", ", issue.refs) catch "";
+        w.print("Refs:    {s}\n", .{all}) catch {};
+    } else if (issue.ref) |r| w.print("Ref:     {s}\n", .{r}) catch {};
     w.print("Author:  {s} <{s}>\n", .{ issue.author.name, issue.author.email }) catch {};
     w.print(
         "Created: {f}\n",

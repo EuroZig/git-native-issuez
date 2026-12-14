@@ -290,12 +290,13 @@ fn drawRow(
                 );
             },
             .name => if (m) |ms| {
-                _ = ui.text(cell, 0, 0, ms.name, .{
+                const end = ui.text(cell, 0, 0, ms.name, .{
                     .fg = if (dim) palette.muted else .default,
                     .bg = bg,
                     .bold = selected,
                     .strikethrough = retired,
                 });
+                if (ms.blocked) _ = ui.text(cell, end + 1, 0, "⧗ waits", faint);
             } else {
                 _ = ui.text(
                     cell,
@@ -412,6 +413,10 @@ pub fn milestoneKey(s: *AppState, k: vaxis.Key, n: u32) AppState.Action {
         modal_mod.editMilestonePart(s, n, .name);
     } else if (k.matches('d', .{})) {
         modal_mod.editMilestonePart(s, n, .due);
+    } else if (k.matches('b', .{})) {
+        blockerMenu(s, n, true);
+    } else if (k.matches('B', .{})) {
+        blockerMenu(s, n, false);
     } else if (k.matches('c', .{})) {
         confirmComplete(s, n);
     } else if (k.matches('R', .{})) {
@@ -424,6 +429,46 @@ pub fn milestoneKey(s: *AppState, k: vaxis.Key, n: u32) AppState.Action {
         };
     }
     return .none;
+}
+
+/// The milestones `n` could wait for (open, not itself, not already one,
+/// not waiting for it in turn), or the ones it waits for.
+fn blockerMenu(s: *AppState, n: u32, add: bool) void {
+    const snap = s.snap;
+    const m = snap.milestones[n];
+    const a = s.modalArena();
+    var options: std.ArrayList(modal_mod.Menu.Option) = .empty;
+    for (snap.milestones) |o| {
+        const has = for (m.blocked_by) |id| {
+            if (std.mem.eql(u8, id, o.id)) break true;
+        } else false;
+        if (add) {
+            if (has or o.status != .open or std.mem.eql(u8, o.id, m.id)) continue;
+            const loops = issuez.milestone.reaches(a, snap.milestones, o.id, m.id) catch false;
+            if (loops) continue;
+        } else if (!has) continue;
+        options.append(a, .{
+            .label = std.fmt.allocPrint(a, "{s} [{t}]", .{ o.name, o.status }) catch "",
+            .value = a.dupe(u8, o.id) catch "",
+        }) catch {};
+    }
+    if (options.items.len == 0) return s.info(
+        "{s}",
+        .{if (add) "no open milestone it could wait for" else "it waits for no milestone"},
+    );
+    const title = std.fmt.allocPrint(
+        a,
+        "{s} {s}",
+        .{ m.name, if (add) "waits for" else "stops waiting for" },
+    ) catch "";
+    s.openModal(.{ .menu = .{
+        .title = title,
+        .options = options.items,
+        .purpose = if (add)
+            .{ .milestone_block = .of(m.id) }
+        else
+            .{ .milestone_unblock = .of(m.id) },
+    } });
 }
 
 /// Completing needs every issue in it done: say so before trying.

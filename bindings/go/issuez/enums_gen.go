@@ -30,6 +30,27 @@ func (v ChangeKind) String() string {
 	return "ChangeKind(" + strconv.Itoa(int(v)) + ")"
 }
 
+// String is the value's name, "default_mirror" for ConfigDefaultMirror.
+func (v ConfigSetting) String() string {
+	switch v {
+	case ConfigDefaultMirror:
+		return "default_mirror"
+	case ConfigCommitNumbers:
+		return "commit_numbers"
+	case ConfigDeletions:
+		return "deletions"
+	case ConfigMaxDeletes:
+		return "max_deletes"
+	case ConfigMaxWrites:
+		return "max_writes"
+	case ConfigPriorityLabel:
+		return "priority_label"
+	case ConfigWorkflowLabel:
+		return "workflow_label"
+	}
+	return "ConfigSetting(" + strconv.Itoa(int(v)) + ")"
+}
+
 // String is the value's name, "created" for EntryCreated.
 func (v EntryKind) String() string {
 	switch v {
@@ -80,8 +101,25 @@ func (v FsckKind) String() string {
 		return "quarantined"
 	case FsckProjection:
 		return "projection"
+	case FsckMilestoneBlocker:
+		return "milestone_blocker"
 	}
 	return "FsckKind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "workflow_states" for IssueWorkflowStates.
+func (v IssueSetting) String() string {
+	switch v {
+	case IssueWorkflowStates:
+		return "workflow_states"
+	case IssueDoneStates:
+		return "done_states"
+	case IssueWorkDays:
+		return "work_days"
+	case IssueHoursPerDay:
+		return "hours_per_day"
+	}
+	return "IssueSetting(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "issue" for KindIssue.
@@ -129,6 +167,17 @@ func (v MilestoneStatus) String() string {
 		return "retired"
 	}
 	return "MilestoneStatus(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "name" for PersonName.
+func (v PersonField) String() string {
+	switch v {
+	case PersonName:
+		return "name"
+	case PersonEmail:
+		return "email"
+	}
+	return "PersonField(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "none" for PriorityNone.
@@ -223,6 +272,8 @@ func (v ProblemKind) String() string {
 		return "not_a_purge"
 	case ProblemNotDerived:
 		return "not_derived"
+	case ProblemMilestoneBlocked:
+		return "milestone_blocked"
 	}
 	return "ProblemKind(" + strconv.Itoa(int(v)) + ")"
 }

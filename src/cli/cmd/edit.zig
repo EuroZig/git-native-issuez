@@ -24,7 +24,12 @@ pub const help =
     \\   --lock                    Lock the conversation
     \\   --lock-reason <text>      With --lock: why
     \\   --unlock                  Unlock it
-    \\   --ref <ref>               The branch or tag it is about ("" clears)
+    \\   --ref <ref>               The branch or tag it is about, the only one ("" clears
+    \\                             all of them)
+    \\   --add-ref <ref>           One more it is about (repeatable)
+    \\   --remove-ref <ref>        One it is no longer about (repeatable)
+    \\   --field <key>=<value>     Set a host field (an X- key the format doesn't
+    \\                             use); repeatable, <key>= clears it
     \\   -p, --priority <level>    low, medium, high or critical
     \\   --milestone <name>        Change the milestone
     \\   -m, --message <text>      Commit message for the edit
@@ -62,6 +67,9 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var remove_assignees: std.ArrayList([]const u8) = .empty;
     var before: ?[]const u8 = null;
     var after: ?[]const u8 = null;
+    var extras: common.Extras = .{};
+    var add_refs: std.ArrayList([]const u8) = .empty;
+    var remove_refs: std.ArrayList([]const u8) = .empty;
 
     const flags = [_]common.Flag{
         .{ "-l --label", .{ .label = &set_labels } },
@@ -74,6 +82,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .{ "--release", .{ .line = .{ &spec.release, "--release value" } } },
         .{ "--reason", .{ .line = .{ &spec.reason, "--reason value" } } },
         .{ "--unblock", .{ .list = &ext.unblock } },
+        .{ "--add-ref", .{ .list = &add_refs } },
+        .{ "--remove-ref", .{ .list = &remove_refs } },
         .{ "--before", .{ .text = &before } },
         .{ "--after", .{ .text = &after } },
     } ++ ext.table();
@@ -112,6 +122,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 one[0] = common.assigneeOf(v);
                 spec.set_assignees = one;
             }
+        } else if (common.isFlag(arg, "--field")) {
+            _ = extras.parse(arena, ctx.err, &parser.args, arg) orelse return common.exit_error;
         } else if (common.isFlag(arg, "--lock --unlock")) {
             spec.locked = std.mem.eql(u8, arg, "--lock");
         } else if (common.isFlag(arg, "--lock-reason")) {
@@ -154,6 +166,11 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     spec.remove_labels = remove.items;
     spec.add_assignees = add_assignees.items;
     spec.remove_assignees = remove_assignees.items;
+    spec.extra = extras.fields.items;
+    // A comma can't go in the set the refs are written as.
+    if (!common.validateRefs(ctx.err, "--add-ref", add_refs.items, true)) return common.exit_error;
+    spec.add_refs = add_refs.items;
+    spec.remove_refs = remove_refs.items;
     const clears = ext.no;
     if (clears.contains(.assignee)) spec.set_assignees = &.{};
     if (clears.contains(.priority)) spec.priority = .clear;

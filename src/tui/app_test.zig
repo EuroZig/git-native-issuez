@@ -429,7 +429,7 @@ test "detail: lock, ref, origin, reactions and purged comments" {
     try testing.expectEqual(ui.View.detail, h.app.state.view);
     try testing.expect(h.shows(" locked "));
     try testing.expect(h.shows("locked: too heated"));
-    try testing.expect(h.shows("ref v2"));
+    try testing.expect(h.shows("Refs        v2"));
     try testing.expect(h.shows("imported from octo@github (gh-12)"));
     try testing.expect(h.shows(":+1: 1"));
     try testing.expect(h.shows("(via cat@github)"));
@@ -2279,6 +2279,34 @@ test "milestones view: rename, due date, retire, reopen" {
     try testing.expectEqualStrings("For the release.", h.snap().milestones[0].description);
 }
 
+test "milestones view: b and B make a milestone wait for another and stop" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const alpha = try st.createMilestone(.{ .name = "Alpha" });
+    const look = try st.createMilestone(.{ .name = "Look" });
+    try h.press('3', .{});
+    // By name: Alpha first, selected.
+    try h.press('b', .{});
+    const menu = h.app.state.modal.?.menu;
+    try testing.expectEqual(@as(usize, 1), menu.options.len);
+    try testing.expectEqualStrings(look.slice(), menu.options[0].value);
+    try h.press(K.enter, .{});
+    const m = h.snap().milestones[h.snap().findMilestone(alpha.slice()).?];
+    try testing.expect(m.blocked);
+    try testing.expectEqualStrings(look.slice(), m.blocked_by[0]);
+    try testing.expect(h.shows("⧗ waits"));
+    // Look can't wait for Alpha in turn: no option.
+    try h.press('j', .{});
+    try h.press('b', .{});
+    try testing.expect(h.app.state.modal == null);
+    try h.press('k', .{});
+    try h.press('B', .{});
+    try h.press(K.enter, .{});
+    const after = h.snap().milestones[h.snap().findMilestone(alpha.slice()).?];
+    try testing.expectEqual(@as(usize, 0), after.blocked_by.len);
+}
+
 test "milestone view: create in it, quick add, move with ] and the menu" {
     const h = try Harness.create();
     defer h.destroy();
@@ -3754,6 +3782,32 @@ test "a prompt is unsaved only when its text differs from what it opened with" {
     modal.editTitle(&h.app.state, h.byTitle("One").?);
     h.app.state.rebaseModal();
     try testing.expect(!try h.app.handle(ctrl_c, h.now_ms));
+}
+
+test "detail: the Refs field sets every ref at once" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    _ = try st.create(.{ .title = "One" });
+    try h.draw();
+    modal.editField(&h.app.state, h.byTitle("One").?, .refs);
+    try h.press('u', .{ .ctrl = true });
+    try h.typeText("feature/x main");
+    try h.press(K.enter, .{});
+    var issue = h.snap().issues[h.byTitle("One").?];
+    try testing.expectEqualStrings("feature/x", issue.ref.?);
+    try testing.expectEqual(@as(usize, 2), issue.refs.len);
+    modal.editField(&h.app.state, h.byTitle("One").?, .refs);
+    try h.press('u', .{ .ctrl = true });
+    try h.typeText("a,b c");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("'a,b' isn't a branch or tag name"));
+    h.app.state.closeModal();
+    modal.editField(&h.app.state, h.byTitle("One").?, .refs);
+    try h.press('u', .{ .ctrl = true });
+    try h.press(K.enter, .{});
+    issue = h.snap().issues[h.byTitle("One").?];
+    try testing.expectEqual(@as(usize, 0), issue.refs.len);
 }
 
 test "menus: a letter jumps by its first character, j and k still move" {

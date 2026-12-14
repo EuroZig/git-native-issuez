@@ -8,6 +8,7 @@
 //! the default's own wait in `Stash` until another tab is chosen.
 
 const std = @import("std");
+const issuez = @import("issuez");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -163,9 +164,7 @@ pub const Stash = struct {
 
 /// One line of at most `max_name` bytes, not blank.
 pub fn validName(name: []const u8) bool {
-    if (name.len == 0 or name.len > max_name) return false;
-    if (std.mem.trim(u8, name, " \t").len == 0) return false;
-    return std.mem.findAny(u8, name, "\r\n\t") == null;
+    return issuez.repo_config.validViewName(name);
 }
 
 /// The slot of a key, 5 to 0.
@@ -359,7 +358,7 @@ pub const Field = struct { key: []const u8, value: ?[]const u8 };
 /// view always, the rest only where they differ from the view's
 /// defaults. The tab's digit is the sharer's own, never written.
 pub fn sharedFields(saved: Saved) [8]Field {
-    const d = defaultSaved(std.meta.stringToEnum(Base, saved.view) orelse .list);
+    const d = issuez.repo_config.viewDefaults(saved.view);
     const Text = struct {
         fn of(v: []const u8, default: []const u8) ?[]const u8 {
             return if (std.mem.eql(u8, v, default)) null else v;
@@ -515,4 +514,18 @@ test "shared fields: the view, and what differs from its defaults" {
         .{ "view", "board" }, .{ "sort", b.sort }, .{ "reverse", "true" }, .{ "then", "rank" },
     });
     try check(defaultSaved(.milestones), &.{.{ "view", "milestones" }});
+}
+
+test "the library's view defaults are the views' own" {
+    for (std.enums.values(Base)) |base| {
+        const ours = defaultSaved(base);
+        const lib = issuez.repo_config.viewDefaults(@tagName(base));
+        try testing.expectEqualStrings(ours.view, lib.view);
+        try testing.expectEqualStrings(ours.filter, lib.filter);
+        try testing.expectEqualStrings(ours.scope, lib.scope);
+        try testing.expectEqualStrings(ours.sort, lib.sort);
+        try testing.expectEqual(ours.reverse, lib.reverse);
+        try testing.expectEqualStrings(ours.then, lib.then);
+        try testing.expectEqual(ours.tree, lib.tree);
+    }
 }

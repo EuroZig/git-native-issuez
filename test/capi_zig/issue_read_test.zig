@@ -463,6 +463,35 @@ test "issuez_issue_blocker_count: relations" {
     try expect.str("", c.issuez_issue_blocker_at(i, 1));
 }
 
+// covers: issuez_issue_ref_count, issuez_issue_ref_at
+test "issuez_issue_ref_at: several refs, ADD and REMOVE" {
+    var r = try fixture.Repo.init(.{});
+    defer r.deinit();
+    const h = r.handle;
+    const made = try fixture.create(h, &.{
+        c.issuez_set_title(fixture.str("Refs")),
+        c.issuez_set_ref(fixture.str("main")),
+        c.issuez_add_ref(fixture.str("feature/x")),
+    });
+    {
+        const i = try fixture.load(h, made.idStr());
+        defer c.issuez_issue_free(i);
+        try testing.expectEqual(@as(usize, 2), c.issuez_issue_ref_count(i));
+        try expect.str("main", c.issuez_issue_ref_at(i, 0));
+        try expect.str("feature/x", c.issuez_issue_ref_at(i, 1));
+        try expect.str("", c.issuez_issue_ref_at(i, 2));
+        try expect.str("main", c.issuez_issue_info_of(i).*.ref);
+    }
+    _ = try fixture.update(h, made.idStr(), &.{
+        c.issuez_remove_ref(fixture.str("main")),
+        c.issuez_add_ref(fixture.str("v1")),
+    });
+    const i = try fixture.load(h, made.idStr());
+    defer c.issuez_issue_free(i);
+    try testing.expectEqual(@as(usize, 2), c.issuez_issue_ref_count(i));
+    try expect.str("feature/x", c.issuez_issue_info_of(i).*.ref);
+}
+
 // covers: issuez_issue_extra_at
 test "issuez_issue_extra_count: trailers the library doesn't interpret" {
     var rich = try Rich.init();

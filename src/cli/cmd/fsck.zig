@@ -110,6 +110,10 @@ fn render(
             "note: {s}: X-Milestone-Status '{s}' is not valid and reads as open\n",
             .{ label(a, .milestone, m.id), m.value },
         ) catch {},
+        .milestone_blocker => |m| err.print(
+            "note: {s}: {f} (see 'git issue milestone edit --unblock')\n",
+            .{ label(a, .milestone, m.id), e },
+        ) catch {},
         .attachment_trailer => |t| err.print(
             "note: {s}: commit {s}: {s} attachment trailer ignored: {s}\n",
             .{

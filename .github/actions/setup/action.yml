@@ -32,6 +32,26 @@ runs:
         version: ${{ steps.zig.outputs.version }}
         use-cache: ${{ inputs.cache }}
 
+    # setup-zig caches .zig-cache only, not the packages in zig-pkg/. Their
+    # directories are named by content hash, so build.zig.zon is the key.
+    - if: inputs.cache == 'true'
+      uses: actions/cache@v6
+      with:
+        path: zig-pkg
+        key: zig-pkg-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
+
+    # Fetch the packages the build asks for, with retries: a DNS or TLS
+    # hiccup on github.com failed whole runs. `zig build --fetch` would also
+    # fetch lazy packages the build never uses (dvui, freetype).
+    - shell: sh
+      run: |
+        for i in 1 2 3; do
+          zig build --help > /dev/null && exit 0
+          echo "::warning::fetching Zig packages failed (attempt $i), retrying"
+          sleep 15
+        done
+        exit 1
+
     - if: inputs.go == 'true'
       uses: actions/setup-go@v6
       with:

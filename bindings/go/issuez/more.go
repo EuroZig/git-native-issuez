@@ -27,7 +27,11 @@ type Milestone struct {
 	// time); nil when no commit after the root set it.
 	StatusChanged *time.Time
 	Author        Person
-	Problems      []Problem
+	// The milestones to reach first (full UUIDs), and whether one of them
+	// is still open.
+	BlockedBy []string
+	Blocked   bool
+	Problems  []Problem
 }
 
 func goMilestone(m *C.issuez_milestone) *Milestone {
@@ -42,7 +46,11 @@ func goMilestone(m *C.issuez_milestone) *Milestone {
 		Created:     goTime(r.created),
 		Updated:     goTime(r.updated),
 		Author:      goPerson(r.author),
-		Problems:    goProblems(C.issuez_milestone_problems(m)),
+		BlockedBy: goStrs(C.issuez_milestone_blocker_count(m), func(k C.size_t) C.issuez_str {
+			return C.issuez_milestone_blocker_at(m, k)
+		}),
+		Blocked:  bool(r.blocked),
+		Problems: goProblems(C.issuez_milestone_problems(m)),
 	}
 	if r.has_status_changed {
 		out.StatusChanged = new(goTime(r.status_changed))
@@ -298,6 +306,7 @@ const (
 	FsckOrphans           FsckKind = C.ISSUEZ_FSCK_ORPHANS
 	FsckQuarantined       FsckKind = C.ISSUEZ_FSCK_QUARANTINED
 	FsckProjection        FsckKind = C.ISSUEZ_FSCK_PROJECTION
+	FsckMilestoneBlocker  FsckKind = C.ISSUEZ_FSCK_MILESTONE_BLOCKER
 )
 
 // FsckReport is what Fsck checked and found, in order.

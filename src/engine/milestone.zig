@@ -8,6 +8,7 @@
 //!     Name: v1.0
 //!     X-Due-Date: 2026-12-01
 //!     X-Milestone-Status: open        # open, completed or retired
+//!     X-Blocked-By: <uuid>, <uuid>    # milestones reached first
 //!     Format-Version: 1
 //!
 //! A rename writes a new `Name:`. UUIDs are never reused.
@@ -46,6 +47,10 @@ pub const Milestone = struct {
     /// When the status it has was set, by the commit that set it last;
     /// null when no commit after the root changed it.
     status_changed: ?i64 = null,
+    /// `X-Blocked-By`: the milestones to reach first, full UUIDs.
+    blocked_by: []const []const u8 = &.{},
+    /// One of them is open (`list` and `find` set it).
+    blocked: bool = false,
     conflicts: []const @import("../model/issue.zig").Conflict,
 };
 
@@ -103,12 +108,15 @@ pub fn Catalog(comptime B: type) type {
                 .author = m.author,
                 .author_id = m.author_id,
                 .status_changed = statusChanged(m),
+                .blocked_by = m.blocked_by,
                 .conflicts = m.conflicts,
             };
         }
 
-        /// By due date (none last), then name. Milestones whose history
-        /// can't be read are left out; `git issue fsck` reports them.
+        /// By due date (none last), then name, and each after the
+        /// milestones that block it (`orderByBlockers`). Milestones whose
+        /// history can't be read are left out; `git issue fsck` reports
+        /// them.
         pub fn list(self: Self, arena: Allocator) Error![]Milestone {
             var loaded: std.ArrayList(Milestone) = .empty;
             for (try self.refs(arena)) |r| {
@@ -122,6 +130,7 @@ pub fn Catalog(comptime B: type) type {
                 });
             }
             const out = loaded.items;
+            for (out) |*m| m.blocked = blockedIn(out, m.*);
             stableSort(Milestone, out, {}, struct {
                 fn lt(_: void, x: Milestone, y: Milestone) bool {
                     if (x.due != null and y.due != null) {
@@ -131,14 +140,21 @@ pub fn Catalog(comptime B: type) type {
                     return std.mem.lessThan(u8, x.name, y.name);
                 }
             }.lt);
-            return out;
+            return orderByBlockers(arena, out);
         }
 
         pub fn find(self: Self, arena: Allocator, id: []const u8) Error!?Milestone {
             if (!uuid_fmt.isCanonical(id)) return null;
             const name = try repo_mod.milestoneRefName(arena, id);
             const tip = (try self.b().resolveRef(name)) orelse return null;
-            return try self.load(arena, .{ .name = name, .tip = tip });
+            var m = try self.load(arena, .{ .name = name, .tip = tip });
+            for (m.blocked_by) |blocker| {
+                const ref = try repo_mod.milestoneRefName(arena, blocker);
+                const at = (try self.b().resolveRef(ref)) orelse continue;
+                const other = self.load(arena, .{ .name = ref, .tip = at }) catch continue;
+                if (other.status == .open) m.blocked = true;
+            }
+            return m;
         }
 
         pub const Match = union(enum) {
@@ -296,6 +312,8 @@ pub fn Catalog(comptime B: type) type {
             author: ?repo_mod.Signature = null,
             /// Imports bring completed and retired ones.
             status: fields_fmt.MilestoneStatus = .open,
+            /// `X-Blocked-By`: milestones that exist, full UUIDs.
+            blocked_by: []const []const u8 = &.{},
         };
 
         /// `id` is the full UUID.
@@ -318,6 +336,12 @@ pub fn Catalog(comptime B: type) type {
                 try tl.append(arena, .{ .key = "X-Due-Date", .value = text });
             }
             try tl.append(arena, .{ .key = "X-Milestone-Status", .value = @tagName(spec.status) });
+            if (spec.blocked_by.len > 0) {
+                const all = try self.list(arena);
+                const set = try blockerSet(arena, all, null, &.{}, spec.blocked_by, &.{});
+                const value = try std.mem.join(arena, ", ", set);
+                try tl.append(arena, .{ .key = "X-Blocked-By", .value = value });
+            }
             if (self.repo.call.author_id) |id| {
                 if (!uuid_fmt.isCanonical(id)) return error.InvalidValue;
                 try tl.append(arena, .{ .key = issue_model.author_id_key, .value = id });
@@ -352,6 +376,11 @@ pub fn Catalog(comptime B: type) type {
             status: ?fields_fmt.MilestoneStatus = null,
             /// Replaces the description, with `X-Event: description-edit`.
             description: ?[]const u8 = null,
+            /// Milestones to reach first, and ones that no longer block
+            /// it, full UUIDs. Added ones must exist; none may be itself or
+            /// close a loop.
+            add_blocked_by: []const []const u8 = &.{},
+            remove_blocked_by: []const []const u8 = &.{},
             /// The commit message. Defaults to "Complete milestone", ...
             message: ?[]const u8 = null,
             author: ?repo_mod.Signature = null,
@@ -377,6 +406,26 @@ pub fn Catalog(comptime B: type) type {
             const limits = self.repo.limits;
             var tl: std.ArrayList(trailers.Trailer) = .empty;
             var what: std.ArrayList([]const u8) = .empty;
+            var expect = spec.expect;
+            if (spec.add_blocked_by.len > 0 or spec.remove_blocked_by.len > 0) {
+                // The new set from the milestone as read now; the write
+                // expects that tip, so an edit in between isn't lost.
+                const all = try self.list(arena);
+                const current = findIn(all, id) orelse return error.ReferenceNotFound;
+                if (expect) |want| if (!want.eql(current.tip)) return error.VersionMismatch;
+                expect = current.tip;
+                const set = try blockerSet(
+                    arena,
+                    all,
+                    id,
+                    current.blocked_by,
+                    spec.add_blocked_by,
+                    spec.remove_blocked_by,
+                );
+                const value = try std.mem.join(arena, ", ", set);
+                try tl.append(arena, .{ .key = "X-Blocked-By", .value = value });
+                try what.append(arena, "blockers");
+            }
             if (spec.name) |n| {
                 try checkName(n);
                 try tl.append(arena, .{ .key = "Name", .value = n });
@@ -429,11 +478,11 @@ pub fn Catalog(comptime B: type) type {
                     arena,
                     name,
                     spec.author,
-                    spec.expect,
+                    expect,
                     CompleteBuilder{ .catalog = self, .id = id, .text = message },
                 );
                 const fixed: R.FixedEdit = .{ .text = message };
-                return self.repo.appendMilestone(arena, name, spec.author, spec.expect, fixed);
+                return self.repo.appendMilestone(arena, name, spec.author, expect, fixed);
             };
             // A rename, completing too or not: the milestone's commit and
             // the issues' restatements in one transaction, the restatements
@@ -446,7 +495,7 @@ pub fn Catalog(comptime B: type) type {
                 .name = name,
                 .text = message,
                 .author = spec.author,
-                .expect = spec.expect,
+                .expect = expect,
                 .complete = spec.status == .completed,
                 .restate = new_name,
                 .tip = &tip,
@@ -700,20 +749,30 @@ pub fn Catalog(comptime B: type) type {
                 arena: Allocator,
                 current: Issue,
             ) Error!repo_mod.Guarded {
-                _ = current;
                 // Before reading the issues, so new work conflicts.
                 const bump = try arena.dupe(repo_mod.Guarded.Bump, &.{
                     try c.catalog.repo.readGuardRef(arena, c.id),
                 });
+                const all = try c.catalog.list(arena);
+                var verify: std.ArrayList(RefUpdate) = .empty;
+                // The milestones it is blocked by are reached first; each
+                // is pinned, so reopening one meanwhile conflicts.
+                for (current.blocked_by) |blocker| {
+                    const m = findIn(all, blocker) orelse continue;
+                    if (m.status == .open) return error.BlockedMilestone;
+                    try verify.append(arena, .{
+                        .name = try repo_mod.milestoneRefName(arena, m.id),
+                        .op = .{ .verify = m.tip },
+                    });
+                }
                 // A retired milestone has no issues in the projection, but
                 // completing it brings them back: count them as if open.
-                const known = try c.catalog.infos(arena);
+                const known = try infosOf(arena, all);
                 for (known) |*info| {
                     if (std.mem.eql(u8, info.id, c.id)) info.status = .open;
                 }
                 const issues = try c.catalog.repo.loadForGuards(arena);
                 const proj = try c.catalog.projectWith(arena, issues, known, null);
-                var verify: std.ArrayList(RefUpdate) = .empty;
                 for (proj.issues, proj.milestone, 0..) |issue, m, i| {
                     if (issue.deleted) continue;
                     if (!std.mem.eql(u8, m orelse continue, c.id)) continue;
@@ -796,6 +855,105 @@ pub fn Catalog(comptime B: type) type {
             return proj.milestoneProgress(arena, id);
         }
     };
+}
+
+/// One of the milestones `m` is blocked by is open.
+pub fn blockedIn(all: []const Milestone, m: Milestone) bool {
+    for (m.blocked_by) |id| {
+        const blocker = findIn(all, id) orelse continue;
+        if (blocker.status == .open) return true;
+    }
+    return false;
+}
+
+pub fn findIn(all: []const Milestone, id: []const u8) ?Milestone {
+    for (all) |m| if (std.mem.eql(u8, m.id, id)) return m;
+    return null;
+}
+
+/// `current` with `add` and without `remove`, in order and without
+/// duplicates. Added ones must be in `all`, not `self_id`, and not lead
+/// back to it through their own blockers.
+fn blockerSet(
+    arena: Allocator,
+    all: []const Milestone,
+    self_id: ?[]const u8,
+    current: []const []const u8,
+    add: []const []const u8,
+    remove: []const []const u8,
+) error{ OutOfMemory, ReferenceNotFound, BlocksItself, BlockerCycle }![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (current) |id| try appendNew(arena, &out, id, remove);
+    for (add) |id| {
+        if (findIn(all, id) == null) return error.ReferenceNotFound;
+        if (self_id) |me| {
+            if (std.mem.eql(u8, id, me)) return error.BlocksItself;
+            if (try reaches(arena, all, id, me)) return error.BlockerCycle;
+        }
+        try appendNew(arena, &out, id, remove);
+    }
+    return out.items;
+}
+
+fn appendNew(
+    arena: Allocator,
+    out: *std.ArrayList([]const u8),
+    id: []const u8,
+    remove: []const []const u8,
+) Allocator.Error!void {
+    for (remove) |r| if (std.mem.eql(u8, r, id)) return;
+    for (out.items) |o| if (std.mem.eql(u8, o, id)) return;
+    try out.append(arena, id);
+}
+
+/// Whether `target` is `from` or among the milestones `from` is blocked
+/// by, through any number of them.
+pub fn reaches(
+    arena: Allocator,
+    all: []const Milestone,
+    from: []const u8,
+    target: []const u8,
+) Allocator.Error!bool {
+    var stack: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try stack.append(arena, from);
+    while (stack.pop()) |id| {
+        if (std.mem.eql(u8, id, target)) return true;
+        if ((try seen.getOrPut(arena, id)).found_existing) continue;
+        const m = findIn(all, id) orelse continue;
+        try stack.appendSlice(arena, m.blocked_by);
+    }
+    return false;
+}
+
+/// `sorted` with every milestone after the ones it is blocked by, keeping
+/// the given order otherwise: each step takes the first one whose blockers
+/// are all placed. Unknown blockers don't count; a loop (concurrent edits
+/// can make one, `fsck` reports it) keeps the given order for its members.
+pub fn orderByBlockers(arena: Allocator, sorted: []Milestone) Allocator.Error![]Milestone {
+    const placed = try arena.alloc(bool, sorted.len);
+    @memset(placed, false);
+    const out = try arena.alloc(Milestone, sorted.len);
+    var n: usize = 0;
+    while (n < sorted.len) {
+        const next = for (sorted, 0..) |m, i| {
+            if (placed[i]) continue;
+            if (ready(sorted, placed, m)) break i;
+        } else for (placed, 0..) |p, i| {
+            if (!p) break i; // a loop: the first left
+        } else unreachable;
+        placed[next] = true;
+        out[n] = sorted[next];
+        n += 1;
+    }
+    return out;
+}
+
+fn ready(all: []const Milestone, placed: []const bool, m: Milestone) bool {
+    for (m.blocked_by) |id| for (all, placed) |o, p| {
+        if (!p and std.mem.eql(u8, o.id, id)) return false;
+    };
+    return true;
 }
 
 fn checkName(n: []const u8) error{InvalidText}!void {
@@ -1292,6 +1450,121 @@ test "Milestone: updated, author and when its status changed" {
     m = (try cat.find(arena, made.id)).?;
     try testing.expect(m.status_changed.? > m.created);
     try testing.expect(m.updated > m.status_changed.?);
+}
+
+test "milestone blockers: set, refused, ordered, and completing waits for them" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, _ = try fx.open(57);
+    const cat = Catalog(GitSim).init(sim);
+
+    const look = try cat.create(arena, .{ .name = "1 Look" }, .{});
+    const pipe = try cat.create(arena, .{ .name = "2 Pipeline", .blocked_by = &.{look.id} }, .{});
+    // Dated first by due date, then names: "Ship" is dated, yet after its blocker.
+    const ship = try cat.create(arena, .{ .name = "Ship", .due = day("2026-01-01") }, .{});
+    _ = try cat.edit(arena, ship.id, .{ .add_blocked_by = &.{ pipe.id, pipe.id } }, .{});
+    try testing.expectEqualStrings(pipe.id, (try cat.find(arena, ship.id)).?.blocked_by[0]);
+    try testing.expectEqual(@as(usize, 1), (try cat.find(arena, ship.id)).?.blocked_by.len);
+
+    try testing.expect((try cat.find(arena, pipe.id)).?.blocked);
+    try testing.expect(!(try cat.find(arena, look.id)).?.blocked);
+    const all = try cat.list(arena);
+    try testing.expect(all[2].blocked);
+    try testing.expectEqualStrings("1 Look", all[0].name);
+    try testing.expectEqualStrings("2 Pipeline", all[1].name);
+    try testing.expectEqualStrings("Ship", all[2].name);
+
+    try testing.expectError(error.BlocksItself, cat.edit(arena, look.id, .{
+        .add_blocked_by = &.{look.id},
+    }, .{}));
+    try testing.expectError(error.BlockerCycle, cat.edit(arena, look.id, .{
+        .add_blocked_by = &.{ship.id},
+    }, .{}));
+    const unknown = "00000000-0000-4000-8000-000000000000";
+    try testing.expectError(error.ReferenceNotFound, cat.edit(arena, look.id, .{
+        .add_blocked_by = &.{unknown},
+    }, .{}));
+    try testing.expectError(error.ReferenceNotFound, cat.create(arena, .{
+        .name = "x",
+        .blocked_by = &.{unknown},
+    }, .{}));
+    // Based on an older tip: refused, not applied on top.
+    const old = (try cat.find(arena, pipe.id)).?.tip;
+    _ = try cat.edit(arena, pipe.id, .{ .name = "2 Pipeline proven" }, .{});
+    try testing.expectError(error.VersionMismatch, cat.edit(arena, pipe.id, .{
+        .remove_blocked_by = &.{look.id},
+        .expect = old,
+    }, .{}));
+
+    // Completing waits for the blockers; a retired one doesn't block.
+    try testing.expectError(error.BlockedMilestone, complete(cat, arena, pipe.id));
+    _ = try complete(cat, arena, look.id);
+    _ = try complete(cat, arena, pipe.id);
+    _ = try cat.edit(arena, pipe.id, .{ .status = .retired }, .{});
+    _ = try complete(cat, arena, ship.id);
+
+    _ = try cat.edit(arena, ship.id, .{ .remove_blocked_by = &.{pipe.id} }, .{});
+    try testing.expectEqual(@as(usize, 0), (try cat.find(arena, ship.id)).?.blocked_by.len);
+}
+
+test "orderByBlockers keeps the order otherwise, and a loop as given" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base: Milestone = .{
+        .id = "",
+        .tip = undefined,
+        .name = "",
+        .description = "",
+        .due = null,
+        .status = .open,
+        .created = 0,
+        .conflicts = &.{},
+    };
+    var list = [_]Milestone{ base, base, base, base };
+    for (&list, [_][]const u8{ "a", "b", "c", "d" }) |*m, id| m.id = id;
+    list[0].blocked_by = &.{"c"}; // a after c
+    list[1].blocked_by = &.{"d"}; // b and d: a loop
+    list[3].blocked_by = &.{ "b", "gone" };
+    const out = try orderByBlockers(arena, &list);
+    var ids: [4][]const u8 = undefined;
+    for (out, &ids) |m, *id| id.* = m.id;
+    try testing.expectEqualDeep([4][]const u8{ "c", "a", "b", "d" }, ids);
+}
+
+test "milestone blockers merge as a set" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const origin: []const GitSim.World.ConfigEntry = &.{
+        .{ .key = "remote.origin.url", .value = "sim:hub" },
+    };
+    var world: GitSim.World = .{ .seed = 58, .clones = &.{
+        .{ .name = "alice", .config = origin },
+        .{ .name = "bob", .config = origin },
+        .{ .name = "hub" },
+    } };
+    const Sync = @import("sync.zig").Sync(GitSim);
+
+    var a = try GitSim.init(arena, &world, 0);
+    const x = try Catalog(GitSim).init(&a).create(arena, .{ .name = "x" }, .{});
+    const y = try Catalog(GitSim).init(&a).create(arena, .{ .name = "y" }, .{});
+    const z = try Catalog(GitSim).init(&a).create(arena, .{ .name = "z" }, .{});
+    _ = try Sync.init(&a).sync(arena, "origin", .{});
+    try a.commit();
+
+    var bob = try GitSim.init(arena, &world, 1);
+    _ = try Sync.init(&bob).sync(arena, "origin", .{});
+    _ = try Catalog(GitSim).init(&bob).edit(arena, z.id, .{ .add_blocked_by = &.{y.id} }, .{});
+    _ = try Sync.init(&bob).sync(arena, "origin", .{});
+    try bob.commit();
+
+    a = try GitSim.init(arena, &world, 0);
+    _ = try Catalog(GitSim).init(&a).edit(arena, z.id, .{ .add_blocked_by = &.{x.id} }, .{});
+    _ = try Sync.init(&a).sync(arena, "origin", .{});
+    const m = (try Catalog(GitSim).init(&a).find(arena, z.id)).?;
+    try testing.expectEqual(@as(usize, 2), m.blocked_by.len);
+    try testing.expectEqual(@as(usize, 0), m.conflicts.len);
 }
 
 test "editBatch: issues and due dates together" {

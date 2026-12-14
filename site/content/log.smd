@@ -16,6 +16,19 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.9.0]($section.id('v0.9.0').data('date','2026-12-13'))
+
+- **Milestones in order:** a milestone can wait for others
+  (`git issue milestone edit v1.1 --blocked-by v1.0`, `b` in the terminal
+  UI's milestones view). Lists put it after them, and it can't be
+  completed while one of them is open (#63, suggested by Julian Dax).
+- **Several branches per issue:** `create --ref` takes several, `edit
+  --add-ref` and `--remove-ref` change them, and the terminal UI has a
+  Refs field. Older clients show the first (#66, suggested by Julian Dax).
+- **`edit --field`** sets, changes or clears a host field, as `create
+  --field` does (#65, reported by Julian Dax).
+- markdownz now comes from its new home, EuroZig/markdownz.
+
 # [v0.8.0]($section.id('v0.8.0').data('date','2026-12-06'))
 
 - **Forge IDs:** an issue shows its number on each forge it is mirrored

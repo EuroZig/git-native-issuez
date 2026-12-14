@@ -596,7 +596,7 @@ pub fn Policy(comptime B: type) type {
                     if (c.estimate_minutes != null) return no("X-Estimate", field);
                     if (c.workflow != null) return no("X-Workflow-State", field);
                     if (c.locked) return no("X-Locked", field);
-                    if (c.ref != null) return no("X-Ref", field);
+                    if (c.ref != null or c.refs.len > 0) return no("X-Ref", field);
                     if (c.extra.len > 0) return no(c.extra[0].key, field);
                     if (c.attachments.len > 0) return no("X-Attachment", no_attachments);
                     if (c.state != .open) return no("State", "a new issue starts open there");
@@ -662,7 +662,7 @@ fn firstField(e: repo_mod.EditSpec) []const u8 {
     if (e.workflow != null) return "X-Workflow-State";
     if (e.rank != null) return "X-Rank";
     if (e.locked != null) return "X-Locked";
-    if (e.ref != null) return "X-Ref";
+    if (e.ref != null or e.add_refs.len > 0 or e.remove_refs.len > 0) return "X-Ref";
     if (e.extra.len > 0) return e.extra[0].key;
     return "Issue";
 }
