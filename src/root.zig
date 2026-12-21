@@ -93,6 +93,8 @@ pub const mirror = struct {
     pub const Exporter = exporter.Exporter;
     pub const run = @import("mirror/Mirror.zig");
     pub const Mirror = run.Mirror;
+    /// A forge's event about an issue (`$GITHUB_EVENT_PATH`), for `Only`.
+    pub const event = @import("mirror/event.zig");
     /// Sending your own writes through a forge, for a clone that can't
     /// push (`sent` records what went).
     pub const sent = @import("mirror/sent.zig");
@@ -196,6 +198,7 @@ test {
     _ = import.FakeForge;
     _ = mirror.state;
     _ = mirror.text;
+    _ = mirror.event;
     _ = mirror.refs;
     _ = mirror.labels;
     _ = mirror.images;

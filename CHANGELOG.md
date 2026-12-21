@@ -8,6 +8,22 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `git issue sync --event <file>`: the event's payload
+  (`$GITHUB_EVENT_PATH`) for its `--issue`. When the mirror's state saw
+  that issue there as late or later, with as many comments, the run reads
+  nothing of it from any forge (`current` in `--json`): the runs the
+  mirror's own writes start, and the ones an earlier run took in, end
+  without a request. Library: `mirror.run.Seen` on `Only.forge`,
+  `Result.current`, `mirror.event.parse`.
+
+### Fixed
+
+- `git issue sync --issue <id>` resolves the issue after the merge from
+  the remote: an issue another clone pushed, or one a fresh CI checkout
+  hasn't fetched yet, is found instead of "not found".
+
 ## [0.9.0] - 2026-12-14
 
 Milestones that wait for others, issues about several branches, and `edit

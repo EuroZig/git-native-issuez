@@ -467,7 +467,7 @@ fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 `merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came
 in (`pulled`) and what went out (`pushed`, with each issue that failed),
 issues linked to the catalog milestone their milestone names
-(`milestones_linked`), deletes held (`held`), forges that failed or couldn't run (`failures`:
+(`milestones_linked`), issues an `--event` showed the mirror had seen (`current`), deletes held (`held`), forges that failed or couldn't run (`failures`:
 `target`, `error` such as `NotTrusted` or `Network`, `problem`), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
@@ -812,6 +812,21 @@ sent on, like in a full run. Only the issues named are pushed: other
 changes here wait for a full run, which has pulled the forges first. What
 only a full listing shows (other issues deleted or transferred there,
 look-alikes for `mirror link`) waits for it too, so keep the scheduled run.
+`--event <file>` hands the run the event's payload (`$GITHUB_EVENT_PATH`
+in GitHub and Forgejo Actions). When the mirror's state saw that issue
+there as late or later (its `updated_at`), with as many comments (and a
+comment event's comment with the same text), the event brings nothing
+new: the run reads nothing of it from any forge and counts it in
+`current`. That is the run a write of the mirror's own starts, or one
+whose change an earlier run already took in. A delete, a transfer or a
+pull request's event is always read. What changed here for that issue
+then goes with the next run. `--issue` is resolved after the merge from
+the remote, so an ID names an issue another clone pushed too.
+
+```
+git issue sync --issue "$URL" --event "$GITHUB_EVENT_PATH"
+```
+
 A push of `refs/issues/*` (a clone's `git issue sync`) starts no GitHub Actions
 workflow, which only branches and tags do: the scheduled run takes those.
 

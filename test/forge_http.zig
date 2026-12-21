@@ -780,3 +780,93 @@ test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {
     try testing.expectEqual(@as(u8, 2), out.code);
     try testing.expect(std.mem.endsWith(u8, out.stderr, "mirrors: example\n"));
 }
+
+test "sync --issue with --event: what the mirror saw is not read; an ID the merge brings" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{
+            .target = "/repos/octo/demo",
+            .body = "{\"id\":1,\"private\":false,\"has_issues\":true," ++
+                "\"permissions\":{\"push\":true}}",
+        },
+        .{ .target = "/user", .body = "{\"login\":\"octo\",\"id\":1}" },
+        .{
+            .method = .POST,
+            .target = "/repos/octo/demo/issues",
+            .status = 201,
+            .body = "{\"number\":1,\"id\":11,\"title\":\"First\",\"state\":\"open\"," ++
+                "\"body\":\"\",\"user\":{\"login\":\"octo\",\"id\":1},\"comments\":0," ++
+                "\"created_at\":\"2026-01-01T10:00:00Z\",\"updated_at\":\"2026-01-01T10:00:00Z\"}",
+        },
+        .{ .target = "/repos/octo/demo/", .prefix = true, .body = "[]" },
+        .{
+            .method = .POST,
+            .target = "/graphql",
+            .body = "{\"data\":{\"repository\":{\"issues\":{\"nodes\":[]," ++
+                "\"pageInfo\":{\"hasNextPage\":false}}}}}",
+        },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    try sb.env.put("GH_TOKEN", "tok");
+    const exe = try sb.exe(paths.git_issue_exe);
+    const hub = try sb.originHub();
+    const gitissuez = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n" ++
+        "\turl = github:octo/demo\n";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo}),
+        .data = gitissuez,
+    });
+    try sb.git(&.{ "config", "issue.mirror.github.allowPublic", "true" });
+    try sb.git(&.{ "config", "issue.origin.send", "false" });
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "--all" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "First" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "--mirror", "github" }));
+
+    // The event of the mirror's own post: the run reads none of it.
+    const url = "https://github.com/octo/demo/issues/1";
+    const event = try std.fmt.allocPrint(a, "{s}/event.json", .{sb.env.get("HOME").?});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = event,
+        .data = "{\"action\":\"opened\",\"issue\":{\"number\":1,\"html_url\":\"" ++ url ++
+            "\",\"updated_at\":\"2026-01-01T10:00:00Z\",\"comments\":0}}",
+    });
+    const reads = server.seen.items.len;
+    const with_event = [_][]const u8{ "--issue", url, "--event", event };
+    var out = try sb.run(&(.{ exe, "sync", "--mirror", "github", "--json" } ++ with_event));
+    if (out.code != 0) std.debug.print("{s}\n{s}\n", .{ out.stdout, out.stderr });
+    try Sandbox.expectSuccess(out);
+    const done = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqual(@as(i64, 1), done.object.get("current").?.integer);
+    for (server.seen.items[reads..]) |s|
+        try testing.expect(std.mem.find(u8, s.target, "/issues") == null);
+    // --event alone names no issue.
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "--event", event });
+    try testing.expectEqual(@as(u8, 1), out.code);
+
+    // A clone without the issue yet: `--issue <id>` is the one the merge brings.
+    const refs = try sb.run(&.{
+        "git", "for-each-ref", "--format=%(refname:lstrip=2)", "refs/issues",
+    });
+    const id = std.mem.trim(u8, refs.stdout, " \n");
+    const fresh = try sb.clone("fresh", hub);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{fresh}),
+        .data = gitissuez,
+    });
+    try Sandbox.expectSuccess(try sb.runIn(fresh, &.{
+        "git", "config", "issue.origin.send", "false",
+    }));
+    try Sandbox.expectSuccess(try sb.runIn(fresh, &.{
+        "git", "config", "issue.mirror.github.allowPublic", "true",
+    }));
+    try Sandbox.expectSuccess(try sb.runIn(fresh, &.{ exe, "mirror", "trust", "--all" }));
+    out = try sb.runIn(fresh, &.{ exe, "sync", "--mirror", "github", "--issue", id[0..8] });
+    if (std.mem.find(u8, out.stderr, id[0..8]) != null) std.debug.print("{s}\n", .{out.stderr});
+    try testing.expect(std.mem.find(u8, out.stderr, id[0..8]) == null);
+}

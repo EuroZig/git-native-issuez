@@ -90,8 +90,22 @@ pub const Only = union(enum) {
     /// An issue here, by its full ID.
     issue: []const u8,
     /// Issue `number` on the mirror named `target`: linked to one here,
-    /// or opened there and imported.
-    forge: struct { target: []const u8, number: u64 },
+    /// or opened there and imported. `seen`: what an event showed of it.
+    forge: struct { target: []const u8, number: u64, seen: ?Seen = null },
+};
+
+/// What an event showed of an issue there (its webhook's payload,
+/// `event.parse`). The mirror's state saw the issue there as late or
+/// later, with as many comments: the event brings nothing the mirror
+/// hasn't seen, and the run leaves it without asking the forge
+/// (`Result.current`); what changed here goes with the next run.
+pub const Seen = struct {
+    /// The issue's `updated_at` there, seconds.
+    updated: i64,
+    comments: u32,
+    /// A comment event's comment: an edit moves no issue's `updated_at`,
+    /// so its text must be the state's too.
+    comment: ?struct { id: u64, body: []const u8 } = null,
 };
 
 pub const Pulled = struct {
@@ -138,6 +152,9 @@ pub const Result = struct {
     /// Issues on a forge whose milestone was a name only, now linked to
     /// the catalog milestone with it (imported before imports linked).
     milestones_linked: u32 = 0,
+    /// Issues of `Options.only` whose event the mirror had seen (`Seen`):
+    /// not read.
+    current: u32 = 0,
 };
 
 pub const Held = struct { target: []const u8, number: u64, what: []const u8 };
@@ -646,6 +663,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 ctx.examined[i] = .empty;
             }
 
+            if (options.only.len > 0) {
+                ctx.options.only = try unseen(&ctx, &result);
+                // None left: the run's issues are done, not every issue.
+                if (ctx.options.only.len == 0) return result;
+            }
             for (self.targets, ctx.budgets) |t, *budget| {
                 budget.* = .{ .limit = options.max_writes };
                 if (comptime ic.WriteBudget.countsRequests(F)) t.forge.setWriteBudget(budget);
@@ -1819,6 +1841,42 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (!ri.pull_request) try ctx.remotes[i].put(ctx.arena, number, ri);
         }
 
+        /// `Options.only` without the forge copies whose event showed
+        /// nothing the mirror hasn't seen there, counted in `current`.
+        fn unseen(ctx: *const Ctx, result: *Result) Error![]const Only {
+            var left: std.ArrayList(Only) = .empty;
+            for (ctx.options.only) |o| {
+                if (seenAlready(ctx, o)) {
+                    result.current += 1;
+                } else try left.append(ctx.arena, o);
+            }
+            return left.items;
+        }
+
+        fn seenAlready(ctx: *const Ctx, o: Only) bool {
+            const f = switch (o) {
+                .forge => |f| f,
+                .issue => return false,
+            };
+            const seen = f.seen orelse return false;
+            const i = for (ctx.self.targets, 0..) |t, i| {
+                if (std.mem.eql(u8, t.name, f.target)) break i;
+            } else return false;
+            const s = for (ctx.states[i].issues.items) |*s| {
+                if (s.number == f.number) break s;
+            } else return false;
+            // The forge's word, as `pullLinked` takes it: an issue whose
+            // `updated_at` and comment count didn't move didn't change. A
+            // snapshot keeps the time it was read (or made) at; the
+            // mirror's own writes after it leave it older, never newer.
+            if (seen.updated > s.updated or seen.comments != s.remote_comments) return false;
+            const c = seen.comment orelse return true;
+            for (s.comments) |had| {
+                if (had.id == c.id) return exporter.sameContent(had.body, c.body);
+            }
+            return false;
+        }
+
         /// `Options.only` as the issues here, and per target the numbers
         /// linked to none.
         fn scopeOf(ctx: *Ctx) Error!void {
@@ -2946,6 +3004,66 @@ test "mirror: only some issues: read by number, the rest left for a full run" {
     _ = try w.run(.{ .only = &only_b });
     try testing.expect((try w.repo.find(w.arena, b.id)).?.deleted);
     try testing.expect(!(try w.repo.find(w.arena, a.id)).?.deleted);
+}
+
+fn seenOn(number: u64, seen: Seen) Only {
+    return .{ .forge = .{ .target = "github", .number = number, .seen = seen } };
+}
+
+test "mirror: an event the mirror has seen: no request to any forge" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(66);
+    const a = try w.repo.create(w.arena, .{ .title = "A" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const a_gh = try w.copy(&w.gh, a.id);
+    const id = try w.gh.commentBy(a_gh.number, "bob", "First.");
+    _ = try w.run(.{});
+    try w.quiet();
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "github");
+    const st = (try store.load(w.arena, null)).?;
+    const snap = st.find(a.id).?;
+    const seen: Seen = .{ .updated = snap.updated, .comments = snap.remote_comments };
+
+    // What the state has, or older: the run reads nothing.
+    const calls = w.gh.calls + w.cb.calls;
+    var older = seen;
+    older.updated -= 5;
+    for ([_]Seen{ seen, older }) |x| {
+        const r = try w.run(.{ .only = &.{seenOn(a_gh.number, x)} });
+        try testing.expectEqual(@as(u32, 1), r.current);
+        try testing.expectEqual(calls, w.gh.calls + w.cb.calls);
+    }
+    // Its comment as the state has it: the same.
+    var said = seen;
+    said.comment = .{ .id = id, .body = "First." };
+    const r_said = try w.run(.{ .only = &.{seenOn(a_gh.number, said)} });
+    try testing.expectEqual(@as(u32, 1), r_said.current);
+    try testing.expectEqual(calls, w.gh.calls + w.cb.calls);
+
+    // The comment edited there, the issue's time unmoved: it comes in.
+    for (a_gh.comments.items) |*c| if (c.id == id) {
+        c.body = "First, edited.";
+    };
+    said.comment.?.body = "First, edited.";
+    const r_edit = try w.run(.{ .only = &.{seenOn(a_gh.number, said)} });
+    try testing.expectEqual(@as(u32, 0), r_edit.current);
+    const hub = (try w.repo.find(w.arena, a.id)).?;
+    const came = for (hub.comments) |c| {
+        if (std.mem.eql(u8, c.subject, "First, edited.")) break true;
+    } else false;
+    try testing.expect(came);
+
+    // Renamed there since: later than the state, read and taken in.
+    const g = try w.gh.by(a_gh.number, "bob", .title);
+    g.title = "A, renamed";
+    var later = seen;
+    later.updated = g.updated;
+    const r = try w.run(.{ .only = &.{seenOn(a_gh.number, later)} });
+    try testing.expectEqual(@as(u32, 0), r.current);
+    try testing.expectEqualStrings("A, renamed", (try w.repo.find(w.arena, a.id)).?.title);
+    try testing.expectEqualStrings("A, renamed", (try w.copy(&w.cb, a.id)).title);
 }
 
 test "mirror: a listing of what changed; every issue once a day" {

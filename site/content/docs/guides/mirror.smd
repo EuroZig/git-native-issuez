@@ -197,6 +197,11 @@ sends `opened` and a `labeled` per label): the `concurrency` group runs
 the first and the last of them, and the ones in between show as
 cancelled without having run.
 
+An event the mirror's own write started, or one an earlier run took in
+already, ends without asking any forge: issuez-sync hands the run the
+event (`git issue sync --event`), and the mirror's state says it saw
+that issue there as late or later.
+
 A push of `refs/issues/*` starts no workflow on GitHub (only branches and
 tags do), so issues written in clones arrive with the hourly run. Codeberg's
 issue events can start a run for their issue through a

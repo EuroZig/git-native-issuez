@@ -82,6 +82,8 @@ pub const sync_help =
     \\                       mirror's forge, <mirror>#<n>, or one here (an ID prefix,
     \\                       #n). Read by its number instead of listing each forge,
     \\                       for an event or webhook; a full sync catches the rest
+    \\   --event <file>      The event's payload ($GITHUB_EVENT_PATH): its --issue
+    \\                       is left unread when the mirror saw it that late already
     \\   --full              List every issue on every forge, not only what changed
     \\                       since the last run (done at least once a day: deletes,
     \\                       transfers and reactions there show only then)
@@ -186,6 +188,7 @@ const SyncFlags = struct {
     no_remote: bool = false,
     mirror_names: std.ArrayList([]const u8) = .empty,
     issue_texts: std.ArrayList([]const u8) = .empty,
+    event: ?[]const u8 = null,
     full: bool = false,
     dry_run: bool = false,
     confirm: bool = false,
@@ -223,6 +226,7 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
             .{ "--no-send", .{ .on = &f.no_send } },
             .{ "--no-remote", .{ .on = &f.no_remote } },
             .{ "--issue", .{ .list = &f.issue_texts } },
+            .{ "--event", .{ .text = &f.event } },
             .{ "--full", .{ .on = &f.full } },
             .{ "--dry-run", .{ .on = &f.dry_run } },
             .{ "--confirm", .{ .on = &f.confirm } },
@@ -251,11 +255,14 @@ fn syncWith(
     rep: *SyncReport,
 ) u8 {
     const arena = ctx.arena;
-    const forge_only = f.issue_texts.items.len > 0 or f.full or f.confirm or
-        f.max_text != null or f.transport != null;
+    const forge_only = f.issue_texts.items.len > 0 or f.event != null or f.full or
+        f.confirm or f.max_text != null or f.transport != null;
     if (f.no_mirror and (f.mirror_names.items.len > 0 or forge_only))
         return common.fail(ctx.err, "error: --no-mirror runs no mirror: --mirror, --issue, " ++
-            "--full, --confirm, --max-writes and --transport are for the mirrors\n");
+            "--event, --full, --confirm, --max-writes and --transport are for the mirrors\n");
+    if (f.event != null and f.issue_texts.items.len == 0)
+        return common.fail(ctx.err, "error: --event says what an event showed of an " ++
+            "--issue: name the issue too\n");
     if (f.no_mirror and f.no_remote)
         return common.fail(ctx.err, "error: --no-mirror and --no-remote leave nothing to sync\n");
     if (f.no_remote and f.remote != null)
@@ -314,8 +321,10 @@ fn syncWith(
         return cmd_mirror.exit_setup;
     }
     if (picked.untrusted.len > 0) cmd_mirror.untrustedLine(ctx, picked.untrusted, true);
-    const only = cmd_mirror.onlyAll(B, ctx, repo, mirrors, f.issue_texts.items) orelse
-        return cmd_mirror.exit_setup;
+    // `--issue` and `--event`, as this clone has the issues; with a remote,
+    // after the merge, which may bring the one named.
+    var only: []const issuez.mirror.run.Only = &.{};
+    if (r == null) only = onlyOf(B, ctx, repo, mirrors, f) orelse return cmd_mirror.exit_setup;
 
     // Text goes to stdout unless --json has it; --quiet keeps what didn't
     // change to itself.
@@ -365,6 +374,7 @@ fn syncWith(
         rep.merged = report;
         if (!f.quiet or mergeMoved(report))
             output.printMerge(text_out, ctx.err, name, report, f.dry_run);
+        only = onlyOf(B, ctx, repo, mirrors, f) orelse return cmd_mirror.exit_setup;
         rep.phase = "send";
         // A clone that can't push sends through the forge instead.
         const out = ctx.out;
@@ -448,6 +458,21 @@ fn syncWith(
     code = mirrored;
     rep.phase = if (code == common.exit_ok) null else "mirror";
     return code;
+}
+
+/// `--issue`, with what `--event` showed of its issue; null after
+/// printing why.
+fn onlyOf(
+    comptime B: type,
+    ctx: *context.Context(B),
+    repo: issuez.engine.Repo(B),
+    mirrors: []const issuez.repo_config.Mirror,
+    f: SyncFlags,
+) ?[]const issuez.mirror.run.Only {
+    const only = cmd_mirror.onlyAll(B, ctx, repo, mirrors, f.issue_texts.items) orelse
+        return null;
+    if (f.event) |path| if (!cmd_mirror.withEvent(B, ctx, mirrors, only, path)) return null;
+    return only;
 }
 
 /// Mirrors that were to run but aren't trusted here, as failures.

@@ -150,7 +150,7 @@ pub fn onlyAll(
     repo: issuez.engine.Repo(B),
     mirrors: []const repo_config.Mirror,
     texts: []const []const u8,
-) ?[]const issuez.mirror.run.Only {
+) ?[]issuez.mirror.run.Only {
     var only: std.ArrayList(issuez.mirror.run.Only) = .empty;
     for (texts) |t| {
         const o = onlyOf(B, ctx, repo, mirrors, t) orelse return null;
@@ -199,32 +199,20 @@ fn onlyOf(
     mirrors: []const repo_config.Mirror,
     text: []const u8,
 ) ?issuez.mirror.run.Only {
-    if (std.mem.find(u8, text, "://")) |p| {
-        var rest = text[p + 3 ..];
-        if (std.mem.findAny(u8, rest, "?#")) |q| rest = rest[0..q];
-        rest = std.mem.trimEnd(u8, rest, "/");
-        const not_url = "error: --issue {s}: not an issue's URL (.../issues/<n>)\n";
-        const at = std.mem.findLast(u8, rest, "/issues/") orelse {
-            ctx.err.print(not_url, .{text}) catch {};
+    if (std.mem.find(u8, text, "://") != null) {
+        const at = issueAt(mirrors, text) orelse {
+            ctx.err.print("error: --issue {s}: not an issue's URL (.../issues/<n>)\n", .{
+                text,
+            }) catch {};
             return null;
         };
-        const number = std.fmt.parseInt(u64, rest[at + "/issues/".len ..], 10) catch {
-            ctx.err.print(not_url, .{text}) catch {};
+        const target = at.target orelse {
+            ctx.err.print("error: --issue {s}: no mirror of this run is {s}\n", .{
+                text, at.path,
+            }) catch {};
             return null;
         };
-        const path = rest[0..at];
-        for (mirrors) |m| {
-            const r = m.repository() catch continue;
-            var buf: [512]u8 = undefined;
-            const want = std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ r.host, r.owner, r.name }) catch
-                continue;
-            if (std.ascii.eqlIgnoreCase(path, want))
-                return .{ .forge = .{ .target = m.name, .number = number } };
-        }
-        ctx.err.print("error: --issue {s}: no mirror of this run is {s}\n", .{
-            text, path,
-        }) catch {};
-        return null;
+        return .{ .forge = .{ .target = target, .number = at.number } };
     }
     if (std.mem.findScalar(u8, text, '#')) |h| if (h > 0) {
         const name = text[0..h];
@@ -245,6 +233,81 @@ fn onlyOf(
         return null;
     };
     return .{ .issue = id };
+}
+
+const IssueAt = struct {
+    /// The repository's part of the URL, `host/owner/repo`.
+    path: []const u8,
+    number: u64,
+    /// The mirror it is on; null: none of these.
+    target: ?[]const u8,
+};
+
+/// An issue's URL on a forge (`https://github.com/acme/app/issues/12`);
+/// null: not one.
+fn issueAt(mirrors: []const repo_config.Mirror, url: []const u8) ?IssueAt {
+    const p = std.mem.find(u8, url, "://") orelse return null;
+    var rest = url[p + 3 ..];
+    if (std.mem.findAny(u8, rest, "?#")) |q| rest = rest[0..q];
+    rest = std.mem.trimEnd(u8, rest, "/");
+    const at = std.mem.findLast(u8, rest, "/issues/") orelse return null;
+    const number = std.fmt.parseInt(u64, rest[at + "/issues/".len ..], 10) catch return null;
+    const path = rest[0..at];
+    for (mirrors) |m| {
+        const r = m.repository() catch continue;
+        var buf: [512]u8 = undefined;
+        const want = std.fmt.bufPrint(&buf, "{s}/{s}/{s}", .{ r.host, r.owner, r.name }) catch
+            continue;
+        if (std.ascii.eqlIgnoreCase(path, want))
+            return .{ .path = path, .number = number, .target = m.name };
+    }
+    return .{ .path = path, .number = number, .target = null };
+}
+
+/// A webhook's payload is a few hundred KiB at most (GitHub caps an
+/// issue's body at 64 KiB).
+const max_event_bytes = 8 << 20;
+
+/// `--event <file>`: the event's issue among `only` gets what the event
+/// showed of it (`issuez.mirror.run.Seen`), so the run leaves it when the
+/// mirror saw as much. An event about no issue, or about another, changes
+/// nothing. False after printing why.
+pub fn withEvent(
+    comptime B: type,
+    ctx: *context.Context(B),
+    mirrors: []const repo_config.Mirror,
+    only: []issuez.mirror.run.Only,
+    path: []const u8,
+) bool {
+    const bytes = ctx.readFile(path, max_event_bytes) catch |e| {
+        if (e == error.OutOfMemory) {
+            _ = common.oom(ctx.err);
+            return false;
+        }
+        ctx.err.print("error: --event {s}: {s}\n", .{ path, switch (e) {
+            error.FileNotFound => "no such file",
+            error.FileTooLarge => "too large for an event",
+            else => "could not read it",
+        } }) catch {};
+        return false;
+    };
+    const ev = issuez.mirror.event.parse(ctx.arena, bytes) catch |e| {
+        if (e == error.OutOfMemory) {
+            _ = common.oom(ctx.err);
+            return false;
+        }
+        ctx.err.print("error: --event {s}: not an event's JSON\n", .{path}) catch {};
+        return false;
+    } orelse return true;
+    const at = issueAt(mirrors, ev.url) orelse return true;
+    const target = at.target orelse return true;
+    for (only) |*o| switch (o.*) {
+        .forge => |*f| if (f.number == at.number and std.mem.eql(u8, f.target, target)) {
+            f.seen = ev.seen;
+        },
+        .issue => {},
+    };
+    return true;
 }
 
 fn configOrFail(comptime B: type, ctx: *context.Context(B)) ?repo_config.RepoConfig {
@@ -642,6 +705,10 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         "{s}{d} issue(s) linked to the catalog milestone their milestone names\n",
         .{ pre, result.milestones_linked },
     ) catch {};
+    if (result.current > 0) w.print(
+        "{s}{d} issue(s) as the mirror saw them there already: not read\n",
+        .{ pre, result.current },
+    ) catch {};
     var imported: u32 = 0;
     for (result.pulled) |p| imported += p.imported;
     if (flags.dry_run and imported > 0) w.print(
@@ -694,6 +761,8 @@ pub fn resultFields(
         }
         try s.objectField("milestones_linked");
         try s.write(0);
+        try s.objectField("current");
+        try s.write(0);
         try s.objectField("stopped");
         try s.write(null);
         try s.objectField("problem");
@@ -737,6 +806,8 @@ pub fn resultFields(
     try s.endArray();
     try s.objectField("milestones_linked");
     try s.write(result.milestones_linked);
+    try s.objectField("current");
+    try s.write(result.current);
     try s.objectField("stopped");
     try s.write(if (result.stopped) |e| @errorName(e) else null);
     try s.objectField("problem");
