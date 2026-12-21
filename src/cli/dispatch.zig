@@ -333,7 +333,7 @@ fn isProvider(target: []const u8) bool {
 /// The first argument that isn't an option or an option's value.
 fn firstPositional(args: []const []const u8) ?[]const u8 {
     const with_value = [_][]const u8{
-        "--mirror", "--issue", "--max-writes", "--transport", "--state",
+        "--mirror", "--issue", "--event", "--max-writes", "--transport", "--state",
     };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
