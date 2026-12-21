@@ -16,6 +16,16 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.9.1]($section.id('v0.9.1').data('date','2026-12-21'))
+
+- **Event runs that bring nothing:** `git issue sync --issue <url>
+  --event "$GITHUB_EVENT_PATH"` compares the event's issue with what the
+  mirror saw and asks no forge when it is nothing new, such as the event
+  of an issue the mirror itself opened there. issuez-sync 1.2.0 passes the
+  event in mode `issue`.
+- `sync --issue <id>` finds an issue the merge from the remote brings,
+  as in a fresh CI checkout.
+
 # [v0.9.0]($section.id('v0.9.0').data('date','2026-12-14'))
 
 - **Milestones in order:** a milestone can wait for others

@@ -8,6 +8,11 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-21
+
+Event runs that bring nothing new end without asking any forge, and
+`sync --issue` finds issues the merge brings.
+
 ### Added
 
 - `git issue sync --event <file>`: the event's payload

@@ -520,7 +520,7 @@ name: issuez
 # every input is set in the "By hand" step, every output read in the last.
 #
 # Both versions are pinned to the latest releases: the action's tag
-# (EuroZig/issuez-sync@v1.1.2) and git-native-issuez's (version). A release
+# (EuroZig/issuez-sync@v1.2.0) and git-native-issuez's (version). A release
 # updates them (CONTRIBUTING.md, Releasing). @v1 would follow every 1.x
 # release of the action, and version: latest every release of
 # git-native-issuez.
@@ -577,9 +577,9 @@ jobs:
         if: >-
           github.event_name == 'issues' ||
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
-        uses: EuroZig/issuez-sync@v1.1.2
+        uses: EuroZig/issuez-sync@v1.2.0
         with:
-          version: '0.9.0'
+          version: '0.9.1'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -589,27 +589,27 @@ jobs:
       - name: Another forge's issue
         id: dispatch
         if: github.event_name == 'repository_dispatch'
-        uses: EuroZig/issuez-sync@v1.1.2
+        uses: EuroZig/issuez-sync@v1.2.0
         with:
-          version: '0.9.0'
+          version: '0.9.1'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
       - name: Hourly, what changed
         id: hourly
         if: github.event.schedule == '17 * * * *'
-        uses: EuroZig/issuez-sync@v1.1.2
+        uses: EuroZig/issuez-sync@v1.2.0
         with:
-          version: '0.9.0'
+          version: '0.9.1'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
       - name: Daily, every issue
         id: daily
         if: github.event.schedule == '41 3 * * *'
-        uses: EuroZig/issuez-sync@v1.1.2
+        uses: EuroZig/issuez-sync@v1.2.0
         with:
-          version: '0.9.0'
+          version: '0.9.1'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -617,11 +617,11 @@ jobs:
       - name: By hand
         id: by-hand
         if: github.event_name == 'workflow_dispatch'
-        uses: EuroZig/issuez-sync@v1.1.2
+        uses: EuroZig/issuez-sync@v1.2.0
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.9.0'
+          version: '0.9.1'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -672,7 +672,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.9.0`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.9.1`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |
