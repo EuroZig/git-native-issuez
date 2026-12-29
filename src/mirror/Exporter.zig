@@ -990,6 +990,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     ctx.saw(edited.updated);
                     try ctx.checkpoint(snap);
                 }
+                // The copy is the text sent, now or before (a state lost, or
+                // an old version's): cut as that text is.
+                if (std.mem.eql(u8, &snap.body, &content(body))) snap.cut = body_cut;
                 // Locked or unlocked here: there too, before the comments
                 // (a lock holds new ones back).
                 if (issue.locked != snap.locked) {
@@ -1068,6 +1071,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     }
                     const want = try ctx.desiredComment(issue, c);
                     const want_cut = ctx.cut;
+                    // The copy is that text already (a state lost, or an old
+                    // version's): it is cut as that text is.
+                    const was = findKept(kept.items, oid);
+                    if (was) |k| if (std.mem.eql(u8, &k.body, &content(want))) {
+                        try setCut(ctx.arena, &cuts, oid, want_cut);
+                        snap.cut_comments = cuts.items;
+                    };
                     if (linked) |id| {
                         const have = findKept(kept.items, oid);
                         const as_written = if (ctx.commentFromHere(c) != null)
@@ -1093,6 +1103,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         if (have == null) {
                             // Linked, never seen: what is there now is its text.
                             try kept.append(ctx.arena, kept1(oid, id, want));
+                            try setCut(ctx.arena, &cuts, oid, want_cut);
+                            snap.cut_comments = cuts.items;
                             if (known) continue;
                         }
                         d.comments_edited += 1;
@@ -1131,6 +1143,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         try ctx.recordComment(issue, number, c.oid, rc.id);
                         try kept.append(ctx.arena, kept1(oid, rc.id, rc.body));
                         snap.comments = kept.items;
+                        if (std.mem.eql(u8, &content(rc.body), &content(want))) {
+                            try setCut(ctx.arena, &cuts, oid, want_cut);
+                            snap.cut_comments = cuts.items;
+                        }
                         try ctx.checkpoint(snap);
                         if (!std.mem.eql(u8, &content(rc.body), &content(want))) {
                             try ctx.write();

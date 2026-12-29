@@ -3181,7 +3181,7 @@ const World = struct {
         w.cb.can_delete = true;
         // Forgejo has no sub-issues: a parent depends on its child.
         w.cb.sub_issues = false;
-            // Forges' clocks run ahead of the hub's start, as real time does.
+        // Forges' clocks run ahead of the hub's start, as real time does.
         w.gh.clock = 1_800_000_000;
         w.cb.clock = 1_800_000_000;
         w.targets = .{
@@ -4695,6 +4695,34 @@ test "mirror: text over GitHub's limits is cut there, with a note; the whole sta
     _ = try w.run(.{});
     const quoted = (try w.repo.find(w.arena, made.id)).?.description;
     try testing.expect(std.mem.find(u8, quoted, exporter.cut_note) != null);
+}
+
+test "mirror: a copy cut for GitHub stays known after the mirror state is lost" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(242);
+    const long = try w.arena.alloc(u8, 70_000);
+    @memset(long, 'x');
+    const longer = try w.arena.alloc(u8, 270_000);
+    @memset(longer, 'y');
+    const made = try w.repo.create(w.arena, .{ .title = "Logs", .body = long }, .{});
+    _ = try w.repo.comment(w.arena, made.id, .{ .text = longer }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // Lost (or saved by 0.9.1, which drops the flags): paired again.
+    try w.dropStates();
+    _ = try w.run(.{});
+    try w.quiet();
+    const on_gh = try w.copy(&w.gh, made.id);
+    on_gh.body = try std.mem.concat(w.arena, u8, &.{ on_gh.body[0..1000], "\nEdited." });
+    const c = &on_gh.comments.items[0];
+    c.body = try w.arena.dupe(u8, c.body[0..1000]);
+    c.updated += 5;
+    on_gh.updated += 5;
+    _ = try w.run(.{ .full = true });
+    const here = (try w.repo.find(w.arena, made.id)).?;
+    try testing.expectEqual(@as(usize, 70_000), here.description.len);
+    try testing.expectEqual(@as(usize, 270_000), (try here.comments[0].currentText(w.arena)).len);
 }
 
 test "mirror: a dry run lists what goes from forge to forge, reactions, images, transfers" {
