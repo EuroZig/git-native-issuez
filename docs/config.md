@@ -122,7 +122,10 @@ only where it differs from that view's defaults the rest.
 without one it takes a free tab. A value that isn't one of these is
 reported, and the default used; a view whose `view` is another one is
 left out. A `filter` with a term that can match nothing (`is:late`,
-`p:hgih`) is reported and kept. In the terminal UI, `F` lists the
+`p:hgih`) is reported and kept. By hand, a filter with double quotes goes
+in quotes itself, each of its own escaped, as in any git config file:
+`filter = "milestone:\"v1.0 Launch\""`; else git's syntax takes them off,
+and `Launch` is a word of its own. In the terminal UI, `F` lists the
 views: `⏎` on one of yours writes it here (without your tab, keeping a
 `key` the file has), `d` removes one from the file.
 

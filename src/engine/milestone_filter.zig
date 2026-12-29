@@ -386,9 +386,9 @@ fn fracOrder(a: schedule.Summary, b: schedule.Summary) std.math.Order {
 
 /// What may come in place of the term at `cursor` in the filter `text`,
 /// as `filter.complete`: the keys (`is:`, `has:`, `no:`, `due:`) and,
-/// once something is typed, the milestones' names as words (by a piece
-/// without a blank, `filter.writable`); after a key, its values: `due:`
-/// the dates milestones are due, keeping a `<` or `>`.
+/// once something is typed, the milestones' names as words (one with a
+/// blank quoted, `filter.writable`); after a key, its values: `due:` the
+/// dates milestones are due, keeping a `<` or `>`.
 pub fn complete(
     arena: Allocator,
     milestones: []const Milestone,
@@ -411,6 +411,7 @@ pub fn complete(
             }
         }
     }
+    value = filter.unquote(value);
     const print = std.fmt.allocPrint;
     var o: filter.Offers = .{ .arena = arena };
     const counted = Count{ .milestones = milestones };
@@ -427,7 +428,7 @@ pub fn complete(
                 .text = k[0],
                 .note = k[1],
             });
-            if (value.len > 0) {
+            if (tok.len > 0) {
                 const names = try arena.alloc([]const u8, @min(milestones.len, max_completed));
                 for (names, milestones[0..names.len]) |*n, m| n.* = m.name;
                 for (names, milestones[0..names.len]) |name, m| {
@@ -707,6 +708,13 @@ test complete {
     );
     try testing.expectEqualStrings("", try texts(a, ms, "is:overdue", 10));
     try testing.expectEqualStrings("", try texts(a, ms, "zzz", 3));
+    // A quote typed before a name or a value, closed or not yet.
+    ms[0].name = "2026 Q3";
+    ms[1].name = "2026 Q4";
+    try testing.expectEqualStrings("\"2026 Q3\" \"2026 Q4\"", try texts(a, ms, "\"2026 Q", 7));
+    try testing.expectEqualStrings("-\"2026 Q4\"", try texts(a, ms, "-\"q4\"", 5));
+    try testing.expectEqualStrings("is:overdue", try texts(a, ms, "is:\"ov", 6));
+    try testing.expectEqualStrings("", try texts(a, ms, "\"2026 Q4\"", 9));
     const open = try complete(a, ms, "is:op", 5, 8);
     try testing.expectEqualStrings("3 milestones", open.items[0].detail);
 }

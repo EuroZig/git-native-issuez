@@ -63,9 +63,9 @@ typed.
   filter as before. Filters take a value with a space in double quotes
   (`milestone:"v1.0 Launch"`, `label:"needs review"`), and the list puts
   such values in that way; a term that also matches others says so
-  (`+1 more`). Library: `fuzzy.match`,
-  `fuzzy.rank`, `filter.complete`, `filter.Completion`,
-  `milestone_filter.complete`; C API `issuez_complete_filter`,
+  (`+1 more`). `M` filters by the picked milestone's whole name, not its
+  first word. Library: `fuzzy.match`, `fuzzy.rank`, `filter.complete`,
+  `filter.Completion`, `milestone_filter.complete`; C API `issuez_complete_filter`,
   `issuez_complete_milestone_filter`, `issuez_completion_start`, `_end`,
   `_len`, `_at`, `_position_at`, `_free`, `issuez_completion_item`,
   `issuez_completion_kind`, `issuez_fuzzy_match`; Go

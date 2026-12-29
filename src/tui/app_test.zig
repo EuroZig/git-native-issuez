@@ -1177,6 +1177,22 @@ test "milestones: M picks one to filter by; y syncs or says why not" {
     try testing.expectEqualStrings("m:", h.app.state.search.text());
     try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
 
+    // A name with a blank goes in whole, not by its first word.
+    const q3 = try h.app.store.createMilestone(.{ .name = "2026 Q3" });
+    const q4 = try h.app.store.createMilestone(.{ .name = "2026 Q4" });
+    _ = try h.app.store.create(.{ .title = "Third", .milestone_id = q3.slice() });
+    _ = try h.app.store.create(.{ .title = "Fourth", .milestone_id = q4.slice() });
+    try h.draw();
+    try h.press('M', .{});
+    for (h.app.state.modal.?.menu.options) |o| {
+        if (std.mem.startsWith(u8, o.label, "2026 Q4")) break;
+        try h.press(K.down, .{});
+    }
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("m:\"2026 Q4\"", h.app.state.search.text());
+    try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+    try testing.expect(h.shows("Fourth"));
+
     try h.press('y', .{});
     try testing.expect(std.mem.startsWith(u8, h.app.state.status(), "no remote: add one"));
 }
