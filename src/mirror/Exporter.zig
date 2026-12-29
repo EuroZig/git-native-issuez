@@ -244,7 +244,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// in place of the forge's last words.
             note: ?[]const u8 = null,
             /// Catalog milestones' names by ID: an issue linked to one has
-            /// its name now, renamed or not.
+            /// its name now, renamed or not; one paired there, the title
+            /// it has there (`v2 (2)` for a second `v2`, milestones.zig).
             milestone_names: std.StringHashMapUnmanaged([]const u8) = .empty,
             budget: *ic.WriteBudget,
             store: *Store,
@@ -1222,7 +1223,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             const issues = try self.repo.loadAll(arena);
             ctx.issues = issues;
             for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
-                try ctx.milestone_names.put(arena, m.id, m.name);
+                const there = if (ctx.state.milestoneOf(m.id)) |s| s.title else m.name;
+                try ctx.milestone_names.put(arena, m.id, there);
             }
             std.mem.sort(HubIssue, issues, {}, byCreated);
             const made_before = try ctx.madeBefore();

@@ -307,6 +307,16 @@ URL.
 Milestones are never deleted: one a forge no longer has is retired here, a
 retired one is closed on the forges.
 
+A forge's milestone titles are kept apart, on every forge alike: GitHub
+refuses a title it has, open or closed, and Forgejo's issues would name
+either. A milestone here whose name the forge already uses for another
+one (two clones each made a `v2`, or a retired `v2` is closed there) goes
+as `v2 (2)`, `v2 (3)`, ..., the first title free there, and its issues
+name that title there. A run compares with the title it sent, so it isn't
+sent again, and the milestone keeps its name here; a rename here gets a
+fresh free title. A forge's two milestones with one title come here as
+two (`git issue fsck` notes them).
+
 ### Pairing
 
 An issue here and on a forge are the same when this repository has a

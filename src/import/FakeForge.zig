@@ -600,6 +600,14 @@ pub fn editMilestone(
     const m = for (self.ms.items) |*m| {
         if (m.id == id) break m;
     } else return self.notFound();
+    // GitHub: a title another milestone has, open or closed, is 422.
+    if (p.title) |t| if (self.repo.forge == .github) {
+        const other = self.milestoneBy(t);
+        if (other != null and other.?.id != id) {
+            self.last_problem = "already_exists";
+            return error.Rejected;
+        }
+    };
     try self.patchMilestone(m, p);
     self.writes += 1;
     try self.after(call);

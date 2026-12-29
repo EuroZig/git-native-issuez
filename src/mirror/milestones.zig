@@ -13,6 +13,14 @@
 //! Issues name their milestone by its name on forges: a rename here or
 //! there renames it in each forge's issue snapshots too (`renamed`), so
 //! the issues don't count as changed.
+//!
+//! A forge's titles are kept apart (GitHub refuses a second one, open or
+//! closed; on Forgejo issues would name either): a catalog milestone whose
+//! name one paired with another catalog milestone has there (two clones
+//! each made one, or a retired one's) goes as `v2 (2)`, `v2 (3)`, ..., the
+//! first title free there, on every forge alike. The snapshot keeps the
+//! title sent, and a title that is the name or such a form of it is the
+//! name's: nothing is sent for it, and nothing renamed here.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -113,6 +121,34 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             };
         }
 
+        /// `name`, else the first `name (n)` no milestone there but `uuid`'s
+        /// has: the paired ones by their snapshot, the others as listed.
+        fn freeTitle(
+            arena: Allocator,
+            st: *state_mod.State,
+            there: []const ic.Milestone,
+            uuid: []const u8,
+            name: []const u8,
+        ) Allocator.Error![]const u8 {
+            // Each milestone takes one title: one of these is free.
+            const most = st.milestones.items.len + there.len + 1;
+            var n: usize = 1;
+            while (n <= most) : (n += 1) {
+                const title = if (n == 1)
+                    name
+                else
+                    try std.fmt.allocPrint(arena, "{s} ({d})", .{ name, n });
+                const taken = for (st.milestones.items) |m| {
+                    if (!std.mem.eql(u8, m.uuid, uuid) and std.mem.eql(u8, m.title, title))
+                        break true;
+                } else for (there) |r| {
+                    if (byId(st, r.id) == null and std.mem.eql(u8, r.title, title)) break true;
+                } else false;
+                if (!taken) return title;
+            }
+            unreachable;
+        }
+
         fn byId(st: *state_mod.State, id: u64) ?*state_mod.Milestone {
             for (st.milestones.items) |*m| if (m.id == id) return m;
             return null;
@@ -148,13 +184,13 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                         // Paired; the catalog's goes out.
                         try st.milestones.append(arena, snapOf(m.id, r));
                     } else {
+                        // A second one with a name here exists anyway: the
+                        // forge has it (Forgejo takes two), fsck notes it.
                         const made = try cat.create(arena, .{
                             .name = r.title,
                             .description = r.description,
                             .due = if (r.due) |d| fields_fmt.Date.parse(d) else null,
                             .status = if (r.state == .closed) .completed else .open,
-                            // A second one with a name here exists anyway:
-                            // the forge has it (Forgejo takes two).
                             .allow_taken_name = true,
                         }, .{});
                         out.hub_writes += 1;
@@ -177,8 +213,9 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 const desc = std.mem.trim(u8, r.description, " \t\r\n");
                 const hub_due = try dueText(arena, h.due);
                 if (!std.mem.eql(u8, r.title, snap.title)) {
-                    if (theirs or std.mem.eql(u8, h.name, snap.title)) {
-                        if (!std.mem.eql(u8, h.name, r.title)) {
+                    if (theirs or fits(h.name, snap.title)) {
+                        // `v2 (2)` there is still the name `v2` here.
+                        if (!fits(h.name, r.title)) {
                             spec.name = r.title;
                             any = true;
                         }
@@ -216,14 +253,29 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 const old_title = snap.title;
                 snap.* = snapOf(snap.uuid, r);
                 out.changed[i] = true;
+                // Its issues there show the new title, edited here or not.
+                if (!std.mem.eql(u8, old_title, r.title))
+                    try renamedOn(arena, st, old_title, r.title);
                 if (!any) continue;
                 _ = cat.edit(arena, h.id, spec, .{}) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    // Refused here (a name in use): the catalog's goes out.
+                    // Another milestone has the name here: the rest comes
+                    // in, the catalog's name (and status) goes out.
+                    error.MilestoneNameTaken => rest: {
+                        spec.name = null;
+                        if (h.status == .retired) spec.status = null;
+                        const left = spec.status != null or spec.description != null or
+                            spec.due != null;
+                        if (!left) continue;
+                        break :rest cat.edit(arena, h.id, spec, .{}) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => continue,
+                        };
+                    },
+                    // Refused here: the catalog's goes out.
                     else => continue,
                 };
                 out.hub_writes += 1;
-                if (spec.name) |new| try renamedOn(arena, st, old_title, new);
                 all = try cat.list(arena);
             }
             // Gone there: retired here, never deleted.
@@ -282,8 +334,9 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 // A retired one nobody there has seen stays here.
                 if (m.status == .retired) return;
                 if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
+                const title = try freeTitle(arena, st, there, m.id, m.name);
                 const made = try forge.createMilestone(arena, .{
-                    .title = m.name,
+                    .title = title,
                     .description = desc,
                     .due = due,
                     .state = want_state,
@@ -292,7 +345,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 try st.milestones.append(arena, .{
                     .uuid = m.id,
                     .id = made.id,
-                    .title = m.name,
+                    .title = title,
                     .description = fingerprint(desc),
                     .due = due,
                     .state = want_state,
@@ -302,8 +355,8 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             };
             var p: ic.MilestonePatch = .{};
             var any = false;
-            if (!std.mem.eql(u8, snap.title, m.name)) {
-                p.title = m.name;
+            if (!fits(m.name, snap.title)) {
+                p.title = try freeTitle(arena, st, there, m.id, m.name);
                 any = true;
             }
             if (!std.mem.eql(u8, &snap.description, &fingerprint(desc))) {
@@ -326,7 +379,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             snap.* = .{
                 .uuid = m.id,
                 .id = snap.id,
-                .title = m.name,
+                .title = p.title orelse old_title,
                 .description = fingerprint(desc),
                 .due = due,
                 .state = want_state,
@@ -349,4 +402,24 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             };
         }
     };
+}
+
+/// `title` is `name`, or `name (n)` for an n from 2 on.
+pub fn fits(name: []const u8, title: []const u8) bool {
+    if (std.mem.eql(u8, title, name)) return true;
+    if (!std.mem.startsWith(u8, title, name)) return false;
+    const rest = title[name.len..];
+    if (rest.len < 4 or !std.mem.startsWith(u8, rest, " (") or rest[2] == '0') return false;
+    if (rest[rest.len - 1] != ')') return false;
+    const n = std.fmt.parseUnsigned(u32, rest[2 .. rest.len - 1], 10) catch return false;
+    return n >= 2;
+}
+
+test "fits: the name, or the name with a number from 2 on" {
+    try std.testing.expect(fits("v2", "v2"));
+    try std.testing.expect(fits("v2", "v2 (2)"));
+    try std.testing.expect(fits("v2", "v2 (13)"));
+    for ([_][]const u8{ "v2 (1)", "v2 (02)", "v2 ()", "v2 (x)", "v2(2)", "v2 (2) ", "v3" }) |t| {
+        try std.testing.expect(!fits("v2", t));
+    }
 }

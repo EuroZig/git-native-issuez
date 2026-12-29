@@ -344,16 +344,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
         };
 
-        /// A forge's milestone for `issue`, as `--milestone` takes a name:
-        /// the one open catalog milestone with it, linked; else the name
-        /// as text, dropping a link to another one. "" takes it off.
+        /// A forge's milestone for `issue`: the open catalog milestone that
+        /// has that title there (`v2 (2)` for a second `v2`, milestones.zig);
+        /// else as `--milestone` takes a name: the one open catalog
+        /// milestone with it, linked; else the name as text, dropping a link
+        /// to another one. "" takes it off.
         fn milestoneHere(
             ctx: *const Ctx,
+            target: usize,
             issue: HubIssue,
             name: []const u8,
         ) Error!repo_mod.MilestoneEdit {
             const cat = milestone_mod.Catalog(B).fromRepo(ctx.self.repo);
             const linked = issue.milestone_id != null;
+            if (name.len > 0) for (ctx.states[target].milestones.items) |m| {
+                if (!std.mem.eql(u8, m.title, name)) continue;
+                const here = (try cat.find(ctx.arena, m.uuid)) orelse break;
+                if (here.status == .open) return .linked(here.id);
+                break;
+            };
             return switch (try cat.choose(ctx.arena, .{ .name = name, .current = issue })) {
                 .ok => |chosen| chosen.edit() orelse .named(name),
                 // A completed or retired one takes no open issue.
@@ -607,8 +616,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 return s.contains(uuid);
             }
 
-            fn milestoneOf(ctx: *const Ctx, issue: HubIssue) ?[]const u8 {
-                if (issue.milestone_id) |id| if (ctx.milestone_names.get(id)) |n| return n;
+            /// Its title on forge `target`, which may differ from its name
+            /// (milestones.zig).
+            fn milestoneOf(ctx: *const Ctx, target: usize, issue: HubIssue) ?[]const u8 {
+                if (issue.milestone_id) |id| {
+                    for (ctx.states[target].milestones.items) |m| {
+                        if (std.mem.eql(u8, m.uuid, id)) return m.title;
+                    }
+                    if (ctx.milestone_names.get(id)) |n| return n;
+                }
                 return issue.milestone;
             }
         };
@@ -2846,10 +2862,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     }, .{});
                 },
                 .milestone => |v| {
-                    if (std.mem.eql(u8, v, ctx.milestoneOf(issue) orelse "")) return;
+                    if (std.mem.eql(u8, v, ctx.milestoneOf(c.target, issue) orelse "")) return;
                     if (!later(ctx, issue, "Milestone", c)) return keep(pulled);
                     _ = try repo.edit(arena, c.uuid, .{
-                        .milestone = try milestoneHere(ctx, issue, v),
+                        .milestone = try milestoneHere(ctx, c.target, issue, v),
                         .author = author,
                     }, .{});
                 },
@@ -4371,20 +4387,92 @@ test "mirror: a label the hub can't take, from a forge, is left there; the issue
     try testing.expectEqualStrings("ok", labels[0]);
 }
 
-test "mirror: a milestone a forge refuses doesn't keep the later ones off" {
+test "mirror: two milestones with one name go as v2 and v2 (2), and stay so" {
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(233);
     const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
-    // Two clones each made a v2: GitHub refuses the second title.
-    _ = try cat.create(w.arena, .{ .name = "v2" }, .{});
-    _ = try cat.create(w.arena, .{ .name = "v2", .allow_taken_name = true }, .{});
+    // Two clones each made a v2 (the catalog refuses a second one itself).
+    const first = try cat.create(w.arena, .{ .name = "v2" }, .{});
+    const second = try cat.create(w.arena, .{ .name = "v2", .allow_taken_name = true }, .{});
     _ = try cat.create(w.arena, .{ .name = "v3" }, .{});
+    const made = try w.repo.create(w.arena, .{
+        .title = "In the second",
+        .milestone = .linked(second.id),
+    }, .{});
     const r = try w.run(.{});
-    try testing.expectEqual(@as(usize, 1), r.failures.len);
-    try testing.expectEqual(error.Rejected, r.failures[0].err);
-    try testing.expect(w.gh.milestoneBy("v3") != null);
-    try testing.expect(w.cb.milestoneBy("v3") != null);
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    // Every forge alike: GitHub would refuse the title, Forgejo's issues
+    // would name either.
+    for ([_]*FakeForge{ &w.gh, &w.cb }) |f| {
+        try testing.expectEqual(@as(usize, 3), f.ms.items.len);
+        try testing.expect(f.milestoneBy("v2") != null);
+        try testing.expect(f.milestoneBy("v2 (2)") != null);
+        try testing.expect(f.milestoneBy("v3") != null);
+        try testing.expectEqualStrings("v2 (2)", (try w.copy(f, made.id)).milestone.?);
+    }
+    try w.quiet();
+    // Nothing renamed here, and the issue keeps its link.
+    try testing.expectEqualStrings("v2", (try cat.find(w.arena, first.id)).?.name);
+    try testing.expectEqualStrings("v2", (try cat.find(w.arena, second.id)).?.name);
+    try testing.expectEqualStrings(second.id, (try w.repo.find(w.arena, made.id)).?.milestone_id.?);
+}
+
+test "mirror: a name a retired milestone has there, or a rename onto one, takes a free title" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(234);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const old = try cat.create(w.arena, .{ .name = "v1" }, .{});
+    _ = try w.run(.{});
+    _ = try cat.edit(w.arena, old.id, .{ .status = .retired }, .{});
+    // Retired, its name is free here, not on GitHub, which keeps it closed.
+    const new = try cat.create(w.arena, .{ .name = "v1" }, .{});
+    var r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(ic.State.closed, w.gh.milestoneBy("v1").?.state);
+    try testing.expectEqual(ic.State.open, w.gh.milestoneBy("v1 (2)").?.state);
+    try w.quiet();
+    // GitHub refuses a rename onto a title it has, too.
+    const there = w.gh.milestoneBy("v1 (2)").?.id;
+    try testing.expectError(error.Rejected, w.gh.editMilestone(w.arena, there, .{ .title = "v1" }));
+    // A rename here gets the name, or a fresh free title for it.
+    const other = try cat.create(w.arena, .{ .name = "v5" }, .{});
+    _ = try w.run(.{});
+    const v5 = w.gh.milestoneBy("v5").?.id;
+    _ = try cat.edit(w.arena, new.id, .{ .name = "v4" }, .{});
+    _ = try cat.edit(w.arena, other.id, .{ .name = "v1" }, .{});
+    r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(there, w.gh.milestoneBy("v4").?.id);
+    try testing.expectEqual(ic.State.closed, w.gh.milestoneBy("v1").?.state);
+    for (w.gh.ms.items) |m| if (m.id == v5) {
+        try testing.expect(std.mem.startsWith(u8, m.title, "v1 ("));
+    };
+    try testing.expectEqual(@as(usize, 3), w.gh.ms.items.len);
+    try w.quiet();
+    try testing.expectEqualStrings("v1", (try cat.find(w.arena, other.id)).?.name);
+}
+
+test "mirror: a forge's two milestones with one name come in as two, apart on the others" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(235);
+    // Forgejo takes a second title.
+    for (0..2) |_| {
+        try w.cb.ms.append(w.cb.gpa, .{ .id = w.cb.next_id, .title = "v2", .updated = w.cb.clock });
+        w.cb.next_id += 1;
+    }
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const all = try cat.list(w.arena);
+    try testing.expectEqual(@as(usize, 2), all.len);
+    for (all) |m| try testing.expectEqualStrings("v2", m.name);
+    try testing.expect(w.gh.milestoneBy("v2") != null);
+    try testing.expect(w.gh.milestoneBy("v2 (2)") != null);
+    try testing.expectEqual(@as(usize, 2), w.cb.ms.items.len);
+    try w.quiet();
 }
 
 test "mirror: closed before its blocker, it waits on Forgejo, refused; the rest goes" {
