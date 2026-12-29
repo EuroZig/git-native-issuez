@@ -255,6 +255,21 @@ share them), kept in the TUI's state file, `git-issue/tui.zon`. `ctrl+t`,
 or `☰` after the tabs, saves them under a name as a template, for loading
 in place of another repository's.
 
+Views for everyone who works on the repository go in `.gitissuez`, the
+config file committed with the code. They show beside your own, marked
+`⌂`:
+
+```ini
+[view "bugs"]
+	view = board
+	filter = label:bug
+```
+
+To share a view of yours, press `X` in it and pick `Share in .gitissuez`:
+that writes the section, and the others get it once you commit and push
+the file.
+[docs/config.md](docs/config.md) lists the keys a view takes.
+
 ### Coding agents (MCP)
 
 `git issue mcp` serves the issues over the
