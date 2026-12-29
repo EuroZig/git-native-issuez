@@ -228,9 +228,28 @@ pub const Cli = struct {
         if (parseHead(head_text)) |head| {
             var r = head;
             r.body = body;
+            // The next page's target is the CLI's last argument: it must not
+            // read as an option, nor send the CLI's login elsewhere.
+            if (r.next) |next| if (!self.onForge(next))
+                return self.fail(error.BadResponse, "{s} api: a next page not on {s}: \"{f}\"", .{
+                    @tagName(self.options.tool), self.options.host, std.zig.fmtString(next),
+                });
             return r;
         }
         return self.classify(out);
+    }
+
+    /// `https://` on the host (or GitHub's `api.` host), or `repos/...`.
+    fn onForge(self: *const Cli, target: []const u8) bool {
+        if (std.mem.startsWith(u8, target, "repos/")) return true;
+        const scheme = "https://";
+        if (!std.mem.startsWith(u8, target, scheme)) return false;
+        var rest = target[scheme.len..];
+        if (self.options.tool == .gh and std.ascii.startsWithIgnoreCase(rest, "api."))
+            rest = rest["api.".len..];
+        const host = self.options.host;
+        return std.ascii.startsWithIgnoreCase(rest, host) and
+            (rest.len == host.len or rest[host.len] == '/' or rest[host.len] == '?');
     }
 
     /// No HTTP answer: why.
@@ -572,6 +591,35 @@ test "argv: endpoint and host per tool" {
     try testing.expectEqualStrings("https://codeberg.org/api/v1/repos/o/r/issues?page=2", a[8]);
     for (a) |arg| try testing.expect(std.mem.find(u8, arg, "secret") == null);
     try testing.expectEqualStrings("secret", gt.env.get("GITEA_TOKEN").?);
+}
+
+test "a next page off the forge stops paging" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const gh_options: Options = .{ .tool = .gh, .host = "github.com" };
+    var gh = try Cli.init(testing.io, testing.allocator, &env, gh_options);
+    defer gh.deinit();
+    try testing.expect(gh.onForge("https://api.github.com/repositories/1/issues?page=2"));
+    try testing.expect(gh.onForge("https://github.com/api/v3/x"));
+    try testing.expect(gh.onForge("repos/o/r/issues?page=2"));
+    for ([_][]const u8{
+        "--hostname=evil.example",
+        "-Fx=1",
+        "https://github.com.evil.example/x",
+        "https://evil.example/repos/o/r",
+        "http://api.github.com/x",
+        "/repos/o/r",
+    }) |bad| try testing.expect(!gh.onForge(bad));
+    var gt = try Cli.init(testing.io, testing.allocator, &env, .{
+        .tool = .gt,
+        .host = "git.example.com/sub",
+    });
+    defer gt.deinit();
+    try testing.expect(gt.onForge("https://git.example.com/sub/api/v1/repos/o/r?page=2"));
+    try testing.expect(!gt.onForge("https://api.git.example.com/sub/x"));
+    try testing.expect(!gt.onForge("https://git.example.com/other/api/v1/x"));
 }
 
 test "a missing tool" {
