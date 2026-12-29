@@ -4073,6 +4073,95 @@ test "mirror: people, and @mentions across forges" {
     try w.quiet();
 }
 
+/// A host that mirrors: its own clone, the forges shared.
+const Host = struct {
+    sim: GitSim,
+    repo: repo_mod.Repo(GitSim),
+    targets: *[2]Mirror(GitSim, FakeForge).Target,
+
+    fn open(arena: Allocator, w: *World, world: *GitSim.World, idx: usize) !*Host {
+        const h = try arena.create(Host);
+        h.sim = try GitSim.init(arena, world, idx);
+        // Each its own IDs: the world's seed gives both the same.
+        h.sim.prng = .init(world.seed + idx);
+        h.repo = .init(&h.sim);
+        h.targets = &w.targets;
+        return h;
+    }
+
+    /// As `git issue sync origin`: the remote's in, the forges, then `push`.
+    fn mirror(h: *Host, arena: Allocator) !Result {
+        const s = @import("../engine/sync.zig").Sync(GitSim).fromRepo(h.repo);
+        _ = try s.merge(arena, "origin", .{});
+        _ = try state_mod.fetchStates(GitSim, arena, &h.sim, "origin");
+        var m = Mirror(GitSim, FakeForge).init(h.repo, h.targets);
+        return m.run(arena, .{});
+    }
+
+    /// The states the remote still refuses.
+    fn push(h: *Host, arena: Allocator) !usize {
+        const s = @import("../engine/sync.zig").Sync(GitSim).fromRepo(h.repo);
+        _ = try s.push(arena, "origin", .{});
+        const names = [_][]const u8{ "github", "codeberg" };
+        return (try state_mod.pushStates(GitSim, arena, &h.sim, "origin", &names)).len;
+    }
+};
+
+test "mirror: two hosts at once: their states come together, nothing is made twice" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(255);
+    const arena = w.arena;
+    const config: []const GitSim.World.ConfigEntry = &.{
+        .{ .key = "remote.origin.url", .value = "sim:hub" },
+    };
+    var world: GitSim.World = .{ .seed = 256, .clones = &.{
+        .{ .name = "ci", .config = config },
+        .{ .name = "desk", .config = config },
+        .{ .name = "hub" },
+    } };
+    const ci = try Host.open(arena, &w, &world, 0);
+    const desk = try Host.open(arena, &w, &world, 1);
+    const first = try ci.repo.create(arena, .{ .title = "First" }, .{});
+    _ = try ci.mirror(arena);
+    try testing.expectEqual(@as(usize, 0), try ci.push(arena));
+    _ = try desk.mirror(arena);
+    try testing.expectEqual(@as(usize, 0), try desk.push(arena));
+
+    // Each runs before it sees what the other did.
+    _ = try ci.repo.create(arena, .{ .title = "By CI" }, .{});
+    _ = try desk.repo.create(arena, .{ .title = "At the desk" }, .{});
+    _ = try desk.repo.comment(arena, first.id, .{ .text = "Seen here too" }, .{});
+    _ = try ci.mirror(arena);
+    _ = try desk.mirror(arena);
+    try testing.expectEqual(@as(usize, 0), try ci.push(arena));
+    const ref = state_mod.ref_prefix ++ "github";
+    const before = (try desk.sim.resolveRef(ref)).?;
+    try testing.expectEqual(@as(usize, 0), try desk.push(arena));
+    // This clone's stays its own until it has the other's issues.
+    try testing.expect(before.eql((try desk.sim.resolveRef(ref)).?));
+
+    const gw = w.gh.writes;
+    const cw = w.cb.writes;
+    for (0..2) |_| for ([_]*Host{ desk, ci }) |h| {
+        const r = try h.mirror(arena);
+        for (r.pulled) |p| try testing.expectEqual(@as(u32, 0), p.imported);
+        for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
+        try testing.expectEqual(@as(usize, 0), try h.push(arena));
+    };
+    try testing.expectEqual(gw, w.gh.writes);
+    try testing.expectEqual(cw, w.cb.writes);
+    for ([_]*FakeForge{ &w.gh, &w.cb }) |f| {
+        try testing.expectEqual(@as(usize, 3), f.list.items.len);
+        var comments: usize = 0;
+        for (f.list.items) |i| comments += i.comments.items.len;
+        try testing.expectEqual(@as(usize, 1), comments);
+    }
+    try testing.expectEqual(@as(usize, 3), (try ci.repo.loadAll(arena)).len);
+    const same = (try ci.sim.resolveRef(ref)).?.eql((try desk.sim.resolveRef(ref)).?);
+    try testing.expect(same);
+}
+
 test "mirror: a login a forge writes in another case is the same assignee" {
     var w: World = .{};
     defer w.fx.deinit();

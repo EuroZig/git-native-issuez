@@ -192,6 +192,9 @@ typed.
   relations or reactions) exits 75, as at any other point; before, 1.
   Any run where something else failed too exits 1 (1f52cd8), also when
   another host moved the mirror states meanwhile.
+- Two hosts that ran the mirrors at once (CI and a clone, say) bring their
+  mirror states together, in the same sync; before, the second warned and
+  exited 75, and so did every later sync of that clone (3cf7c1e).
 - Images go to Forgejo with an extension from their type: one that came
   in from GitHub or Forgejo is named after its URL (`<uuid>`), and
   Forgejo, which allows attachment types by their extension, refused it

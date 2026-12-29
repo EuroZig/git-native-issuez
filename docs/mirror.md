@@ -358,6 +358,12 @@ neither imported nor sent: `git issue mirror link --list` shows them,
   (`issuez/forge-sync.lock` in the repository's git directory, held by
   the running process and released when it ends, also when it crashes)
   and exits with 75.
+- **Two hosts at once** (CI and a clone of yours, say): each keeps its own
+  `refs/issuez-mirror/<name>`, and the second to push brings both together:
+  the other's, and of its own what the forge doesn't show again (images
+  uploaded, creates begun, the accounts it wrote as). The next run lists
+  every issue once for the rest. 75 only when another host is ahead three
+  times in a row, or the state there is another repository's.
 - **Lost state**: deleting `refs/issuez-mirror/*` pairs everything again
   from records and markers; nothing is doubled.
 
