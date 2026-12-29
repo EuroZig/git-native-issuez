@@ -59,7 +59,15 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             hub_writes: u32 = 0,
             forge_writes: u32 = 0,
             planned: std.ArrayList(Planned) = .empty,
+            /// A dry run's: catalog milestones whose change there the pull
+            /// planned ("<target> <id>"). The push has nothing of them to
+            /// plan to that forge: the run takes the change in first.
+            taken: std.StringHashMapUnmanaged(void) = .empty,
         };
+
+        fn takenKey(arena: Allocator, i: usize, id: []const u8) Allocator.Error![]const u8 {
+            return std.fmt.allocPrint(arena, "{d} {s}", .{ i, id });
+        }
 
         fn plan(
             arena: Allocator,
@@ -105,7 +113,8 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                         // rate limit, the network end that forge's.
                         switch (err) {
                             error.WriteBudget, error.RateLimited, error.Network => break,
-                            error.Canceled, error.NotSignedIn => break,
+                            // A 403 is the token's: every one would answer it.
+                            error.Canceled, error.NotSignedIn, error.Forbidden => break,
                             else => continue,
                         }
                     };
@@ -178,10 +187,27 @@ pub fn Sync(comptime B: type, comptime F: type) type {
         }
 
         /// A catalog milestone not paired on this forge yet, by name.
-        fn unpairedByName(st: *state_mod.State, all: []const Hub, name: []const u8) ?Hub {
-            for (all) |m| {
-                if (!std.mem.eql(u8, m.name, name)) continue;
-                if (st.milestoneOf(m.id) == null) return m;
+        /// An unpaired catalog milestone for a title there: its name, else
+        /// one whose title that is (`v2 (2)`, when a lost state pairs them
+        /// again); of several, one open or closed as it is there.
+        fn unpairedByName(
+            st: *state_mod.State,
+            all: []const Hub,
+            title: []const u8,
+            state: ic.State,
+        ) ?Hub {
+            for ([_]bool{ true, false }) |exact| {
+                var first: ?Hub = null;
+                for (all) |m| {
+                    const named = if (exact)
+                        std.mem.eql(u8, m.name, title)
+                    else
+                        fits(m.name, title);
+                    if (!named or st.milestoneOf(m.id) != null) continue;
+                    if (stateOf(m.status) == state) return m;
+                    first = first orelse m;
+                }
+                if (first) |m| return m;
             }
             return null;
         }
@@ -198,7 +224,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             var all = try cat.list(arena);
             for (there) |r| {
                 const snap = byId(st, r.id) orelse {
-                    if (unpairedByName(st, all, r.title)) |m| {
+                    if (unpairedByName(st, all, r.title, r.state)) |m| {
                         // Paired; the catalog's goes out.
                         try st.milestones.append(arena, snapOf(m.id, r));
                     } else if (targets[i].dry_run) {
@@ -281,6 +307,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 if (!any) continue;
                 if (targets[i].dry_run) {
                     try plan(arena, out, i, "milestone {s}: its change there, here", .{h.name});
+                    try out.taken.put(arena, try takenKey(arena, i, h.id), {});
                     continue;
                 }
                 _ = cat.edit(arena, h.id, spec, .{}) catch |err| switch (err) {
@@ -322,6 +349,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 if (targets[i].dry_run) {
                     const what = "milestone {s}: deleted there, retired here";
                     try plan(arena, out, i, what, .{h.name});
+                    try out.taken.put(arena, try takenKey(arena, i, h.id), {});
                     continue;
                 }
                 _ = cat.edit(arena, h.id, .{
@@ -352,14 +380,24 @@ pub fn Sync(comptime B: type, comptime F: type) type {
         ) !void {
             const forge = targets[i].forge;
             const st = targets[i].state;
+            if (targets[i].dry_run) {
+                if (out.taken.contains(try takenKey(arena, i, m.id))) return;
+            }
             const due = try dueText(arena, m.due);
             const desc = std.mem.trim(u8, m.description, " \t\r\n");
             const want_state = stateOf(m.status);
-            if (st.milestoneOf(m.id) == null) for (there) |r| {
-                if (!std.mem.eql(u8, r.title, m.name) or byId(st, r.id) != null) continue;
-                try st.milestones.append(arena, snapOf(m.id, r));
-                out.changed[i] = true;
-                break;
+            // Its name there, else a title that is it (`v2 (2)`).
+            if (st.milestoneOf(m.id) == null) pair: for ([_]bool{ true, false }) |exact| {
+                for (there) |r| {
+                    const named = if (exact)
+                        std.mem.eql(u8, r.title, m.name)
+                    else
+                        fits(m.name, r.title);
+                    if (!named or byId(st, r.id) != null) continue;
+                    try st.milestones.append(arena, snapOf(m.id, r));
+                    out.changed[i] = true;
+                    break :pair;
+                }
             };
             const snap = st.milestoneOf(m.id) orelse {
                 // A retired one nobody there has seen stays here.

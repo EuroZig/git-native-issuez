@@ -3217,6 +3217,15 @@ const World = struct {
         }
     }
 
+    /// The mirror states gone, as when a state ref is lost.
+    fn dropStates(w: *World) !void {
+        for (w.targets) |t| {
+            const ref = try std.fmt.allocPrint(w.arena, "refs/issuez-mirror/{s}", .{t.name});
+            const tip = (try w.repo.backend.resolveRef(ref)) orelse continue;
+            try w.repo.backend.updateRefs(&.{.{ .name = ref, .op = .{ .delete = tip } }});
+        }
+    }
+
     /// A hub issue's number on forge `f`: its `Provider-ID` there.
     fn numberOn(f: *const FakeForge, h: HubIssue) ?u64 {
         for (h.provider_ids) |pid| if (f.repo.numberOf(pid)) |n| return n;
@@ -4465,6 +4474,37 @@ test "mirror: two milestones with one name go as v2 and v2 (2), and stay so" {
     try testing.expectEqualStrings("v2", (try cat.find(w.arena, first.id)).?.name);
     try testing.expectEqualStrings("v2", (try cat.find(w.arena, second.id)).?.name);
     try testing.expectEqualStrings(second.id, (try w.repo.find(w.arena, made.id)).?.milestone_id.?);
+    // The mirror states lost: paired again, nothing doubled.
+    try w.dropStates();
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 3), (try cat.list(w.arena)).len);
+    for ([_]*FakeForge{ &w.gh, &w.cb }) |f| try testing.expectEqual(@as(usize, 3), f.ms.items.len);
+}
+
+test "mirror: a retired milestone and a new one with its name, paired again after a lost state" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(240);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const old = try cat.create(w.arena, .{ .name = "v1" }, .{});
+    _ = try w.run(.{});
+    _ = try cat.edit(w.arena, old.id, .{ .status = .retired }, .{});
+    const new = try cat.create(w.arena, .{ .name = "v1" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expect(w.gh.milestoneBy("v1 (2)") != null);
+    try w.dropStates();
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 2), (try cat.list(w.arena)).len);
+    try testing.expectEqual(@as(usize, 2), w.gh.ms.items.len);
+    // Each kept its own: the old one closed there, the new one open.
+    try testing.expectEqual(ic.State.closed, w.gh.milestoneBy("v1").?.state);
+    try testing.expectEqual(ic.State.open, w.gh.milestoneBy("v1 (2)").?.state);
+    const Status = fields_fmt.MilestoneStatus;
+    try testing.expectEqual(Status.retired, (try cat.find(w.arena, old.id)).?.status);
+    try testing.expectEqual(Status.open, (try cat.find(w.arena, new.id)).?.status);
 }
 
 test "mirror: a name a retired milestone has there, or a rename onto one, takes a free title" {
@@ -4764,6 +4804,37 @@ test "mirror: deleted here with an open dependency, Forgejo keeps it open with t
     try testing.expectEqual(ic.State.open, on_cb.state);
     try testing.expect(std.mem.find(u8, on_cb.body, "_Deleted._") != null);
     try w.quiet();
+}
+
+test "mirror: a dry run after a milestone's rename or delete there plans no write back" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(241);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    _ = try cat.create(w.arena, .{ .name = "v1" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    try w.gh.editMilestone(w.arena, w.gh.milestoneBy("v1").?.id, .{ .title = "v1.1" });
+    const renamed = try w.run(.{ .dry_run = true });
+    for (renamed.planned) |p| {
+        const back = std.mem.eql(u8, p.target, "github") and std.mem.startsWith(u8, p.what, "edit");
+        try testing.expect(!back);
+    }
+    _ = try w.run(.{});
+    try w.quiet();
+    // Deleted on Codeberg: the run retires it, and creates nothing there.
+    const on_cb = w.cb.milestoneBy("v1.1").?;
+    for (w.cb.ms.items, 0..) |m, k| if (m.id == on_cb.id) {
+        _ = w.cb.ms.orderedRemove(k);
+        break;
+    };
+    const deleted = try w.run(.{ .dry_run = true, .full = true });
+    var retires: usize = 0;
+    for (deleted.planned) |p| {
+        try testing.expect(!std.mem.startsWith(u8, p.what, "create"));
+        retires += @intFromBool(std.mem.find(u8, p.what, "retired here") != null);
+    }
+    try testing.expectEqual(@as(usize, 1), retires);
 }
 
 test "mirror: milestones as objects; renames, due dates, retire" {
