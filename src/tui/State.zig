@@ -187,6 +187,8 @@ nav_len: u8 = 0,
 query: filter.Query = .{},
 search: TextArea = .init(false),
 search_focused: bool = false,
+/// The filter was typed, or a view opened: a hint about it is due.
+filter_hint_due: bool = false,
 list: list_view.State = .{},
 board: board_view.State = .{},
 detail: detail_view.State = .{},
@@ -830,8 +832,11 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
 }
 
 /// A filter term that can match nothing, in the status line while nothing
-/// else is there.
+/// else is there; a likely typo once, when the filter is done.
 fn sayFilterProblem(s: *State) void {
+    // Not while typing: `label:b` is on its way to `label:bug`.
+    const done = s.filter_hint_due and !s.search_focused;
+    s.filter_hint_due = s.search_focused;
     if (s.status_len > 0 or s.modal != null) return;
     var buf: [filter.problem_max]u8 = undefined;
     const why = switch (s.view) {
@@ -839,7 +844,22 @@ fn sayFilterProblem(s: *State) void {
         .milestones => milestone_filter.problem(&buf, s.currentMilestoneQuery().text),
         .detail => null,
     };
-    if (why) |msg| s.fail("filter: {s}", .{msg});
+    if (why) |msg| return s.fail("filter: {s}", .{msg});
+    if (!done) return;
+    const hint = switch (s.view) {
+        .list, .board, .timeline, .milestone => filter.hint(
+            &buf,
+            s.snap.source(),
+            s.currentQuery().text,
+        ),
+        .milestones => milestone_filter.hint(
+            &buf,
+            s.snap.milestones,
+            s.currentMilestoneQuery().text,
+        ),
+        .detail => null,
+    };
+    if (hint) |msg| s.info("filter: {s}", .{msg});
 }
 
 /// The body of the current view.

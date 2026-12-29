@@ -313,6 +313,7 @@ pub fn open(s: *AppState, slot: u8) void {
         return s.fail("out of memory", .{});
     };
     s.custom = slot;
+    s.filter_hint_due = true;
     s.filterChanged();
 }
 

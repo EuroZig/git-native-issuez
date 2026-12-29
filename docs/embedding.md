@@ -201,7 +201,9 @@ takes days as UTC's unless its `utc_offset_s` says otherwise.
 A filter term with a value there isn't (`is:overdue` for issues, `p:hgih`)
 matches nothing: `filter.problem` and `milestone_filter.problem` say which,
 and C and Go refuse to run or write such a view, with the reason in the
-error.
+error. `filter.hint` and `milestone_filter.hint` (Zig only) look at the
+issues or milestones too and name a likely typo, like `label:bgu`; that is
+no error, since the first `bug` may be yet to come.
 
 In C and Go the matches come as a flat list in the view's order: with
 `tree`, put them under their parents; on a board, in the columns of their

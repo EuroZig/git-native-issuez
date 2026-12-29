@@ -5700,3 +5700,58 @@ test "filter: a value no term has is said, in each view of issues; such a view i
     try testing.expect(h.shows("view late isn't shared, its filter: unknown priority:hgih"));
     try testing.expect(h.sim.readFile(".gitissuez") == null);
 }
+
+test "filter: a likely typo is hinted at once the filter is typed, not a value yet unused" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    _ = try st.create(.{ .title = "sync: Alpha", .labels = &.{ "bug", "needs info" } });
+    const gone = try st.create(.{ .title = "Gone", .labels = &.{"wontfix"} });
+    _ = try st.repo().setDeleted(h.arena_state.allocator(), gone.slice(), .{}, .{});
+    try st.reload();
+    _ = try st.createMilestone(.{ .name = "v1" });
+    try h.draw();
+    var buf: [filter.problem_max]u8 = undefined;
+    const src = h.snap().source();
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "label:bgu", "no issue has label:bgu, did you mean label:bug?" },
+        .{ "sync: -l:BUGS", "no issue has label:BUGS, did you mean label:bug?" },
+        .{ "labl:bug", "no issue has labl:bug, did you mean label:bug?" },
+        .{ "isa:blocked", "no issue has isa:blocked, did you mean is:blocked?" },
+        .{ "@ada", "no issue has assignee:ada" },
+        .{ "m:v2", "no issue has milestone:v2, did you mean milestone:v1?" },
+        .{ "w:reviw", "no issue has workflow:reviw, did you mean workflow:review?" },
+        .{ "s:opne", "no issue has state:opne, did you mean state:open?" },
+        // Only on a deleted issue; a label with a space can't be typed.
+        .{ "label:wontfix", "no issue has label:wontfix" },
+        .{ "label:needs-info", "no issue has label:needs-info" },
+        // There, though no issue has it; what is none now; words.
+        .{ "m:v1 w:review s:closed is:conflict p:high label: @", null },
+        .{ "sync: label:BUG in:progress https://x zeta", null },
+    };
+    for (cases) |case| {
+        const got = filter.hint(&buf, src, case[0]);
+        if (case[1]) |want| {
+            try testing.expectEqualStrings(want, got orelse "none");
+        } else try testing.expectEqualStrings("none", got orelse "none");
+    }
+
+    // After ⏎, once; not while it is typed.
+    try h.press('/', .{});
+    try h.typeText("label:bgu");
+    try testing.expect(!h.shows("did you mean"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("filter: no issue has label:bgu, did you mean label:bug?"));
+    try h.press('j', .{});
+    try testing.expect(!h.shows("did you mean"));
+    // A saved view says so when it opens.
+    _ = try custom_view.load(&h.app.state, &.{.{ .name = "x", .key = 5, .filter = "labl:bug" }});
+    try h.press('5', .{});
+    try testing.expect(h.shows("filter: no issue has labl:bug, did you mean label:bug?"));
+    // The milestones view's keys.
+    try h.press('3', .{});
+    try h.press('/', .{});
+    try h.typeText("si:empty");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("filter: no milestone has si:empty, did you mean is:empty?"));
+}

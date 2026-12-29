@@ -20,6 +20,9 @@ sub-issues. The filter takes words and `key:value` terms:
 label:ui @ada p:high is:blocked -label:wontfix
 ```
 
+A term that can match nothing (`is:overdue`), or a likely typo
+(`label:bgu`, `labl:bug`), is named in the status line after `⏎`.
+
 `b` sorts then by a second key, within the groups the first one has in
 common: by priority then by rank, say, with each group named on a line of
 its own in the list, and between the cards on the board.

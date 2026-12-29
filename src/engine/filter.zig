@@ -292,6 +292,166 @@ pub fn asksRemote(text: []const u8) bool {
     return false;
 }
 
+/// A likely typo in the filter text that only the issues show: a value no
+/// issue has (`label:bgu`), negated or not, or a word like `labl:bug` that
+/// none has either. A hint, not a problem: `label:bug` is fine before the
+/// first bug. Null when there is none. In `buf`, of `problem_max`.
+pub fn hint(buf: []u8, snap: Source, text: []const u8) ?[]const u8 {
+    var terms_buf: [max_terms]Term = undefined;
+    for (parseTerms(text, &terms_buf)) |t| {
+        if (t.value.len == 0) continue;
+        switch (t.key) {
+            // Their values are known; none in conflict is no typo.
+            .is, .priority => continue,
+            else => {},
+        }
+        const found = for (snap.proj.issues, 0..) |issue, i| {
+            if (!issue.deleted and termMatches(snap, @intCast(i), t)) break true;
+        } else false;
+        if (found) continue;
+        if (t.key == .word) {
+            const meant = keyMeant(Term.Key, t.value) orelse continue;
+            const value = t.value[std.mem.findScalar(u8, t.value, ':').? + 1 ..];
+            const takes = switch (meant) {
+                .is => known(Is, value) != null,
+                .priority => known(Priority, value) != null,
+                else => true,
+            };
+            if (!takes) continue;
+            return std.fmt.bufPrint(
+                buf,
+                "no issue has {s}, did you mean {t}:{s}?",
+                .{ t.value, meant, value },
+            ) catch "no issue has a word of the filter";
+        }
+        if (existsUnused(snap.proj, t)) continue;
+        const near = nearestValue(snap.proj, t) orelse return std.fmt.bufPrint(
+            buf,
+            "no issue has {t}:{s}",
+            .{ t.key, t.value },
+        ) catch "no issue has a term of the filter";
+        return std.fmt.bufPrint(
+            buf,
+            "no issue has {t}:{s}, did you mean {t}:{s}?",
+            .{ t.key, t.value, t.key, near },
+        ) catch "no issue has a term of the filter";
+    }
+    return null;
+}
+
+/// Internal: the key of `Keys` that the word `labl:bug` nearly has; null
+/// without a colon, a value or such a key. `word` is no key.
+pub fn keyMeant(comptime Keys: type, word: []const u8) ?Keys {
+    const colon = std.mem.findScalar(u8, word, ':') orelse return null;
+    if (colon + 1 == word.len) return null;
+    var near: Nearest = .to(word[0..colon]);
+    for (std.enums.values(Keys)) |k| if (k != .word) near.offer(@tagName(k));
+    return std.meta.stringToEnum(Keys, near.best orelse return null);
+}
+
+/// There is one, though no issue is in it: a milestone, a configured
+/// workflow state, a state git issue has, an issue without sub-issues.
+fn existsUnused(proj: *const Projection, t: Term) bool {
+    const eq = std.ascii.eqlIgnoreCase;
+    switch (t.key) {
+        .milestone => for (proj.options.milestones orelse &.{}) |m| {
+            if (containsIgnoreCase(m.name, t.value)) return true;
+        },
+        .workflow => for (proj.options.workflow) |w| if (eq(w, t.value)) return true,
+        .state => {
+            for (base_states) |x| if (eq(x, t.value)) return true;
+            for (proj.options.done_states) |x| if (eq(x, t.value)) return true;
+        },
+        .parent => for (proj.issues) |issue| {
+            if (!issue.deleted and std.mem.startsWith(u8, issue.id, t.value)) return true;
+        },
+        else => {},
+    }
+    return false;
+}
+
+const base_states = [_][]const u8{ "open", "closed", "done" };
+
+/// The value there is that `t`'s nearly is.
+fn nearestValue(proj: *const Projection, t: Term) ?[]const u8 {
+    var near: Nearest = .to(t.value);
+    switch (t.key) {
+        .milestone => for (proj.options.milestones orelse &.{}) |m| near.offer(m.name),
+        .workflow => for (proj.options.workflow) |w| near.offer(w),
+        .state => {
+            for (base_states) |x| near.offer(x);
+            for (proj.options.done_states) |x| near.offer(x);
+        },
+        else => {},
+    }
+    for (proj.issues) |issue| {
+        if (issue.deleted) continue;
+        switch (t.key) {
+            .label => for (issue.labels) |l| near.offer(l),
+            .milestone => if (issue.milestone) |m| near.offer(m),
+            .workflow => if (issue.workflow) |w| near.offer(w),
+            .state => near.offer(issue.state.text()),
+            // An email's part, an ID's start: nothing to be near to.
+            else => return null,
+        }
+    }
+    return near.best;
+}
+
+/// The candidate a typo or two away from a word, ignoring ASCII case; the
+/// first of the nearest.
+const Nearest = struct {
+    word: []const u8,
+    best: ?[]const u8 = null,
+    /// Nearer than this is near.
+    under: usize,
+
+    fn to(word: []const u8) Nearest {
+        return .{ .word = word, .under = switch (word.len) {
+            0, 1 => 0,
+            2...4 => 2,
+            else => 3,
+        } };
+    }
+
+    fn offer(n: *Nearest, candidate: []const u8) void {
+        // A term ends at a space: one with a space can't be typed.
+        if (std.mem.findAny(u8, candidate, " \t") != null) return;
+        const d = typos(n.word, candidate) orelse return;
+        if (d >= n.under) return;
+        n.under = d;
+        n.best = candidate;
+    }
+};
+
+const max_typo_len = 64;
+
+/// How many letters added, left out, changed or swapped with the next make
+/// `a` into `b`; null for long ones.
+fn typos(a: []const u8, b: []const u8) ?usize {
+    if (a.len > max_typo_len or b.len > max_typo_len) return null;
+    const Costs = [max_typo_len + 1]usize;
+    var before: Costs = undefined;
+    var last: Costs = undefined;
+    var row: Costs = undefined;
+    for (last[0 .. b.len + 1], 0..) |*x, j| x.* = j;
+    for (a, 1..) |ca, i| {
+        row[0] = i;
+        for (b, 1..) |cb, j| {
+            const same = std.ascii.toLower(ca) == std.ascii.toLower(cb);
+            var d = @min(last[j] + 1, row[j - 1] + 1, last[j - 1] + @intFromBool(!same));
+            if (i > 1 and j > 1 and
+                std.ascii.toLower(ca) == std.ascii.toLower(b[j - 2]) and
+                std.ascii.toLower(a[i - 2]) == std.ascii.toLower(cb))
+                d = @min(d, before[j - 2] + 1);
+            row[j] = d;
+        }
+        before = last;
+        last = row;
+    }
+    return last[b.len];
+}
+
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
@@ -709,4 +869,14 @@ test problem {
     var many: [2 * (max_terms + 1)]u8 = undefined;
     for (&many, 0..) |*c, n| c.* = if (n % 2 == 0) 'x' else ' ';
     try testing.expectEqualStrings("only the first 32 filter terms count", problem(&buf, &many).?);
+}
+
+test typos {
+    try testing.expectEqual(@as(?usize, 0), typos("Label", "label"));
+    try testing.expectEqual(@as(?usize, 1), typos("labl", "label"));
+    try testing.expectEqual(@as(?usize, 1), typos("bgu", "bug"));
+    try testing.expectEqual(@as(?usize, 2), typos("status", "state"));
+    try testing.expectEqual(@as(?usize, 3), typos("", "bug"));
+    const long: [65]u8 = @splat('x');
+    try testing.expectEqual(@as(?usize, null), typos(&long, "x"));
 }

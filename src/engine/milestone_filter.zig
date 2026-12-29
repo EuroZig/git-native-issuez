@@ -15,6 +15,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const stableSort = @import("../sort.zig").stable;
 const schedule = @import("schedule.zig");
+const filter = @import("filter.zig");
 const fields_fmt = @import("../format/fields.zig");
 const Milestone = @import("milestone.zig").Milestone;
 const Projection = @import("projection.zig").Projection;
@@ -107,8 +108,10 @@ const max_terms = 32;
 
 const Term = struct {
     negate: bool,
-    key: enum { word, is, has, no, due },
+    key: Key,
     value: []const u8,
+
+    const Key = enum { word, is, has, no, due };
 };
 
 fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
@@ -196,14 +199,46 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
     return null;
 }
 
+/// A likely typo in the filter text: a word like `si:overdue` that no
+/// milestone has. As `filter.hint`; the values are `problem`'s.
+pub fn hint(buf: []u8, milestones: []const Milestone, text: []const u8) ?[]const u8 {
+    var terms_buf: [max_terms]Term = undefined;
+    for (parseTerms(text, &terms_buf)) |t| {
+        if (t.key != .word) continue;
+        const meant = filter.keyMeant(Term.Key, t.value) orelse continue;
+        const value = t.value[std.mem.findScalar(u8, t.value, ':').? + 1 ..];
+        const takes = switch (meant) {
+            .word => unreachable,
+            .is => known(&is_values, value),
+            .has, .no => known(&has_values, value),
+            .due => dueTerm(value) != null,
+        };
+        if (!takes) continue;
+        const found = for (milestones) |m| {
+            if (wordMatches(m, t.value)) break true;
+        } else false;
+        if (found) continue;
+        return std.fmt.bufPrint(
+            buf,
+            "no milestone has {s}, did you mean {t}:{s}?",
+            .{ t.value, meant, value },
+        ) catch "no milestone has a word of the filter";
+    }
+    return null;
+}
+
+fn wordMatches(m: Milestone, v: []const u8) bool {
+    return std.ascii.findIgnoreCase(m.name, v) != null or
+        std.ascii.findIgnoreCase(m.description, v) != null or
+        std.ascii.startsWithIgnoreCase(m.id, v);
+}
+
 fn termMatches(m: Milestone, data: Data, n: u32, t: Term) bool {
     const sum = data.summaries[n];
     const eq = std.ascii.eqlIgnoreCase;
     const v = t.value;
     return switch (t.key) {
-        .word => std.ascii.findIgnoreCase(m.name, v) != null or
-            std.ascii.findIgnoreCase(m.description, v) != null or
-            std.ascii.startsWithIgnoreCase(m.id, v),
+        .word => wordMatches(m, v),
         .is => if (eq(v, "overdue"))
             data.health[n] == .overdue
         else if (eq(v, "at-risk") or eq(v, "risk"))
@@ -481,4 +516,15 @@ test problem {
     );
     var terms_buf: [max_terms]Term = undefined;
     try testing.expectEqual(@as(usize, max_terms), parseTerms(many.items, &terms_buf).len);
+}
+
+test hint {
+    var fx: Fixture = undefined;
+    fx.init();
+    fx.milestones[2].name = "du:2026-12-01 Gamma";
+    var buf: [filter.problem_max]u8 = undefined;
+    const said = hint(&buf, &fx.milestones, "alpha -si:overdue").?;
+    try testing.expectEqualStrings("no milestone has si:overdue, did you mean is:overdue?", said);
+    // A value the key doesn't take, a word one has, a plain word, a key.
+    try testing.expect(hint(&buf, &fx.milestones, "si:late du:2026-12-01 zeta is:open") == null);
 }

@@ -39,6 +39,12 @@ a dry run previews every phase.
   `refused` on each of `failures` and `pushed[].failures`, and `links`,
   the relation writes sent. Library: `mirror.run.Failure.refused`,
   `exporter.Failure.refused`, `Result.links`, `LinkWrite`.
+- A likely typo in a filter is hinted at in the TUI's status line, after
+  `⏎` or when a saved view opens (a6c549b): a label, assignee, milestone,
+  state, workflow state or parent no issue has, negated or not, with the
+  nearest there is (`no issue has label:bgu, did you mean label:bug?`),
+  and a misspelled key (`labl:bug`) where no issue has that word. Library:
+  `filter.hint`, `milestone_filter.hint`.
 - `git issue sync --dry-run` previews every phase: the relation writes
   it would send (`codeberg: #12 parent of #14`), those a forge's change
   makes on another forge too, and the reactions, images and milestones it
