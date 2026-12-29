@@ -107,7 +107,8 @@ target's open options and effective settings. Use ordinary issue and
 milestone writes on it, then `issuez_repo_commit_import` to publish all
 shared refs in one transaction. Those writes keep the catalog's rules: a
 second milestone with a name an open or completed one has is refused
-(`ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN`), also when the source has two. Close staging after success or failure;
+(`ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN`), also when the source has two.
+Close staging after success or failure;
 it retains the target until closed. A conflicting target ref publishes
 nothing. Do not write concurrently with commit or close.
 

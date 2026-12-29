@@ -33,7 +33,9 @@ a dry run previews every phase.
   issue it refuses with 422): everything else landed and the next run
   sends them again, so a pre-push hook can let 3 pass. A forge down (a
   5xx with no answer to the read back) or a token without the scope (a
-  403 on every issue, or its words) isn't a refusal: exit 1, as before.
+  403 in the words a forge says so) isn't a refusal: exit 1, as before.
+  A link to an issue gone there fails alone, and the next run lists
+  everything.
   issuez-sync before 1.3.0 fails the step on 3, as on 1; 1.3.0 takes it
   for a warning (`fail-on-refused`). `--json`:
   `refused` on each of `failures` and `pushed[].failures`, and `links`,
@@ -90,7 +92,8 @@ a dry run previews every phase.
   Forgejo a parent depends on each child): the close waits there until
   they are closed, the rest of the edit goes, and the run exits 3; before,
   the whole edit failed every run (94ea643). An issue deleted here that
-  Forgejo can't delete or close for its dependencies gets the note, open.
+  Forgejo can't delete has its dependencies there taken off, and closes
+  with the note; what it blocked there can close.
 - On GitHub, labels that differ only in case are one, as GitHub has them:
   a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
   on the other forges, and neither spelling is a change; before, the
@@ -102,7 +105,8 @@ a dry run previews every phase.
   for the whole); before, GitHub answered 422 and the issue failed every
   run. The other forges get the whole text, and an edit of the cut copy
   on GitHub isn't taken in, note or no note: the mirror's state says
-  which copies it cut (001c98f).
+  which copies are cut, also after it is lost or a 0.9 run saved it
+  (001c98f).
 
 ### Fixed
 
@@ -176,7 +180,8 @@ a dry run previews every phase.
   before, each failed every send (d24659a).
 - A GitHub that refuses `duplicate` as a close's reason (GitHub
   Enterprise Server before it had one) gets the close as not planned,
-  from then on, instead of failing the issue every run (fe6d690).
+  from then on, instead of failing the issue every run, also when the
+  edit sets an assignee it refuses (fe6d690).
 - `git issue send`: a reaction Forgejo has already (a send that stopped
   after Forgejo took it) is read back there and done; Forgejo answers it
   with 500, which failed every send (a3f1fb8).
@@ -187,7 +192,8 @@ a dry run previews every phase.
   the first title free there, on every forge; its issues name that title
   there, the next run sends nothing, and the milestone keeps its name
   here. A forge's two milestones with one title come in as two. With the
-  mirror state lost they pair again, nothing doubled.
+  mirror state lost they pair again, nothing doubled, whatever order the
+  forge lists them in.
 - A due date cleared here no longer comes back from Forgejo, whose API
   can't clear one (checked): Forgejo keeps its date, the mirror's state
   says so, and neither the pull nor the push takes it for a change; a date

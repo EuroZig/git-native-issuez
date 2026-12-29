@@ -3228,6 +3228,26 @@ const World = struct {
         }
     }
 
+    /// A dry run: it must move no ref here (issues, milestones,
+    /// attachments, the mirror states) nor write there.
+    fn dryRun(w: *World, options: Options) !Result {
+        const before = try w.repo.backend.listRefs(w.arena, "refs/");
+        const gw = w.gh.writes;
+        const cw = w.cb.writes;
+        var o = options;
+        o.dry_run = true;
+        const r = try w.run(o);
+        const after = try w.repo.backend.listRefs(w.arena, "refs/");
+        try testing.expectEqual(before.len, after.len);
+        for (before, after) |x, y| {
+            try testing.expectEqualStrings(x.name, y.name);
+            try testing.expect(x.oid.eql(y.oid));
+        }
+        try testing.expectEqual(gw, w.gh.writes);
+        try testing.expectEqual(cw, w.cb.writes);
+        return r;
+    }
+
     /// The mirror states gone, as when a state ref is lost.
     fn dropStates(w: *World) !void {
         for (w.targets) |t| {
@@ -3828,7 +3848,7 @@ test "mirror: a forge that stops the run is among the failures, with its words" 
     try w.setUp(59);
     // A dry run: its milestones are read first, then the listing.
     w.cb.fail_at = .{ .call = w.cb.calls + 1, .err = error.Network };
-    const r = try w.run(.{ .dry_run = true });
+    const r = try w.dryRun(.{});
     try testing.expectEqual(error.Network, r.stopped.?);
     try testing.expectEqual(@as(usize, 1), r.failures.len);
     try testing.expectEqualStrings("codeberg", r.failures[0].target);
@@ -4324,7 +4344,7 @@ test "mirror: Forgejo blockers imported, then parented here, keep their dependen
     _ = try w.repo.edit(w.arena, ids[2], .{ .parent = .{ .set = ids[0] } }, .{});
     const gw = w.gh.writes;
     const cw = w.cb.writes;
-    const dry = try w.run(.{ .dry_run = true });
+    const dry = try w.dryRun(.{});
     try testing.expectEqual(gw, w.gh.writes);
     try testing.expectEqual(cw, w.cb.writes);
     var on_cb: usize = 0;
@@ -4771,7 +4791,7 @@ test "mirror: a dry run lists what goes from forge to forge, reactions, images, 
     w.gh.get(a).?.updated += 5;
     const gw = w.gh.writes;
     const cw = w.cb.writes;
-    const dry = try w.run(.{ .dry_run = true });
+    const dry = try w.dryRun(.{});
     try testing.expectEqual(gw, w.gh.writes);
     try testing.expectEqual(cw, w.cb.writes);
     // The blocker goes to Codeberg, the heart as the bot's there.
@@ -4791,7 +4811,7 @@ test "mirror: a dry run lists what goes from forge to forge, reactions, images, 
         hub = h;
     };
     _ = try w.repo.react(w.arena, hub.id, .{ .emoji = "rocket" }, .{});
-    const dry2 = try w.run(.{ .dry_run = true });
+    const dry2 = try w.dryRun(.{});
     var rockets: usize = 0;
     for (dry2.planned) |p| {
         rockets += @intFromBool(std.mem.find(u8, p.what, "react rocket") != null);
@@ -4800,7 +4820,7 @@ test "mirror: a dry run lists what goes from forge to forge, reactions, images, 
 
     // Transferred away from Codeberg: the preview makes a new copy there.
     w.cb.get((try w.copy(&w.cb, hub.id)).number).?.moved_to = "acme/elsewhere";
-    const dry3 = try w.run(.{ .dry_run = true, .full = true });
+    const dry3 = try w.dryRun(.{ .full = true });
     var created: usize = 0;
     for (dry3.pushed) |p| if (std.mem.eql(u8, p.target, "codeberg")) {
         created = p.count(.created);
@@ -4818,7 +4838,7 @@ test "mirror: a due date cleared here: Forgejo keeps its own, and it doesn't com
         .due = fields_fmt.Date.parse("2026-12-01"),
     }, .{});
     // A dry run lists the milestone for both forges, and makes none.
-    const dry = try w.run(.{ .dry_run = true });
+    const dry = try w.dryRun(.{});
     var creates: usize = 0;
     for (dry.planned) |p| creates += @intFromBool(std.mem.eql(u8, p.what, "create milestone v1.0"));
     try testing.expectEqual(@as(usize, 2), creates);
@@ -4882,7 +4902,7 @@ test "mirror: a dry run after a milestone's rename or delete there plans no writ
     _ = try w.run(.{});
     try w.quiet();
     try w.gh.editMilestone(w.arena, w.gh.milestoneBy("v1").?.id, .{ .title = "v1.1" });
-    const renamed = try w.run(.{ .dry_run = true });
+    const renamed = try w.dryRun(.{});
     for (renamed.planned) |p| {
         const back = std.mem.eql(u8, p.target, "github") and std.mem.startsWith(u8, p.what, "edit");
         try testing.expect(!back);
@@ -4895,7 +4915,7 @@ test "mirror: a dry run after a milestone's rename or delete there plans no writ
         _ = w.cb.ms.orderedRemove(k);
         break;
     };
-    const deleted = try w.run(.{ .dry_run = true, .full = true });
+    const deleted = try w.dryRun(.{ .full = true });
     var retires: usize = 0;
     for (deleted.planned) |p| {
         try testing.expect(!std.mem.startsWith(u8, p.what, "create"));
@@ -5028,7 +5048,7 @@ test "mirror: an image named without an extension goes to Forgejo; one refused f
         link, more.ids[0],
     });
     _ = try w.repo.edit(w.arena, made.id, .{ .description = with }, .{});
-    const dry = try w.run(.{ .dry_run = true });
+    const dry = try w.dryRun(.{});
     var uploads: usize = 0;
     for (dry.planned) |p| uploads += @intFromBool(std.mem.startsWith(u8, p.what, "upload more"));
     try testing.expectEqual(@as(usize, 1), uploads);

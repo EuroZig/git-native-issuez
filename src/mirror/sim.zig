@@ -340,6 +340,16 @@ const World = struct {
     }
 
     /// A fingerprint of every issue ref's tip.
+    /// Every ref: issues, milestones, attachments, the mirror states.
+    fn allRefs(w: *World) !u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (try w.repo.backend.listRefs(w.arena, "refs/")) |r| {
+            h.update(r.name);
+            h.update(&r.oid.bytes);
+        }
+        return h.final();
+    }
+
     fn hubTips(w: *World) !u64 {
         var h = std.hash.Wyhash.init(0);
         for (try w.hubIssues()) |i| h.update(&i.tip.bytes);
@@ -528,12 +538,10 @@ pub fn simulate(seed: u64, rounds: u32) !Report {
         // A dry run writes nothing: no forge, no issue, no mirror state.
         {
             const writes = w.writes();
-            const hub = try World.hubTips(&w);
-            const states = try World.stateTips(&w);
+            const refs = try World.allRefs(&w);
             _ = try w.runWith(.{ .dry_run = true });
             report.runs += 1;
-            if (w.writes() != writes or hub != try World.hubTips(&w) or
-                states != try World.stateTips(&w))
+            if (w.writes() != writes or refs != try World.allRefs(&w))
                 return broke(error.NotQuiet, "a dry run wrote", .{});
         }
         // A failure at some call of one forge, before or after its effect.
