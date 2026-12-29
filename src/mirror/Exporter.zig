@@ -1086,6 +1086,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (options.hold) |hold| if (hold.contains(issue.id)) continue;
                 const d = ctx.exportIssue(issue, made_before) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    // Deleted or transferred there since the last full
+                    // listing, which is what sees it: the next run lists all.
+                    if (err == error.NotFound) ctx.state.full = 0;
                     const problem = try arena.dupe(u8, self.forge.problem());
                     try failures.append(arena, .{
                         .id = issue.id,

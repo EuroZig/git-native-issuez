@@ -134,6 +134,11 @@ pub fn Rest(comptime T: type) type {
                 404, 410 => self.fail(error.NotFound, "{s}: not found on {s} ({s})", .{
                     target, self.repo.host, message,
                 }),
+                // Reads follow redirects; a write's is an issue moved away
+                // (GitHub, transferred): not here.
+                301, 302, 307, 308 => self.fail(error.NotFound, "{s}: moved away on {s}", .{
+                    target, self.repo.host,
+                }),
                 422 => self.fail(error.Rejected, "{s} refused {s}: {s}", .{
                     self.repo.host, target, validationText(arena, r.body, message),
                 }),
@@ -1858,7 +1863,7 @@ test "locks and hidden comments: GitHub's reasons, Forgejo's own, minimized by G
     try testing.expectEqual(@as(usize, 0), (try fj.hidden(arena)).len);
 }
 
-test "lock: Forgejo's 409 is the lock as asked already; hidden comments take no write" {
+test "lock: Forgejo's 409 is done; a write's redirect is NotFound; hidden takes no write" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1866,6 +1871,7 @@ test "lock: Forgejo's 409 is the lock as asked already; hidden comments take no 
         .{ .target = "PUT repos/o/r/issues/5/lock", .response = .{ .status = 409, .body = "" } },
         .{ .target = "DELETE repos/o/r/issues/6/lock", .response = .{ .status = 409, .body = "" } },
         .{ .target = "PUT repos/o/r/issues/7/lock", .response = .{ .status = 500, .body = "" } },
+        .{ .target = "PATCH repos/o/r/issues/9", .response = .{ .status = 301, .body = "" } },
         .{ .target = "POST graphql", .response = .{
             .status = 200,
             .body = "{\"data\": {\"repository\": {\"issues\": {" ++
@@ -1877,6 +1883,7 @@ test "lock: Forgejo's 409 is the lock as asked already; hidden comments take no 
     try fj.lock(arena, 5, true, null);
     try fj.lock(arena, 6, false, null);
     try testing.expectError(error.BadResponse, fj.lock(arena, 7, true, null));
+    try testing.expectError(error.NotFound, fj.editIssue(arena, 9, .{ .title = "Moved" }));
     var gh = Rest(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
     var budget: contract.WriteBudget = .{ .limit = 0 };
     gh.setWriteBudget(&budget);

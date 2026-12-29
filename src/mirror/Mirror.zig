@@ -4145,6 +4145,29 @@ test "mirror: a relation there already, or gone already, is done; a refused one 
     try w.quiet();
 }
 
+test "mirror: a write to an issue gone there makes the next run list everything" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(229);
+    const made = try w.repo.create(w.arena, .{ .title = "Doomed" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // Deleted on GitHub: a listing of changes doesn't show it.
+    (try w.copy(&w.gh, made.id)).deleted = true;
+    _ = try w.repo.edit(w.arena, made.id, .{ .title = "Doomed, edited" }, .{});
+    const failed = try w.run(.{});
+    var not_found: usize = 0;
+    for (failed.pushed) |p| for (p.failures) |f| {
+        not_found += @intFromBool(f.err == error.NotFound);
+    };
+    try testing.expectEqual(@as(usize, 1), not_found);
+    // The next run lists everything, takes the delete in, and is clean.
+    const r = try w.run(.{});
+    for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expect((try w.repo.find(w.arena, made.id)).?.deleted);
+}
+
 test "mirror: milestones as objects; renames, due dates, retire" {
     var w: World = .{};
     defer w.fx.deinit();
