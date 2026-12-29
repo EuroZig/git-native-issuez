@@ -4483,12 +4483,34 @@ test "mirror: two milestones with one name go as v2 and v2 (2), and stay so" {
     try testing.expectEqualStrings("v2", (try cat.find(w.arena, first.id)).?.name);
     try testing.expectEqualStrings("v2", (try cat.find(w.arena, second.id)).?.name);
     try testing.expectEqualStrings(second.id, (try w.repo.find(w.arena, made.id)).?.milestone_id.?);
-    // The mirror states lost: paired again, nothing doubled.
+    // The mirror states lost: paired again, nothing doubled, whatever
+    // order the forge lists them in (GitHub's is by due date).
     try w.dropStates();
+    std.mem.reverse(contract_ms, w.gh.ms.items);
+    const gw = w.gh.writes;
     _ = try w.run(.{});
+    try testing.expectEqual(gw, w.gh.writes);
     try w.quiet();
     try testing.expectEqual(@as(usize, 3), (try cat.list(w.arena)).len);
     for ([_]*FakeForge{ &w.gh, &w.cb }) |f| try testing.expectEqual(@as(usize, 3), f.ms.items.len);
+    try testing.expectEqualStrings("v2 (2)", (try w.copy(&w.gh, made.id)).milestone.?);
+}
+
+const contract_ms = @import("../import/contract.zig").Milestone;
+
+test "mirror: a retired milestone never sent doesn't take a forge's `name (2)`" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(244);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const old = try cat.create(w.arena, .{ .name = "Sprint" }, .{});
+    _ = try cat.edit(w.arena, old.id, .{ .status = .retired }, .{});
+    _ = try w.gh.createMilestone(w.arena, .{ .title = "Sprint (2)", .description = "" });
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expectEqual(ic.State.open, w.gh.milestoneBy("Sprint (2)").?.state);
+    const status = (try cat.find(w.arena, old.id)).?.status;
+    try testing.expectEqual(fields_fmt.MilestoneStatus.retired, status);
 }
 
 test "mirror: a retired milestone and a new one with its name, paired again after a lost state" {

@@ -190,26 +190,25 @@ pub fn Sync(comptime B: type, comptime F: type) type {
         /// An unpaired catalog milestone for a title there: its name, else
         /// one whose title that is (`v2 (2)`, when a lost state pairs them
         /// again); of several, one open or closed as it is there.
+        /// `exact`: its name, of several the one open or closed as it is
+        /// there, else the first. Else one whose title that is (`v2 (2)`,
+        /// a lost state's), open or closed as it is there only: a retired
+        /// one never sent doesn't take a new `v2 (3)` there.
         fn unpairedByName(
             st: *state_mod.State,
             all: []const Hub,
             title: []const u8,
             state: ic.State,
+            exact: bool,
         ) ?Hub {
-            for ([_]bool{ true, false }) |exact| {
-                var first: ?Hub = null;
-                for (all) |m| {
-                    const named = if (exact)
-                        std.mem.eql(u8, m.name, title)
-                    else
-                        fits(m.name, title);
-                    if (!named or st.milestoneOf(m.id) != null) continue;
-                    if (stateOf(m.status) == state) return m;
-                    first = first orelse m;
-                }
-                if (first) |m| return m;
+            var first: ?Hub = null;
+            for (all) |m| {
+                const named = if (exact) std.mem.eql(u8, m.name, title) else fits(m.name, title);
+                if (!named or st.milestoneOf(m.id) != null) continue;
+                if (stateOf(m.status) == state) return m;
+                if (exact) first = first orelse m;
             }
-            return null;
+            return first;
         }
 
         fn pullOne(
@@ -222,9 +221,16 @@ pub fn Sync(comptime B: type, comptime F: type) type {
         ) Error!void {
             const st = targets[i].state;
             var all = try cat.list(arena);
+            // Names first, whatever the listing's order: a `v2 (2)` listed
+            // before `v2` mustn't take the catalog's first `v2`.
+            for (there) |r| if (byId(st, r.id) == null) {
+                const m = unpairedByName(st, all, r.title, r.state, true) orelse continue;
+                try st.milestones.append(arena, snapOf(m.id, r));
+                out.changed[i] = true;
+            };
             for (there) |r| {
                 const snap = byId(st, r.id) orelse {
-                    if (unpairedByName(st, all, r.title, r.state)) |m| {
+                    if (unpairedByName(st, all, r.title, r.state, false)) |m| {
                         // Paired; the catalog's goes out.
                         try st.milestones.append(arena, snapOf(m.id, r));
                     } else if (targets[i].dry_run) {
@@ -392,7 +398,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                     const named = if (exact)
                         std.mem.eql(u8, r.title, m.name)
                     else
-                        fits(m.name, r.title);
+                        fits(m.name, r.title) and r.state == stateOf(m.status);
                     if (!named or byId(st, r.id) != null) continue;
                     try st.milestones.append(arena, snapOf(m.id, r));
                     out.changed[i] = true;
