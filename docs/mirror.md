@@ -608,7 +608,7 @@ jobs:
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -620,7 +620,7 @@ jobs:
         if: github.event_name == 'repository_dispatch'
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
@@ -629,7 +629,7 @@ jobs:
         if: github.event.schedule == '17 * * * *'
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
@@ -638,7 +638,7 @@ jobs:
         if: github.event.schedule == '41 3 * * *'
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -650,7 +650,7 @@ jobs:
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.9.1'
+          version: '0.10.0'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -702,7 +702,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.9.1`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.10.0`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |

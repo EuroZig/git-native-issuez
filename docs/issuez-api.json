@@ -1,6 +1,6 @@
 {
-  "version": "0.9.1",
-  "abi_version": 9,
+  "version": "0.10.0",
+  "abi_version": 10,
   "types": [
     {"name": "issuez_error", "kind": "handle"},
     {"name": "issuez_write", "kind": "handle"},
