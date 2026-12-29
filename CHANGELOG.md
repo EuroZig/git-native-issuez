@@ -8,6 +8,12 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+A sync no longer fails every run because of one thing a forge refuses
+(4748a2c, and a review of the GitHub and Forgejo code after it, 81c5e0e,
+checked against github.com and Forgejo 17.0): what a forge refuses for
+good fails alone, and only that exits 3. Milestone names stay apart, and
+a dry run previews every phase.
+
 ### Added
 
 - Milestone names stay apart (b738c29): `git issue milestone create`, a
@@ -21,11 +27,12 @@ versions may change the library API; the on-disk format only ever grows (see
   `ISSUEZ_FSCK_MILESTONE_NAME`, Go `ProblemMilestoneNameTaken` and
   `FsckMilestoneName`.
 - `git issue sync` exits with 3 when only items a forge refused failed
-  (blockers, sub-issues, reactions, images): everything else landed and
-  the next run sends them again, so a pre-push hook can let 3 pass.
-  `--json`: `refused` on each of `failures`, and `links`, the relation
-  writes sent. Library: `mirror.run.Failure.refused`, `Result.links`,
-  `LinkWrite`.
+  (blockers, sub-issues, reactions, images, a close Forgejo holds, an
+  issue it refuses with 422): everything else landed and the next run
+  sends them again, so a pre-push hook can let 3 pass. `--json`:
+  `refused` on each of `failures` and `pushed[].failures`, and `links`,
+  the relation writes sent. Library: `mirror.run.Failure.refused`,
+  `exporter.Failure.refused`, `Result.links`, `LinkWrite`.
 - `git issue sync --dry-run` previews every phase: the relation writes
   it would send (`codeberg: #12 parent of #14`), those a forge's change
   makes on another forge too, and the reactions, images and milestones it
@@ -34,6 +41,23 @@ versions may change the library API; the on-disk format only ever grows (see
   where the run then failed. Changes to fields and comments taken in from
   one forge still show as taken in, not as the writes to the other
   (f6ae157).
+
+### Changed
+
+- Forgejo won't close an issue whose dependencies are open (412; on
+  Forgejo a parent depends on each child): the close waits there until
+  they are closed, the rest of the edit goes, and the run exits 3; before,
+  the whole edit failed every run (94ea643).
+- On GitHub, labels that differ only in case are one, as GitHub has them:
+  a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
+  on the other forges, and neither spelling is a change; before, the
+  mirror made `Bug` there, GitHub answered 422 `already_exists`, and the
+  issue failed every run (bb53cbf).
+- A description over GitHub's 65536 characters, or a comment over its
+  262144 bytes, is cut there with a note (how much, and `git issue show`
+  for the whole); before, GitHub answered 422 and the issue failed every
+  run. The other forges get the whole text, and an edit of the cut copy
+  on GitHub isn't taken in (001c98f).
 
 ### Fixed
 
@@ -99,27 +123,11 @@ versions may change the library API; the on-disk format only ever grows (see
   (e77e89a).
 - A milestone a forge refuses (on GitHub, a second catalog milestone with
   a title it has) no longer keeps every later milestone off that forge
-  (9d00fd5). The duplicate itself still fails each run (b738c29).
+  (9d00fd5).
 - `git issue send`: a reaction on a comment deleted there is done, one
   the forge refuses (not allowed there) is recorded and said once, and
   the reactions of a locked issue wait until it is unlocked, as its
   comments do; before, each failed every send (d24659a).
-- Forgejo won't close an issue whose dependencies are open (412; on
-  Forgejo a parent depends on each child): the close waits there until
-  they are closed, the rest of the edit goes, and the run exits 3; before,
-  the whole edit failed every run (94ea643). `--json`: `refused` on each
-  of `pushed[].failures`; an issue the forge refuses for good (422, its
-  own 403) is `refused` too, and exits 3 when nothing else failed.
-- On GitHub, labels that differ only in case are one, as GitHub has them:
-  a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
-  on the other forges, and neither spelling is a change; before, the
-  mirror made `Bug` there, GitHub answered 422 `already_exists`, and the
-  issue failed every run (bb53cbf).
-- A description over GitHub's 65536 characters, or a comment over its
-  262144 bytes, is cut there with a note (how much, and `git issue show`
-  for the whole); before, GitHub answered 422 and the issue failed every
-  run. The other forges get the whole text, and an edit of the cut copy
-  on GitHub isn't taken in (001c98f).
 - A GitHub that refuses `duplicate` as a close's reason (GitHub
   Enterprise Server before it had one) gets the close as not planned,
   from then on, instead of failing the issue every run (fe6d690).
