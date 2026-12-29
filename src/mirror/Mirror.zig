@@ -5619,6 +5619,35 @@ test "mirror: images uploaded to Forgejo, downloaded from forges, notes on GitHu
     try testing.expectEqual(downloads, w.cb.downloaded);
 }
 
+test "mirror: an edit on GitHub keeps the image its note stands for" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(63);
+    w.gh.uploads = false;
+    const samples = @import("../format/attachment.zig").samples;
+    const att = attachments_mod.Attachments(GitSim).fromRepo(w.repo);
+    const made = try w.repo.create(w.arena, .{ .title = "Looks off" }, .{});
+    const added = try att.add(w.arena, made.id, .{
+        .files = &.{.{ .name = "shot.png", .data = samples.png }},
+    }, .{});
+    const link = try std.fmt.allocPrint(w.arena, "See ![shot](attachment:{s})", .{added.ids[0]});
+    _ = try w.repo.edit(w.arena, made.id, .{ .description = link }, .{});
+    _ = try w.run(.{});
+    const on_gh = try w.copy(&w.gh, made.id);
+    const note = std.mem.find(u8, on_gh.body, "_(image not mirrored: shot)_").?;
+    // bob adds a line on GitHub, the note as it is.
+    const edited = try w.gh.by(on_gh.number, "bob", .body);
+    const was = std.mem.trimEnd(u8, on_gh.body, "\n");
+    edited.body = try std.fmt.allocPrint(w.arena, "{s}\n\nAlso on 2.0.", .{was});
+    _ = try w.run(.{});
+    const want = try std.fmt.allocPrint(w.arena, "{s}\n\nAlso on 2.0.", .{link});
+    try testing.expectEqualStrings(want, (try w.repo.find(w.arena, made.id)).?.description);
+    const on_cb = try w.copy(&w.cb, made.id);
+    try testing.expect(std.mem.find(u8, on_cb.body, "image not mirrored") == null);
+    try testing.expect(std.mem.find(u8, on_gh.body[note..], "image not mirrored: shot") != null);
+    try w.quiet();
+}
+
 test "mirror: on GitHub an image links the repository's LFS when it is the git remote" {
     var w: World = .{};
     defer w.fx.deinit();
