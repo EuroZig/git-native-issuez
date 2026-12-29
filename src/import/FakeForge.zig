@@ -172,8 +172,12 @@ fn fits(f: *FakeForge, body: []const u8, comment: bool) Error!void {
 }
 
 fn mayWrite(f: *FakeForge, number: u64) Error!void {
-    // Transferred: GitHub's redirect, which `rest.zig` takes as NotFound.
-    if (f.find(number)) |i| if (i.moved_to != null) return f.notFound();
+    // Transferred: GitHub's redirect, a BadResponse to a write (a renamed
+    // repository's looks the same, so it can't mean gone).
+    if (f.find(number)) |i| if (i.moved_to != null) {
+        f.last_problem = "answered 301";
+        return error.BadResponse;
+    };
     if (f.forbidden != number) return;
     f.last_problem = "blocked by the issue's author";
     return error.Forbidden;

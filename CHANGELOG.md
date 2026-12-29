@@ -96,11 +96,11 @@ a dry run previews every phase.
   comment edit the forge refuses no longer keeps the issue's other parts
   off, and a new comment it refuses for good (too long) no longer keeps
   the comments after it off, every run (073ee1f).
-- A write to an issue deleted or transferred on the forge since the last
-  full listing (404, or GitHub's redirect for a transferred issue) makes
-  the next run list everything, which takes the delete or transfer in;
+- A write to an issue deleted on the forge since the last full listing
+  (404) makes the next run list everything, which takes the delete in;
   before, the push failed every run until the daily full listing
-  (f0c417d).
+  (f0c417d). A transferred one still waits for the full listing: GitHub's
+  redirect for it looks like a renamed repository's.
 - Reactions on a comment deleted or hidden there are no longer read: the
   forge's 404 stopped the reactions of that whole forge, every run
   (ea321fc). A reaction the forge refuses (one the instance doesn't
