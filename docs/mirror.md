@@ -705,6 +705,7 @@ covers the forge the workflow runs on.
 | `args` | | more options for `git issue sync` (`--max-writes 100`) |
 | `skip-actor` | | a dedicated mirror account's login: runs its writes start end at once |
 | `fail-on-retry` | `false` | fail on exit 75 (try again later) instead of a warning |
+| `fail-on-refused` | `false` | fail on exit 3 (only items a forge refused) instead of a warning (issuez-sync 1.3.0 and later) |
 | `working-directory` | `.` | the checked-out repository |
 | `git-user-name`, `git-user-email` | github-actions[bot] | who issues are written as, when the repository has no identity |
 
