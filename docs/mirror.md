@@ -326,9 +326,10 @@ the hub's marker (a run that stopped before writing the record), or for a
 Forgejo repository migrated from GitHub, by the migration's numbers and
 title. A marker counts only on what the mirror's own account wrote there,
 now or before (a token switched: the state keeps each account it wrote
-as). On anyone else's issue or comment it is dropped and the text taken
-as theirs, so nobody can claim an issue or comment here by copying its
-marker; a run reports how many it dropped. Except one way: someone who
+as). On anyone else's issue or comment it is dropped, with any more
+markers behind it, and the text taken as theirs, so nobody can claim an
+issue or comment here by copying its marker; a run reports how many it
+dropped. Except one way: someone who
 can't push can send what they wrote in their clone through the forge,
 as themselves, with a marker naming its ID there. An issue whose marked
 UUID is new here (no issue has it, none was purged) is imported under it,

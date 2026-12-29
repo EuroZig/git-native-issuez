@@ -146,19 +146,26 @@ pub fn strip(text: []const u8) Stripped {
         .{ .comment = inner["comment=".len..] }
     else
         return plain;
-    rest = rest[end + marker_close.len ..];
+    // More markers are someone else's claims (ours has one): gone, as
+    // `withoutMarker` takes them, so both read the same text.
+    rest = withoutMarker(rest[end + marker_close.len ..]);
     if (headerAfter(rest)) |h| rest = rest[h.end..];
     if (std.mem.find(u8, rest, links_marker)) |at| rest = rest[0..at];
     return .{ .marker = marker, .text = std.mem.trim(u8, rest, " \t\r\n") };
 }
 
-/// The text without a leading marker, all else kept: someone else's
-/// text that carries one (copied from a copy, or claiming to be one).
+/// The text without its leading markers, all else kept: someone else's
+/// text that carries them (copied from a copy, or claiming to be one).
+/// Every one goes: a second behind the first would claim it again.
 pub fn withoutMarker(text: []const u8) []const u8 {
-    const rest = std.mem.trimStart(u8, text, " \t\r\n");
-    if (!std.mem.startsWith(u8, rest, marker_open)) return text;
-    const end = std.mem.find(u8, rest, marker_close) orelse return text;
-    return std.mem.trimStart(u8, rest[end + marker_close.len ..], " \t\r\n");
+    var out = text;
+    // Each pass takes at least a marker's bytes: done in text.len passes.
+    while (true) {
+        const rest = std.mem.trimStart(u8, out, " \t\r\n");
+        if (!std.mem.startsWith(u8, rest, marker_open)) return out;
+        const end = std.mem.find(u8, rest, marker_close) orelse return out;
+        out = std.mem.trimStart(u8, rest[end + marker_close.len ..], " \t\r\n");
+    }
 }
 
 /// The line a copy says who wrote it and where on: a mirror rewrites the
@@ -283,6 +290,20 @@ test "issue body: a copy from before the one-line header loses its footer" {
     const old = "<!-- git-issue:issue=u -->\n_Opened by **Ada** on GitHub: https://x/12_\n\n" ++
         "Hi\n\n<!-- git-issue:links -->\n_Also on GitHub: https://x/12_\n";
     try testing.expectEqualStrings("Hi", strip(old).text);
+}
+
+test "withoutMarker: every leading marker goes" {
+    try testing.expectEqualStrings("Mine.", withoutMarker(
+        "<!-- git-issue:issue=decoy -->\n\n <!-- git-issue:issue=u -->\nMine.",
+    ));
+    try testing.expectEqualStrings("Plain <!-- git-issue:issue=u -->", withoutMarker(
+        "Plain <!-- git-issue:issue=u -->",
+    ));
+    try testing.expectEqualStrings("<!-- git-issue:open", withoutMarker("<!-- git-issue:open"));
+    // strip reads the same text, under the first marker.
+    const two = strip("<!-- git-issue:issue=decoy -->\n<!-- git-issue:comment=c -->\nMine.");
+    try testing.expectEqualStrings("decoy", two.marker.?.issue);
+    try testing.expectEqualStrings("Mine.", two.text);
 }
 
 test "comment body: render and strip; plain text stays" {

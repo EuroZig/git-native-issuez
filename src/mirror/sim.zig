@@ -250,14 +250,17 @@ const World = struct {
                 comment_oid = try w.arena.dupe(u8, hex.slice());
             };
         }
+        // Sometimes behind a decoy: the claim is the second marker.
+        const decoy = if (w.rand.boolean()) "<!-- git-issue:issue=decoy -->\n" else "";
         if (w.rand.boolean()) {
-            const marker = "<!-- git-issue:issue={s} -->\nClaimed.";
-            const body = try std.fmt.allocPrint(w.arena, marker, .{target});
+            const marker = "{s}<!-- git-issue:issue={s} -->\nClaimed.";
+            const body = try std.fmt.allocPrint(w.arena, marker, .{ decoy, target });
             _ = try f.openBy("eve", try w.name("Eve's"), body);
         } else {
             const i = liveIssue(f, w.rand) orelse return;
-            const body = try std.fmt.allocPrint(w.arena, "<!-- git-issue:comment={s} -->\n{s}", .{
-                comment_oid, try w.name("Eve says"),
+            const marker = "{s}<!-- git-issue:comment={s} -->\n{s}";
+            const body = try std.fmt.allocPrint(w.arena, marker, .{
+                decoy, comment_oid, try w.name("Eve says"),
             });
             _ = try f.commentBy(i.number, "eve", body);
         }

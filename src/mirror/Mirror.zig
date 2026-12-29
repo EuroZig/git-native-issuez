@@ -2395,7 +2395,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     ri.body = text.withoutMarker(ri.body);
                 };
                 // A copy this repository made, its record lost: link it.
-                if (text.strip(ri.body).marker) |mk| {
+                // Only one our account wrote: a marker of anyone else's is
+                // a claim, gone above.
+                if (ours(ctx, i, ri.author)) if (text.strip(ri.body).marker) |mk| {
                     if (mk == .issue) if (hubByUuid(ctx, mk.issue)) |h| {
                         if (numberOn(ctx, i, h.*) == null) {
                             // A dry run counts it, and its push sees it there.
@@ -2408,7 +2410,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     // Another hub's copy, or a purged issue's: not ours to take.
                     ctx.pulled[i].unknown_markers += 1;
                     continue;
-                }
+                };
                 switch (ctx.options.import_state) {
                     .all => {},
                     .open => if (ri.state != .open) continue,
@@ -2715,8 +2717,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     });
                     continue;
                 }
-                if (stripped.marker) |mk| {
-                    // Posted by a push that stopped before its record.
+                // Posted by a push that stopped before its record: by our
+                // account only, as for issues.
+                if (ours(ctx, i, rc.author)) if (stripped.marker) |mk| {
                     const known = if (mk == .comment) by_oid.get(mk.comment) else null;
                     if (known == null) ctx.pulled[i].unknown_markers += 1;
                     if (known) |c| {
@@ -2725,7 +2728,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         try ctx.touched[i].put(arena, h.id, {});
                     }
                     continue;
-                }
+                };
                 if (std.mem.trim(u8, body, " \t\r\n").len == 0) continue;
                 // The same text as a comment here not on this forge yet (a
                 // migrated copy's): linked, not imported again.
@@ -3674,6 +3677,60 @@ test "mirror: a marker counts only from the mirror's accounts, now or before" {
     const r2 = try w.run(.{});
     try testing.expectEqual(@as(u32, 0), r2.pulled[0].foreign_markers);
     try testing.expectEqual(old_n, (try w.copy(&w.gh, c.id)).number);
+}
+
+test "mirror: a second marker behind a decoy takes over nothing" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(68);
+    const a = try w.repo.create(w.arena, .{ .title = "Ours", .body = "Ada's" }, .{});
+    const said = try w.repo.comment(w.arena, a.id, .{ .text = "Ada said" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // Made here, not sent yet: its UUID is public in refs/issues.
+    const b = try w.repo.create(w.arena, .{ .title = "Not sent yet", .body = "B" }, .{});
+    const a_number = (try w.copy(&w.gh, a.id)).number;
+    // eve hides the real markers behind decoys of her own.
+    const claim = try std.fmt.allocPrint(
+        w.arena,
+        "<!-- git-issue:issue=decoy -->\n<!-- git-issue:issue={s} -->\nMine now.",
+        .{b.id},
+    );
+    const eve_n = try w.gh.openBy("eve", "Not sent yet", claim);
+    const hex = said.tip.hex();
+    const claim_c = try std.fmt.allocPrint(
+        w.arena,
+        "<!-- git-issue:comment=decoy -->\n\n<!-- git-issue:comment={s} -->\nMine too.",
+        .{hex.slice()},
+    );
+    const eve_c = try w.gh.commentBy(a_number, "eve", claim_c);
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 2), r.pulled[0].foreign_markers);
+    try testing.expectEqual(@as(u32, 0), r.pulled[0].unknown_markers);
+    try testing.expect((try w.copy(&w.gh, b.id)).number != eve_n);
+    var eves: usize = 0;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        if (std.mem.eql(u8, h.description, "Mine now.")) eves += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), eves);
+    try w.quiet();
+    // Her edits change her own issue and comment, not b's or Ada's.
+    const mine = try w.gh.by(eve_n, "eve", .body);
+    mine.body = "Edited.";
+    const c = for (w.gh.get(a_number).?.comments.items) |*c| {
+        if (c.id == eve_c) break c;
+    } else return error.Missing;
+    c.body = "<!-- git-issue:comment=decoy -->\nRewritten.";
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqualStrings("B", (try w.repo.find(w.arena, b.id)).?.description);
+    const here = (try w.repo.find(w.arena, a.id)).?;
+    var texts: [2]bool = .{ false, false };
+    for (here.comments) |hc| if (hc.kind == .comment) {
+        const t = try hc.currentText(w.arena);
+        if (hc.oid.eql(said.tip)) texts[0] = std.mem.eql(u8, t, "Ada said");
+        if (std.mem.eql(u8, t, "Rewritten.")) texts[1] = true;
+    };
+    try testing.expect(texts[0] and texts[1]);
 }
 
 test "mirror: locks go both ways; a locked issue's new comments wait for the unlock" {
