@@ -1437,6 +1437,21 @@ fn compileC(
     return cc.addOutputFileArg(std.fs.path.stem(source));
 }
 
+/// `lib_dir <archive>`: its directory, absolute, for `-L`. go splits
+/// CGO_LDFLAGS at blanks, quotes or not, so a directory with one goes by a
+/// link in TMPDIR, named by its cache hash (go's own cache keys on it).
+const go_lib_dir =
+    \\lib_dir() {
+    \\    d=$(cd "$(dirname "$1")" && pwd)
+    \\    case $d in *[[:space:]]*) ;; *) printf '%s' "$d"; return ;; esac
+    \\    t=${TMPDIR:-/tmp}
+    \\    l=${t%/}/issuez-go-${d##*/}
+    \\    ln -s "$d" "$l" 2>/dev/null || [ -d "$l" ]
+    \\    printf '%s' "$l"
+    \\}
+    \\
+;
+
 /// Sets up a command that runs the Go toolchain on the binding.
 fn goCommand(b: *std.Build, run: *std.Build.Step.Run, committed: *std.Build.Step) void {
     run.setCwd(b.path("bindings/go"));
@@ -1632,22 +1647,23 @@ fn addCapi(
     const go_test = addQuietCommand(b, &.{
         "sh",
         "-c",
-        \\set -e
-        \\dir() { (cd "$(dirname "$1")" && pwd); }
-        \\export CGO_LDFLAGS="-L$(dir "$2")"
-        \\out=$(gofmt -l .)
-        \\if [ -n "$out" ]; then echo "gofmt: $out" >&2; exit 1; fi
-        \\go vet ./...
-        \\cover=$(mktemp)
-        \\hand=$(mktemp)
-        \\trap 'rm -f "$cover" "$hand"' EXIT
-        \\go test -race -count=1 -shuffle=on -coverprofile="$cover" ./...
-        \\grep -v '/enums_gen\.go:' "$cover" >"$hand"
-        \\total=$(go tool cover -func="$hand" | awk '/^total:/ { sub("%", "", $3); print $3 }')
-        \\if ! awk -v t="$total" -v min="$1" 'BEGIN { exit !(t >= min) }'; then
-        \\  echo "Go statement coverage $total% is under $1%" >&2; exit 1
-        \\fi
-        \\CGO_LDFLAGS="-L$(dir "$3")" go test -tags issuez_debug -count=1 -run '^Fuzz' ./issuez
+        go_lib_dir ++
+            \\set -e
+            \\export CGO_LDFLAGS="-L$(lib_dir "$2")"
+            \\out=$(gofmt -l .)
+            \\if [ -n "$out" ]; then echo "gofmt: $out" >&2; exit 1; fi
+            \\go vet ./...
+            \\cover=$(mktemp)
+            \\hand=$(mktemp)
+            \\trap 'rm -f "$cover" "$hand"' EXIT
+            \\go test -race -count=1 -shuffle=on -coverprofile="$cover" ./...
+            \\grep -v '/enums_gen\.go:' "$cover" >"$hand"
+            \\total=$(go tool cover -func="$hand" | awk '/^total:/ { sub("%", "", $3); print $3 }')
+            \\if ! awk -v t="$total" -v min="$1" 'BEGIN { exit !(t >= min) }'; then
+            \\  echo "Go statement coverage $total% is under $1%" >&2; exit 1
+            \\fi
+            \\CGO_LDFLAGS="-L$(lib_dir "$3")" \
+            \\    go test -tags issuez_debug -count=1 -run '^Fuzz' ./issuez
         ,
         "sh",
         "95",
@@ -1666,12 +1682,13 @@ fn addCapi(
     const go_fuzz = b.addSystemCommand(&.{
         "sh",
         "-c",
-        \\set -e
-        \\CGO_LDFLAGS="-L$(cd "$(dirname "$2")" && pwd)"
-        \\export CGO_LDFLAGS
-        \\for f in FuzzParseOID FuzzSnapshotUnmarshal FuzzEditValidate; do
-        \\  go test -tags issuez_debug -run '^$' -fuzz "^$f\$" -fuzztime "$1" ./issuez
-        \\done
+        go_lib_dir ++
+            \\set -e
+            \\CGO_LDFLAGS="-L$(lib_dir "$2")"
+            \\export CGO_LDFLAGS
+            \\for f in FuzzParseOID FuzzSnapshotUnmarshal FuzzEditValidate; do
+            \\  go test -tags issuez_debug -run '^$' -fuzz "^$f\$" -fuzztime "$1" ./issuez
+            \\done
         ,
         "sh",
         fuzz_time,
@@ -1689,15 +1706,16 @@ fn addCapi(
     const go_e2e = addQuietCommand(b, &.{
         "sh",
         "-c",
-        \\set -e
-        \\# go test runs in the package's directory: absolute paths only.
-        \\abs() { (cd "$(dirname "$1")" && printf '%s/%s' "$(pwd)" "$(basename "$1")"); }
-        \\CGO_LDFLAGS="-L$(dirname "$(abs "$1")")"
-        \\ISSUEZ_GIT_ISSUE=$(abs "$2")
-        \\ISSUEZ_UPSTREAM=${3:+$(abs "$3")}
-        \\export CGO_LDFLAGS ISSUEZ_GIT_ISSUE ISSUEZ_UPSTREAM
-        \\go vet -tags e2e ./issuez/e2e/...
-        \\go test -tags e2e -count=1 ./issuez/e2e/...
+        go_lib_dir ++
+            \\set -e
+            \\# go test runs in the package's directory: absolute paths only.
+            \\abs() { (cd "$(dirname "$1")" && printf '%s/%s' "$(pwd)" "$(basename "$1")"); }
+            \\CGO_LDFLAGS="-L$(lib_dir "$1")"
+            \\ISSUEZ_GIT_ISSUE=$(abs "$2")
+            \\ISSUEZ_UPSTREAM=${3:+$(abs "$3")}
+            \\export CGO_LDFLAGS ISSUEZ_GIT_ISSUE ISSUEZ_UPSTREAM
+            \\go vet -tags e2e ./issuez/e2e/...
+            \\go test -tags e2e -count=1 ./issuez/e2e/...
         ,
         "sh",
     });

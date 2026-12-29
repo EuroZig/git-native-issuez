@@ -1472,9 +1472,7 @@ fn forgeIssueCount(sb: *Sandbox, bin: []const u8) !usize {
 fn forgeCommentCount(sb: *Sandbox, bin: []const u8) !usize {
     const arena = sb.allocator();
     const out = try shared.exec(arena, sb.root, &.{
-        "sh",
-        "-c",
-        try std.fmt.allocPrint(arena, "cat {s}/db/comments/*.json | jq -s 'add | length'", .{bin}),
+        "sh", "-c", "cat \"$1\"/db/comments/*.json | jq -s 'add | length'", "sh", bin,
     }, &sb.env);
     return std.fmt.parseInt(usize, std.mem.trim(u8, out.stdout, " \n"), 10);
 }
