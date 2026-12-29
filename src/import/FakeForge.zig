@@ -54,6 +54,9 @@ sub_issues: bool = true,
 max_kids: ?usize = null,
 /// Comment bodies it takes (GitHub: 65536 characters); null: any.
 max_body: ?usize = null,
+/// A reaction the instance doesn't allow (Forgejo's `[ui] REACTIONS`):
+/// adding it answers 403.
+refused_reaction: ?[]const u8 = null,
 /// Writes to this issue answer 403: its author blocked the account
 /// (Forgejo), say.
 forbidden: ?u64 = null,
@@ -382,12 +385,20 @@ pub fn reactions(
 ) Error![]const contract.Reaction {
     _ = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    if (!hasComment(i, comment)) return self.notFound();
     var out: std.ArrayList(contract.Reaction) = .empty;
     for (i.reactions.items) |r| if (r.comment == comment) try out.append(arena, .{
         .content = r.content,
         .user = named(r.login),
     });
     return out.items;
+}
+
+/// The issue's own (null), or a comment it has.
+fn hasComment(i: *const Issue, comment: ?u64) bool {
+    const id = comment orelse return true;
+    for (i.comments.items) |c| if (c.id == id and !c.deleted) return true;
+    return false;
 }
 
 /// A reaction by `login`, as the forge's UI makes one.
@@ -412,6 +423,11 @@ pub fn react(
     _ = arena;
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    if (!hasComment(i, comment)) return self.notFound();
+    if (self.refused_reaction) |x| if (std.mem.eql(u8, x, content)) {
+        self.last_problem = "reaction not allowed";
+        return error.Forbidden;
+    };
     for (i.reactions.items) |r| if (r.comment == comment and std.mem.eql(u8, r.content, content) and
         std.mem.eql(u8, r.login, self.account.login)) return;
     try i.reactions.append(self.gpa, .{

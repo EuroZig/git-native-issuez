@@ -165,8 +165,9 @@ pub const Failure = struct {
     number: ?u64,
     err: anyerror,
     problem: []const u8,
-    /// A relation the forge refused (`LinkWrite`); retried next run.
-    relation: bool = false,
+    /// One item the forge refused (a relation, a reaction): the rest
+    /// landed, and it is sent again next run.
+    refused: bool = false,
 };
 
 /// Issue `number` there gets (`add`) or loses `other` as a blocker or
@@ -1368,7 +1369,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .err = err,
                             .problem = problem,
                             // The forge's no to this link, not a login or network failure.
-                            .relation = refusal(err),
+                            .refused = refusal(err),
                         });
                         continue;
                     }
@@ -1415,9 +1416,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return has(now, w.other) == add;
         }
 
+        /// The forge's no to one item, not a login, network or limit.
         fn refusal(err: anyerror) bool {
             return switch (err) {
-                error.Rejected, error.BadResponse, error.NotFound => true,
+                error.Rejected, error.BadResponse, error.NotFound, error.Forbidden => true,
                 else => false,
             };
         }
@@ -1481,7 +1483,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     false;
                 if (remote == null and ctx.since[i] != null and comments == null and same_here and
                     !ctx.examined[i].contains(h.id)) continue;
-                try syncIssueReactions(ctx, i, h, number, snap, account, comments);
+                // One issue's failure is its own; the next run tries it
+                // again. The budget, a rate limit, the network end them.
+                syncIssueReactions(ctx, i, h, number, snap, account, comments) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try failure(ctx, i, number, err);
+                    if (refusal(err)) continue;
+                    break;
+                };
                 snap.hub_reactions = hub_print;
                 if (remote) |r| snap.reaction_total = r.reactions;
                 wrote = true;
@@ -1536,7 +1545,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
             const r = forge.repository();
-            const oid_of = try commentOids(arena, r, h.comments);
+            // A comment deleted here is deleted or hidden there.
+            var live: std.ArrayList(issue_model.Comment) = .empty;
+            for (h.comments) |c| if (!c.deleted and !c.purged) try live.append(arena, c);
+            const oid_of = try commentOids(arena, r, live.items);
             // Which targets: the issue, comments with reactions here, seen
             // before, or flagged by the pull.
             var targets: std.ArrayList(u64) = .empty;
@@ -1556,7 +1568,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (targets.items) |cid| {
                 const comment: ?u64 = if (cid == 0) null else cid;
                 const target_oid: ?Oid = if (cid == 0) null else oid_of.get(cid).?;
-                const remote = try forge.reactions(arena, number, comment);
+                const remote = forge.reactions(arena, number, comment) catch |err| switch (err) {
+                    // Deleted there: its reactions with it.
+                    error.NotFound => continue,
+                    else => |e| return e,
+                };
                 var others: std.ArrayList(ic.Reaction) = .empty;
                 var mine: std.ArrayList([]const u8) = .empty;
                 for (remote) |x| {
@@ -1623,10 +1639,22 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     } else false;
                     if (elsewhere == have) continue;
                     try ic.WriteBudget.before(F, &ctx.budgets[i]);
-                    if (elsewhere)
-                        try forge.react(arena, number, comment, content)
+                    const sent = if (elsewhere)
+                        forge.react(arena, number, comment, content)
                     else
-                        try forge.unreact(arena, number, comment, content);
+                        forge.unreact(arena, number, comment, content);
+                    // One it won't take (not allowed there, the author
+                    // blocked the account): the others go.
+                    sent catch |err| {
+                        if (!refusal(err)) return err;
+                        try ctx.failures.append(arena, .{
+                            .target = ctx.self.targets[i].name,
+                            .number = number,
+                            .err = err,
+                            .problem = try arena.dupe(u8, forge.problem()),
+                            .refused = true,
+                        });
+                    };
                 }
             }
             snap.reactions = seen.items;
@@ -3924,6 +3952,37 @@ test "mirror: reactions" {
     try testing.expectEqual(@as(usize, 0), on_cb.reactions.items.len);
 }
 
+test "mirror: a reaction refused there, or on a comment deleted there, fails alone" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(230);
+    const n = try w.gh.openBy("ada", "Nice idea", "");
+    const c = try w.gh.commentBy(n, "bob", "Me too");
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const on_cb = try w.copy(&w.cb, hub.id);
+    // carol likes the comment and the issue; Codeberg doesn't allow hearts.
+    w.cb.refused_reaction = "heart";
+    try w.gh.reactBy(n, c, "carol", "heart");
+    try w.gh.reactBy(n, null, "carol", "rocket");
+    w.gh.get(n).?.updated += 5;
+    for (0..2) |_| {
+        const r = try w.run(.{});
+        try testing.expectEqual(@as(usize, 1), r.failures.len);
+        try testing.expect(r.failures[0].refused);
+        try testing.expectEqual(error.Forbidden, r.failures[0].err);
+        try testing.expectEqual(@as(usize, 1), on_cb.reactions.items.len);
+        try testing.expectEqualStrings("rocket", on_cb.reactions.items[0].content);
+    }
+    // The comment deleted on GitHub: gone here and on Codeberg, its
+    // reactions with it, and nothing fails.
+    for (w.gh.get(n).?.comments.items) |*x| x.deleted = true;
+    w.gh.get(n).?.updated += 5;
+    for (0..2) |_| {
+        try testing.expectEqual(@as(usize, 0), (try w.run(.{ .full = true })).failures.len);
+    }
+}
+
 test "mirror: a token that can't say its account learns it from its writes" {
     var w: World = .{};
     defer w.fx.deinit();
@@ -4135,7 +4194,7 @@ test "mirror: a relation there already, or gone already, is done; a refused one 
     for (0..2) |_| {
         const refused = try w.run(.{});
         try testing.expectEqual(@as(usize, 1), refused.failures.len);
-        try testing.expect(refused.failures[0].relation);
+        try testing.expect(refused.failures[0].refused);
         try testing.expectEqual(error.Rejected, refused.failures[0].err);
         try testing.expectEqual(@as(usize, 0), w.gh.get(a).?.kids.items.len);
     }

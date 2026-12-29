@@ -163,9 +163,9 @@ pub fn onlyAll(
 }
 
 pub const exit_setup: u8 = 2;
-/// Only relations (blockers, sub-issues) a forge refused failed: the
-/// rest landed, and they are sent again next run. A hook may let it pass.
-pub const exit_relation: u8 = 3;
+/// Only items a forge refused failed (relations, reactions): the rest
+/// landed, and they are sent again next run. A hook may let it pass.
+pub const exit_refused: u8 = 3;
 
 pub const RunFlags = struct {
     dry_run: bool = false,
@@ -651,11 +651,17 @@ pub fn exitOf(result: issuez.mirror.run.Result) u8 {
         if (e == error.RateLimited or e == error.WriteBudget) return common.exit_tempfail;
         return common.exit_error;
     };
-    for (result.failures) |f| if (!f.relation) return common.exit_error;
+    // The write budget or a rate limit in a later phase: as a stop.
+    for (result.failures) |f| if (!f.refused and stopped(f.err)) return common.exit_tempfail;
+    for (result.failures) |f| if (!f.refused) return common.exit_error;
     for (result.pushed) |p| if (p.failures.len > 0) return common.exit_error;
     if (result.held.len > 0) return exit_setup;
-    if (result.failures.len > 0) return exit_relation;
+    if (result.failures.len > 0) return exit_refused;
     return common.exit_ok;
+}
+
+fn stopped(err: anyerror) bool {
+    return err == error.WriteBudget or err == error.RateLimited;
 }
 
 pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFlags) void {
@@ -745,7 +751,7 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         if (result.stopped) |e| if (f.err == e and f.number == null) continue;
         // A problem is " (resets at ...)" to follow the error, or its own words.
         const sep: []const u8 = if (f.problem.len == 0 or f.problem[0] == ' ') "" else ": ";
-        if (f.relation) ctx.err.print("error: {s}: #{d}: a relation refused: {s}{s}{s}\n", .{
+        if (f.refused) ctx.err.print("error: {s}: #{d}: refused: {s}{s}{s}\n", .{
             f.target, f.number orelse 0, @errorName(f.err), sep, f.problem,
         }) catch {} else ctx.err.print("error: {s}: {s}{s}{s}\n", .{
             f.target, @errorName(f.err), sep, f.problem,
@@ -821,8 +827,8 @@ pub fn resultFields(
     for (result.failures) |f| {
         try s.beginObject();
         try failureFields(s, "target", f.target, f.number, f.err, f.problem);
-        try s.objectField("relation");
-        try s.write(f.relation);
+        try s.objectField("refused");
+        try s.write(f.refused);
         try s.endObject();
     }
     try s.endArray();
@@ -1282,25 +1288,32 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
     });
 }
 
-test "exitOf: refused relations alone exit 3; any other failure 1" {
+test "exitOf: refused items alone exit 3; the write budget 75; any other failure 1" {
     const Failure = issuez.mirror.run.Failure;
-    const relation: Failure = .{
+    const refused: Failure = .{
         .target = "codeberg",
         .number = 5,
         .err = error.Rejected,
         .problem = "",
-        .relation = true,
+        .refused = true,
     };
-    var other = relation;
-    other.relation = false;
-    try std.testing.expectEqual(exit_relation, exitOf(.{
+    var other = refused;
+    other.refused = false;
+    var budget = other;
+    budget.err = error.WriteBudget;
+    try std.testing.expectEqual(exit_refused, exitOf(.{
         .pulled = &.{},
         .pushed = &.{},
-        .failures = &.{relation},
+        .failures = &.{refused},
+    }));
+    try std.testing.expectEqual(common.exit_tempfail, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{ refused, budget },
     }));
     try std.testing.expectEqual(common.exit_error, exitOf(.{
         .pulled = &.{},
         .pushed = &.{},
-        .failures = &.{ relation, other },
+        .failures = &.{ refused, other },
     }));
 }

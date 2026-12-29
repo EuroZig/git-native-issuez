@@ -10,11 +10,12 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
-- `git issue sync` exits with 3 when only relations (blockers,
-  sub-issues) a forge refused failed: everything else landed and the next
-  run sends them again, so a pre-push hook can let 3 pass. `--json`:
-  `relation` on each of `failures`, and `links`, the relation writes sent.
-  Library: `mirror.run.Failure.relation`, `Result.links`, `LinkWrite`.
+- `git issue sync` exits with 3 when only items a forge refused failed
+  (relations: blockers, sub-issues; reactions): everything else landed and
+  the next run sends them again, so a pre-push hook can let 3 pass.
+  `--json`: `refused` on each of `failures`, and `links`, the relation
+  writes sent. Library: `mirror.run.Failure.refused`, `Result.links`,
+  `LinkWrite`.
 - `git issue sync --dry-run` lists the relation writes it would send
   (`codeberg: #12 parent of #14`); before, it showed none. Relations
   changed on a forge come in first, and the preview leaves those issues
@@ -62,6 +63,16 @@ versions may change the library API; the on-disk format only ever grows (see
   the next run list everything, which takes the delete or transfer in;
   before, the push failed every run until the daily full listing
   (f0c417d).
+- Reactions on a comment deleted or hidden there are no longer read: the
+  forge's 404 stopped the reactions of that whole forge, every run
+  (ea321fc). A reaction the forge refuses (one the instance doesn't
+  allow, an author who blocked the account) fails alone, exit 3, and the
+  rest of the issue's and the other issues' reactions go; before, it
+  ended that forge's reactions and lost what the run had recorded
+  (a6a34e7).
+- The write budget or a rate limit running out after the push (among
+  relations or reactions) exits 75, as at any other point; before, 1
+  (1f52cd8).
 
 ## [0.9.1] - 2026-12-21
 
