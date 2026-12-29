@@ -19,8 +19,9 @@
 //! name one paired with another catalog milestone has there (two clones
 //! each made one, or a retired one's) goes as `v2 (2)`, `v2 (3)`, ..., the
 //! first title free there, on every forge alike. The snapshot keeps the
-//! title sent, and a title that is the name or such a form of it is the
-//! name's: nothing is sent for it, and nothing renamed here.
+//! title sent, and while another catalog milestone has the name, such a
+//! form of it is the name's (`titled`): nothing is sent for it, and nothing
+//! renamed here. With the name to itself, `v2 (2)` is another name.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -47,7 +48,14 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             dry_run: bool = false,
         };
 
-        pub const Failure = struct { target: usize, err: anyerror };
+        pub const Failure = struct {
+            target: usize,
+            err: anyerror,
+            /// The forge's words, after the milestone's name.
+            problem: []const u8,
+            /// The forge refused this milestone (422); the others went.
+            refused: bool = false,
+        };
         /// A write a dry run leaves, in words.
         pub const Planned = struct { target: usize, what: []const u8 };
 
@@ -97,18 +105,30 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             for (targets, 0..) |t, i| {
                 remote[i] = t.forge.milestones(arena) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try failures.append(arena, .{ .target = i, .err = err });
+                    try failures.append(arena, .{
+                        .target = i,
+                        .err = err,
+                        .problem = try arena.dupe(u8, t.forge.problem()),
+                    });
                     continue;
                 };
                 try pullOne(arena, cat, targets, i, remote[i].?, &out);
             }
             // Out.
-            for (targets, 0..) |_, i| {
+            for (targets, 0..) |t, i| {
                 const there = remote[i] orelse continue;
-                for (try cat.list(arena)) |m| {
-                    pushOne(arena, targets, i, m, there, &out) catch |err| {
+                const all = try cat.list(arena);
+                for (all) |m| {
+                    pushOne(arena, targets, i, all, m, there, &out) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
-                        try failures.append(arena, .{ .target = i, .err = err });
+                        try failures.append(arena, .{
+                            .target = i,
+                            .err = err,
+                            .problem = try std.fmt.allocPrint(arena, "milestone {s}: {s}", .{
+                                m.name, t.forge.problem(),
+                            }),
+                            .refused = err == error.Rejected,
+                        });
                         // One the forge refuses is its own; the budget, a
                         // rate limit, the network end that forge's.
                         switch (err) {
@@ -200,7 +220,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
         ) ?Hub {
             var first: ?Hub = null;
             for (all) |m| {
-                const named = if (exact) std.mem.eql(u8, m.name, title) else fits(m.name, title);
+                const named = if (exact) std.mem.eql(u8, m.name, title) else titled(all, m, title);
                 if (!named or st.milestoneOf(m.id) != null) continue;
                 if (stateOf(m.status) == state) return m;
                 // A retired one only as closed there: an open one is new.
@@ -264,9 +284,10 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 const desc = std.mem.trim(u8, r.description, " \t\r\n");
                 const hub_due = try dueText(arena, h.due);
                 if (!std.mem.eql(u8, r.title, snap.title)) {
-                    if (theirs or fits(h.name, snap.title)) {
-                        // `v2 (2)` there is still the name `v2` here.
-                        if (!fits(h.name, r.title)) {
+                    if (theirs or titled(all, h, snap.title)) {
+                        // `v2 (2)` there is still the name `v2` here, while
+                        // another has it too.
+                        if (!titled(all, h, r.title)) {
                             spec.name = r.title;
                             any = true;
                         }
@@ -379,6 +400,7 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             arena: Allocator,
             targets: []const Target,
             i: usize,
+            all: []const Hub,
             m: Hub,
             there: []const ic.Milestone,
             out: *Outcome,
@@ -394,12 +416,12 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             // Its name there, else a title that is it (`v2 (2)`).
             if (st.milestoneOf(m.id) == null) pair: for ([_]bool{ true, false }) |exact| {
                 for (there) |r| {
-                    const titled = if (exact)
+                    const its = if (exact)
                         std.mem.eql(u8, r.title, m.name)
                     else
-                        fits(m.name, r.title);
+                        titled(all, m, r.title);
                     // A retired one only as closed there, as in the pull.
-                    const named = titled and
+                    const named = its and
                         (r.state == stateOf(m.status) or m.status != .retired);
                     if (!named or byId(st, r.id) != null) continue;
                     try st.milestones.append(arena, snapOf(m.id, r));
@@ -434,9 +456,13 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             };
             var p: ic.MilestonePatch = .{};
             var any = false;
-            if (!fits(m.name, snap.title)) {
-                p.title = try freeTitle(arena, st, there, m.id, m.name);
-                any = true;
+            if (!titled(all, m, snap.title)) {
+                // Still `v2 (2)` while the other's rename there is to come.
+                const title = try freeTitle(arena, st, there, m.id, m.name);
+                if (!std.mem.eql(u8, title, snap.title)) {
+                    p.title = title;
+                    any = true;
+                }
             }
             if (!std.mem.eql(u8, &snap.description, &fingerprint(desc))) {
                 p.description = desc;
@@ -491,6 +517,22 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             };
         }
     };
+}
+
+/// `title` is `m`'s on a forge: its name, or `name (n)` when another catalog
+/// milestone (a retired one too) has the name, which is what makes one.
+/// Else a `Sprint (2)` there is no `Sprint` of the catalog.
+fn titled(
+    all: []const milestone_mod.Milestone,
+    m: milestone_mod.Milestone,
+    title: []const u8,
+) bool {
+    if (std.mem.eql(u8, m.name, title)) return true;
+    if (!fits(m.name, title)) return false;
+    for (all) |o| {
+        if (!std.mem.eql(u8, o.id, m.id) and std.mem.eql(u8, o.name, m.name)) return true;
+    }
+    return false;
 }
 
 /// `title` is `name`, or `name (n)` for an n from 2 on.

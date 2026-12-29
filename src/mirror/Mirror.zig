@@ -1072,7 +1072,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 };
             }
             const out = try S.run(arena, ctx.self.repo, ts);
-            for (out.failures) |f| try failure(ctx, f.target, null, f.err);
+            for (out.failures) |f| try ctx.failures.append(arena, .{
+                .target = ctx.self.targets[f.target].name,
+                .number = null,
+                .err = f.err,
+                .problem = f.problem,
+                .refused = f.refused,
+            });
             for (out.planned.items) |p| try ctx.planned.append(arena, .{
                 .target = ctx.self.targets[p.target].name,
                 .what = p.what,
@@ -4476,6 +4482,60 @@ test "mirror: a label the hub can't take, from a forge, is left there; the issue
     const labels = (try w.repo.find(w.arena, hub.id)).?.labels;
     try testing.expectEqual(@as(usize, 1), labels.len);
     try testing.expectEqualStrings("ok", labels[0]);
+}
+
+test "mirror: a milestone a forge refuses is a refusal, named; the others go" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(252);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    _ = try cat.create(w.arena, .{ .name = "bad" }, .{});
+    _ = try cat.create(w.arena, .{ .name = "good" }, .{});
+    w.gh.refused_milestone = "bad";
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expect(r.failures[0].refused);
+    try testing.expectEqualStrings("milestone bad: title refused", r.failures[0].problem);
+    try testing.expect(w.gh.milestoneBy("good") != null);
+    try testing.expectEqual(@as(usize, 2), w.cb.ms.items.len);
+}
+
+test "mirror: `Sprint (2)` is a name of its own while one milestone has `Sprint`" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(253);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    // Renamed here to the bare name, and there to a numbered one: both go.
+    const s = try cat.create(w.arena, .{ .name = "Sprint (2)" }, .{});
+    _ = try w.run(.{});
+    _ = try cat.edit(w.arena, s.id, .{ .name = "Sprint" }, .{});
+    _ = try w.run(.{});
+    for ([_]*FakeForge{ &w.gh, &w.cb }) |f| {
+        try testing.expectEqualStrings("Sprint", f.ms.items[0].title);
+    }
+    try w.gh.editMilestone(w.arena, w.gh.ms.items[0].id, .{ .title = "Sprint (3)" });
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Sprint (3)", (try cat.find(w.arena, s.id)).?.name);
+    try testing.expectEqualStrings("Sprint (3)", w.cb.ms.items[0].title);
+    // A forge's `Release (2)` isn't this repository's new `Release`.
+    _ = try cat.create(w.arena, .{ .name = "Release", .description = "ours" }, .{});
+    _ = try w.gh.createMilestone(w.arena, .{ .title = "Release (2)", .description = "theirs" });
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("theirs", w.gh.milestoneBy("Release (2)").?.description);
+    try testing.expectEqualStrings("ours", w.gh.milestoneBy("Release").?.description);
+    try testing.expectEqual(@as(usize, 3), (try cat.list(w.arena)).len);
+    try w.quiet();
+    // Two of one name, and the first renamed: the second gets it there.
+    const first = try cat.create(w.arena, .{ .name = "v2" }, .{});
+    const second = try cat.create(w.arena, .{ .name = "v2", .allow_taken_name = true }, .{});
+    _ = try w.run(.{});
+    try testing.expect(w.gh.milestoneBy("v2 (2)") != null);
+    _ = try cat.edit(w.arena, first.id, .{ .name = "v1.9" }, .{});
+    for (0..2) |_| _ = try w.run(.{});
+    try testing.expect(w.gh.milestoneBy("v1.9") != null and w.gh.milestoneBy("v2") != null);
+    try testing.expect(w.gh.milestoneBy("v2 (2)") == null);
+    try testing.expectEqualStrings("v2", (try cat.find(w.arena, second.id)).?.name);
+    try w.quiet();
 }
 
 test "mirror: two milestones with one name go as v2 and v2 (2), and stay so" {

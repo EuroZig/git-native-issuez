@@ -65,6 +65,8 @@ max_upload: ?usize = null,
 /// A reaction the instance doesn't allow (Forgejo's `[ui] REACTIONS`):
 /// adding it answers 403.
 refused_reaction: ?[]const u8 = null,
+/// A milestone title it refuses (422).
+refused_milestone: ?[]const u8 = null,
 /// Writes to this issue answer 403: its author blocked the account
 /// (Forgejo), say.
 forbidden: ?u64 = null,
@@ -600,6 +602,10 @@ pub fn createMilestone(
 ) Error!contract.Milestone {
     _ = arena;
     const call = try self.before();
+    if (self.refused_milestone) |x| if (std.mem.eql(u8, x, p.title.?)) {
+        self.last_problem = "title refused";
+        return error.Rejected;
+    };
     // GitHub: a title it has is 422 `already_exists`.
     if (self.repo.forge == .github and self.milestoneBy(p.title.?) != null) {
         self.last_problem = "already_exists";
