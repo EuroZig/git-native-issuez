@@ -8,7 +8,7 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-29
+## [0.10.0] - 2026-12-30
 
 A sync no longer fails every run because of one thing a forge refuses
 (4748a2c, and a review of the GitHub and Forgejo code after it, 81c5e0e,

@@ -16,7 +16,7 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
-# [v0.10.0]($section.id('v0.10.0').data('date','2026-12-29'))
+# [v0.10.0]($section.id('v0.10.0').data('date','2026-12-30'))
 
 - **One refused item no longer fails every sync:** what a forge refuses
   for good (a reaction, an image, a sub-issue, a milestone) fails alone,
