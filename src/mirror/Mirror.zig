@@ -4617,6 +4617,34 @@ test "mirror: a dry run lists what goes from forge to forge, reactions, images, 
     try testing.expectEqual(@as(usize, 1), created);
 }
 
+test "mirror: a due date cleared here: Forgejo keeps its own, and it doesn't come back" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(238);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    const ms = try cat.create(w.arena, .{
+        .name = "v1.0",
+        .due = fields_fmt.Date.parse("2026-12-01"),
+    }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    _ = try cat.edit(w.arena, ms.id, .{ .due = .clear }, .{});
+    _ = try w.run(.{});
+    try testing.expect(w.gh.milestoneBy("v1.0").?.due == null);
+    // Forgejo's API can't clear it: there it stays, here it's gone.
+    try testing.expectEqualStrings("2026-12-01", w.cb.milestoneBy("v1.0").?.due.?);
+    try testing.expect((try cat.find(w.arena, ms.id)).?.due == null);
+    try w.quiet();
+    try testing.expect((try cat.find(w.arena, ms.id)).?.due == null);
+    // A date set on Codeberg is a change: here and on GitHub.
+    try w.cb.editMilestone(w.arena, w.cb.milestoneBy("v1.0").?.id, .{ .due = "2027-02-01" });
+    _ = try w.run(.{});
+    const due = (try cat.find(w.arena, ms.id)).?.due.?;
+    try testing.expectEqualStrings("2027-02-01", try std.fmt.allocPrint(w.arena, "{f}", .{due}));
+    try testing.expectEqualStrings("2027-02-01", w.gh.milestoneBy("v1.0").?.due.?);
+    try w.quiet();
+}
+
 test "mirror: milestones as objects; renames, due dates, retire" {
     var w: World = .{};
     defer w.fx.deinit();

@@ -10,6 +10,16 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
+- Milestone names stay apart (b738c29): `git issue milestone create`, a
+  rename with `edit --name`, and `reopen` or `complete` of a retired
+  milestone are refused when an open or completed milestone has that name
+  (byte for byte, case included; a retired one's name is free). Two that
+  clones made each and a merge brought together stay valid; `git issue
+  fsck` notes them. Library: `error.MilestoneNameTaken`,
+  `milestone.nameTaken`, `Catalog.CreateSpec.allow_taken_name`, fsck event
+  `milestone_name`; C API `ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN` and
+  `ISSUEZ_FSCK_MILESTONE_NAME`, Go `ProblemMilestoneNameTaken` and
+  `FsckMilestoneName`.
 - `git issue sync` exits with 3 when only items a forge refused failed
   (blockers, sub-issues, reactions, images): everything else landed and
   the next run sends them again, so a pre-push hook can let 3 pass.
@@ -116,6 +126,17 @@ versions may change the library API; the on-disk format only ever grows (see
 - `git issue send`: a reaction Forgejo has already (a send that stopped
   after Forgejo took it) is read back there and done; Forgejo answers it
   with 500, which failed every send (a3f1fb8).
+- Two catalog milestones with one name, or one named like a retired
+  milestone closed on the forge, made GitHub refuse the second every sync
+  (422 `already_exists`), and a rename onto a title GitHub has failed the
+  same way (b738c29). Such a milestone now goes as `v2 (2)`, `v2 (3)`, …,
+  the first title free there, on every forge; its issues name that title
+  there, the next run sends nothing, and the milestone keeps its name
+  here. A forge's two milestones with one title come in as two.
+- A due date cleared here no longer comes back from Forgejo, whose API
+  can't clear one (checked): Forgejo keeps its date, the mirror's state
+  says so, and neither the pull nor the push takes it for a change; a date
+  set there later comes in (93f421c).
 
 ## [0.9.1] - 2026-12-21
 

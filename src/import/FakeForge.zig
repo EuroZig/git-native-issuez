@@ -623,7 +623,12 @@ fn patchMilestone(self: *FakeForge, m: *contract.Milestone, p: contract.Mileston
         m.title = new;
     };
     if (p.description) |d| m.description = try self.gpa.dupe(u8, d);
-    if (p.due) |d| m.due = if (d.len == 0) null else try self.gpa.dupe(u8, d);
+    // Forgejo can't clear a due date: it keeps it.
+    if (p.due) |d| if (d.len > 0) {
+        m.due = try self.gpa.dupe(u8, d);
+    } else if (self.repo.forge == .github) {
+        m.due = null;
+    };
     if (p.state) |s| m.state = s;
     m.updated = self.tick();
 }

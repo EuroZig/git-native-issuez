@@ -251,7 +251,9 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                     }
                 }
                 const old_title = snap.title;
+                const kept = snap.kept_due and eqlOpt(r.due, snap.due);
                 snap.* = snapOf(snap.uuid, r);
+                snap.kept_due = kept;
                 out.changed[i] = true;
                 // Its issues there show the new title, edited here or not.
                 if (!std.mem.eql(u8, old_title, r.title))
@@ -363,7 +365,9 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 p.description = desc;
                 any = true;
             }
-            if (!eqlOpt(snap.due, due)) {
+            // Cleared here, the date Forgejo keeps is no change.
+            const kept = due == null and snap.kept_due;
+            if (!eqlOpt(snap.due, due) and !kept) {
                 p.due = due orelse "";
                 any = true;
             }
@@ -376,13 +380,19 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             try forge.editMilestone(arena, snap.id, p);
             out.forge_writes += 1;
             const old_title = snap.title;
+            // Forgejo can't clear a due date (checked: `due_on: null` and a
+            // zero time keep it): its own stays, apart from the catalog's.
+            const keeps = due == null and (kept or
+                (p.due != null and forge.repository().forge != .github));
+            const old_due = snap.due;
             snap.* = .{
                 .uuid = m.id,
                 .id = snap.id,
                 .title = p.title orelse old_title,
                 .description = fingerprint(desc),
-                .due = due,
+                .due = if (keeps) old_due else due,
                 .state = want_state,
+                .kept_due = keeps,
             };
             out.changed[i] = true;
             if (p.title) |new| try renamedOn(arena, targets[i].state, old_title, new);

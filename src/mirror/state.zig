@@ -42,7 +42,8 @@
 //! `rel`: an issue's blockers and sub-issues there, by number (`-` for
 //! none), with its `updated` and the forge's count of them when seen.
 //! `ms`: a catalog milestone and its milestone there (ID, title,
-//! description fingerprint, due date or `-`, state). `img`: an attachment
+//! description fingerprint, due date or `-`, state, and `kept` when the
+//! forge keeps a date the catalog cleared). `img`: an attachment
 //! here and its URL there, uploaded or downloaded; `noimg`: an image
 //! there that can't be one here (too large, not an image). `noduplicate`:
 //! the forge refused `duplicate` as a close's reason (an older GitHub
@@ -194,6 +195,9 @@ pub const Milestone = struct {
     description: Fingerprint,
     due: ?[]const u8 = null,
     state: ic.State = .open,
+    /// `due` is the forge's, which it keeps though the catalog's has none:
+    /// Forgejo can't clear a due date.
+    kept_due: bool = false,
 };
 
 /// An attachment here and the same image there.
@@ -535,8 +539,9 @@ pub const State = struct {
             }
         }
         for (s.milestones.items) |m| {
-            try w.print("ms {s} {d} {f} {s} {s} {t}\n", .{
-                m.uuid, m.id, enc(m.title), m.description, m.due orelse "-", m.state,
+            try w.print("ms {s} {d} {f} {s} {s} {t}{s}\n", .{
+                m.uuid,           m.id,    enc(m.title),                    m.description,
+                m.due orelse "-", m.state, if (m.kept_due) " kept" else "",
             });
         }
         for (s.images.items) |m| try w.print("img {s} {f}\n", .{ m.uuid, enc(m.url) });
@@ -680,6 +685,7 @@ pub const State = struct {
                 const due = words.next() orelse return error.InvalidState;
                 const st = std.meta.stringToEnum(ic.State, words.next() orelse "") orelse
                     return error.InvalidState;
+                const kept = std.mem.eql(u8, words.next() orelse "", "kept");
                 try s.milestones.append(arena, .{
                     .uuid = uuid,
                     .id = id,
@@ -687,6 +693,7 @@ pub const State = struct {
                     .description = description,
                     .due = if (std.mem.eql(u8, due, "-")) null else try arena.dupe(u8, due),
                     .state = st,
+                    .kept_due = kept,
                 });
             } else if (std.mem.eql(u8, key, "img")) {
                 const uuid = try arena.dupe(u8, words.next() orelse return error.InvalidState);
