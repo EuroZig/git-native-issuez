@@ -3179,7 +3179,9 @@ const World = struct {
         w.gh.repo = .{ .forge = .github, .host = "github.com", .owner = "acme", .name = "app" };
         w.cb = .init(w.arena);
         w.cb.can_delete = true;
-        // Forges' clocks run ahead of the hub's start, as real time does.
+        // Forgejo has no sub-issues: a parent depends on its child.
+        w.cb.sub_issues = false;
+            // Forges' clocks run ahead of the hub's start, as real time does.
         w.gh.clock = 1_800_000_000;
         w.cb.clock = 1_800_000_000;
         w.targets = .{
@@ -4203,7 +4205,6 @@ test "mirror: sub-issues and blockers; on Forgejo a parent depends on its child"
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(59);
-    w.cb.sub_issues = false;
     const a = try w.gh.openBy("ada", "Epic", "");
     const b = try w.gh.openBy("ada", "Blocked", "");
     const c = try w.gh.openBy("ada", "Step", "");
@@ -4258,7 +4259,6 @@ test "mirror: Forgejo blockers imported, then parented here, keep their dependen
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(227);
-    w.cb.sub_issues = false;
     const e = try w.cb.openBy("ada", "Epic", "");
     const a = try w.cb.openBy("ada", "Step A", "");
     const b = try w.cb.openBy("ada", "Step B", "");
@@ -4568,7 +4568,6 @@ test "mirror: closed before its blocker, it waits on Forgejo, refused; the rest 
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(234);
-    w.cb.sub_issues = false;
     const step = try w.repo.create(w.arena, .{ .title = "Step" }, .{});
     const epic = try w.repo.create(w.arena, .{
         .title = "Epic",
@@ -4788,7 +4787,6 @@ test "mirror: deleted here with an open dependency, Forgejo keeps it open with t
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(239);
-    w.cb.sub_issues = false;
     w.cb.delete_forbidden = true;
     const step = try w.repo.create(w.arena, .{ .title = "Step" }, .{});
     const doomed = try w.repo.create(w.arena, .{

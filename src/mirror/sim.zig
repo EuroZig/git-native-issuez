@@ -283,6 +283,12 @@ const World = struct {
                     x.target, x.err, x.problem,
                 });
             }
+            // A close Forgejo holds is refused, by design; nothing else.
+            for (r.pushed) |p| for (p.failures) |x| if (!x.refused) {
+                return broke(error.NotConverged, "a clean push failed: {s} {t} {s}", .{
+                    p.target, x.err, x.problem,
+                });
+            };
             if (w.writes() == before and applied == 0 and tip == try hubTips(w)) {
                 // The run after a quiet one writes no state either (but for
                 // the time of a full listing, once a day: none due here).
@@ -306,9 +312,14 @@ const World = struct {
         return error.NotQuiet;
     }
 
-    fn openDependency(w: *World, hub: []const HubIssue, h: HubIssue) bool {
+    /// An open blocker or child of `h` on forge `f`: Forgejo holds its close.
+    fn openDependency(w: *World, f: *FakeForge, hub: []const HubIssue, h: HubIssue) bool {
         for (hub) |o| {
             if (o.deleted or w.repo.isDone(o)) continue;
+            const there = for (o.provider_ids) |pid| {
+                if (f.repo.numberOf(pid) != null) break true;
+            } else false;
+            if (!there) continue;
             const child = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
             const blocks = for (h.blocked_by) |b| {
                 if (std.mem.eql(u8, b, o.id)) break true;
@@ -370,7 +381,7 @@ const World = struct {
                 // Forgejo holds the close of an issue whose dependencies
                 // (its blockers, its children) are open.
                 const held = closed and copy.state == .open and !f.sub_issues and
-                    openDependency(w, hub, h);
+                    openDependency(w, f, hub, h);
                 if (closed != (copy.state == .closed) and !held)
                     return broke(error.NotConverged, "{s} #{d}: {t}, here closed {}", .{
                         host, n, copy.state, closed,
@@ -514,6 +525,17 @@ pub fn simulate(seed: u64, rounds: u32) !Report {
             _ = try w.runOnly(&.{o});
             report.runs += 1;
         };
+        // A dry run writes nothing: no forge, no issue, no mirror state.
+        {
+            const writes = w.writes();
+            const hub = try World.hubTips(&w);
+            const states = try World.stateTips(&w);
+            _ = try w.runWith(.{ .dry_run = true });
+            report.runs += 1;
+            if (w.writes() != writes or hub != try World.hubTips(&w) or
+                states != try World.stateTips(&w))
+                return broke(error.NotQuiet, "a dry run wrote", .{});
+        }
         // A failure at some call of one forge, before or after its effect.
         const crash = w.rand.uintLessThan(u8, 2) == 0;
         if (crash) {
