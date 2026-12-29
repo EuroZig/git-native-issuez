@@ -163,7 +163,7 @@ pub fn onlyAll(
 }
 
 pub const exit_setup: u8 = 2;
-/// Only items a forge refused failed (relations, reactions): the rest
+/// Only items a forge refused failed (relations, milestones): the rest
 /// landed, and they are sent again next run. A hook may let it pass.
 pub const exit_refused: u8 = 3;
 
@@ -645,20 +645,29 @@ fn visibilityRefuses(
 }
 
 pub fn exitOf(result: issuez.mirror.run.Result) u8 {
-    if (result.stopped) |e|
-        return if (e == error.RateLimited) common.exit_tempfail else common.exit_error;
-    for (result.pushed) |p| if (p.stopped) |e| {
-        if (e == error.RateLimited or e == error.WriteBudget) return common.exit_tempfail;
-        return common.exit_error;
-    };
-    // The write budget or a rate limit in a later phase: as a stop.
-    for (result.failures) |f| if (!f.refused and stopped(f.err)) return common.exit_tempfail;
-    for (result.failures) |f| if (!f.refused) return common.exit_error;
-    var refused = result.failures.len > 0;
-    for (result.pushed) |p| for (p.failures) |f| {
-        if (!f.refused) return common.exit_error;
+    // The write budget or a rate limit, in whatever phase: again later, but
+    // only when nothing else failed.
+    var later = false;
+    var refused = false;
+    if (result.stopped) |e| if (stopped(e)) {
+        later = true;
+    } else return common.exit_error;
+    for (result.failures) |f| if (f.refused) {
         refused = true;
-    };
+    } else if (stopped(f.err)) {
+        later = true;
+    } else return common.exit_error;
+    for (result.pushed) |p| {
+        if (p.stopped) |e| if (stopped(e)) {
+            later = true;
+        } else return common.exit_error;
+        for (p.failures) |f| if (f.refused) {
+            refused = true;
+        } else if (stopped(f.err)) {
+            later = true;
+        } else return common.exit_error;
+    }
+    if (later) return common.exit_tempfail;
     if (result.held.len > 0) return exit_setup;
     if (refused) return exit_refused;
     return common.exit_ok;
@@ -759,10 +768,11 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         if (result.stopped) |e| if (f.err == e and f.number == null) continue;
         // A problem is " (resets at ...)" to follow the error, or its own words.
         const sep: []const u8 = if (f.problem.len == 0 or f.problem[0] == ' ') "" else ": ";
-        if (f.refused) ctx.err.print("error: {s}: #{d}: refused: {s}{s}{s}\n", .{
-            f.target, f.number orelse 0, @errorName(f.err), sep, f.problem,
-        }) catch {} else ctx.err.print("error: {s}: {s}{s}{s}\n", .{
-            f.target, @errorName(f.err), sep, f.problem,
+        const refused: []const u8 = if (f.refused) "refused: " else "";
+        if (f.refused and f.number != null) ctx.err.print("error: {s}: #{d}: {s}{s}{s}{s}\n", .{
+            f.target, f.number.?, refused, @errorName(f.err), sep, f.problem,
+        }) catch {} else ctx.err.print("error: {s}: {s}{s}{s}{s}\n", .{
+            f.target, refused, @errorName(f.err), sep, f.problem,
         }) catch {};
     }
     if (result.stopped) |e| ctx.err.print("error: {s}\nRun it again to go on.\n", .{
@@ -1331,6 +1341,34 @@ test "exitOf: refused items alone exit 3; the write budget 75; any other failure
         .pulled = &.{},
         .pushed = &.{},
         .failures = &.{ refused, other },
+    }));
+    // Again later only when nothing else failed, in whatever phase.
+    const down: issuez.mirror.exporter.Failure = .{
+        .id = "",
+        .number = 5,
+        .err = error.BadResponse,
+        .problem = "",
+    };
+    var spent = down;
+    spent.err = error.WriteBudget;
+    var push: issuez.mirror.exporter.Result = .{
+        .target = "codeberg",
+        .repository = try issuez.import.contract.Repository.parse("forgejo:acme/app"),
+        .done = &.{},
+        .failures = &.{spent},
+        .writes = 0,
+        .stopped = error.WriteBudget,
+    };
+    try std.testing.expectEqual(common.exit_tempfail, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{push},
+        .failures = &.{},
+    }));
+    push.failures = &.{ down, spent };
+    try std.testing.expectEqual(common.exit_error, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{push},
+        .failures = &.{budget},
     }));
     // Held deletes (2) before what was refused (3).
     try std.testing.expectEqual(exit_setup, exitOf(.{
