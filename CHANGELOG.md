@@ -78,6 +78,11 @@ versions may change the library API; the on-disk format only ever grows (see
   Forgejo, which allows attachment types by their extension, refused it
   every run. An image the forge refuses (too large) fails alone, exit 3,
   and the next one goes; before, it ended that forge's uploads (d50d6e7).
+- A label added on a forge that the hub can't take (with a comma, or more
+  than it allows) is left there, as an import leaves it; before, the
+  issue was held and the change failed every run. A comment edited there
+  to text the hub can't take stays as it is here, as a new one does
+  (e77e89a).
 
 ## [0.9.1] - 2026-12-21
 

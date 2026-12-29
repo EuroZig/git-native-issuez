@@ -30,6 +30,7 @@ const state_mod = @import("state.zig");
 const text = @import("text.zig");
 const refs = @import("refs.zig");
 const labels_mod = @import("labels.zig");
+const labels_fmt = @import("../format/labels.zig");
 const core_fmt = @import("../format/core.zig");
 const exporter = @import("Exporter.zig");
 const milestones_mod = @import("milestones.zig");
@@ -2792,17 +2793,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 },
                 .labels => |v| {
                     var add: std.ArrayList([]const u8) = .empty;
-                    for (v.add) |l| if (!contains(issue.labels, l)) try add.append(arena, l);
+                    // One the hub can't take (a comma) is left there, as
+                    // an import leaves it.
+                    for (v.add) |l| if (!contains(issue.labels, l)) {
+                        if (labels_fmt.validate(l)) |_| try add.append(arena, l) else |_| {}
+                    };
                     var remove: std.ArrayList([]const u8) = .empty;
                     if (!hold) for (v.remove) |l| {
                         if (contains(issue.labels, l)) try remove.append(arena, l);
                     };
                     if (add.items.len == 0 and remove.items.len == 0) return;
-                    _ = try repo.edit(arena, c.uuid, .{
+                    _ = repo.edit(arena, c.uuid, .{
                         .add_labels = add.items,
                         .remove_labels = remove.items,
                         .author = author,
-                    }, .{});
+                    }, .{}) catch |err| switch (err) {
+                        // More than the hub takes: as they are here.
+                        error.TooManyLabels, error.InvalidLabel => return,
+                        else => |x| return x,
+                    };
                 },
                 .assignees => |v| {
                     var add: std.ArrayList(fields_fmt.Assignee) = .empty;
@@ -2864,7 +2873,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const low = @min(ctx.states[c.target].last_run, ctx.now);
                     const t_h = std.math.clamp(last_edit, low, ctx.now);
                     if (e.at <= t_h) return keep(pulled);
-                    _ = try repo.commentEvent(arena, c.uuid, .{
+                    // Text the hub can't take, as for a new comment: as it is here.
+                    _ = repo.commentEvent(arena, c.uuid, .{
                         .target = e.oid,
                         .event = .edit,
                         .text = e.text,
@@ -2874,7 +2884,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             "Edit comment on {s}, by its author or someone else",
                             .{ctx.self.targets[c.target].forge.repository().siteName()},
                         ) else null,
-                    }, .{});
+                    }, .{}) catch |err| switch (err) {
+                        error.TooLong, error.InvalidText, error.EmptyText => return,
+                        else => |x| return x,
+                    };
                 },
                 .comment_delete => |oid| {
                     if (!ctx.options.deletions) return;
@@ -4248,6 +4261,25 @@ test "mirror: a write to an issue gone there makes the next run list everything"
     for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
     try testing.expectEqual(@as(usize, 0), r.failures.len);
     try testing.expect((try w.repo.find(w.arena, made.id)).?.deleted);
+}
+
+test "mirror: a label the hub can't take, from a forge, is left there; the issue isn't held" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(232);
+    const n = try w.gh.openBy("ada", "Labelled", "");
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    w.gh.get(n).?.labels = &.{ "a,b", "ok" };
+    w.gh.get(n).?.updated += 5;
+    for (0..2) |_| {
+        const r = try w.run(.{});
+        try testing.expectEqual(@as(usize, 0), r.held.len);
+        try testing.expectEqual(@as(usize, 0), r.failures.len);
+    }
+    const labels = (try w.repo.find(w.arena, hub.id)).?.labels;
+    try testing.expectEqual(@as(usize, 1), labels.len);
+    try testing.expectEqualStrings("ok", labels[0]);
 }
 
 test "mirror: milestones as objects; renames, due dates, retire" {
