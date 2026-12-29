@@ -115,7 +115,13 @@ const Term = struct {
     const Key = enum { word, is, has, no, due };
 };
 
-fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
+/// The terms and their values: room for `parseTerms`.
+const Parsed = struct {
+    terms: [max_terms]Term = undefined,
+    values: filter.Values = .{},
+};
+
+fn parseTerms(text: []const u8, p: *Parsed) []const Term {
     var n: usize = 0;
     var it: filter.Tokens = .{ .text = text };
     while (it.next()) |raw| {
@@ -123,20 +129,19 @@ fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
         var tok = raw;
         const negate = tok.len > 1 and tok[0] == '-';
         if (negate) tok = tok[1..];
-        var term: Term = .{ .negate = negate, .key = .word, .value = filter.unquote(tok) };
+        var key: Term.Key = .word;
+        var value = tok;
         if (std.mem.findScalar(u8, tok, ':')) |colon| {
-            const k = tok[0..colon];
-            const v = filter.unquote(tok[colon + 1 ..]);
-            const eq = std.ascii.eqlIgnoreCase;
-            if (eq(k, "is")) term = .{ .negate = negate, .key = .is, .value = v };
-            if (eq(k, "has")) term = .{ .negate = negate, .key = .has, .value = v };
-            if (eq(k, "no")) term = .{ .negate = negate, .key = .no, .value = v };
-            if (eq(k, "due")) term = .{ .negate = negate, .key = .due, .value = v };
+            for ([_]Term.Key{ .is, .has, .no, .due }) |k| {
+                if (!std.ascii.eqlIgnoreCase(tok[0..colon], @tagName(k))) continue;
+                key = k;
+                value = tok[colon + 1 ..];
+            }
         }
-        out[n] = term;
+        p.terms[n] = .{ .negate = negate, .key = key, .value = p.values.of(value) };
         n += 1;
     }
-    return out[0..n];
+    return p.terms[0..n];
 }
 
 const is_values = [_][]const u8{
@@ -171,8 +176,10 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
     var count: usize = 0;
     var it: filter.Tokens = .{ .text = text };
     while (it.next()) |_| count += 1;
-    var terms_buf: [max_terms]Term = undefined;
-    for (parseTerms(text, &terms_buf)) |t| {
+    var p: Parsed = .{};
+    const terms = parseTerms(text, &p);
+    if (p.values.problem(buf)) |m| return m;
+    for (terms) |t| {
         const ok = switch (t.key) {
             .word => true,
             .is => known(&is_values, t.value),
@@ -203,8 +210,8 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
 /// A likely typo in the filter text: a word like `si:overdue` that no
 /// milestone has. As `filter.hint`; the values are `problem`'s.
 pub fn hint(buf: []u8, milestones: []const Milestone, text: []const u8) ?[]const u8 {
-    var terms_buf: [max_terms]Term = undefined;
-    for (parseTerms(text, &terms_buf)) |t| {
+    var p: Parsed = .{};
+    for (parseTerms(text, &p)) |t| {
         if (t.key != .word) continue;
         const meant = filter.keyMeant(Term.Key, t.value) orelse continue;
         const value = t.value[std.mem.findScalar(u8, t.value, ':').? + 1 ..];
@@ -292,8 +299,8 @@ pub fn rows(
     q: Query,
     data: Data,
 ) Allocator.Error![]const u32 {
-    var terms_buf: [max_terms]Term = undefined;
-    const terms = parseTerms(q.text, &terms_buf);
+    var p: Parsed = .{};
+    const terms = parseTerms(q.text, &p);
     var out: std.ArrayList(u32) = .empty;
     next: for (milestones, 0..) |m, idx| {
         const n: u32 = @intCast(idx);
@@ -411,7 +418,8 @@ pub fn complete(
             }
         }
     }
-    value = filter.unquote(value);
+    const unquoted = filter.unquote(value);
+    value = unquoted.resolve(try arena.alloc(u8, unquoted.inner.len));
     const print = std.fmt.allocPrint;
     var o: filter.Offers = .{ .arena = arena };
     const counted = Count{ .milestones = milestones };
@@ -432,7 +440,7 @@ pub fn complete(
                 const names = try arena.alloc([]const u8, @min(milestones.len, max_completed));
                 for (names, milestones[0..names.len]) |*n, m| n.* = m.name;
                 for (names, milestones[0..names.len]) |name, m| {
-                    const typed = try filter.writable(arena, "", name, true, names) orelse continue;
+                    const typed = try filter.writable(arena, "", name, true, names);
                     try o.add(name, 2 - @as(u32, @min(@backingInt(m.status), 2)), .{
                         .kind = .milestone,
                         .text = typed.text,
@@ -654,8 +662,8 @@ test problem {
         "only the first 32 filter terms count",
         problem(&buf, many.items).?,
     );
-    var terms_buf: [max_terms]Term = undefined;
-    try testing.expectEqual(@as(usize, max_terms), parseTerms(many.items, &terms_buf).len);
+    var p: Parsed = .{};
+    try testing.expectEqual(@as(usize, max_terms), parseTerms(many.items, &p).len);
 }
 
 test hint {

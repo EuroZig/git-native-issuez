@@ -21,7 +21,13 @@ label:ui @ada p:high is:blocked -label:wontfix milestone:"v1.0 Launch"
 ```
 
 A value with a space goes in double quotes, and the list below puts it in
-that way.
+that way; in quotes, `\"` is a quote and `\\` a backslash. A quote starts a quoted value only at the
+value's start (after `key:`, `-` or `@`); anywhere else it is just a
+character, so `label:5"` is the label `5"`. Text right after the closing
+quote (`m:"a b"c`) is no part of the value, and the status line says so.
+`milestone:` matches part of a name, `milestone:=` the whole name:
+`milestone:="2026 Q3"` leaves out `2026 Q3 hotfix`. `M` picks an open
+milestone and filters by it that way.
 
 While you type it, a list under the filter offers what may come in place
 of the term at the cursor, best first: the keys, and the labels,
@@ -39,10 +45,13 @@ view's filter offers its own keys (`is:`, `has:`, `no:`, `due:`) and the
 milestones' names.
 
 `milestone:` matches part of a name, so the list says when a term matches
-other milestones too (`milestone:v1` also `v1.0`: `+1 more`).
+other milestones too (`milestone:v1` also `v1.0`: `+1 more`); after
+`milestone:=` it offers whole names.
 
 A term that can match nothing (`is:overdue`), or a likely typo
-(`label:bgu`, `labl:bug`), is named in the status line after `⏎`.
+(`label:bgu`, `labl:bug`), is named in the status line after `⏎`, with
+the value it likely meant, quoted when it has a space
+(`label:"needs info"`).
 
 `b` sorts then by a second key, within the groups the first one has in
 common: by priority then by rank, say, with each group named on a line of

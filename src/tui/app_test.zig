@@ -1167,7 +1167,7 @@ test "milestones: M picks one to filter by; y syncs or says why not" {
     try testing.expect(std.mem.startsWith(u8, menu.options[0].label, "v1.0  0/1 done"));
     try h.press(K.enter, .{});
     try testing.expect(h.app.state.modal == null);
-    try testing.expectEqualStrings("m:v1.0", h.app.state.search.text());
+    try testing.expectEqualStrings("m:=v1.0", h.app.state.search.text());
     try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
 
     // "No milestone" filters by none.
@@ -1177,21 +1177,36 @@ test "milestones: M picks one to filter by; y syncs or says why not" {
     try testing.expectEqualStrings("m:", h.app.state.search.text());
     try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
 
-    // A name with a blank goes in whole, not by its first word.
+    // A name with a blank goes in whole, not by its first word, and only
+    // that one: not "2026 Q4 hotfix", which has it too.
     const q3 = try h.app.store.createMilestone(.{ .name = "2026 Q3" });
     const q4 = try h.app.store.createMilestone(.{ .name = "2026 Q4" });
+    const hotfix = try h.app.store.createMilestone(.{ .name = "2026 Q4 hotfix" });
+    // A quote in it: escaped.
+    const quoted = try h.app.store.createMilestone(.{ .name = "Say \"hi\" \\o/" });
     _ = try h.app.store.create(.{ .title = "Third", .milestone_id = q3.slice() });
     _ = try h.app.store.create(.{ .title = "Fourth", .milestone_id = q4.slice() });
+    _ = try h.app.store.create(.{ .title = "Hotfix", .milestone_id = hotfix.slice() });
+    _ = try h.app.store.create(.{ .title = "Greeting", .milestone_id = quoted.slice() });
     try h.draw();
-    try h.press('M', .{});
-    for (h.app.state.modal.?.menu.options) |o| {
-        if (std.mem.startsWith(u8, o.label, "2026 Q4")) break;
-        try h.press(K.down, .{});
-    }
-    try h.press(K.enter, .{});
-    try testing.expectEqualStrings("m:\"2026 Q4\"", h.app.state.search.text());
+    const pick = struct {
+        fn pick(hh: *Harness, label: []const u8) !void {
+            try hh.press('M', .{});
+            for (hh.app.state.modal.?.menu.options) |o| {
+                if (std.mem.startsWith(u8, o.label, label)) break;
+                try hh.press(K.down, .{});
+            }
+            try hh.press(K.enter, .{});
+        }
+    }.pick;
+    try pick(h, "2026 Q4  ");
+    try testing.expectEqualStrings("m:=\"2026 Q4\"", h.app.state.search.text());
     try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
     try testing.expect(h.shows("Fourth"));
+    try pick(h, "Say");
+    try testing.expectEqualStrings("m:=\"Say \\\"hi\\\" \\\\o/\"", h.app.state.search.text());
+    try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+    try testing.expect(h.shows("Greeting"));
 
     try h.press('y', .{});
     try testing.expect(std.mem.startsWith(u8, h.app.state.status(), "no remote: add one"));
@@ -5738,9 +5753,17 @@ test "filter: a likely typo is hinted at once the filter is typed, not a value y
         .{ "m:v2", "no issue has milestone:v2, did you mean milestone:v1?" },
         .{ "w:reviw", "no issue has workflow:reviw, did you mean workflow:review?" },
         .{ "s:opne", "no issue has state:opne, did you mean state:open?" },
-        // Only on a deleted issue; a label with a space can't be typed.
+        // Only on a deleted issue; a label with a space, quoted.
         .{ "label:wontfix", "no issue has label:wontfix" },
-        .{ "label:needs-info", "no issue has label:needs-info" },
+        .{
+            "label:needs-info",
+            "no issue has label:needs-info, did you mean label:\"needs info\"?",
+        },
+        .{
+            "l:\"neds info\"",
+            "no issue has label:\"neds info\", did you mean label:\"needs info\"?",
+        },
+        .{ "m:=v2", "no issue has milestone:=v2, did you mean milestone:=v1?" },
         // There, though no issue has it; what is none now; words.
         .{ "m:v1 w:review s:closed is:conflict p:high label: @", null },
         .{ "sync: label:BUG in:progress https://x zeta", null },

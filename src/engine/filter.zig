@@ -3,18 +3,24 @@
 //!
 //! The filter text is words and `key:value` terms, all of which must
 //! match; a leading `-` negates a term, and a value with blanks goes in
-//! double quotes:
+//! double quotes, `\"` and `\\` in them a quote and a backslash:
 //!
 //!     login bug label:ui -label:wontfix @ada p:high milestone:"v1.0 Launch"
 //!
+//! A quote opens only where a value starts (the term's, after `-`, `@`,
+//! `key:` or `milestone:=`); elsewhere it is a character like any other.
+//! Text after the closing quote is no part of the value, and `problem`
+//! says so.
+//!
 //! Plain words match the title (ignoring ASCII case), an ID prefix or a
 //! label. Keys: `label:`/`l:`, `assignee:`/`a:`/`@`, `priority:`/`p:`,
-//! `state:`/`s:`, `workflow:`/`w:`, `milestone:`/`m:`, `parent:` (ID
-//! prefix), and `is:` with `blocked`, `child`, `root`, `parent`,
-//! `unassigned`, `conflict`, `problem`, `unpushed`, `quarantined`, `open`
-//! and `done` (or `closed`). A term with a value it doesn't know is
-//! false, and `problem` says so. `complete` offers what may come in
-//! place of the term at the cursor, the values issues have.
+//! `state:`/`s:`, `workflow:`/`w:`, `milestone:`/`m:` (part of the name;
+//! `milestone:=` the whole name), `parent:` (ID prefix), and `is:` with
+//! `blocked`, `child`, `root`, `parent`, `unassigned`, `conflict`,
+//! `problem`, `unpushed`, `quarantined`, `open` and `done` (or `closed`).
+//! A term with a value it doesn't know is false, and `problem` says so.
+//! `complete` offers what may come in place of the term at the cursor,
+//! the values issues have.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -177,6 +183,8 @@ const Term = struct {
     negate: bool,
     key: Key,
     value: []const u8,
+    /// `milestone:=`: the whole name, not part of it.
+    exact: bool = false,
 
     const Key = enum { word, label, assignee, priority, state, workflow, milestone, parent, is };
 };
@@ -219,8 +227,10 @@ fn namesOf(comptime E: type) []const u8 {
 /// `problem_max` for a value of some length. A word with a colon that is
 /// no key stays a word: titles have them.
 pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
-    var terms_buf: [max_terms]Term = undefined;
-    for (parseTerms(text, &terms_buf)) |t| {
+    var p: Parsed = .{};
+    const terms = parseTerms(text, &p);
+    if (p.values.problem(buf)) |m| return m;
+    for (terms) |t| {
         const want = switch (t.key) {
             .is => if (known(Is, t.value) == null) namesOf(Is) else continue,
             // Empty: without one.
@@ -249,7 +259,13 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
 /// Room for `problem`'s message.
 pub const problem_max = 256;
 
-fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
+/// The terms and their values: room for `parseTerms`.
+const Parsed = struct {
+    terms: [max_terms]Term = undefined,
+    values: Values = .{},
+};
+
+fn parseTerms(text: []const u8, p: *Parsed) []const Term {
     var n: usize = 0;
     var it: Tokens = .{ .text = text };
     while (it.next()) |raw| {
@@ -257,25 +273,33 @@ fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
         var tok = raw;
         const negate = tok.len > 1 and tok[0] == '-';
         if (negate) tok = tok[1..];
-        var term: Term = .{ .negate = negate, .key = .word, .value = unquote(tok) };
+        var term: Term = .{ .negate = negate, .key = .word, .value = tok };
+        var value = tok;
         if (tok.len > 1 and tok[0] == '@') {
             term.key = .assignee;
-            term.value = unquote(tok[1..]);
+            value = tok[1..];
         } else if (std.mem.findScalar(u8, tok, ':')) |colon| {
             if (keyOf(tok[0..colon])) |k| {
                 term.key = k;
-                term.value = unquote(tok[colon + 1 ..]);
+                value = tok[colon + 1 ..];
+                if (k == .milestone and value.len > 0 and value[0] == '=') {
+                    term.exact = true;
+                    value = value[1..];
+                }
             }
         }
-        out[n] = term;
+        term.value = p.values.of(value);
+        p.terms[n] = term;
         n += 1;
     }
-    return out[0..n];
+    return p.terms[0..n];
 }
 
 /// Internal: a filter's terms as written: split at blanks, but not in
 /// double quotes, so a value has blanks in them (`milestone:"v1.0
-/// Launch"`). An unclosed quote runs to the end.
+/// Launch"`). A quote opens where a value starts: the term's start, after
+/// a leading `-` and `@`, after its first colon and an `=` there. An
+/// unclosed quote runs to the end.
 pub const Tokens = struct {
     text: []const u8,
     at: usize = 0,
@@ -286,13 +310,26 @@ pub const Tokens = struct {
     }
 
     pub fn nextRange(t: *Tokens) ?Range {
-        while (t.at < t.text.len and blank(t.text[t.at])) t.at += 1;
-        if (t.at >= t.text.len) return null;
+        const text = t.text;
+        while (t.at < text.len and blank(text[t.at])) t.at += 1;
+        if (t.at >= text.len) return null;
         const start = t.at;
-        var quoted = false;
-        while (t.at < t.text.len) : (t.at += 1) {
-            const c = t.text[t.at];
-            if (c == '"') quoted = !quoted else if (!quoted and blank(c)) break;
+        var opens = start;
+        if (opens < text.len and text[opens] == '-') opens += 1;
+        if (opens < text.len and text[opens] == '@') opens += 1;
+        var colon = false;
+        while (t.at < text.len and !blank(text[t.at])) {
+            const c = text[t.at];
+            if (c == '"' and t.at == opens) {
+                t.at = if (closingQuote(text, t.at)) |close| close + 1 else text.len;
+                continue;
+            }
+            if (c == ':' and !colon) {
+                colon = true;
+                opens = t.at + 1;
+                if (opens < text.len and text[opens] == '=') opens += 1;
+            }
+            t.at += 1;
         }
         return .{ .start = start, .end = t.at };
     }
@@ -302,13 +339,101 @@ fn blank(c: u8) bool {
     return c == ' ' or c == '\t';
 }
 
-/// Internal: a value without the double quotes around it, or the opening
-/// one of an unclosed quote.
-pub fn unquote(v: []const u8) []const u8 {
-    if (v.len == 0 or v[0] != '"') return v;
-    if (v.len >= 2 and v[v.len - 1] == '"') return v[1 .. v.len - 1];
-    return v[1..];
+/// The quote that closes the one at `open`; null when none does.
+fn closingQuote(text: []const u8, open: usize) ?usize {
+    var i = open + 1;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '\\' => if (i + 1 < text.len and escapes(text[i + 1])) {
+            i += 1;
+        },
+        '"' => return i,
+        else => {},
+    };
+    return null;
 }
+
+/// What a backslash in quotes escapes.
+fn escapes(c: u8) bool {
+    return c == '"' or c == '\\';
+}
+
+/// Internal: a value as written, without the double quotes it starts with.
+pub const Unquoted = struct {
+    /// Between the quotes, its escapes as written; an unclosed quote's
+    /// to the end.
+    inner: []const u8,
+    /// It starts with a quote: a backslash in it may escape.
+    quoted: bool = false,
+    /// After the closing quote: no part of the value.
+    after: []const u8 = "",
+
+    /// `inner` with its escapes resolved, into `buf` of `inner.len`.
+    pub fn resolve(u: Unquoted, buf: []u8) []const u8 {
+        assert(buf.len >= u.inner.len);
+        if (!u.quoted) return u.inner;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < u.inner.len) : (i += 1) {
+            if (u.inner[i] == '\\' and i + 1 < u.inner.len and escapes(u.inner[i + 1])) i += 1;
+            buf[n] = u.inner[i];
+            n += 1;
+        }
+        return buf[0..n];
+    }
+};
+
+/// Internal: `v` without its quotes, as `Tokens` reads them.
+pub fn unquote(v: []const u8) Unquoted {
+    if (v.len == 0 or v[0] != '"') return .{ .inner = v };
+    const close = closingQuote(v, 0);
+    return .{
+        .inner = v[1 .. close orelse v.len],
+        .quoted = true,
+        .after = if (close) |c| v[c + 1 ..] else "",
+    };
+}
+
+/// Internal: a filter's values as `parseTerms` reads them: unquoted, the
+/// ones with a backslash resolved into `bytes`.
+pub const Values = struct {
+    bytes: [max_escaped]u8 = undefined,
+    used: usize = 0,
+    /// The first value with text after its closing quote, as written.
+    stray: ?[]const u8 = null,
+    /// Values with a backslash over `max_escaped` bytes in all: the rest
+    /// stay as written.
+    full: bool = false,
+
+    pub fn of(vs: *Values, v: []const u8) []const u8 {
+        const u = unquote(v);
+        if (u.after.len > 0 and vs.stray == null) vs.stray = v;
+        if (!u.quoted or std.mem.findScalar(u8, u.inner, '\\') == null) return u.inner;
+        const room = vs.bytes[vs.used..];
+        if (room.len < u.inner.len) {
+            vs.full = true;
+            return u.inner;
+        }
+        const out = u.resolve(room);
+        vs.used += out.len;
+        return out;
+    }
+
+    /// What is wrong with them, into `buf`; null when nothing is.
+    pub fn problem(vs: *const Values, buf: []u8) ?[]const u8 {
+        if (vs.stray) |v| return std.fmt.bufPrint(
+            buf,
+            "{s}: text after the closing quote is no part of the value",
+            .{v},
+        ) catch "text after a closing quote is no part of the value";
+        if (vs.full) return std.fmt.comptimePrint(
+            "quoted values with a backslash over {d} bytes match as written",
+            .{max_escaped},
+        );
+        return null;
+    }
+};
+
+pub const max_escaped = 1024;
 
 const key_names = [_]struct { []const u8, Term.Key }{
     .{ "label", .label },         .{ "l", .label },
@@ -329,8 +454,8 @@ fn keyOf(name: []const u8) ?Term.Key {
 /// Whether the filter text asks what a remote has (`is:unpushed`,
 /// `is:quarantined`), so needs a `Source` that knows.
 pub fn asksRemote(text: []const u8) bool {
-    var buf: [max_terms]Term = undefined;
-    for (parseTerms(text, &buf)) |t| {
+    var p: Parsed = .{};
+    for (parseTerms(text, &p)) |t| {
         if (t.key != .is) continue;
         const is = known(Is, t.value) orelse continue;
         if (is == .unpushed or is == .quarantined) return true;
@@ -343,8 +468,8 @@ pub fn asksRemote(text: []const u8) bool {
 /// none has either. A hint, not a problem: `label:bug` is fine before the
 /// first bug. Null when there is none. In `buf`, of `problem_max`.
 pub fn hint(buf: []u8, snap: Source, text: []const u8) ?[]const u8 {
-    var terms_buf: [max_terms]Term = undefined;
-    for (parseTerms(text, &terms_buf)) |t| {
+    var p: Parsed = .{};
+    for (parseTerms(text, &p)) |t| {
         if (t.value.len == 0) continue;
         switch (t.key) {
             // Their values are known; none in conflict is no typo.
@@ -371,15 +496,16 @@ pub fn hint(buf: []u8, snap: Source, text: []const u8) ?[]const u8 {
             ) catch "no issue has a word of the filter";
         }
         if (existsUnused(snap.proj, t)) continue;
+        const op = if (t.exact) "=" else "";
         const near = nearestValue(snap.proj, t) orelse return std.fmt.bufPrint(
             buf,
-            "no issue has {t}:{s}",
-            .{ t.key, t.value },
+            "no issue has {t}:{s}{f}",
+            .{ t.key, op, quoted(t.value) },
         ) catch "no issue has a term of the filter";
         return std.fmt.bufPrint(
             buf,
-            "no issue has {t}:{s}, did you mean {t}:{s}?",
-            .{ t.key, t.value, t.key, near },
+            "no issue has {t}:{s}{f}, did you mean {t}:{s}{f}?",
+            .{ t.key, op, quoted(t.value), t.key, op, quoted(near) },
         ) catch "no issue has a term of the filter";
     }
     return null;
@@ -401,7 +527,7 @@ fn existsUnused(proj: *const Projection, t: Term) bool {
     const eq = std.ascii.eqlIgnoreCase;
     switch (t.key) {
         .milestone => for (proj.options.milestones orelse &.{}) |m| {
-            if (containsIgnoreCase(m.name, t.value)) return true;
+            if (milestoneMatches(m.name, t)) return true;
         },
         .workflow => for (proj.options.workflow) |w| if (eq(w, t.value)) return true,
         .state => {
@@ -461,8 +587,6 @@ const Nearest = struct {
     }
 
     fn offer(n: *Nearest, candidate: []const u8) void {
-        // A term ends at a space: one with a space can't be typed.
-        if (std.mem.findAny(u8, candidate, " \t") != null) return;
         const d = typos(n.word, candidate) orelse return;
         if (d >= n.under) return;
         n.under = d;
@@ -521,14 +645,18 @@ fn termMatches(snap: Source, i: u32, t: Term) bool {
         .state => std.ascii.eqlIgnoreCase(issue.state.text(), v) or
             (std.ascii.eqlIgnoreCase(v, "done") and snap.proj.isDone(i)),
         .workflow => std.ascii.eqlIgnoreCase(snap.proj.workflow(i) orelse "", v),
-        .milestone => blk: {
-            const m = snap.proj.milestoneName(i) orelse "";
-            break :blk if (v.len == 0) m.len == 0 else containsIgnoreCase(m, v);
-        },
+        .milestone => milestoneMatches(snap.proj.milestoneName(i) orelse "", t),
         .parent => snap.proj.parent[i] != none and
             std.mem.startsWith(u8, snap.proj.issues[snap.proj.parent[i]].id, v),
         .is => isMatches(snap, i, v),
     };
+}
+
+/// The milestone of that name: empty for none.
+fn milestoneMatches(name: []const u8, t: Term) bool {
+    if (t.value.len == 0) return name.len == 0;
+    if (t.exact) return std.ascii.eqlIgnoreCase(name, t.value);
+    return containsIgnoreCase(name, t.value);
 }
 
 fn isMatches(snap: Source, i: u32, v: []const u8) bool {
@@ -758,8 +886,8 @@ fn sort(snap: Source, items: []u32, q: Query) void {
 
 /// The list's rows.
 pub fn rows(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const Row {
-    var buf: [max_terms]Term = undefined;
-    const terms = parseTerms(q.text, &buf);
+    var parsed: Parsed = .{};
+    const terms = parseTerms(q.text, &parsed);
     const n: u32 = @intCast(snap.proj.issues.len);
     var out: std.ArrayList(Row) = .empty;
     if (!q.tree) {
@@ -837,8 +965,8 @@ pub const Column = struct {
 /// The board's columns: the workflow states in order, states issues have
 /// that aren't configured, and done work last.
 pub fn board(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const Column {
-    var buf: [max_terms]Term = undefined;
-    const terms = parseTerms(q.text, &buf);
+    var parsed: Parsed = .{};
+    const terms = parseTerms(q.text, &parsed);
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(arena, snap.proj.options.workflow);
     var cards: std.ArrayList(std.ArrayList(u32)) = .empty;
@@ -1048,24 +1176,57 @@ pub const Tally = struct {
 };
 
 /// Internal: how a value is typed after `prefix` (`milestone:`): as it
-/// is, in double quotes when it has a blank (`milestone:"v1.0 Launch"`);
-/// null when it has a quote itself. `part`: the key matches part of a
-/// name (`milestone:`, a word); `also` says how many of `others` the term
-/// matches too (`milestone:v1` also `v1.0`).
+/// is, in double quotes when it has a blank or starts with a quote or `=`
+/// (`milestone:"v1.0 Launch"`, `quoted`). `part`: the key matches part of
+/// a name (`milestone:`, a word); `also` says how many of `others` the
+/// term matches too (`milestone:v1` also `v1.0`).
 pub fn writable(
     a: Allocator,
     prefix: []const u8,
     value: []const u8,
     part: bool,
     others: []const []const u8,
-) Allocator.Error!?Typed {
-    if (std.mem.findScalar(u8, value, '"') != null) return null;
-    const q: []const u8 = if (std.mem.findAny(u8, value, " \t") != null) "\"" else "";
+) Allocator.Error!Typed {
     return .{
-        .text = try std.mem.concat(a, u8, &.{ prefix, q, value, q }),
+        .text = try std.fmt.allocPrint(a, "{s}{f}", .{
+            prefix,
+            Quoted{ .value = value, .word = prefix.len == 0 },
+        }),
         .also = if (part) alsoMatched(value, &.{value}, others) else 0,
     };
 }
+
+/// `value` after a key as a term writes it (`writable`), for `{f}`.
+fn quoted(value: []const u8) Quoted {
+    return .{ .value = value };
+}
+
+/// Internal: a value as a term writes it, for `{f}`.
+pub const Quoted = struct {
+    value: []const u8,
+    /// No key before it: quoted also where it would read as one, or as a
+    /// `-` or an `@`.
+    word: bool = false,
+
+    fn needed(q: Quoted) bool {
+        const v = q.value;
+        if (v.len == 0) return false;
+        if (std.mem.findAny(u8, v, " \t") != null) return true;
+        if (v[0] == '"' or v[0] == '=') return true;
+        if (!q.word) return false;
+        return v[0] == '-' or v[0] == '@' or std.mem.findScalar(u8, v, ':') != null;
+    }
+
+    pub fn format(q: Quoted, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!q.needed()) return w.writeAll(q.value);
+        try w.writeByte('"');
+        for (q.value) |c| {
+            if (escapes(c)) try w.writeByte('\\');
+            try w.writeByte(c);
+        }
+        try w.writeByte('"');
+    }
+};
 
 pub const Typed = struct { text: []const u8, also: u32 = 0 };
 
@@ -1114,19 +1275,24 @@ pub fn complete(
         key = k;
         value = tok[colon + 1 ..];
     };
+    // `milestone:=` stays: the whole name.
+    const exact = key == .milestone and value.len > 0 and value[0] == '=';
+    if (exact) value = value[1..];
     var o: Offers = .{ .arena = arena };
     var same = tok;
     if (key) |k| {
-        try offerValues(&o, snap, k);
-        same = try std.mem.concat(arena, u8, &.{ prefixOf(k), value });
+        try offerValues(&o, snap, k, exact);
+        same = try std.mem.concat(arena, u8, &.{ prefixOf(k), if (exact) "=" else "", value });
     } else {
         try offerKeys(&o);
         if (value.len > 0) {
-            try offerValues(&o, snap, .label);
-            try offerValues(&o, snap, .milestone);
+            try offerValues(&o, snap, .label, false);
+            try offerValues(&o, snap, .milestone, false);
         }
     }
-    return o.finish(range, term, same, negate, unquote(value), limit);
+    const u = unquote(value);
+    const query = u.resolve(try arena.alloc(u8, u.inner.len));
+    return o.finish(range, term, same, negate, query, limit);
 }
 
 /// What a whole term of `key` starts with.
@@ -1162,13 +1328,13 @@ fn offerKeys(o: *Offers) Allocator.Error!void {
     });
 }
 
-/// `key`'s values, as whole terms.
-fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
+/// `key`'s values, as whole terms; `exact`: `milestone:=`.
+fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.Error!void {
     const a = o.arena;
     const proj = snap.proj;
     const print = std.fmt.allocPrint;
     var tally: Tally = .{};
-    const prefix = prefixOf(key);
+    const prefix = if (exact) "milestone:=" else prefixOf(key);
     const kind: Completion.Kind = switch (key) {
         .word => unreachable,
         inline else => |k| @field(Completion.Kind, @tagName(k)),
@@ -1247,10 +1413,10 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
         },
         .assignee => for (proj.issues) |issue| {
             if (issue.deleted) continue;
+            // `<uuid> <email>`: the email, which may have a blank.
             const field = issue.field("Assignee") orelse continue;
-            // `<uuid> <email>`: the email.
-            const email = field[if (std.mem.findScalarLast(u8, field, ' ')) |sp| sp + 1 else 0..];
-            if (email.len > 0) _ = try tally.add(a, email, 1);
+            const email = (fields_fmt.Assignee.parse(field) orelse continue).email;
+            _ = try tally.add(a, email, 1);
         },
         .milestone => {
             for ([_]fields_fmt.MilestoneStatus{ .open, .completed, .retired }) |status| {
@@ -1269,8 +1435,8 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
     const names = try tally.names(a);
     for (names, tally.map.values()) |name, e| {
         if (e.status == .retired and e.count == 0) continue;
-        const part = key == .milestone or key == .assignee;
-        const typed = try writable(a, prefix, name, part, names) orelse continue;
+        const part = (key == .milestone and !exact) or key == .assignee;
+        const typed = try writable(a, prefix, name, part, names);
         const rank_of: u32 = if (e.status) |st| switch (st) {
             .open => 2,
             .completed => 1,
@@ -1289,8 +1455,8 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
 const testing = std.testing;
 
 test parseTerms {
-    var buf: [max_terms]Term = undefined;
-    const t = parseTerms("login -label:ui @ada is:blocked p:", &buf);
+    var p: Parsed = .{};
+    const t = parseTerms("login -label:ui @ada is:blocked p:", &p);
     try testing.expectEqual(@as(usize, 5), t.len);
     try testing.expectEqual(Term.Key.word, t[0].key);
     try testing.expect(t[1].negate);
@@ -1375,6 +1541,8 @@ const CompleteFixture = struct {
         issues[0].setExtensions(.{ .milestone_id = "m1" });
         issues[1] = of("bbbb2222", "Rebuild docs", &.{ "rebuild", "needs review" });
         issues[1].setExtensions(.{ .parent = "aaaa1111" });
+        // An email with a blank, as upstream takes one.
+        issues[1].fields = &.{.{ .key = "Assignee", .value = "first last@x.y" }};
         issues[2] = of("cccc3333", "Crash", &.{"bug"});
         issues[2].state = .closed;
         issues[2].milestone = "2026 Q4";
@@ -1444,7 +1612,9 @@ test "complete: a key's values, short keys, negation" {
         try fx.texts("l:"),
     );
     try testing.expectEqualStrings("label:\"needs review\"", try fx.texts("l:need"));
-    try testing.expectEqualStrings("@ada@example.com", try fx.texts("@"));
+    // The whole email, quoted: not its last word.
+    try testing.expectEqualStrings("@ada@example.com @\"first last@x.y\"", try fx.texts("@"));
+    try testing.expectEqualStrings("@\"first last@x.y\"", try fx.texts("@las"));
     try testing.expectEqualStrings("@ada@example.com", try fx.texts("a:ad"));
     try testing.expectEqualStrings(
         "priority:high priority:critical priority:low priority:medium",
@@ -1502,6 +1672,35 @@ test "complete: milestones, open first; one with a blank in quotes" {
     try testing.expectEqualStrings("open, 2 issues", c.items[0].detail);
     try testing.expectEqualStrings("Q4 v1 later", c.items[1].display);
     try testing.expectEqualStrings("completed, 0 issues", c.items[1].detail);
+    // `milestone:=` keeps to whole names: nothing more matches.
+    try testing.expectEqualStrings(
+        "milestone:=v1.0 milestone:=\"Q4 v1 later\"",
+        try fx.texts("m:=v1"),
+    );
+    try testing.expectEqualStrings("milestone:=\"2026 Q3\"", try fx.texts("m:=\"2026 Q3"));
+    const e = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "m:=v1", 5, 8);
+    try testing.expectEqualStrings("open, 2 issues", e.items[0].detail);
+}
+
+test "rows: milestone:= is the whole name, milestone: part of it" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    const src: Source = .{ .proj = &fx.proj };
+    const count = struct {
+        fn of(arena: Allocator, s: Source, text: []const u8) !usize {
+            return (try rows(arena, s, .{ .scope = .all, .text = text })).len;
+        }
+    }.of;
+    // The sub-issue inherits v1.0.
+    try testing.expectEqual(@as(usize, 2), try count(a, src, "m:v1"));
+    try testing.expectEqual(@as(usize, 0), try count(a, src, "m:=v1"));
+    try testing.expectEqual(@as(usize, 2), try count(a, src, "m:=V1.0"));
+    try testing.expectEqual(@as(usize, 1), try count(a, src, "m:=\"2026 Q4\""));
+    try testing.expectEqual(@as(usize, 0), try count(a, src, "m:=\"2026\""));
+    try testing.expectEqual(@as(usize, 1), try count(a, src, "m:\"2026\""));
+    try testing.expectEqual(@as(usize, 1), try count(a, src, "-m:=v1.0"));
 }
 
 test "complete: the cursor's term, in the middle; nothing to offer" {
@@ -1535,40 +1734,124 @@ test writable {
     const names = [_][]const u8{ "2026 Q3", "2026 Q4", "Q4 v1 later", "v1.0", "v1" };
     const m = "milestone:";
     // As it is; `v1` is in `v1.0` and `Q4 v1 later` too: said.
-    const v1 = (try writable(a, m, "v1", true, &names)).?;
+    const v1 = try writable(a, m, "v1", true, &names);
     try testing.expectEqualStrings("milestone:v1", v1.text);
     try testing.expectEqual(@as(u32, 2), v1.also);
-    try testing.expectEqual(@as(u32, 0), (try writable(a, m, "v1.0", true, &names)).?.also);
+    try testing.expectEqual(@as(u32, 0), (try writable(a, m, "v1.0", true, &names)).also);
     // With a blank: quoted, whole.
-    const q4 = (try writable(a, m, names[1], true, &names)).?;
+    const q4 = try writable(a, m, names[1], true, &names);
     try testing.expectEqualStrings("milestone:\"2026 Q4\"", q4.text);
     try testing.expectEqual(@as(u32, 0), q4.also);
-    const label = (try writable(a, "label:", "needs review", false, &names)).?;
+    const label = try writable(a, "label:", "needs review", false, &names);
     try testing.expectEqualStrings("label:\"needs review\"", label.text);
-    // A quote in it can't be typed.
-    try testing.expect(try writable(a, "label:", "say \"hi\"", false, &names) == null);
+    // Quotes and backslashes in quotes escaped; without a blank, a quote
+    // inside is a character like any other.
+    const hi = try writable(a, "label:", "say \"hi\" \\o/", false, &names);
+    try testing.expectEqualStrings("label:\"say \\\"hi\\\" \\\\o/\"", hi.text);
+    const w = struct {
+        fn w(arena: Allocator, prefix: []const u8, v: []const u8) ![]const u8 {
+            return (try writable(arena, prefix, v, false, &.{})).text;
+        }
+    }.w;
+    try testing.expectEqualStrings("label:a\"b\\", try w(a, "label:", "a\"b\\"));
+    // What would read otherwise: a leading quote or `=`; for a word, a
+    // key, `-` or `@` too.
+    try testing.expectEqualStrings("m:\"=x\"", try w(a, "m:", "=x"));
+    try testing.expectEqualStrings("m:\"\\\"x\"", try w(a, "m:", "\"x"));
+    try testing.expectEqualStrings("label:-x", try w(a, "label:", "-x"));
+    try testing.expectEqualStrings("\"-x\"", try w(a, "", "-x"));
+    try testing.expectEqualStrings("\"is:open\"", try w(a, "", "is:open"));
+    // Each reads back as the value.
+    for ([_][]const u8{ "say \"hi\" \\o/", "a\"b\\", "=x", "\"x", "-x", "is:open", "@a b" }) |v| {
+        for ([_][]const u8{ "label:", "" }) |prefix| {
+            var p: Parsed = .{};
+            const t = parseTerms(try w(a, prefix, v), &p);
+            try testing.expectEqual(@as(usize, 1), t.len);
+            try testing.expectEqual(if (prefix.len == 0) Term.Key.word else .label, t[0].key);
+            try testing.expect(!t[0].negate);
+            try testing.expectEqualStrings(v, t[0].value);
+            try testing.expect(p.values.problem(&.{}) == null);
+        }
+    }
 }
 
 test "parseTerms: a value in double quotes has its blanks" {
-    var buf: [max_terms]Term = undefined;
+    var p: Parsed = .{};
     const text = "milestone:\"v1.0 Launch\" -label:\"needs review\" \"two words\" bug";
-    const t = parseTerms(text, &buf);
+    const t = parseTerms(text, &p);
     try testing.expectEqual(@as(usize, 4), t.len);
     try testing.expectEqual(Term.Key.milestone, t[0].key);
     try testing.expectEqualStrings("v1.0 Launch", t[0].value);
+    try testing.expect(!t[0].exact);
     try testing.expect(t[1].negate);
     try testing.expectEqualStrings("needs review", t[1].value);
     try testing.expectEqual(Term.Key.word, t[2].key);
     try testing.expectEqualStrings("two words", t[2].value);
     try testing.expectEqualStrings("bug", t[3].value);
     // Unclosed: to the end.
-    const u = parseTerms("m:\"v1.0 La", &buf);
+    const u = parseTerms("m:\"v1.0 La", &p);
     try testing.expectEqual(@as(usize, 1), u.len);
     try testing.expectEqualStrings("v1.0 La", u[0].value);
     // The cursor's term keeps its quotes together.
     const r = termAt("p:high m:\"v1.0 Launch\" bug", 14);
     try testing.expectEqual(@as(usize, 7), r.start);
     try testing.expectEqual(@as(usize, 22), r.end);
+}
+
+test "parseTerms: a quote opens only where a value starts" {
+    var p: Parsed = .{};
+    var buf: [problem_max]u8 = undefined;
+    // Mid-value, a character: the rest of the filter stays terms.
+    const mid = parseTerms("label:5\" p:high bug", &p);
+    try testing.expectEqual(@as(usize, 3), mid.len);
+    try testing.expectEqualStrings("5\"", mid[0].value);
+    try testing.expectEqual(Term.Key.priority, mid[1].key);
+    try testing.expectEqual(Range{ .start = 0, .end = 8 }, termAt("label:5\" p:high", 3));
+    try testing.expectEqual(Range{ .start = 9, .end = 15 }, termAt("label:5\" p:high", 12));
+    try testing.expect(problem(&buf, "label:5\" p:high") == null);
+    // After `-`, `@`, `-@` and `milestone:=`.
+    const t = parseTerms("-\"a b\" @\"c d@x.y\" -@\"e f\" m:=\"Q3 2027\" m:=v1", &p);
+    try testing.expectEqual(@as(usize, 5), t.len);
+    try testing.expect(t[0].negate and t[0].key == .word);
+    try testing.expectEqualStrings("a b", t[0].value);
+    try testing.expectEqualStrings("c d@x.y", t[1].value);
+    try testing.expect(t[2].negate and t[2].key == .assignee);
+    try testing.expectEqualStrings("e f", t[2].value);
+    try testing.expect(t[3].exact and t[3].key == .milestone);
+    try testing.expectEqualStrings("Q3 2027", t[3].value);
+    try testing.expect(t[4].exact);
+    try testing.expectEqualStrings("v1", t[4].value);
+}
+
+test "parseTerms: escapes in quotes, text after the closing one" {
+    var p: Parsed = .{};
+    var buf: [problem_max]u8 = undefined;
+    const t = parseTerms("l:\"say \\\"hi\\\" \\\\o/\" l:a\\\"b \"x\\y\"", &p);
+    try testing.expectEqual(@as(usize, 3), t.len);
+    try testing.expectEqualStrings("say \"hi\" \\o/", t[0].value);
+    // Outside quotes a backslash is a character; in them, before another
+    // character too.
+    try testing.expectEqualStrings("a\\\"b", t[1].value);
+    try testing.expectEqualStrings("x\\y", t[2].value);
+    // An escaped quote doesn't close it.
+    try testing.expectEqual(Range{ .start = 0, .end = 9 }, termAt("l:\"a\\\" b\" c", 4));
+    // Text after the closing quote: no part of the value, and said.
+    const s = parseTerms("m:\"a b\"c p:high", &p);
+    try testing.expectEqual(@as(usize, 2), s.len);
+    try testing.expectEqualStrings("a b", s[0].value);
+    try testing.expectEqualStrings(
+        "\"a b\"c: text after the closing quote is no part of the value",
+        problem(&buf, "m:\"a b\"c p:high").?,
+    );
+    // Escaped values past `max_escaped` bytes in all: said, as written.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    for (0..2) |_| {
+        try long.appendSlice(testing.allocator, " l:\"\\\"");
+        try long.appendNTimes(testing.allocator, 'x', max_escaped / 2);
+        try long.append(testing.allocator, '"');
+    }
+    try testing.expectStringStartsWith(problem(&buf, long.items).?, "quoted values with a");
 }
 
 test termAt {

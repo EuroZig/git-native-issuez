@@ -900,7 +900,7 @@ pub fn toggleThen(q: *filter.Query, then: ?filter.SortKey) void {
 }
 
 /// The open milestones with their progress; choosing one filters the
-/// list and the board by it (`m:`), "No milestone" by none.
+/// list and the board by its whole name (`m:=`), "No milestone" by none.
 pub fn openMilestones(s: *AppState) void {
     s.closeModal();
     const a = s.modalArena();
@@ -909,18 +909,14 @@ pub fn openMilestones(s: *AppState) void {
         if (m.status != .open) continue;
         const p = s.snap.proj.milestoneProgress(a, m.id) catch return s.fail("out of memory", .{});
         const due = if (m.due) |d| print(s, "  due {f}", .{d}) else "";
-        const typed = filter.writable(a, "", m.name, false, &.{}) catch
+        const typed = filter.writable(a, "m:=", m.name, false, &.{}) catch
             return s.fail("out of memory", .{});
         options.append(a, .{
             .label = print(s, "{s}  {d}/{d} done{s}", .{ m.name, p.closed, p.total, due }),
-            // A name with a quote can't be typed: it matches by its first word.
-            .value = if (typed) |t|
-                t.text
-            else
-                m.name[0 .. std.mem.findScalar(u8, m.name, ' ') orelse m.name.len],
+            .value = typed.text,
         }) catch return s.fail("out of memory", .{});
     }
-    options.append(a, .{ .label = "No milestone", .value = "" }) catch
+    options.append(a, .{ .label = "No milestone", .value = "m:" }) catch
         return s.fail("out of memory", .{});
     s.openModal(.{ .menu = .{
         .title = "Milestones",
@@ -1291,8 +1287,7 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             v.panes[1] = .{};
         },
         .milestones => {
-            const term = print(s, "m:{s}", .{o.value});
-            s.searchBox().set(s.gpa, term) catch return s.failed("out of memory", .{});
+            s.searchBox().set(s.gpa, o.value) catch return s.failed("out of memory", .{});
             s.closeModal();
             s.filterChanged();
             return .none;

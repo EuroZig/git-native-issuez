@@ -236,9 +236,13 @@ the text to put in (a whole term, `label:bug` or `-@ada`, or a key,
 many issues have it, a milestone's status), and the fuzzy match's score
 and positions in what is shown. A term without a key offers the keys and
 the labels and milestones; after a key, its values. A value with a blank
-goes in quoted (`milestone:"v1.0 Launch"`), as the filter reads it; the
-detail says how many other values a term also matches, as `milestone:`
-matches part of a name (`milestone:v1` also `v1.0`: `+1 more`).
+goes in quoted (`milestone:"v1.0 Launch"`), as the filter reads it, with
+`\"` and `\\` for a quote and a backslash in it (`filter.writable` writes
+a value so); the detail says how many other values a term also matches,
+as `milestone:` matches part of a name (`milestone:v1` also `v1.0`:
+`+1 more`). After `milestone:=`, which matches the whole name, it offers
+whole names. An assignee is offered as the whole email, quoted when it
+has a blank.
 At most `limit` items, from at most 1024 candidates.
 
 `fuzzy.match` and `fuzzy.rank` are the matching itself: a query's

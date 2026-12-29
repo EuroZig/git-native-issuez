@@ -128,9 +128,11 @@ left out. A `filter` with a term that can match nothing (`is:late`,
 `p:hgih`) is reported and kept. By hand, a filter with double quotes goes
 in quotes itself, each of its own escaped, as in any git config file:
 `filter = "milestone:\"v1.0 Launch\""`; else git's syntax takes them off,
-and `Launch` is a word of its own. In the terminal UI, `F` lists the
-views: `⏎` on one of yours writes it here (without your tab, keeping a
-`key` the file has), `d` removes one from the file.
+and `Launch` is a word of its own. A backslash the filter has doubles the
+same way: the filter `m:="Say \"hi\""` is
+`filter = "m:=\"Say \\\"hi\\\"\""`. In the terminal UI, `F` lists the
+views: `⏎` on one of yours writes it here, escaped so (without your tab,
+keeping a `key` the file has), `d` removes one from the file.
 
 Anything else is reported and ignored. The file is repository content:
 it can't run anything, can't hold tokens, and can't name programs.
