@@ -61,10 +61,14 @@ typed.
   pick, `Tab`, `⏎` on a picked one or a click puts it in, `Esc` closes it
   before it clears the filter. With no list, `⏎`, `↓` and `Tab` leave the
   filter as before. Filters take a value with a space in double quotes
-  (`milestone:"v1.0 Launch"`, `label:"needs review"`), and the list puts
-  such values in that way; a term that also matches others says so
-  (`+1 more`). `M` filters by the picked milestone's whole name, not its
-  first word. Library: `fuzzy.match`, `fuzzy.rank`, `filter.complete`,
+  (`milestone:"v1.0 Launch"`, `label:"needs review"`); a quote opens one
+  only where a value starts, `\"` and `\\` in it are a quote and a
+  backslash, and text after the closing quote is reported. The list puts
+  such values in that way, an assignee's whole email too, and a typo hint
+  suggests them quoted; a term that also matches others says so
+  (`+1 more`). `milestone:=` (`m:=`) matches a milestone's whole name,
+  case aside, and `M` filters that way (`m:="Q3 2027"`), so "Q3 2027
+  hotfix" isn't in it. Library: `fuzzy.match`, `fuzzy.rank`, `filter.complete`,
   `filter.Completion`, `milestone_filter.complete`; C API `issuez_complete_filter`,
   `issuez_complete_milestone_filter`, `issuez_completion_start`, `_end`,
   `_len`, `_at`, `_position_at`, `_free`, `issuez_completion_item`,
@@ -249,6 +253,22 @@ typed.
   as you changed them, when the terminal gets the focus back, on a reload
   (`ctrl+r`) or when another view leaves the file; before, each went back
   to the default tab.
+- Bash completion runs nothing a cloned repository wrote: a `[mirror]` in
+  `.gitissuez` or a git remote named `x$(touch pwned)` ran that command on
+  `TAB`. A `[mirror]` whose name isn't a letter, then letters, digits and
+  `-` is ignored and reported (`mirror add` and the TUI refused such names
+  already), and the bash script matches the words itself instead of
+  `compgen -W`. zsh and fish were not affected.
+- `import` and `mirror` over `gh` or `gt`: a next page (`Link`) that isn't
+  on the forge's host stops paging with an error, instead of going to the
+  CLI as an argument.
+- A ref name with a comma (`create`/`edit --ref`, `--add-ref`, the C API)
+  and an assignee's email with a comma are refused: the ref read back as
+  two, and `X-Assignees` and the import's user cache split the email.
+- `install.sh` refuses a `--prefix` or `--from` that starts with `-`, and
+  `git issue mcp install` an empty `--name` or one that starts with `-`.
+- `zig build test-go`, `fuzz-go` and `test-go-e2e` work when the cache
+  directory's path has a space.
 
 ## [0.9.1] - 2026-12-21
 
