@@ -102,6 +102,10 @@ main() {
         shift
     done
     version=${version#v}
+    # cd, mkdir, rm and cp would read it as an option.
+    for d in "$prefix" "$from"; do
+        case "$d" in -*) die "$d starts with -: give ./$d" ;; esac
+    done
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT

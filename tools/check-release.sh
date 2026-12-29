@@ -7,6 +7,9 @@
 set -eu
 [ $# -eq 1 ] || { echo "usage: $0 X.Y.Z" >&2; exit 2; }
 version=$1
+# It goes into sed's patterns: digits, dots and a plain pre-release only.
+printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' ||
+    { echo "error: $version is not X.Y.Z" >&2; exit 2; }
 fail=0
 error() { echo "::error file=$1::$2"; fail=1; }
 
@@ -28,9 +31,10 @@ check_date() { # file, date found
         error "$1" "$version is dated $2; HEAD was committed on $earliest to $latest"
     fi
 }
+re=$(printf '%s' "$version" | sed 's/\./\\./g')
 check_date CHANGELOG.md \
-    "$(sed -n "s/^## \[$version\] - \([0-9-]*\)\$/\1/p" CHANGELOG.md)"
+    "$(sed -n "s/^## \[$re\] - \([0-9-]*\)\$/\1/p" CHANGELOG.md)"
 check_date site/content/log.smd \
-    "$(sed -n "s/^# \[v$version\].*data('date', *'\([0-9-]*\)').*/\1/p" site/content/log.smd)"
+    "$(sed -n "s/^# \[v$re\].*data('date', *'\([0-9-]*\)').*/\1/p" site/content/log.smd)"
 
 exit "$fail"
