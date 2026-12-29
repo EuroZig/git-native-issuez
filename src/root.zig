@@ -51,6 +51,8 @@ pub const query = @import("engine/query.zig");
 /// `.gitissuez`'s, over issues and over milestones.
 pub const filter = @import("engine/filter.zig");
 pub const milestone_filter = @import("engine/milestone_filter.zig");
+/// Fuzzy matching and ranking, for the filters' completion.
+pub const fuzzy = @import("engine/fuzzy.zig");
 pub const projection = @import("engine/projection.zig");
 pub const milestone = @import("engine/milestone.zig");
 pub const Catalog = milestone.Catalog;
@@ -227,6 +229,7 @@ test {
     _ = query;
     _ = filter;
     _ = milestone_filter;
+    _ = fuzzy;
     _ = projection;
     _ = milestone;
     _ = attachments;
