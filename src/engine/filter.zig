@@ -1227,8 +1227,11 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
             for (proj.options.done_states) |x| _ = try tally.add(a, x, 0);
             for (proj.issues, 0..) |issue, i| {
                 if (issue.deleted) continue;
-                _ = try tally.add(a, issue.state.text(), 1);
-                if (proj.isDone(@intCast(i))) _ = try tally.add(a, "done", 1);
+                const state = issue.state.text();
+                _ = try tally.add(a, state, 1);
+                // `state:done` matches every done one; counted above if so named.
+                if (proj.isDone(@intCast(i)) and !std.ascii.eqlIgnoreCase(state, "done"))
+                    _ = try tally.add(a, "done", 1);
             }
         },
         .workflow => {
@@ -1459,6 +1462,21 @@ test "complete: a key's values, short keys, negation" {
     try testing.expectEqualStrings("aaaa111 Login page", c.items[0].display);
     try testing.expectEqualStrings("1 sub-issue", c.items[0].detail);
     try testing.expectEqual(Completion.Kind.parent, c.items[0].kind);
+}
+
+test "complete: an issue in a done state named `done` counts once" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    const issues = try a.dupe(Issue, fx.proj.issues);
+    issues[1].state = .{ .other = "done" };
+    fx.proj.issues = issues;
+    fx.proj.options.done_states = &.{"done"};
+    const c = try complete(a, .{ .proj = &fx.proj }, "s:don", 5, 8);
+    try testing.expectEqualStrings("state:done", c.items[0].text);
+    // It and the closed one.
+    try testing.expectEqualStrings("2 issues", c.items[0].detail);
 }
 
 test "complete: milestones, open first; one with a blank in quotes" {
