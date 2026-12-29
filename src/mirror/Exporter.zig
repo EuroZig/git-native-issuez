@@ -719,14 +719,20 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 var d = Done.of(issue, number, .updated);
                 d.fields = fields.items;
                 d.unassigned = missing;
+                // Refused, the assignees it has and still should: the
+                // others go, and the refused aren't tried again.
+                const kept = try common(ctx.arena, snap.assignees, assignees);
                 if (!patch.isEmpty() and !ctx.options.dry_run) {
                     try ctx.write();
                     const forge = ctx.self.forge;
                     const answer = forge.editIssue(ctx.arena, number, patch);
                     const edited = answer catch |err| switch (err) {
-                        error.Rejected => if (patch.assignees != null) blk: {
+                        // Forgejo answers an assignee it can't take with 500.
+                        error.Rejected, error.BadResponse => if (patch.assignees != null and
+                            (err == error.Rejected or ctx.r.forge != .github))
+                        blk: {
                             var again = patch;
-                            again.assignees = null;
+                            again.assignees = kept;
                             d.unassigned = try both(ctx.arena, missing, assignees);
                             try ctx.write();
                             break :blk try ctx.self.forge.editIssue(ctx.arena, number, again);
@@ -751,9 +757,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (patch.labels) |l| snap.labels = if (actual) |a| a.labels else l;
                     if (patch.assignees != null) {
                         const refused = d.unassigned.len > missing.len;
-                        const sent = if (refused) snap.assignees else assignees;
+                        const sent = if (refused) kept else assignees;
                         snap.assignees = if (actual) |a| a.assignees else sent;
-                        snap.refused = if (refused) assignees else &.{};
+                        snap.refused = if (refused)
+                            try without(ctx.arena, assignees, kept)
+                        else
+                            &.{};
                     }
                     if (patch.milestone != null)
                         snap.milestone = if (actual) |a| a.milestone else ctx.milestoneOf(issue);
@@ -1112,6 +1121,33 @@ fn setKept(
         c.header = fingerprint(text.headerOf(body));
         return;
     };
+}
+
+/// Those of `a` in `b`.
+fn common(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (a) |x| if (contains(b, x)) try out.append(arena, x);
+    return out.items;
+}
+
+/// Those of `a` not in `b`.
+fn without(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (a) |x| if (!contains(b, x)) try out.append(arena, x);
+    return out.items;
+}
+
+fn contains(set: []const []const u8, x: []const u8) bool {
+    for (set) |y| if (std.mem.eql(u8, x, y)) return true;
+    return false;
 }
 
 fn sameSet(a: []const []const u8, b: []const []const u8) bool {
@@ -1646,5 +1682,26 @@ test "export: a new forge's link reaches the headers of copies made before" {
         f,
         " · also on [GitHub #5](https://github.com/acme/app/issues/5)_",
     ));
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: an assignee replaced by one the forge refuses: the old one goes, once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(47);
+    const a = try t.repo.create(t.arena, .{
+        .title = "Assigned",
+        .assignees = &.{.byEmail("ada@noreply.codeberg.org")},
+    }, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), (try t.remoteOf(a.id)).assignees.len);
+    // eve isn't a collaborator there: Forgejo's edit answers 500.
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .set_assignees = &.{.byEmail("eve@noreply.codeberg.org")},
+    }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
+    try testing.expectEqual(@as(usize, 0), (try t.remoteOf(a.id)).assignees.len);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }

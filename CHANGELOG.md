@@ -39,6 +39,12 @@ versions may change the library API; the on-disk format only ever grows (see
 - GitHub's read of hidden comments no longer takes writes from the write
   budget: a large repository's full listing no longer used it up before
   the push (0f49778).
+- An assignee replaced here by one the forge refuses: the old one is
+  taken off there, and the refused one isn't sent again; before, every
+  run sent two edits and the old assignee stayed (95c5292). On Forgejo,
+  whose issue edit answers such an assignee with 500, the edit is sent
+  again without it, as after GitHub's 422; before, the issue failed every
+  run (f675902).
 
 ## [0.9.1] - 2026-12-21
 

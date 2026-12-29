@@ -662,7 +662,12 @@ pub fn editIssue(
 ) Error!contract.Made {
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
-    if (p.assignees) |a| try self.checkAssignees(a);
+    if (p.assignees) |a| self.checkAssignees(a) catch |err| {
+        // Forgejo's edit answers an assignee it can't take with 500.
+        if (self.repo.forge == .github) return err;
+        self.last_problem = "";
+        return error.BadResponse;
+    };
     const now = self.tick();
     if (p.title) |t| i.title = try self.gpa.dupe(u8, t);
     if (p.body) |b| i.body = try self.gpa.dupe(u8, b);
