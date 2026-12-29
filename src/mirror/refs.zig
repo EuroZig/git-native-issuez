@@ -123,11 +123,12 @@ const Fence = struct {
     opens: bool,
 };
 
-/// A fence starting the line: up to 3 spaces, then 3 or more ` or ~.
+/// A fence starting the line: blanks, then 3 or more ` or ~. Indented
+/// any way: in a list item a code block sits 4 or more in.
 fn fenceAt(line: []const u8) ?Fence {
     var k: usize = 0;
-    while (k < line.len and k < 4 and line[k] == ' ') k += 1;
-    if (k > 3 or k == line.len) return null;
+    while (k < line.len and (line[k] == ' ' or line[k] == '\t')) k += 1;
+    if (k == line.len) return null;
     const char = line[k];
     if (char != '`' and char != '~') return null;
     var len: usize = 0;
@@ -229,10 +230,16 @@ test rewrite {
         "```\n~~~\n#12\n```` x\n#12\n````\n#7\n~~~~\n#12\n~~~\n#12",
         try rewrite(a, "```\n~~~\n#12\n```` x\n#12\n````\n#12\n~~~~\n#12\n~~~\n#12", map),
     );
-    // Not a fence: a span on one line, or indented 4.
+    // Not a fence: a span on one line.
+    try testing.expectEqualStrings("```a``` #7", try rewrite(a, "```a``` #12", map));
+    // A fence in a list item, indented 4 or by a tab, blank line and all.
     try testing.expectEqualStrings(
-        "```a``` #7\n    ``` #7",
-        try rewrite(a, "```a``` #12\n    ``` #12", map),
+        "10. Run:\n\n    ```sh\n    a\n\n    b #12\n    ```\n\nSee #7",
+        try rewrite(a, "10. Run:\n\n    ```sh\n    a\n\n    b #12\n    ```\n\nSee #12", map),
+    );
+    try testing.expectEqualStrings(
+        "- a\n  - b\n\n\t```\n\tx\n\n\t#12\n\t```\n#7",
+        try rewrite(a, "- a\n  - b\n\n\t```\n\tx\n\n\t#12\n\t```\n#12", map),
     );
 }
 
