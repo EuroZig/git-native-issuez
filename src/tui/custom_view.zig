@@ -226,12 +226,23 @@ pub fn load(s: *AppState, saved: []const Saved) Allocator.Error!usize {
 
 /// The repository's views, in place of those there were, on the keys
 /// the user's own leave free; a view of theirs with the same name hides
-/// one. How many there are now.
+/// one. The one shown stays shown, its filter and sort as they are, while
+/// it is still there, on another key too. How many there are now.
 pub fn loadShared(s: *AppState, team: []const Saved) Allocator.Error!usize {
+    var was: ?View = null;
     for (&s.views, 0..) |*slot, n| if (slot.*) |*v| if (v.shared) {
-        if (s.custom == @as(u8, @intCast(n))) leave(s);
-        v.deinit(s.gpa);
+        if (s.custom == @as(u8, @intCast(n))) was = v.* else v.deinit(s.gpa);
         slot.* = null;
+    };
+    // Out of memory too: `s.custom` never stays on a slot without its view.
+    defer if (was) |*w| {
+        for (s.views, 0..) |maybe, n| {
+            const v = maybe orelse continue;
+            if (!v.shared or v.base != w.base or !std.mem.eql(u8, v.name, w.name)) continue;
+            s.custom = @intCast(n);
+            break;
+        } else leave(s);
+        w.deinit(s.gpa);
     };
     var added: usize = 0;
     for (team) |sv| {

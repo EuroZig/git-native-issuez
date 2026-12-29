@@ -5621,3 +5621,51 @@ test "views: sharing again keeps the tab .gitissuez pins; yours deleted, the sha
     try h.draw();
     try testing.expect(h.shows("9 ⌂ bugs"));
 }
+
+test "views: a shared one stays shown when .gitissuez is read again, while it is there" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tfilter = label:a\n[view \"bugs\"]\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try h.app.store.create(.{ .title = "Alpha", .labels = &.{"bug"} });
+    h.app.loadTeamViews();
+    try h.draw();
+    try h.press('/', .{});
+    try h.typeText("own");
+    try h.press(K.enter, .{});
+    // The focus back: the same view, its sort as changed here, the issue open.
+    try h.press('6', .{});
+    try h.press('S', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.detail, s.view);
+    h.app.changedElsewhere(true);
+    try testing.expectEqual(ui.View.detail, s.view);
+    try h.press(K.escape, .{});
+    try testing.expectEqual(@as(?u8, 1), s.custom);
+    try testing.expectEqualStrings("label:bug", s.search.text());
+    try testing.expect(s.query.reverse);
+    // `a` out of the file, by F: bugs moves to 5, still shown.
+    try h.press('F', .{});
+    s.modal.?.mirror_setup.select(.{ .view = .{ .name = "a", .slot = null } });
+    try h.press('d', .{});
+    s.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(?u8, 0), s.custom);
+    try testing.expectEqualStrings("bugs", s.views[0].?.name);
+    try testing.expectEqualStrings("label:bug", s.search.text());
+    try testing.expect(s.query.reverse);
+    try h.press(K.escape, .{});
+    // On another of the four views now: that isn't the one shown.
+    const rc = issuez.repo_config;
+    const a = h.arena_state.allocator();
+    const board = try rc.viewEdits(a, .{ .name = "bugs", .view = "board" });
+    try rc.editFile(@TypeOf(h.app.store.backend.*), a, h.app.store.backend, board);
+    h.app.changedElsewhere(true);
+    try testing.expect(s.custom == null);
+    try testing.expectEqual(ui.View.list, s.view);
+    // The list has its own filter and sort back.
+    try testing.expectEqualStrings("own", s.search.text());
+    try testing.expect(!s.query.reverse);
+}

@@ -165,6 +165,10 @@ a dry run previews every phase.
   can't clear one (checked): Forgejo keeps its date, the mirror's state
   says so, and neither the pull nor the push takes it for a change; a date
   set there later comes in (93f421c).
+- In the TUI, a view of `.gitissuez` stays shown, with its filter and sort
+  as you changed them, when the terminal gets the focus back, on a reload
+  (`ctrl+r`) or when another view leaves the file; before, each went back
+  to the default tab.
 
 ## [0.9.1] - 2026-12-21
 
