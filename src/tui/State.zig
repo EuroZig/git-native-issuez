@@ -95,7 +95,7 @@ pub const Action = union(enum) {
     send_through_forge: struct { yes: bool, remote: []const u8, kind: sync_job.Kind },
     /// Run the mirrors of `.gitissuez` (`git issue sync`).
     mirror_run,
-    /// The forges' setup (F): open it, or change `.gitissuez`.
+    /// The repository's setup (F): open it, or change `.gitissuez`.
     mirror_setup: @import("mirror_setup.zig").Op,
     open_sync_panel,
     /// A quarantined issue or milestone, by full ID.
@@ -108,8 +108,6 @@ pub const Action = union(enum) {
     /// is in the modal arena.
     save_view: struct { slot: u8, name: []const u8 },
     delete_view: u8,
-    /// Into the work tree's `.gitissuez`, for everyone who clones it.
-    share_view: u8,
     /// The templates of views, in a menu: `App` reads them.
     templates_menu,
     /// The views of this repository as the template `name` (in the modal

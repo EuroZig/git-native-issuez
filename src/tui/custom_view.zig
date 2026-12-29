@@ -18,6 +18,8 @@ const milestone_filter = @import("milestone_filter.zig");
 const text_mod = @import("text.zig");
 const AppState = @import("State.zig");
 
+const RepoView = issuez.repo_config.View;
+
 /// A slot's key: slot 0 is 5, the last is 0.
 pub const keys = "567890";
 pub const max = keys.len;
@@ -151,6 +153,35 @@ pub const View = struct {
             }
         }
         return out;
+    }
+
+    /// As `.gitissuez` has it, without a tab: the digit is the user's own.
+    pub fn toRepo(v: *const View) RepoView {
+        const saved = v.toSaved(0);
+        return .{
+            .name = saved.name,
+            .view = saved.view,
+            .filter = saved.filter,
+            .scope = saved.scope,
+            .sort = saved.sort,
+            .reverse = saved.reverse,
+            .then = saved.then,
+            .then_reverse = saved.then_reverse,
+            .tree = saved.tree,
+        };
+    }
+
+    /// Whether `.gitissuez`'s `r` shows what this one does; the tab and
+    /// the name aside.
+    pub fn sameAs(v: *const View, r: RepoView) bool {
+        const m = v.toRepo();
+        for ([_][2][]const u8{
+            .{ m.view, r.view }, .{ m.filter, r.filter }, .{ m.scope, r.scope },
+            .{ m.sort, r.sort }, .{ m.then, r.then },
+        }) |t| if (!std.mem.eql(u8, t[0], t[1])) return false;
+        // thenReverse without a `then` says nothing.
+        return m.reverse == r.reverse and m.tree == r.tree and
+            (m.then.len == 0 or m.then_reverse == r.then_reverse);
     }
 };
 
@@ -350,38 +381,6 @@ pub fn defaultSaved(base: Base) Saved {
     return out;
 }
 
-/// A `[view]` key of `.gitissuez` and its value; null: at its default,
-/// so not in the file.
-pub const Field = struct { key: []const u8, value: ?[]const u8 };
-
-/// The keys of `[view "<name>"]` for `saved`, in the file's order: the
-/// view always, the rest only where they differ from the view's
-/// defaults. The tab's digit is the sharer's own, never written.
-pub fn sharedFields(saved: Saved) [8]Field {
-    const d = issuez.repo_config.viewDefaults(saved.view);
-    const Text = struct {
-        fn of(v: []const u8, default: []const u8) ?[]const u8 {
-            return if (std.mem.eql(u8, v, default)) null else v;
-        }
-        fn flag(v: bool, default: bool) ?[]const u8 {
-            return if (v == default) null else if (v) "true" else "false";
-        }
-    };
-    return .{
-        .{ .key = "view", .value = saved.view },
-        .{ .key = "filter", .value = Text.of(saved.filter, d.filter) },
-        .{ .key = "scope", .value = Text.of(saved.scope, d.scope) },
-        .{ .key = "sort", .value = Text.of(saved.sort, d.sort) },
-        .{ .key = "reverse", .value = Text.flag(saved.reverse, d.reverse) },
-        .{ .key = "then", .value = Text.of(saved.then, d.then) },
-        .{
-            .key = "thenReverse",
-            .value = if (saved.then.len == 0) null else Text.flag(saved.then_reverse, false),
-        },
-        .{ .key = "tree", .value = Text.flag(saved.tree, d.tree) },
-    };
-}
-
 /// The filter and sort shown now as the view on `slot`, named `name`,
 /// in place of the one there: then it is the one shown. Only from one of
 /// the four views.
@@ -482,38 +481,6 @@ test "names: one line, not blank, at most 32 bytes" {
     try testing.expect(!validName("   "));
     try testing.expect(!validName("a\nb"));
     try testing.expect(!validName("abcdefghijklmnopqrstuvwxyz0123456"));
-}
-
-test "shared fields: the view, and what differs from its defaults" {
-    const Want = struct { []const u8, ?[]const u8 };
-    const check = struct {
-        fn run(saved: Saved, want: []const Want) !void {
-            const got = sharedFields(saved);
-            for (got) |f| {
-                const w: ?[]const u8 = for (want) |x| {
-                    if (std.mem.eql(u8, x[0], f.key)) break x[1];
-                } else null;
-                if (w) |text| {
-                    try testing.expectEqualStrings(text, f.value.?);
-                } else try testing.expect(f.value == null);
-            }
-        }
-    }.run;
-    // A list view as it starts, with one filter: two lines.
-    var v = defaultSaved(.list);
-    v.filter = "label:bug";
-    v.key = 5;
-    try check(v, &.{ .{ "view", "list" }, .{ "filter", "label:bug" } });
-    // A board's own default sort is no difference; another is.
-    var b = defaultSaved(.board);
-    try check(b, &.{.{ "view", "board" }});
-    b.sort = if (std.mem.eql(u8, b.sort, "due")) "updated" else "due";
-    b.reverse = true;
-    b.then = "rank";
-    try check(b, &.{
-        .{ "view", "board" }, .{ "sort", b.sort }, .{ "reverse", "true" }, .{ "then", "rank" },
-    });
-    try check(defaultSaved(.milestones), &.{.{ "view", "milestones" }});
 }
 
 test "the library's view defaults are the views' own" {

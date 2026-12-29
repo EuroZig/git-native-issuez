@@ -31,8 +31,8 @@ keys in git config, so each clone can still set its own.
 Write only what differs from the defaults below: a default left out can
 still improve in a later version, and every line is one more to keep
 right in a file everyone shares. Nothing writes the file on its own;
-the terminal UI does when you ask it to (sharing a view, and its forges'
-setup, `F`), and so do `git issue mirror add` and `remove`, all writing
+the terminal UI does when you ask it to (`F`: the forges, people,
+settings and views), and so do `git issue mirror add` and `remove`, all writing
 only what differs from the defaults and keeping the file's comments and
 order.
 
@@ -110,7 +110,9 @@ A view of the terminal UI everyone gets beside their own (⌂): `view`
 (`list`, `board`, `milestones`, `timeline`), and only where it differs
 from that view's defaults `filter`, `scope`, `sort`, `reverse`, `then`,
 `thenReverse`, `tree`. `key` (a digit, `5` to `9` or `0`) pins its tab;
-without one it takes a free tab.
+without one it takes a free tab. In the terminal UI, `F` lists the
+views: `⏎` on one of yours writes it here (without your tab, keeping a
+`key` the file has), `d` removes one from the file.
 
 Anything else is reported and ignored. The file is repository content:
 it can't run anything, can't hold tokens, and can't name programs.

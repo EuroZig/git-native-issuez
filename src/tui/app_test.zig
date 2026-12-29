@@ -4724,6 +4724,7 @@ test "custom views: saved from a default view, on their key, kept apart from it"
     try testing.expect(h.shows("5  free"));
     try h.press(K.enter, .{});
     try testing.expect(s.modal == null);
+    try testing.expect(h.shows("view UI work saved: 5 shows it, F shares it"));
     try testing.expectEqual(@as(u32, 1), Fake.saves);
     try testing.expectEqualStrings("UI work", Fake.last[0].?.name);
     try testing.expectEqualStrings("label:ui", Fake.last[0].?.filter);
@@ -5533,6 +5534,90 @@ test "views: the repository's from .gitissuez, beside your own, read-only" {
     try h.press('7', .{});
     try testing.expect(h.app.state.custom.? == custom_view.slotOf('7').?);
     try h.click(.{ .command = .delete_view });
-    try testing.expect(h.shows("bugs is the repository's view: change it in .gitissuez"));
+    try testing.expect(h.shows("bugs is the repository's view: F removes it from .gitissuez"));
     try testing.expect(h.app.state.views[custom_view.slotOf('7').?] != null);
+}
+
+test "views: F shares yours in .gitissuez, updates it and takes it out again" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "# ours\n[view \"team\"]\n\tkey = 7\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    // Two by one name: each its own row.
+    _ = try custom_view.load(s, &.{
+        .{ .name = "mine", .key = 5, .view = "board", .filter = "label:ui", .sort = "rank" },
+        .{ .name = "mine", .key = 6, .filter = "label:docs", .sort = "updated" },
+    });
+    h.app.loadTeamViews();
+    try h.draw();
+    // On a view of yours, F has it selected: ⏎ shares it.
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try testing.expect(h.shows("⌂ team  shared"));
+    try testing.expect(h.shows("5 mine  yours only"));
+    try h.press('d', .{});
+    try testing.expect(h.shows("mine isn't in .gitissuez"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view mine is in .gitissuez: commit it to share it"));
+    try testing.expect(h.shows("5 mine  shared  board"));
+    try testing.expect(h.shows("6 mine  shared, but yours differs"));
+    const team = "# ours\n[view \"team\"]\n\tkey = 7\n\tfilter = label:bug\n";
+    const shared = team ++ "\n[view \"mine\"]\n\tview = board\n\tfilter = label:ui\n";
+    try testing.expectEqualStrings(shared, h.sim.readFile(".gitissuez").?);
+    // Again: nothing to write.
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("mine is in .gitissuez as you have it"));
+    try testing.expectEqualStrings(shared, h.sim.readFile(".gitissuez").?);
+    // d takes it out, asked; yours stays.
+    try h.press('d', .{});
+    try testing.expect(h.shows("Remove the view mine from .gitissuez?"));
+    try testing.expect(h.shows("Yours stays, on 5."));
+    s.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("removed the view mine from .gitissuez"));
+    try testing.expectEqual(@as(?u8, 0), s.custom);
+    try testing.expect(std.mem.find(u8, h.sim.readFile(".gitissuez").?, "mine") == null);
+    try h.press(K.escape, .{});
+
+    // One shared, not yours: ⏎ writes nothing, d takes it from here too.
+    try h.press('7', .{});
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("team is shared already"));
+    try h.press('d', .{});
+    try testing.expect(h.shows("It goes here now."));
+    s.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(s.custom == null);
+    try testing.expect(s.views[custom_view.slotOf('7').?] == null);
+}
+
+test "views: sharing again keeps the tab .gitissuez pins; yours deleted, the shared one shows" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"bugs\"]\n\tkey = 9\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try custom_view.load(s, &.{.{ .name = "bugs", .key = 5, .filter = "label:crash" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try testing.expect(h.shows("5 bugs  shared, but yours differs"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("5 bugs  shared  list"));
+    const text = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.find(u8, text, "key = 9") != null);
+    try testing.expect(std.mem.find(u8, text, "filter = label:crash") != null);
+    try testing.expect(std.mem.find(u8, text, "label:bug") == null);
+    try h.press(K.escape, .{});
+    try h.press('X', .{});
+    try testing.expect(!h.shows("Share in .gitissuez"));
+    try h.press('D', .{});
+    try testing.expect(s.views[0] == null);
+    try h.draw();
+    try testing.expect(h.shows("9 ⌂ bugs"));
 }

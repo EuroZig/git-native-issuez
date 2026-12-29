@@ -552,41 +552,6 @@ const ViewsFile = struct {
         }.set);
     }
 
-    /// A view into the work tree's `.gitissuez`, with `git config -f`,
-    /// which keeps the file's comments and order: only what differs from
-    /// the view's defaults; a key left from sharing it before goes.
-    fn share(context: *anyopaque, v: custom_view.Saved) bool {
-        const vf: *ViewsFile = @ptrCast(@alignCast(context));
-        var arena_state: std.heap.ArenaAllocator = .init(vf.gpa);
-        defer arena_state.deinit();
-        const a = arena_state.allocator();
-        const top = std.process.run(a, vf.io, .{
-            .argv = &.{ "git", "rev-parse", "--show-toplevel" },
-            .environ_map = vf.environ_map,
-        }) catch return false;
-        if (top.term != .exited or top.term.exited != 0) return false;
-        const file = std.fmt.allocPrint(a, "{s}/.gitissuez", .{
-            std.mem.trim(u8, top.stdout, " \r\n"),
-        }) catch return false;
-        for (custom_view.sharedFields(v)) |f| {
-            const key = std.fmt.allocPrint(a, "view.{s}.{s}", .{ v.name, f.key }) catch
-                return false;
-            const argv: []const []const u8 = if (f.value) |value|
-                &.{ "git", "config", "-f", file, key, value }
-            else
-                &.{ "git", "config", "-f", file, "--unset-all", key };
-            const r = std.process.run(a, vf.io, .{
-                .argv = argv,
-                .environ_map = vf.environ_map,
-            }) catch return false;
-            if (r.term != .exited) return false;
-            // 5: --unset-all of a key that isn't there.
-            const ok = r.term.exited == 0 or (f.value == null and r.term.exited == 5);
-            if (!ok) return false;
-        }
-        return true;
-    }
-
     fn templates(context: *anyopaque, a: std.mem.Allocator) ?[]const user_state.Template {
         const vf: *ViewsFile = @ptrCast(@alignCast(context));
         const file = user_state.path(a, vf.environ_map) orelse return null;
@@ -1546,7 +1511,6 @@ fn run(
         .save = ViewsFile.save,
         .templates = ViewsFile.templates,
         .set_template = ViewsFile.setTemplate,
-        .share = ViewsFile.share,
     };
     defer app.views_store = null;
     // Now and then, a star on GitHub.

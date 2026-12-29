@@ -1,7 +1,8 @@
 //! F: the forges this repository's issues are mirrored to, and how
 //! (`.gitissuez`: its `[mirror]`s and `[mirrors]` settings), the people
-//! behind the forges' logins (`[person]`) and the `[issue]` settings
-//! everyone shares; then this clone's own: whether it sends to the forge
+//! behind the forges' logins (`[person]`), the `[issue]` settings and the
+//! views (`[view]`) everyone shares, with the user's own to share; then
+//! this clone's own: whether it sends to the forge
 //! as you (`issue.<remote>.send`). Adding a
 //! forge takes a URL as it is pasted, proposes a name and trusts it in
 //! this clone; the rest is one key each. Everything is written with
@@ -16,6 +17,7 @@ const issuez = @import("issuez");
 const ui = @import("ui.zig");
 const AppState = @import("State.zig");
 const modal = @import("modal.zig");
+const custom_view = @import("custom_view.zig");
 
 const rc = issuez.repo_config;
 const Forge = issuez.import.contract.Forge;
@@ -48,6 +50,11 @@ pub const Op = union(enum) {
     person_field: struct { person: []const u8, email: bool, value: []const u8 },
     person_logins: struct { person: []const u8, mirror: []const u8, logins: []const u8 },
     person_remove: []const u8,
+    /// The user's view on this slot into `.gitissuez`, in place of the one
+    /// of its name there.
+    view_share: u8,
+    /// The view of this name out of `.gitissuez`; the user's own stays.
+    view_remove: []const u8,
     issue_set: struct { setting: rc.IssueSetting, value: []const u8 },
     /// `issue.<remote>.send`: true, false, or unset (null).
     send: struct { remote: []const u8, value: ?bool },
@@ -100,7 +107,19 @@ pub const MirrorSetup = struct {
         add_people,
         add_person,
         issue_setting: IssueSetting,
+        view: View,
         send: Send,
+    };
+
+    /// A view of `.gitissuez`, of the user's, or both by one name.
+    pub const View = struct {
+        name: []const u8,
+        /// The user's own: the slot it is on.
+        slot: ?u8,
+        /// list, board, milestones or timeline.
+        view: []const u8,
+        filter: []const u8,
+        shared: enum { no, yes, differs },
     };
 
     /// `issue.<remote>.send` of the remote syncs go to.
@@ -171,6 +190,8 @@ pub const MirrorSetup = struct {
         setting: rc.Setting,
         person: []const u8,
         issue_setting: rc.IssueSetting,
+        /// By its slot too: two of the user's can have one name.
+        view: struct { name: []const u8, slot: ?u8 },
         send,
     };
 
@@ -188,6 +209,11 @@ pub const MirrorSetup = struct {
             .issue_setting => |x| if (what == .issue_setting and x.setting == what.issue_setting) {
                 p.selected = @intCast(n);
             },
+            .view => |v| if (what == .view and v.slot == what.view.slot and
+                std.mem.eql(u8, v.name, what.view.name))
+            {
+                p.selected = @intCast(n);
+            },
             .send => if (what == .send) {
                 p.selected = @intCast(n);
             },
@@ -199,6 +225,14 @@ pub const MirrorSetup = struct {
         if (p.selected >= p.rows.len) return null;
         return switch (p.rows[p.selected]) {
             .person => |x| x,
+            else => null,
+        };
+    }
+
+    fn view(p: *const MirrorSetup) ?View {
+        if (p.selected >= p.rows.len) return null;
+        return switch (p.rows[p.selected]) {
+            .view => |v| v,
             else => null,
         };
     }
@@ -295,7 +329,14 @@ pub fn key(s: *AppState, p: *MirrorSetup, k: vaxis.Key) Action {
             confirmRemovePerson(s, x.key);
             return .none;
         }
-        const m = p.mirror() orelse return s.noted("select a forge or a person first", .{});
+        if (p.view()) |v| {
+            if (v.shared == .no)
+                return s.noted("{s} isn't in .gitissuez: X in the view deletes it", .{v.name});
+            confirmRemoveView(s, v);
+            return .none;
+        }
+        const m = p.mirror() orelse
+            return s.noted("select a forge, a person or a view first", .{});
         confirmRemove(s, m.name);
     }
     return .none;
@@ -319,6 +360,13 @@ pub fn open(s: *AppState, p: *MirrorSetup) Action {
         ),
         .person => |x| openPersonActions(s, p, x),
         .send => |x| openSend(s, x),
+        .view => |v| {
+            const slot = v.slot orelse
+                return s.noted("{s} is shared already: d removes it from .gitissuez", .{v.name});
+            if (v.shared == .yes)
+                return s.noted("{s} is in .gitissuez as you have it", .{v.name});
+            return .{ .mirror_setup = .{ .view_share = slot } };
+        },
         .issue_setting => |x| {
             const hint = s.fmtInput("{s}; empty: the default, {s}", .{
                 issueExplain(x.setting), issueDefault(x.setting),
@@ -409,6 +457,25 @@ fn confirmRemovePerson(s: *AppState, key_name: []const u8) void {
         .{
             .label = "Remove",
             .action = .{ .mirror_setup = .{ .person_remove = forModal(s, kept) } },
+        },
+    });
+}
+
+fn confirmRemoveView(s: *AppState, v: MirrorSetup.View) void {
+    const kept = s.fmtInput("{s}", .{v.name});
+    const here = if (v.slot) |slot|
+        s.fmtInput("Yours stays, on {c}.", .{custom_view.keys[slot]})
+    else
+        "It goes here now.";
+    s.closeModal();
+    modal.openConfirm(s, s.fmtInput("Remove the view {s} from .gitissuez?", .{kept}), &.{
+        here,
+        "It goes for everyone else once you commit and push the file.",
+    }, &.{
+        .{ .label = "Keep it", .action = .{ .mirror_setup = .open } },
+        .{
+            .label = "Remove",
+            .action = .{ .mirror_setup = .{ .view_remove = forModal(s, kept) } },
         },
     });
 }
@@ -773,15 +840,14 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
     const want: usize = 2 + p.notes.len + 1 + p.rows.len + 2 + 2;
     const tall: u16 = @intCast(@min(@as(usize, win.height -| 2), want));
     const box = ui.centered(win, @min(win.width -| 4, 104), tall);
-    const inner = ui.panel(box, "Forges  .gitissuez", .{ .bg = palette.panel_bg });
+    const inner = ui.panel(box, "Repository  .gitissuez", .{ .bg = palette.panel_bg });
     const bg = palette.panel_bg;
     const mt: ui.Style = .{ .fg = palette.muted, .bg = bg };
     _ = ui.text(
         inner,
         1,
         0,
-        "Where this repository's issues are mirrored to, who is who there, the shared " ++
-            "settings; commit .gitissuez to share them.",
+        "The repository's forges, people, settings and views; commit .gitissuez to share them.",
         mt,
     );
     var top: u16 = 1;
@@ -896,6 +962,29 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
                     cells.x += 3;
                     cells.text(issueExplain(x.setting), .{ .fg = palette.muted, .bg = rbg });
                 }
+            },
+            .view => |v| {
+                var cells: ui.Line = .{ .f = f, .win = row, .x = 3 };
+                const mark = if (v.slot) |slot| custom_view.keys[slot .. slot + 1] else "⌂";
+                cells.text(mark, .{ .fg = palette.muted, .bg = rbg });
+                cells.x += 1;
+                cells.text(v.name, .{ .bg = rbg, .bold = true });
+                cells.x += 2;
+                switch (v.shared) {
+                    .no => cells.text("yours only (⏎ shares it)", .{
+                        .fg = palette.muted,
+                        .bg = rbg,
+                    }),
+                    .yes => cells.text("shared", .{ .fg = palette.ok, .bg = rbg }),
+                    .differs => cells.text("shared, but yours differs (⏎ writes yours)", .{
+                        .fg = palette.err,
+                        .bg = rbg,
+                    }),
+                }
+                cells.x += 2;
+                cells.text(v.view, .{ .fg = palette.medium, .bg = rbg });
+                cells.x += 2;
+                cells.text(v.filter, .{ .fg = palette.faint, .bg = rbg });
             },
             .send => |x| {
                 _ = ui.text(row, 3, 0, "Send as you", .{ .bg = rbg, .bold = sel });

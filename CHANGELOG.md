@@ -49,6 +49,13 @@ a dry run previews every phase.
   show as taken in, not as the writes to the other; a relation from a
   forge that the hub would refuse (a loop) is previewed as taken in
   (f6ae157).
+- In the TUI, `F` lists the views too, the repository's (`.gitissuez`) and
+  yours: `⏎` shares one of yours, or writes yours over a shared one that
+  differs; `d` takes one out of `.gitissuez`, and yours stays. In a view of
+  yours `F` has it selected, and saving one says so. It replaces `Share in
+  .gitissuez` in the dialog of `X`, which only deletes now; that share wrote
+  through `git config`, this one as the rest of `F` does. A view of yours
+  deleted, the repository's of that name shows at once.
 
 ### Changed
 

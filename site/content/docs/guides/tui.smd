@@ -126,7 +126,9 @@ comments to the forge as you where that's on, runs the
 (`issue.mirrorOnSync`, CI) and pushes. `Y` opens the sync panel; there
 `f` only fetches and merges, `p` only pushes, `m` runs the mirrors and
 `←` `→` pick another remote. `F` sets up the forges the issues are
-mirrored to, and this clone's Send as you: auto, on or off.
+mirrored to, the people, settings and
+[views]($link.ref('views-of-your-own')) everyone shares, and this clone's
+Send as you: auto, on or off.
 
 An issue's IDs on those forges show in the list (the Forge column), on
 its card and in the issue: `gh#40`, with the forge's alias (set in `F`,
@@ -155,6 +157,11 @@ under a name and a key of `5` to `0`. Each repository has its own views,
 kept in `git-issue/tui.zon` in your configuration folder (`~/.config`,
 `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows).
 `ctrl+t` saves them as a template for other repositories.
+
+Views for everyone who works on the repository are in `.gitissuez`, the
+config file committed with the code, and show beside yours, marked `⌂`.
+To share one of yours, press `F` in it, then `⏎`, and commit the file.
+`d` on a view in `F` takes it out of `.gitissuez` again; yours stays.
 
 >[]($block.attrs('note'))
 >Two TUIs on one repository, its worktrees included, each write the views
