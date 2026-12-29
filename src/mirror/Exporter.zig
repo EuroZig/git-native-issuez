@@ -243,6 +243,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// An issue's failure the run words itself (a close it holds),
             /// in place of the forge's last words.
             note: ?[]const u8 = null,
+            /// The last `desiredBody` or `desiredComment` was cut (`fit`).
+            cut: bool = false,
             /// Catalog milestones' names by ID: an issue linked to one has
             /// its name now, renamed or not; one paired there, the title
             /// it has there (`v2 (2)` for a second `v2`, milestones.zig).
@@ -427,6 +429,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             /// `own`: the copy there is its author's post (sent as them),
             /// which stays without a header.
+            /// Sets `cut`: whether the text was cut for GitHub's limit.
             fn desiredBody(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
                 return ctx.fit(issue, try ctx.bodyText(issue, own), github_body_chars, .chars);
             }
@@ -444,9 +447,11 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 max: usize,
                 unit: enum { chars, bytes },
             ) Allocator.Error![]const u8 {
+                ctx.cut = false;
                 if (ctx.r.forge != .github) return t;
                 const total = if (unit == .bytes) t.len else codepoints(t);
                 if (total <= max) return t;
+                ctx.cut = true;
                 const note = try std.fmt.allocPrint(
                     ctx.arena,
                     "\n\n{s} at {d} of {d} {s}; the whole text: `git issue show {s}`._\n",
@@ -617,6 +622,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             fn create(ctx: *Run, issue: HubIssue) Error!Done {
                 const assignees, const missing = try ctx.desiredAssignees(issue);
                 const body = try ctx.desiredBody(issue, false);
+                const body_cut = ctx.cut;
                 var d = Done.of(issue, null, .created);
                 d.unassigned = missing;
                 if (ctx.options.dry_run) {
@@ -678,6 +684,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     snap = try ctx.snapshotOf(issue.id, observed);
                     snap.refused = refused;
                 }
+                snap.cut = body_cut;
                 try ctx.checkpoint(snap);
                 // Each part fails alone: the issue's next run sends it again.
                 var failed: ?Error = null;
@@ -783,6 +790,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // Seen without a header: posted by its author, not copied.
                 const own = if (snap.header) |h| std.mem.eql(u8, &h, &fingerprint("")) else false;
                 const body = try ctx.desiredBody(issue, own);
+                const body_cut = ctx.cut;
                 const st, var reason = ctx.stateOf(issue);
                 var patch: ic.IssuePatch = .{};
                 var fields: std.ArrayList([]const u8) = .empty;
@@ -914,6 +922,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (patch.body != null) {
                         snap.body = if (actual) |a| a.body else content(body);
                         snap.header = if (actual) |a| a.header else header;
+                        snap.cut = body_cut;
                     }
                     if (patch.state != null) {
                         snap.state = if (actual) |a| a.state else st;
@@ -972,6 +981,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 var snap = snap_ptr.*;
                 var kept: std.ArrayList(state_mod.Comment) = .empty;
                 try kept.appendSlice(ctx.arena, snap.comments);
+                // Comments cut for GitHub's limit, as their copies are.
+                var cuts: std.ArrayList([]const u8) = .empty;
+                try cuts.appendSlice(ctx.arena, snap.cut_comments);
                 // What a stopped run posted, including its observed body.
                 var posted: ?std.StringHashMapUnmanaged(ic.Comment) = null;
                 // An edit or delete fails alone; a new comment refused for
@@ -1002,10 +1014,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         };
                         removeKept(&kept, oid);
                         snap.comments = kept.items;
+                        try setCut(ctx.arena, &cuts, oid, false);
+                        snap.cut_comments = cuts.items;
                         try ctx.checkpoint(snap);
                         continue;
                     }
                     const want = try ctx.desiredComment(issue, c);
+                    const want_cut = ctx.cut;
                     if (linked) |id| {
                         const have = findKept(kept.items, oid);
                         const as_written = if (ctx.commentFromHere(c) != null)
@@ -1049,6 +1064,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             };
                         setKept(&kept, oid, id, edited.body orelse want);
                         snap.comments = kept.items;
+                        try setCut(ctx.arena, &cuts, oid, want_cut);
+                        snap.cut_comments = cuts.items;
                         try ctx.checkpoint(snap);
                         continue;
                     }
@@ -1076,6 +1093,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                                 continue;
                             };
                             setKept(&kept, oid, rc.id, edited.body orelse want);
+                            try setCut(ctx.arena, &cuts, oid, want_cut);
+                            snap.cut_comments = cuts.items;
                             try ctx.checkpoint(snap);
                             d.comments_edited += 1;
                         }
@@ -1093,9 +1112,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try ctx.recordComment(issue, number, c.oid, made.id);
                     try kept.append(ctx.arena, kept1(oid, made.id, made.body orelse want));
                     snap.comments = kept.items;
+                    try setCut(ctx.arena, &cuts, oid, want_cut);
+                    snap.cut_comments = cuts.items;
                     try ctx.checkpoint(snap);
                 }
                 snap.comments = kept.items;
+                snap.cut_comments = cuts.items;
                 try ctx.state.put(ctx.arena, snap);
                 if (failed) |err| return err;
             }
@@ -1312,6 +1334,20 @@ fn removeKept(list: *std.ArrayList(state_mod.Comment), oid: []const u8) void {
         _ = list.orderedRemove(n);
         return;
     };
+}
+
+/// `oid` in `cuts` or not, as its copy was cut or not.
+fn setCut(
+    arena: Allocator,
+    cuts: *std.ArrayList([]const u8),
+    oid: []const u8,
+    on: bool,
+) Allocator.Error!void {
+    for (cuts.items, 0..) |c, k| if (std.mem.eql(u8, c, oid)) {
+        if (!on) _ = cuts.orderedRemove(k);
+        return;
+    };
+    if (on) try cuts.append(arena, oid);
 }
 
 fn kept1(oid: []const u8, id: u64, body: []const u8) state_mod.Comment {

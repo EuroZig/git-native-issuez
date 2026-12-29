@@ -2431,8 +2431,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 try add.change(.title, ri.author, at, .{ .title = ri.title });
             // Edited there, the copy cut for GitHub's limit would cut it
             // here too: the hub's whole text stays, and goes back.
-            const cut = std.mem.find(u8, ri.body, exporter.cut_note) != null;
-            if (!exporter.sameContent(base.body, ri.body) and !cut) {
+            if (!exporter.sameContent(base.body, ri.body) and !base.cut) {
                 const hub_body = try refIn(ctx, i, body);
                 const editor = try editorOf(ctx, i, ri.number, null);
                 try add.change(.body, editor orelse ri.author, at, .{ .body = hub_body });
@@ -2603,7 +2602,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const hex = oid.hex();
                     const known = s.comment(hex.slice()) orelse continue;
                     if (exporter.sameContent(known.body, stripped.text)) continue;
-                    if (std.mem.find(u8, rc.body, exporter.cut_note) != null) continue;
+                    if (s.cutComment(hex.slice())) continue;
                     const editor = try editorOf(ctx, i, ri.number, rc.id);
                     try ctx.changes.append(arena, .{
                         .uuid = h.id,
@@ -4570,6 +4569,33 @@ test "mirror: text over GitHub's limits is cut there, with a note; the whole sta
     try testing.expectEqual(@as(usize, 70_000), here.description.len);
     try testing.expect(!std.mem.startsWith(u8, on_gh.body, "Edited. "));
     try w.quiet();
+    // The note taken out there too: still the cut copy, not taken in.
+    const note_at = std.mem.find(u8, on_gh.body, exporter.cut_note).?;
+    on_gh.body = try w.arena.dupe(u8, on_gh.body[0..note_at]);
+    on_gh.updated += 5;
+    _ = try w.run(.{});
+    const still = (try w.repo.find(w.arena, made.id)).?;
+    try testing.expectEqual(@as(usize, 70_000), still.description.len);
+    try testing.expect(std.mem.find(u8, on_gh.body, exporter.cut_note) != null);
+    // A cut comment edited on GitHub: not taken in either.
+    const c = &on_gh.comments.items[0];
+    c.body = try w.arena.dupe(u8, c.body[0..1000]);
+    c.updated += 5;
+    on_gh.updated += 5;
+    _ = try w.run(.{});
+    const comments = (try w.repo.find(w.arena, made.id)).?.comments;
+    try testing.expectEqual(@as(usize, 270_000), (try comments[0].currentText(w.arena)).len);
+    try w.quiet();
+    // Words like the note's in a text on Codeberg are its own: taken in.
+    const on_cb = try w.copy(&w.cb, made.id);
+    const quote = try std.fmt.allocPrint(w.arena, "{s} said \"{s}\"", .{
+        on_cb.body, exporter.cut_note,
+    });
+    on_cb.body = quote;
+    on_cb.updated += 5;
+    _ = try w.run(.{});
+    const quoted = (try w.repo.find(w.arena, made.id)).?.description;
+    try testing.expect(std.mem.find(u8, quoted, exporter.cut_note) != null);
 }
 
 test "mirror: a dry run lists what goes from forge to forge, reactions, images, transfers" {

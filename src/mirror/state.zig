@@ -137,6 +137,16 @@ pub const Issue = struct {
     /// unchanged, and the issue not listed, they aren't read again.
     hub_reactions: ?Fingerprint = null,
     comments: []const Comment = &.{},
+    /// The copy's body was cut for GitHub's limit (`exporter.fit`): an
+    /// edit of it there would cut the text here, and isn't taken in.
+    cut: bool = false,
+    /// The same for comments, by their hub commit (hex).
+    cut_comments: []const []const u8 = &.{},
+
+    pub fn cutComment(i: Issue, oid: []const u8) bool {
+        for (i.cut_comments) |c| if (std.mem.eql(u8, c, oid)) return true;
+        return false;
+    }
 
     pub fn comment(i: Issue, oid: []const u8) ?Comment {
         for (i.comments) |c| if (std.mem.eql(u8, c.oid, oid)) return c;
@@ -462,6 +472,7 @@ pub const State = struct {
             i.assignees = try sortedCopy([]const u8, arena, i.assignees, Order.text);
             i.refused = try sortedCopy([]const u8, arena, i.refused, Order.text);
             i.reactions = try sortedCopy(SeenReaction, arena, i.reactions, Order.reaction);
+            i.cut_comments = try sortedCopy([]const u8, arena, i.cut_comments, Order.text);
         }
         c.issues = .fromOwnedSlice(issues);
         const relations = try sortedCopy(Relations, arena, s.relations.items, Order.relations);
@@ -520,6 +531,8 @@ pub const State = struct {
             if (i.milestone) |m| try w.print(" milestone {f}\n", .{enc(m)});
             if (i.header) |f| try w.print(" header {s}\n", .{f});
             if (i.locked) try w.writeAll(" locked\n");
+            if (i.cut) try w.writeAll(" cut\n");
+            for (i.cut_comments) |c| try w.print(" cutcomment {s}\n", .{c});
             for (i.reactions) |r| try w.print(" react {d} {f} {f}\n", .{
                 r.comment, enc(r.content), enc(r.login),
             });
@@ -620,6 +633,14 @@ pub const State = struct {
                     _ = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "locked")) {
                     i.locked = true;
+                } else if (std.mem.eql(u8, key, "cut")) {
+                    i.cut = true;
+                } else if (std.mem.eql(u8, key, "cutcomment")) {
+                    const oid = words.next() orelse return error.InvalidState;
+                    var list: std.ArrayList([]const u8) = .empty;
+                    try list.appendSlice(arena, i.cut_comments);
+                    try list.append(arena, try arena.dupe(u8, oid));
+                    i.cut_comments = list.items;
                 } else if (std.mem.eql(u8, key, "hubreact")) {
                     i.hub_reactions = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "seen")) {
