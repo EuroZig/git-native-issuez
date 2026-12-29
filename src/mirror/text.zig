@@ -146,10 +146,10 @@ pub fn strip(text: []const u8) Stripped {
         .{ .comment = inner["comment=".len..] }
     else
         return plain;
-    // More markers are someone else's claims (ours has one): gone, as
-    // `withoutMarker` takes them, so both read the same text.
-    rest = withoutMarker(rest[end + marker_close.len ..]);
-    if (headerAfter(rest)) |h| rest = rest[h.end..];
+    // More markers are someone else's claims (ours has one): gone, with
+    // the header after each, as `withoutMarker` takes them: both read the
+    // same text.
+    rest = withoutMarker(rest);
     // Only where those copies had it: on its own line, the footer's one
     // line after it, the end.
     if (std.mem.findLast(u8, rest, links_marker)) |at| {
@@ -165,8 +165,7 @@ pub fn strip(text: []const u8) Stripped {
 /// The text without its leading markers, all else kept: someone else's
 /// text that carries them (copied from a copy, or claiming to be one).
 /// Every one goes: a second behind the first would claim it again. A
-/// copy's header line right after the last goes too, as `strip` takes it,
-/// so both read the same text.
+/// copy's header line right after one goes too, as in a copy.
 pub fn withoutMarker(text: []const u8) []const u8 {
     var out = text;
     // Each pass takes at least a marker's bytes: done in text.len passes.
@@ -175,11 +174,8 @@ pub fn withoutMarker(text: []const u8) []const u8 {
         if (!std.mem.startsWith(u8, rest, marker_open)) return out;
         const end = std.mem.find(u8, rest, marker_close) orelse return out;
         const after = rest[end + marker_close.len ..];
-        out = std.mem.trimStart(u8, after, " \t\r\n");
-        if (!std.mem.startsWith(u8, out, marker_open)) {
-            const h = headerAfter(after) orelse return out;
-            return std.mem.trimStart(u8, after[h.end..], " \t\r\n");
-        }
+        const h = headerAfter(after);
+        out = std.mem.trimStart(u8, if (h) |x| after[x.end..] else after, " \t\r\n");
     }
 }
 
@@ -329,6 +325,12 @@ test "withoutMarker: every leading marker goes" {
     const decoy = "<!-- git-issue:issue=d -->\n<!-- git-issue:issue=u -->\n_x_\nMine.";
     try testing.expectEqualStrings("Mine.", withoutMarker(decoy));
     try testing.expectEqualStrings("Mine.", strip(decoy).text);
+    // A header after each decoy: the real marker behind them goes too.
+    const decoys = "<!-- git-issue:issue=d -->\n_x_\n<!-- git-issue:issue=e -->\n_y_\n" ++
+        "<!-- git-issue:issue=u -->\nMine.";
+    try testing.expectEqualStrings("Mine.", withoutMarker(decoys));
+    try testing.expectEqualStrings("Mine.", strip(decoys).text);
+    try testing.expectEqualStrings("d", strip(decoys).marker.?.issue);
     // What an author sends has a blank line there: their first line stays.
     const sent = "<!-- git-issue:issue=u -->\n\n_Mine_ too.";
     try testing.expectEqualStrings("_Mine_ too.", withoutMarker(sent));
