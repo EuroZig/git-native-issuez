@@ -245,6 +245,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             note: ?[]const u8 = null,
             /// The last `desiredBody` or `desiredComment` was cut (`fit`).
             cut: bool = false,
+            /// The issue's Forbidden is `heldCreate`'s, not the forge's.
+            held_create: bool = false,
+            /// `holdsClose`'s, made on its first call.
+            held_closes: ?std.StringHashMapUnmanaged(void) = null,
             /// Catalog milestones' names by ID: an issue linked to one has
             /// its name now, renamed or not; one paired there, the title
             /// it has there (`v2 (2)` for a second `v2`, milestones.zig).
@@ -363,9 +367,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         // trust (whose marked issues the search skips), there's
                         // no telling: held.
                         const author = p.account orelse ctx.state.account orelse
-                            return error.Forbidden;
+                            return ctx.heldCreate();
                         const ours = ctx.verified_account and ctx.account.sameAccount(author);
-                        if (!ours and !ctx.state.trusts(author)) return error.Forbidden;
+                        if (!ours and !ctx.state.trusts(author)) return ctx.heldCreate();
                     }
                     // Maybe already there: waits for `mirror link`.
                     if (ctx.state.proposed(issue.id)) return Done.of(issue, null, .skipped);
@@ -548,26 +552,43 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             /// Forgejo won't close an issue with open dependencies (412): on
             /// Forgejo its blockers and its children, those there.
-            fn holdsClose(ctx: *const Run, issue: HubIssue) bool {
+            fn holdsClose(ctx: *Run, issue: HubIssue) Allocator.Error!bool {
                 if (ctx.r.forge == .github) return false;
-                for (ctx.issues) |o| {
-                    const blocks = for (issue.blocked_by) |b| {
-                        if (std.mem.eql(u8, b, o.id)) break true;
-                    } else false;
-                    const child = if (o.parent) |p| std.mem.eql(u8, p, issue.id) else false;
-                    if (!blocks and !child) continue;
-                    if (ctx.self.repo.isDone(o) or o.deleted or ctx.numberOf(o) == null) continue;
-                    return true;
+                if (ctx.held_closes == null) {
+                    // Once a run: issues with an open blocker or child there.
+                    var open: std.StringHashMapUnmanaged(void) = .empty;
+                    for (ctx.issues) |o| {
+                        const there = ctx.numberOf(o) != null;
+                        if (o.deleted or ctx.self.repo.isDone(o) or !there) continue;
+                        try open.put(ctx.arena, o.id, {});
+                    }
+                    var held: std.StringHashMapUnmanaged(void) = .empty;
+                    for (ctx.issues) |o| {
+                        if (o.parent) |p| if (open.contains(o.id)) try held.put(ctx.arena, p, {});
+                        for (o.blocked_by) |x| {
+                            if (open.contains(x)) try held.put(ctx.arena, o.id, {});
+                        }
+                    }
+                    ctx.held_closes = held;
                 }
-                return false;
+                return ctx.held_closes.?.contains(issue.id);
             }
 
             /// A close held there (`holdsClose`): the issue's failure,
             /// refused, after the rest went.
             fn heldClose(ctx: *Run, held: bool, failed: *?Error) void {
-                if (!held) return;
+                if (!held or failed.* != null) return;
                 ctx.note = "closed here, held there until its dependencies are closed";
-                if (failed.* == null) failed.* = error.Rejected;
+                failed.* = error.Rejected;
+            }
+
+            /// A create whose answer was lost, by an account this run can't
+            /// tell: held, and the push stops (not the forge's 403).
+            fn heldCreate(ctx: *Run) Error {
+                ctx.note = "a create whose answer was lost, by an account " ++
+                    "this run can't tell: held";
+                ctx.held_create = true;
+                return error.Forbidden;
             }
 
             /// GitHub refused `duplicate` (an older Enterprise Server?).
@@ -761,7 +782,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // Each part fails alone: the issue's next run sends it again.
                 var failed: ?Error = null;
                 const st, var reason = ctx.stateOf(issue);
-                const held = st == .closed and ctx.holdsClose(issue);
+                const held = st == .closed and (try ctx.holdsClose(issue));
                 if (st == .closed and !held) close: {
                     try ctx.write();
                     const sent = ctx.self.forge.editIssue(ctx.arena, made.number, .{
@@ -891,7 +912,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 }
                 const reason_changed = st == .closed and snap.reason != reason and reason != null;
                 // Forgejo won't close it yet: no request until it would.
-                const held = st == .closed and snap.state != .closed and ctx.holdsClose(issue);
+                const held = st == .closed and snap.state != .closed and
+                    try ctx.holdsClose(issue);
                 if (!held and (snap.state != st or reason_changed)) {
                     patch.state = st;
                     patch.state_reason = reason;
@@ -1195,16 +1217,27 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 };
                 if (!gone) {
                     // The API can't: closed, with a note in place of the body.
-                    try ctx.write();
-                    const closed = ctx.self.forge.editIssue(ctx.arena, number, .{
-                        .state = .closed,
-                        .state_reason = .not_planned,
+                    // Forgejo won't close one with open dependencies (412):
+                    // then the note alone, open there.
+                    const hold = (try ctx.holdsClose(issue));
+                    var note: ic.IssuePatch = .{
+                        .state = if (hold) null else .closed,
+                        .state_reason = if (hold) null else .not_planned,
                         .body = try std.fmt.allocPrint(
                             ctx.arena,
                             "<!-- git-issue:issue={s} -->\n_Deleted._\n",
                             .{issue.id},
                         ),
-                    });
+                    };
+                    try ctx.write();
+                    var closed = ctx.self.forge.editIssue(ctx.arena, number, note);
+                    const refused = if (closed) |_| false else |err| err == error.Rejected;
+                    if (refused and note.state != null and ctx.r.forge != .github) {
+                        note.state = null;
+                        note.state_reason = null;
+                        try ctx.write();
+                        closed = ctx.self.forge.editIssue(ctx.arena, number, note);
+                    }
                     // Deleted there already (GitHub's admins can): gone.
                     if (closed) |_| {
                         d.fields = &.{"deleted"};
@@ -1276,6 +1309,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             std.mem.sort(HubIssue, issues, {}, byCreated);
             const made_before = try ctx.madeBefore();
             var push: ?bool = null;
+            // 403s in a row, with no write between.
+            var forbidden_row: u32 = 0;
             for (issues, 0..) |issue, n| {
                 if (options.progress) |p| p.call(p.context, n, issues.len);
                 if (options.only) |only| if (!only.contains(issue.id)) continue;
@@ -1287,14 +1322,24 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (err == error.NotFound) ctx.state.full = 0;
                     const problem = try arena.dupe(u8, ctx.note orelse self.forge.problem());
                     ctx.note = null;
-                    // A 403 the account gets everywhere stops the run; one
-                    // issue's (its author blocked the account) is its own,
-                    // for an account the forge knows and lets push.
-                    const alone = err == error.Forbidden and ctx.verified_account and
+                    const held = ctx.held_create;
+                    ctx.held_create = false;
+                    // A 403 the account gets everywhere stops the run: a
+                    // token without the scope, or three in a row with no
+                    // write between. One issue's (its author blocked the
+                    // account) is its own, for an account the forge knows
+                    // and lets push.
+                    if (err == error.Forbidden and !held) forbidden_row += 1;
+                    const scope = std.mem.find(u8, problem, "scope") != null or
+                        std.mem.find(u8, problem, "not accessible by") != null;
+                    // A held create stops it as before, in its own words.
+                    const alone = !held and err == error.Forbidden and !scope and
+                        forbidden_row < 3 and ctx.verified_account and
                         try mayPush(self.forge, arena, &push);
                     try failures.append(arena, .{
                         .id = issue.id,
-                        .number = ctx.numberOf(issue),
+                        .number = ctx.numberOf(issue) orelse
+                            if (ctx.state.find(issue.id)) |sn| sn.number else null,
                         .err = err,
                         .problem = problem,
                         .refused = err == error.Rejected or alone,
@@ -1307,7 +1352,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     }
                     continue;
                 };
-                if (d) |x| try done.append(arena, x);
+                if (d) |x| {
+                    if (x.action != .unchanged and x.action != .skipped) forbidden_row = 0;
+                    try done.append(arena, x);
+                }
             }
             ctx.state.cursor = @max(ctx.state.cursor, ctx.seen);
             if (!options.dry_run) {
@@ -2153,4 +2201,25 @@ test "export: an assignee GitHub refuses beside a close as duplicate leaves `dup
     _ = try t.run(.{});
     try testing.expectEqual(ic.StateReason.duplicate, (try t.remoteOf(b.id)).state_reason.?);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a 403 on every issue stops the push: three in a row, or a token's scope at once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(53);
+    var ids: [5][]const u8 = undefined;
+    for (&ids, 0..) |*id, k| {
+        const title = try std.fmt.allocPrint(t.arena, "Issue {d}", .{k});
+        id.* = (try t.repo.create(t.arena, .{ .title = title }, .{})).id;
+    }
+    _ = try t.run(.{});
+    for (ids) |id| _ = try t.repo.comment(t.arena, id, .{ .text = "More" }, .{});
+    t.forge.forbidden_all = "blocked";
+    const r = try t.run(.{});
+    try testing.expectEqual(error.Forbidden, r.stopped.?);
+    try testing.expectEqual(@as(usize, 3), r.failures.len);
+    t.forge.forbidden_all = "token does not have at least one of required scope(s)";
+    const scoped = try t.run(.{});
+    try testing.expectEqual(error.Forbidden, scoped.stopped.?);
+    try testing.expectEqual(@as(usize, 1), scoped.failures.len);
 }

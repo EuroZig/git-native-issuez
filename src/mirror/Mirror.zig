@@ -4706,6 +4706,28 @@ test "mirror: a due date cleared here: Forgejo keeps its own, and it doesn't com
     try w.quiet();
 }
 
+test "mirror: deleted here with an open dependency, Forgejo keeps it open with the note, once" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(239);
+    w.cb.sub_issues = false;
+    w.cb.delete_forbidden = true;
+    const step = try w.repo.create(w.arena, .{ .title = "Step" }, .{});
+    const doomed = try w.repo.create(w.arena, .{
+        .title = "Doomed",
+        .blocked_by = &.{step.id},
+    }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const on_cb = try w.copy(&w.cb, doomed.id);
+    _ = try w.repo.setDeleted(w.arena, doomed.id, .{}, .{});
+    const r = try w.run(.{});
+    for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
+    try testing.expectEqual(ic.State.open, on_cb.state);
+    try testing.expect(std.mem.find(u8, on_cb.body, "_Deleted._") != null);
+    try w.quiet();
+}
+
 test "mirror: milestones as objects; renames, due dates, retire" {
     var w: World = .{};
     defer w.fx.deinit();

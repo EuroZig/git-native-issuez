@@ -64,6 +64,9 @@ refused_reaction: ?[]const u8 = null,
 /// Writes to this issue answer 403: its author blocked the account
 /// (Forgejo), say.
 forbidden: ?u64 = null,
+/// Writes to every issue answer 403 with these words: a token that can't
+/// write issues, say.
+forbidden_all: ?[]const u8 = null,
 /// GitHub says who edited (GraphQL); Forgejo doesn't.
 says_editors: bool = false,
 /// Forgejo takes image uploads; GitHub's API doesn't.
@@ -178,6 +181,10 @@ fn mayWrite(f: *FakeForge, number: u64) Error!void {
         f.last_problem = "answered 301";
         return error.BadResponse;
     };
+    if (f.forbidden_all) |words| {
+        f.last_problem = words;
+        return error.Forbidden;
+    }
     if (f.forbidden != number) return;
     f.last_problem = "blocked by the issue's author";
     return error.Forbidden;
