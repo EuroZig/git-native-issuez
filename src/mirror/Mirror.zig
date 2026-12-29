@@ -724,7 +724,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             defer if (comptime ic.WriteBudget.countsRequests(F)) for (self.targets) |t| {
                 t.forge.setWriteBudget(null);
             };
-            if (!options.dry_run) try syncMilestones(&ctx);
+            // With dry_run: the milestone writes it would make (`planned`).
+            try syncMilestones(&ctx);
             result.milestones_linked = try linkMilestones(&ctx);
             for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
                 try ctx.milestone_names.put(arena, m.id, m.name);
@@ -1067,10 +1068,16 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .forge = t.forge,
                     .state = &ctx.states[i],
                     .budget = &ctx.budgets[i],
+                    .dry_run = ctx.options.dry_run,
                 };
             }
             const out = try S.run(arena, ctx.self.repo, ts);
             for (out.failures) |f| try failure(ctx, f.target, null, f.err);
+            for (out.planned.items) |p| try ctx.planned.append(arena, .{
+                .target = ctx.self.targets[p.target].name,
+                .what = p.what,
+            });
+            if (ctx.options.dry_run) return;
             for (ctx.self.targets, out.changed, 0..) |t, changed, i| {
                 if (!changed) continue;
                 const st = &ctx.states[i];
@@ -3775,8 +3782,8 @@ test "mirror: a forge that stops the run is among the failures, with its words" 
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(59);
-    w.cb.fail_at = .{ .call = w.cb.calls, .err = error.Network };
-    // A dry run: the listing is what calls the forge first.
+    // A dry run: its milestones are read first, then the listing.
+    w.cb.fail_at = .{ .call = w.cb.calls + 1, .err = error.Network };
     const r = try w.run(.{ .dry_run = true });
     try testing.expectEqual(error.Network, r.stopped.?);
     try testing.expectEqual(@as(usize, 1), r.failures.len);
@@ -4626,6 +4633,12 @@ test "mirror: a due date cleared here: Forgejo keeps its own, and it doesn't com
         .name = "v1.0",
         .due = fields_fmt.Date.parse("2026-12-01"),
     }, .{});
+    // A dry run lists the milestone for both forges, and makes none.
+    const dry = try w.run(.{ .dry_run = true });
+    var creates: usize = 0;
+    for (dry.planned) |p| creates += @intFromBool(std.mem.eql(u8, p.what, "create milestone v1.0"));
+    try testing.expectEqual(@as(usize, 2), creates);
+    try testing.expectEqual(@as(usize, 0), w.gh.ms.items.len + w.cb.ms.items.len);
     _ = try w.run(.{});
     try w.quiet();
     _ = try cat.edit(w.arena, ms.id, .{ .due = .clear }, .{});

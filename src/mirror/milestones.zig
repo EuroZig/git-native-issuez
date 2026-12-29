@@ -43,9 +43,13 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             forge: *F,
             state: *state_mod.State,
             budget: ?*ic.WriteBudget = null,
+            /// Writes nothing, here or there: lists them in `planned`.
+            dry_run: bool = false,
         };
 
         pub const Failure = struct { target: usize, err: anyerror };
+        /// A write a dry run leaves, in words.
+        pub const Planned = struct { target: usize, what: []const u8 };
 
         pub const Outcome = struct {
             /// Per target: its state changed.
@@ -54,7 +58,21 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             /// Catalog milestones made or changed.
             hub_writes: u32 = 0,
             forge_writes: u32 = 0,
+            planned: std.ArrayList(Planned) = .empty,
         };
+
+        fn plan(
+            arena: Allocator,
+            out: *Outcome,
+            i: usize,
+            comptime fmt: []const u8,
+            args: anytype,
+        ) Allocator.Error!void {
+            try out.planned.append(arena, .{
+                .target = i,
+                .what = try std.fmt.allocPrint(arena, fmt, args),
+            });
+        }
 
         pub const Error = Repo.Error || error{OutOfMemory};
 
@@ -183,6 +201,8 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                     if (unpairedByName(st, all, r.title)) |m| {
                         // Paired; the catalog's goes out.
                         try st.milestones.append(arena, snapOf(m.id, r));
+                    } else if (targets[i].dry_run) {
+                        try plan(arena, out, i, "milestone {s}: made here", .{r.title});
                     } else {
                         // A second one with a name here exists anyway: the
                         // forge has it (Forgejo takes two), fsck notes it.
@@ -259,6 +279,10 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 if (!std.mem.eql(u8, old_title, r.title))
                     try renamedOn(arena, st, old_title, r.title);
                 if (!any) continue;
+                if (targets[i].dry_run) {
+                    try plan(arena, out, i, "milestone {s}: its change there, here", .{h.name});
+                    continue;
+                }
                 _ = cat.edit(arena, h.id, spec, .{}) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     // Another milestone has the name here: the rest comes
@@ -295,6 +319,11 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 out.changed[i] = true;
                 const h = findHub(all, s.uuid) orelse continue;
                 if (h.status == .retired) continue;
+                if (targets[i].dry_run) {
+                    const what = "milestone {s}: deleted there, retired here";
+                    try plan(arena, out, i, what, .{h.name});
+                    continue;
+                }
                 _ = cat.edit(arena, h.id, .{
                     .status = .retired,
                     .message = "Retire milestone\n\nIt was deleted on a mirror.",
@@ -335,8 +364,10 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             const snap = st.milestoneOf(m.id) orelse {
                 // A retired one nobody there has seen stays here.
                 if (m.status == .retired) return;
-                if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
                 const title = try freeTitle(arena, st, there, m.id, m.name);
+                if (targets[i].dry_run)
+                    return plan(arena, out, i, "create milestone {s}", .{title});
+                if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
                 const made = try forge.createMilestone(arena, .{
                     .title = title,
                     .description = desc,
@@ -376,6 +407,8 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 any = true;
             }
             if (!any) return;
+            if (targets[i].dry_run)
+                return plan(arena, out, i, "edit milestone {s}", .{snap.title});
             if (targets[i].budget) |b| try ic.WriteBudget.before(F, b);
             try forge.editMilestone(arena, snap.id, p);
             out.forge_writes += 1;
