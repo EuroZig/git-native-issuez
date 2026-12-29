@@ -1271,7 +1271,7 @@ fn people(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) 
     }
     w.writeAll("# Logins seen on the mirrors without a [person]; check, add an email,\n" ++
         "# and paste into .gitissuez:\n") catch {};
-    people_mod.write(w, found) catch {};
+    people_mod.write(arena, w, found) catch {};
     return common.exit_ok;
 }
 

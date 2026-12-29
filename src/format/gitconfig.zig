@@ -529,7 +529,8 @@ fn indentOf(line: []const u8) []const u8 {
     return line[0..n];
 }
 
-fn headerText(
+/// `[section "subsection"]`, the subsection escaped as git reads it.
+pub fn headerText(
     arena: Allocator,
     section: []const u8,
     subsection: ?[]const u8,
@@ -546,7 +547,7 @@ fn headerText(
 }
 
 /// `key = value`, quoted when git would otherwise read it differently.
-fn keyText(
+pub fn keyText(
     arena: Allocator,
     indent: []const u8,
     key: []const u8,
