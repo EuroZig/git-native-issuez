@@ -13,8 +13,9 @@ versions may change the library API; the on-disk format only ever grows (see
 A sync no longer fails every run because of one thing a forge refuses
 (4748a2c, and a review of the GitHub and Forgejo code after it, 81c5e0e,
 checked against github.com and Forgejo 17.0): what a forge refuses for
-good fails alone, and only that exits 3. Milestone names stay apart, and
-a dry run previews every phase.
+good fails alone, and only that exits 3. Milestone names stay apart,
+a dry run previews every phase, and the TUI's filter completes what is
+typed.
 
 ### Added
 
@@ -48,6 +49,25 @@ a dry run previews every phase.
   nearest there is (`no issue has label:bgu, did you mean label:bug?`),
   and a misspelled key (`labl:bug`) where no issue has that word. Library:
   `filter.hint`, `milestone_filter.hint`.
+- The TUI's filter completes what is typed: in the list, the board, the
+  timeline, an issue's milestone view and the milestones view, a dropdown
+  under it offers what may come in place of the term at the cursor, best
+  first by a fuzzy match (`bu` finds `bug` and `rebuild`), the matched
+  letters highlighted: the keys, and the labels, milestones (open ones
+  first), assignees, priorities, states, workflow states, `is:` values and
+  parents the issues have, with how many issues have each; the milestones
+  view's own keys and the milestones' names. `↓↑` (`ctrl+n`/`ctrl+p`)
+  pick, `Tab` or a click puts it in, `Esc` closes the dropdown before it
+  clears the filter; `⏎` is as before. A term ends at a space, so a value
+  with one goes in by its longest piece no other has (milestone `2026 Q4`
+  as `Q4`); a label with one isn't offered. Library: `fuzzy.match`,
+  `fuzzy.rank`, `filter.complete`, `filter.Completion`,
+  `milestone_filter.complete`; C API `issuez_complete_filter`,
+  `issuez_complete_milestone_filter`, `issuez_completion_start`, `_end`,
+  `_len`, `_at`, `_position_at`, `_free`, `issuez_completion_item`,
+  `issuez_completion_kind`, `issuez_fuzzy_match`; Go
+  `Repo.CompleteFilter`, `Repo.CompleteMilestoneFilter`, `Completion`,
+  `CompletionItem`, `CompletionKind`, `FuzzyMatch`.
 - `git issue sync --dry-run` previews every phase: the relation writes
   it would send (`codeberg: #12 parent of #14`), those a forge's change
   makes on another forge too, and the reactions, images and milestones it

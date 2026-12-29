@@ -224,3 +224,47 @@ bugs, err := repo.ViewIssues(ctx, issuez.ConfigView{
     Kind: issuez.ViewList, Filter: "label:bug -is:blocked", Sort: issuez.SortPriority,
 }, 0, "")
 ```
+
+## Filter completion
+
+The terminal UI's filter completes what is typed, and so can a host's:
+`filter.complete` (`milestone_filter.complete` for a milestones view's
+filter) takes the text and the cursor's byte offset and gives the range of
+the term there and what may come in its place, best first. Each item has
+the text to put in (a whole term, `label:bug` or `-@ada`, or a key,
+`label:`, for its value to follow), what to show, its kind, a detail (how
+many issues have it, a milestone's status), and the fuzzy match's score
+and positions in what is shown. A term without a key offers the keys and
+the labels and milestones; after a key, its values. The parser has no
+quoting, so a value with a blank goes in by its longest piece no other has
+(milestone `2026 Q4` as `2026` or `Q4`); a label with one isn't offered.
+At most `limit` items, from at most 1024 candidates.
+
+`fuzzy.match` and `fuzzy.rank` are the matching itself: a query's
+characters in order, ASCII case folded, better at the start, at word starts
+and in runs. A query over 32 bytes or a candidate over 256 matches nothing.
+
+```zig
+const c = try issuez.filter.complete(arena, .{ .proj = &proj }, "label:ui m:v1", 13, 8);
+for (c.items) |it| std.debug.print("{s}  {s}\n", .{ it.text, it.detail });
+// milestone:v1.0  open, 2 issues
+```
+
+In C, `issuez_complete_filter` and `issuez_complete_milestone_filter` run
+it on a repository; `issuez_completion_start`, `_end`, `_len`, `_at`,
+`_position_at` read the result and `issuez_completion_free` frees it.
+`issuez_fuzzy_match` matches one string. In Go, `Repo.CompleteFilter`,
+`Repo.CompleteMilestoneFilter` and `FuzzyMatch`.
+
+```c
+issuez_completion *done = NULL;
+rc = issuez_complete_filter(repo, text, cursor, 8, cancel, &done, &err);
+for (size_t i = 0; rc == ISSUEZ_OK && i < issuez_completion_len(done); i++)
+    printf("%s\n", issuez_completion_at(done, i)->text.ptr);
+issuez_completion_free(done);
+```
+
+```go
+c, err := repo.CompleteFilter(ctx, "l:bu", 4, 8)
+// c.Items[0].Text == "label:bug"; it replaces text[c.Start:c.End].
+```

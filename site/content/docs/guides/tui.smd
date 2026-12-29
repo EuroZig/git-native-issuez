@@ -20,6 +20,24 @@ sub-issues. The filter takes words and `key:value` terms:
 label:ui @ada p:high is:blocked -label:wontfix
 ```
 
+While you type it, a list under the filter offers what may come in place
+of the term at the cursor, best first: the keys, and the labels,
+milestones, assignees, priorities, states and parents the issues have,
+with how many issues have each. What you typed only has to appear in
+order (`bu` finds `bug` and `rebuild`, `v1` the milestone `v1.0`), and
+the letters it matched are highlighted. `↓` and `↑` (or `ctrl+n` and
+`ctrl+p`) pick one, `Tab` or a click puts it in, with a space after a
+whole term and none after a key like `label:`, and the list goes on with
+what comes next. A leading `-` stays. `⏎` applies the filter; `Esc`
+closes the list first, then clears the filter as before. The milestones
+view's filter offers its own keys (`is:`, `has:`, `no:`, `due:`) and the
+milestones' names.
+
+A term ends at a space, so a milestone named `2026 Q4` goes in by its
+longest piece no other milestone has (`milestone:Q4`, or `milestone:2026`
+when that is taken too); `milestone:` matches part of the name. A label
+with a space can't be typed as a term and isn't offered.
+
 A term that can match nothing (`is:overdue`), or a likely typo
 (`label:bgu`, `labl:bug`), is named in the status line after `⏎`.
 

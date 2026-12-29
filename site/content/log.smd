@@ -37,6 +37,10 @@ only ever grows.
   `.gitissuez` and takes one out. A bad value in the file is reported.
 - **Filters say what's wrong:** a value there isn't (`is:overdue`) and a
   likely typo (`label:bgu`) are named in the status line.
+- **Filters complete what you type:** a list under the terminal UI's
+  filter offers the keys and the labels, milestones and people there are,
+  best match first; `Tab` puts one in. The library, the C API and the Go
+  binding complete a filter too.
 - **Views from programs:** the library, the C API and the Go binding run a
   view as the terminal UI does. Breaking: a view's kind, scope and sorts
   are enums now, not strings.
