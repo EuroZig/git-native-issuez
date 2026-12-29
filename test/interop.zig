@@ -892,8 +892,10 @@ test "email validation" {
             return error.EmailValidationDiffers;
         }
     }
-    // Every kind of refusal was seen, and reached the comparison above.
+    // Every kind of refusal was seen, and reached the comparison above. A
+    // comma is ours alone (docs/compatibility.md): upstream takes it.
     for (std.enums.values(EmailProblem)) |p| {
+        if (p == .comma) continue;
         const message = messages.get(p) orelse return error.EmailValidationDiffers;
         try testing.expect(message.len > 0);
     }
