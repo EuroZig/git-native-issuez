@@ -153,6 +153,9 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                             .description = r.description,
                             .due = if (r.due) |d| fields_fmt.Date.parse(d) else null,
                             .status = if (r.state == .closed) .completed else .open,
+                            // A second one with a name here exists anyway:
+                            // the forge has it (Forgejo takes two).
+                            .allow_taken_name = true,
                         }, .{});
                         out.hub_writes += 1;
                         try st.milestones.append(arena, snapOf(made.id, r));

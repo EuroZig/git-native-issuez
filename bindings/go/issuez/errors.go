@@ -170,18 +170,19 @@ const (
 	ProblemInvalidStoredValue ProblemKind = C.ISSUEZ_PROBLEM_INVALID_STORED_VALUE
 	ProblemPendingEvent       ProblemKind = C.ISSUEZ_PROBLEM_PENDING_EVENT
 	// Push check.
-	ProblemInvalidHistory    ProblemKind = C.ISSUEZ_PROBLEM_INVALID_HISTORY
-	ProblemUnsupportedFormat ProblemKind = C.ISSUEZ_PROBLEM_UNSUPPORTED_FORMAT
-	ProblemNonFastForward    ProblemKind = C.ISSUEZ_PROBLEM_NON_FAST_FORWARD
-	ProblemRefDeleted        ProblemKind = C.ISSUEZ_PROBLEM_REF_DELETED
-	ProblemLocalRef          ProblemKind = C.ISSUEZ_PROBLEM_LOCAL_REF
-	ProblemBadRefName        ProblemKind = C.ISSUEZ_PROBLEM_BAD_REF_NAME
-	ProblemAuthorMismatch    ProblemKind = C.ISSUEZ_PROBLEM_AUTHOR_MISMATCH
-	ProblemPurged            ProblemKind = C.ISSUEZ_PROBLEM_PURGED
-	ProblemPurgeNotAllowed   ProblemKind = C.ISSUEZ_PROBLEM_PURGE_NOT_ALLOWED
-	ProblemNotAPurge         ProblemKind = C.ISSUEZ_PROBLEM_NOT_A_PURGE
-	ProblemNotDerived        ProblemKind = C.ISSUEZ_PROBLEM_NOT_DERIVED
-	ProblemMilestoneBlocked  ProblemKind = C.ISSUEZ_PROBLEM_MILESTONE_BLOCKED
+	ProblemInvalidHistory     ProblemKind = C.ISSUEZ_PROBLEM_INVALID_HISTORY
+	ProblemUnsupportedFormat  ProblemKind = C.ISSUEZ_PROBLEM_UNSUPPORTED_FORMAT
+	ProblemNonFastForward     ProblemKind = C.ISSUEZ_PROBLEM_NON_FAST_FORWARD
+	ProblemRefDeleted         ProblemKind = C.ISSUEZ_PROBLEM_REF_DELETED
+	ProblemLocalRef           ProblemKind = C.ISSUEZ_PROBLEM_LOCAL_REF
+	ProblemBadRefName         ProblemKind = C.ISSUEZ_PROBLEM_BAD_REF_NAME
+	ProblemAuthorMismatch     ProblemKind = C.ISSUEZ_PROBLEM_AUTHOR_MISMATCH
+	ProblemPurged             ProblemKind = C.ISSUEZ_PROBLEM_PURGED
+	ProblemPurgeNotAllowed    ProblemKind = C.ISSUEZ_PROBLEM_PURGE_NOT_ALLOWED
+	ProblemNotAPurge          ProblemKind = C.ISSUEZ_PROBLEM_NOT_A_PURGE
+	ProblemNotDerived         ProblemKind = C.ISSUEZ_PROBLEM_NOT_DERIVED
+	ProblemMilestoneBlocked   ProblemKind = C.ISSUEZ_PROBLEM_MILESTONE_BLOCKED
+	ProblemMilestoneNameTaken ProblemKind = C.ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN
 )
 
 // Problem is one thing wrong with a value, a write or stored data.

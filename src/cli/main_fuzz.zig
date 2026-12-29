@@ -434,8 +434,19 @@ fn generateMilestoneWork(
     else
         named;
     const cmd: Command = switch (kind) {
-        0 => .{ .milestone = .{ .sub = .create, .name = name } },
-        1 => .{ .milestone = .{
+        // A second one mostly takes the other name, which the catalog
+        // allows, so renames meet a name in use.
+        0 => .{ .milestone = .{
+            .sub = .create,
+            .name = if (milestones.len > 0 and rand.boolean()) "v2" else name,
+        } },
+        // Renamed now and then, onto the other name too: names stay apart,
+        // and a retired one's is free.
+        1 => if (oneIn(rand, 5)) .{ .milestone = .{
+            .sub = .edit,
+            .name = name,
+            .new_name = pick(rand, &.{ "v1", "v2" }),
+        } } else .{ .milestone = .{
             .sub = switch (rand.uintLessThan(u8, 4)) {
                 0, 1 => .complete,
                 2 => .reopen,

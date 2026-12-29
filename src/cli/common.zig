@@ -587,6 +587,9 @@ pub fn reportEngineError(err: *std.Io.Writer, e: anyerror) void {
             "move them first (see 'git issue milestone show')\n",
         error.BlockedMilestone => "error: a milestone it is blocked by is still open; complete " ++
             "that one first (see 'git issue milestone show')\n",
+        error.MilestoneNameTaken => "error: an open or completed milestone has that name " ++
+            "already; pick another name, or rename or retire that one " ++
+            "(see 'git issue milestone ls --all')\n",
         error.NothingToEdit => "error: at least one edit option is required\n",
         // Its own messages say which value; this is the rest.
         error.InvalidValue => "error: invalid value\n",

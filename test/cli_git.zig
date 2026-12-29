@@ -1088,6 +1088,35 @@ test "milestone commands and sync" {
     try testing.expectEqualStrings("", open.stdout);
 }
 
+test "milestone names stay apart; two clones' come together and fsck notes them (b738c29)" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const hub = try sb.originHub();
+    const other = try sb.clone("other", hub);
+    const taken = "error: an open or completed milestone has that name already; pick another " ++
+        "name, or rename or retire that one (see 'git issue milestone ls --all')\n";
+
+    try expectSuccess(try gitIssue(&sb, &.{ "milestone", "create", "v2" }));
+    try expectFailure(try gitIssue(&sb, &.{ "milestone", "create", "v2" }), 1, taken);
+    try expectSuccess(try gitIssue(&sb, &.{ "milestone", "create", "v3" }));
+    try expectFailure(
+        try gitIssue(&sb, &.{ "milestone", "edit", "v3", "--name", "v2" }),
+        1,
+        taken,
+    );
+    try expectSuccess(try gitIssue(&sb, &.{ "init", "origin" }));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+
+    // The other clone made one too: after the merge it has both, and fsck
+    // says so without failing.
+    try expectSuccess(try gitIssueIn(&sb, other, &.{ "milestone", "create", "v2" }));
+    try expectSuccess(try gitIssueIn(&sb, other, &.{ "sync", "origin" }));
+    const fsck = try gitIssueIn(&sb, other, &.{"fsck"});
+    try expectSuccess(fsck);
+    try testing.expect(std.mem.find(u8, fsck.stderr, "has the name 'v2' too; rename or " ++
+        "retire one (see 'git issue milestone edit --name')\n") != null);
+}
+
 test "issues in milestones" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

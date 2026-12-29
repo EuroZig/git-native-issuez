@@ -2102,10 +2102,17 @@ test "detail: the milestone menu links by ID, inherits and clears" {
     const h = try Harness.create();
     defer h.destroy();
     const st = &h.app.store;
-    // Two milestones named alike: the completed one isn't offered.
+    // Two milestones named alike (as two clones merged bring them): the
+    // completed one isn't offered.
     const old = try st.createMilestone(.{ .name = "v1" });
     try st.editMilestone(old.slice(), .{ .status = .completed });
-    const v1 = try st.createMilestone(.{ .name = "v1", .due = .parse("2026-12-01") });
+    const cat = issuez.Catalog(GitSim).fromRepo(issuez.Repo(GitSim).init(&h.sim));
+    const v1: store_mod.Id = .of((try cat.create(h.arena_state.allocator(), .{
+        .name = "v1",
+        .due = .parse("2026-12-01"),
+        .allow_taken_name = true,
+    }, .{})).id);
+    try st.reload();
     const parent = try st.create(.{ .title = "Parent", .milestone_id = v1.slice() });
     _ = try st.create(.{ .title = "Child", .parent = parent.slice() });
     try h.draw();
@@ -2277,6 +2284,20 @@ test "milestones view: rename, due date, retire, reopen" {
     try h.press('s', .{ .ctrl = true });
     try testing.expect(h.snap().milestones[0].due == null);
     try testing.expectEqualStrings("For the release.", h.snap().milestones[0].description);
+}
+
+test "milestones view: a name another milestone has is refused, and says so" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.createMilestone(.{ .name = "v1" });
+    _ = try h.app.store.createMilestone(.{ .name = "v2" });
+    try h.press('3', .{});
+    try h.press('n', .{});
+    try h.typeText("v1");
+    try h.press(K.enter, .{});
+    try h.draw();
+    try testing.expect(h.shows("has that name already"));
+    try testing.expectEqual(@as(usize, 2), h.snap().milestones.len);
 }
 
 test "milestones view: b and B make a milestone wait for another and stop" {

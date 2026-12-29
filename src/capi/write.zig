@@ -878,6 +878,7 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.OpenWorkInMilestone,
         error.BlockedMilestone,
         => .milestone,
+        error.MilestoneNameTaken => if (p.milestone.name != null) .name else .milestone_status,
         error.OpenDescendants, error.ClosedAncestor => if (p.has_state) .state else .parent,
         error.ActiveChildren => .deleted,
         error.UnsupportedType,

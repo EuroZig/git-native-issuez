@@ -4378,7 +4378,7 @@ test "mirror: a milestone a forge refuses doesn't keep the later ones off" {
     const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
     // Two clones each made a v2: GitHub refuses the second title.
     _ = try cat.create(w.arena, .{ .name = "v2" }, .{});
-    _ = try cat.create(w.arena, .{ .name = "v2" }, .{});
+    _ = try cat.create(w.arena, .{ .name = "v2", .allow_taken_name = true }, .{});
     _ = try cat.create(w.arena, .{ .name = "v3" }, .{});
     const r = try w.run(.{});
     try testing.expectEqual(@as(usize, 1), r.failures.len);

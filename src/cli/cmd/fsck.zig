@@ -114,6 +114,10 @@ fn render(
             "note: {s}: {f} (see 'git issue milestone edit --unblock')\n",
             .{ label(a, .milestone, m.id), e },
         ) catch {},
+        .milestone_name => |m| err.print(
+            "note: {s}: {f} (see 'git issue milestone edit --name')\n",
+            .{ label(a, .milestone, m.id), e },
+        ) catch {},
         .attachment_trailer => |t| err.print(
             "note: {s}: commit {s}: {s} attachment trailer ignored: {s}\n",
             .{

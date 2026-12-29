@@ -307,6 +307,7 @@ const (
 	FsckQuarantined       FsckKind = C.ISSUEZ_FSCK_QUARANTINED
 	FsckProjection        FsckKind = C.ISSUEZ_FSCK_PROJECTION
 	FsckMilestoneBlocker  FsckKind = C.ISSUEZ_FSCK_MILESTONE_BLOCKER
+	FsckMilestoneName     FsckKind = C.ISSUEZ_FSCK_MILESTONE_NAME
 )
 
 // FsckReport is what Fsck checked and found, in order.

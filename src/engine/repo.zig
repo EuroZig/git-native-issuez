@@ -918,6 +918,10 @@ pub fn Repo(comptime B: type) type {
             OpenWorkInMilestone,
             /// Completing a milestone that an open milestone blocks.
             BlockedMilestone,
+            /// A milestone that isn't retired has the name already: creating
+            /// one with it, renaming one to it, or bringing back a retired one
+            /// (`milestone.zig`, `nameTaken`).
+            MilestoneNameTaken,
             /// `Repo.policy` refused it: in a clone that sends through a
             /// forge, something the forge wouldn't take from you there.
             /// `diagnostics` has the field and why.

@@ -694,6 +694,7 @@ pub fn codeOf(e: anyerror) Code {
         error.MilestoneRetired,
         error.OpenWorkInMilestone,
         error.BlockedMilestone,
+        error.MilestoneNameTaken,
         => .e_guard,
         error.InvalidText,
         error.BodyLooksLikeTrailers,
@@ -739,6 +740,7 @@ pub fn problemOf(e: anyerror, field: api.Field, op_index: i64) ProblemSpec {
         error.MilestoneCompleted, error.MilestoneRetired => .milestone_closed,
         error.OpenWorkInMilestone => .milestone_open_work,
         error.BlockedMilestone => .milestone_blocked,
+        error.MilestoneNameTaken => .milestone_name_taken,
         else => .bad_format,
     };
     return .{

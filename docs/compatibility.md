@@ -238,7 +238,11 @@ are installed.
   milestones. `show` lists a milestone's issues, inherited ones included,
   and its progress. `complete` is refused while any of them is open.
   `edit` writes one commit for all its changes. A retired milestone is
-  named by its ID only.
+  named by its ID only. Names are kept apart: `create`, a rename with
+  `edit --name`, and `reopen` or `complete` of a retired milestone are
+  refused when an open or completed milestone has the name (byte for byte);
+  `fsck` notes two that came together in a merge ([format.md](format.md)
+  §6).
 - `attach add|ls|cat|rename|rm|fetch`: images on issues
   ([attachments.md](attachments.md)). `cat` writes the bytes to stdout and
   downloads them first when they are missing; `fetch` downloads missing

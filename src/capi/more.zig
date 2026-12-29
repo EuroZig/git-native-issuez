@@ -486,6 +486,7 @@ fn fsckReportObj(a: Allocator, report: Fsck.Report) !FsckReportObj {
             },
             .milestone_status => |m| .{ .milestone_status, .milestone, m.id },
             .milestone_blocker => |m| .{ .milestone_blocker, .milestone, m.id },
+            .milestone_name => |m| .{ .milestone_name, .milestone, m.id },
             .attachment_trailer => |t| .{ .attachment_trailer, .issue, t.id },
             .attachment_missing => |m| .{ .attachment_missing, .issue, m.id },
             .attachment_corrupt => |m| .{ .attachment_corrupt, .issue, m.id },

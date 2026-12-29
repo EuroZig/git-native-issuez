@@ -223,6 +223,8 @@ pub const ProblemKind = enum(u32) {
     not_derived,
     /// completing a milestone that an open milestone blocks
     milestone_blocked,
+    /// an open or completed milestone has the name already
+    milestone_name_taken,
     _,
 
     pub const c_name = "issuez_problem_kind";
@@ -634,6 +636,8 @@ pub const FsckKind = enum(u32) {
     projection,
     /// note: a milestone blocked by one that isn't there, itself, or a loop
     milestone_blocker,
+    /// note: two milestones that aren't retired have one name
+    milestone_name,
     _,
 
     pub const c_name = "issuez_fsck_kind";

@@ -103,6 +103,8 @@ func (v FsckKind) String() string {
 		return "projection"
 	case FsckMilestoneBlocker:
 		return "milestone_blocker"
+	case FsckMilestoneName:
+		return "milestone_name"
 	}
 	return "FsckKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -274,6 +276,8 @@ func (v ProblemKind) String() string {
 		return "not_derived"
 	case ProblemMilestoneBlocked:
 		return "milestone_blocked"
+	case ProblemMilestoneNameTaken:
+		return "milestone_name_taken"
 	}
 	return "ProblemKind(" + strconv.Itoa(int(v)) + ")"
 }

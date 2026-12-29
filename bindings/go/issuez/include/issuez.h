@@ -341,6 +341,8 @@ typedef enum issuez_problem_kind {
     ISSUEZ_PROBLEM_NOT_DERIVED = 36, /* an attachments commit that isn't derived (push check) */
     /* completing a milestone that an open milestone blocks */
     ISSUEZ_PROBLEM_MILESTONE_BLOCKED = 37,
+    /* an open or completed milestone has the name already */
+    ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN = 38,
 } issuez_problem_kind;
 
 typedef enum issuez_field {
@@ -1464,6 +1466,7 @@ typedef enum issuez_fsck_kind {
     ISSUEZ_FSCK_PROJECTION = 11, /* note: a hierarchy or blocker problem across issues */
     /* note: a milestone blocked by one that isn't there, itself, or a loop */
     ISSUEZ_FSCK_MILESTONE_BLOCKER = 12,
+    ISSUEZ_FSCK_MILESTONE_NAME = 13, /* note: two milestones that aren't retired have one name */
 } issuez_fsck_kind;
 
 typedef struct issuez_fsck_finding {

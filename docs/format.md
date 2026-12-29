@@ -369,6 +369,14 @@ Format-Version: 1
   same commit as other changes.
 - `Name` is the display name and may change; the UUID never does. Names are
   not blank and at most 256 bytes.
+- Names are kept apart: no two milestones that aren't retired (open or
+  completed, the ones a name finds) have one name, compared byte for byte,
+  case included, as names are looked up. Writers refuse to create one with
+  a name such a milestone has, to rename one to it, and to bring a retired
+  one back (reopen or complete it) while another has its name; a retired
+  one is named by its ID only, so its name is free. Clones that each made
+  one can still bring two after a merge: both stay valid, names find
+  neither alone (name them by ID), and `fsck` notes them.
 - `X-Due-Date` is a date as for issues. An empty value clears it.
 - `X-Milestone-Status` is `open`, `completed` or `retired`. A missing or
   unknown value reads as `open`, and `fsck` notes an unknown one.

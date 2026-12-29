@@ -1477,6 +1477,7 @@ fn checkMilestone(
     try checkIdentity(world, c, report);
     if (!c.tree.eql(object.emptyTree(world.format)))
         try report.fail("milestone: non-empty tree", .{});
+    try checkNameFree(b, x, ch.name["refs/milestones/".len..], report);
     if (x.sub == .create) {
         if (ch.old != null) return report.fail("milestone create moved an existing ref", .{});
         if (!isV4Uuid(ch.name["refs/milestones/".len..]))
@@ -1508,6 +1509,41 @@ fn checkMilestone(
         try expectBlock(report, "milestone", block, &want);
         if (c.parents.len != 1 or !std.mem.eql(u8, c.parents[0].hex().slice(), ch.old.?))
             try report.fail("milestone {s}: not one commit on the old tip", .{sub});
+    }
+}
+
+/// format.md §6: a milestone that isn't retired takes no name another one
+/// that isn't retired has, byte for byte, when it is made, renamed, or
+/// brought back from retired. One that has it already (clones merged) may
+/// keep it.
+fn checkNameFree(
+    b: commands.Clone,
+    x: command.Milestone,
+    id: []const u8,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    const eql = std.mem.eql;
+    const all = try b.milestones();
+    const was: ?commands.NaiveMilestone = for (all) |m| {
+        if (eql(u8, m.id, id)) break m;
+    } else null;
+    const name = if (x.sub == .create) x.name else x.new_name orelse
+        (if (was) |w| w.name else return);
+    const status = switch (x.sub) {
+        .create, .reopen => "open",
+        .complete => "completed",
+        .retire => "retired",
+        .edit => if (was) |w| w.status else return,
+    };
+    if (eql(u8, status, "retired")) return;
+    if (was) |w| if (!eql(u8, w.status, "retired") and eql(u8, w.name, name)) return;
+    for (all) |m| {
+        if (eql(u8, m.id, id) or eql(u8, m.status, "retired") or !eql(u8, m.name, name)) continue;
+        return report.fail("milestone {t} succeeded with the name '{s}' of milestone {s}", .{
+            x.sub,
+            name,
+            m.id,
+        });
     }
 }
 
