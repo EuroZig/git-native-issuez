@@ -511,6 +511,11 @@ pub fn checkTransition(
     const a = after.clones[target];
 
     if (exit_code != 0) {
+        // format.md §6: a retired one's name, or a new one, is free.
+        if (cmd == .milestone and cmd.milestone.sub == .create) {
+            const cb = try commands.Clone.init(arena, before.format, b);
+            try checkNameRefused(cb, cmd.milestone, report);
+        }
         // A failed command may leave unreferenced objects, nothing else.
         return expectCloneUnchanged(arena, before.format, b, a, report, false);
     }
@@ -1510,6 +1515,24 @@ fn checkMilestone(
         if (c.parents.len != 1 or !std.mem.eql(u8, c.parents[0].hex().slice(), ch.old.?))
             try report.fail("milestone {s}: not one commit on the old tip", .{sub});
     }
+}
+
+/// format.md §6, the other way: a create refused while no milestone that
+/// isn't retired has its name was refused for nothing.
+fn checkNameRefused(
+    b: commands.Clone,
+    x: command.Milestone,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    // Refused for its own reasons: a name or a date that isn't one.
+    if (x.due != null or x.message != null) return;
+    const name = std.mem.trim(u8, x.name, " \t");
+    if (name.len == 0 or name.len != x.name.len) return;
+    for (name) |ch| if (ch < 0x20 or ch == 0x7f) return;
+    for (try b.milestones()) |m| {
+        if (!std.mem.eql(u8, m.status, "retired") and std.mem.eql(u8, m.name, name)) return;
+    }
+    return report.fail("milestone create refused the free name '{s}'", .{name});
 }
 
 /// format.md §6: a milestone that isn't retired takes no name another one
