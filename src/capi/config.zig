@@ -798,6 +798,14 @@ pub fn issuez_completion_position_at(
     return if (k < it.public.position_count) it.positions[k] else none;
 }
 
+// The header's ISSUEZ_FUZZY_MAX_* (api.zig) are these: callers size
+// buffers by them.
+comptime {
+    std.debug.assert(issuez.fuzzy.max_query == 32);
+    std.debug.assert(issuez.fuzzy.max_candidate == 256);
+    std.debug.assert(issuez.fuzzy.max_candidates == 1024);
+}
+
 pub fn issuez_fuzzy_match(
     query: Str,
     candidate: Str,

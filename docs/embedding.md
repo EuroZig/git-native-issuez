@@ -237,7 +237,9 @@ many issues have it, a milestone's status), and the fuzzy match's score
 and positions in what is shown. A term without a key offers the keys and
 the labels and milestones; after a key, its values. The parser has no
 quoting, so a value with a blank goes in by its longest piece no other has
-(milestone `2026 Q4` as `2026` or `Q4`); a label with one isn't offered.
+(milestone `2026 Q4` as `2026` or `Q4`), else by every piece, a term each
+(not for a negated term); the detail says how many other values the
+inserted terms also match (`+2 more`). A label with one isn't offered.
 At most `limit` items, from at most 1024 candidates.
 
 `fuzzy.match` and `fuzzy.rank` are the matching itself: a query's

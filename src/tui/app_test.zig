@@ -5776,8 +5776,14 @@ test "filter completion: the dropdown, Tab puts the item in, Enter filters" {
     try h.draw();
     const s = &h.app.state;
 
-    // The keys at once, for an empty filter.
+    // None for an empty filter: Escape and Tab do what they did.
     try h.press('/', .{});
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+    try h.press(K.escape, .{});
+    try testing.expect(!s.search_focused);
+    // ctrl+n opens it there: the keys.
+    try h.press('/', .{});
+    try h.press('n', .{ .ctrl = true });
     try testing.expectEqualStrings("label:", s.completion.items[0].text);
     try testing.expect(h.shows("milestone:"));
     try h.typeText("l:bu");
@@ -5803,11 +5809,21 @@ test "filter completion: the dropdown, Tab puts the item in, Enter filters" {
     try h.press(K.tab, .{});
     try testing.expectEqualStrings("label:bug ", s.search.text());
     try testing.expectEqual(@as(u32, 10), s.search.cursor);
-    // What comes next: the keys again.
-    try testing.expectEqualStrings("label:", s.completion.items[0].text);
+    // After a whole term: nothing until the next is typed, and Tab leaves.
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+    try h.press(K.tab, .{});
+    try testing.expect(!s.search_focused);
+    try testing.expectEqualStrings("label:bug ", s.search.text());
+    try h.press('/', .{});
+    // Enter on a highlighted item takes it; then Enter filters.
+    try h.typeText("ui");
+    try h.press(K.down, .{});
+    try h.press(K.enter, .{});
+    try testing.expect(s.search_focused);
+    try testing.expectEqualStrings("label:bug label:ui ", s.search.text());
     try h.press(K.enter, .{});
     try testing.expect(!s.search_focused);
-    try testing.expectEqual(@as(usize, 2), s.list.rows.len);
+    try testing.expectEqual(@as(usize, 1), s.list.rows.len);
     try testing.expectEqual(@as(usize, 0), s.completion.items.len);
 }
 

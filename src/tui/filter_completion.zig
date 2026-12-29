@@ -2,7 +2,9 @@
 //! it offers what may come in place of the term at the cursor (the
 //! library's `filter.complete`, the milestones view's own), best first,
 //! the typed characters highlighted. ↓↑ (ctrl+n, ctrl+p) move the
-//! highlight, Tab or a click puts the item in, Escape closes it.
+//! highlight, Tab, Enter on a highlighted item or a click puts it in,
+//! Escape closes it. An empty term (after `/`, after a whole term put in)
+//! shows none until something is typed or ctrl+n opens it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,6 +28,7 @@ const min_width = 40;
 /// the keys until the next: none while the filter isn't typed.
 pub fn update(s: *AppState, f: ui.Frame) Allocator.Error!void {
     s.completion = .{};
+    s.completion_drawn = false;
     if (!s.search_focused or s.modal != null or s.view == .detail) return;
     const box = s.searchBox();
     s.completion = switch (s.view) {
@@ -38,6 +41,7 @@ pub fn update(s: *AppState, f: ui.Frame) Allocator.Error!void {
         ),
         else => try filter.complete(f.arena, s.snap.source(), box.text(), box.cursor, max_rows),
     };
+    if (s.completion.start == s.completion.end and !s.completion_open) s.completion.items = &.{};
     if (s.completion_sel) |n| if (n >= s.completion.items.len) {
         s.completion_sel = null;
     };
@@ -52,11 +56,18 @@ pub fn shown(s: *const AppState) bool {
 pub fn reset(s: *AppState) void {
     s.completion_sel = null;
     s.completion_closed = false;
+    s.completion_open = false;
 }
 
 /// The dropdown's keys while it shows; false for the others.
 pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!bool {
-    if (!shown(s)) return false;
+    if (!shown(s) or !s.completion_drawn) {
+        // Opened on purpose, for an empty term too.
+        if (!k.matches('n', .{ .ctrl = true }) or !s.search_focused) return false;
+        s.completion_open = true;
+        s.completion_closed = false;
+        return true;
+    }
     const last: u8 = @intCast(s.completion.items.len - 1);
     if (k.matches(K.down, .{}) or k.matches('n', .{ .ctrl = true })) {
         s.completion_sel = if (s.completion_sel) |n| @min(n + 1, last) else 0;
@@ -70,6 +81,11 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!bool {
         try insert(s, s.completion_sel orelse 0);
         return true;
     }
+    // Enter on a highlighted item takes it; else it applies the filter.
+    if (k.matches(K.enter, .{})) if (s.completion_sel) |n| {
+        try insert(s, n);
+        return true;
+    };
     if (k.matches(K.escape, .{})) {
         s.completion_closed = true;
         s.completion_sel = null;
@@ -116,6 +132,7 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     if (top + 1 >= win.height) return;
     const items = s.completion.items;
     const rows: u16 = @intCast(@min(items.len, max_rows, win.height - 1 - top));
+    s.completion_drawn = rows > 0;
     const w = @min(@max(box.w, min_width), win.width);
     const x = @min(box.x, win.width - w);
     const drop = win.child(.{ .x_off = x, .y_off = top, .width = w, .height = rows });

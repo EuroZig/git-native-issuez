@@ -919,6 +919,12 @@ pub const Offers = struct {
         /// Shown after the note: `3 issues`.
         count: ?u32 = null,
         unit: []const u8 = "issue",
+        /// Several terms (`milestone:2026 milestone:Q4`): no `-` makes
+        /// them its opposite, so a negated term has no such item.
+        multi: bool = false,
+        /// Other values the term matches too (`milestone:v1` also
+        /// `v1.0`): said in the detail.
+        also: u32 = 0,
     };
 
     /// Over `fuzzy.max_candidates`, it is left out.
@@ -946,17 +952,23 @@ pub const Offers = struct {
         for (ranked) |r| {
             if (items.items.len >= limit) break;
             const info = o.infos.items[r.index];
+            if (negate and info.multi) continue;
             const text = if (negate) try std.mem.concat(a, u8, &.{ "-", info.text }) else info.text;
             const plain = if (negate) text[1..] else text;
             const eq = std.ascii.eqlIgnoreCase;
             if (eq(text, term) or eq(plain, same)) continue;
-            const detail = if (info.count) |n| try std.fmt.allocPrint(a, "{s}{s}{d} {s}{s}", .{
+            const counted = if (info.count) |n| try std.fmt.allocPrint(a, "{s}{s}{d} {s}{s}", .{
                 info.note,
                 if (info.note.len > 0) ", " else "",
                 n,
                 info.unit,
                 if (n == 1) "" else "s",
             }) else info.note;
+            const detail = if (info.also > 0) try std.fmt.allocPrint(a, "{s}{s}+{d} more", .{
+                counted,
+                if (counted.len > 0) ", " else "",
+                info.also,
+            }) else counted;
             try items.append(a, .{
                 .text = text,
                 .display = o.cands.items[r.index].text,
@@ -976,43 +988,90 @@ pub const Tally = struct {
     map: std.StringArrayHashMapUnmanaged(Entry) = .empty,
 
     pub const Entry = struct {
+        /// As first seen: the filter matches it in any case, so `Bug`
+        /// and `bug` are one.
+        name: []const u8,
         count: u32 = 0,
         status: ?fields_fmt.MilestoneStatus = null,
     };
 
     /// Null when there are too many already.
     pub fn add(t: *Tally, a: Allocator, name: []const u8, n: u32) Allocator.Error!?*Entry {
-        if (t.map.getPtr(name)) |e| {
+        var buf: [fuzzy.max_candidate]u8 = undefined;
+        const folded = if (name.len <= buf.len) std.ascii.lowerString(&buf, name) else name;
+        if (t.map.getPtr(folded)) |e| {
             e.count += n;
             return e;
         }
         if (t.map.count() >= fuzzy.max_candidates) return null;
-        try t.map.put(a, name, .{ .count = n });
-        return t.map.getPtr(name);
+        try t.map.put(a, try a.dupe(u8, folded), .{ .name = name, .count = n });
+        return t.map.getPtr(folded);
+    }
+
+    /// The names, as first seen.
+    pub fn names(t: *const Tally, a: Allocator) Allocator.Error![]const []const u8 {
+        const out = try a.alloc([]const u8, t.map.count());
+        for (out, t.map.values()) |*o, e| o.* = e.name;
+        return out;
     }
 };
 
-/// Internal: what can be typed of a value as one term: the value without
-/// a blank; else, for a key that takes part of one (`milestone:`, a
-/// word), its longest blank-free piece no other of `others` has, or its
-/// longest; null for a key that takes all of it (`label:`).
-pub fn writable(value: []const u8, part: bool, others: []const []const u8) ?[]const u8 {
-    if (std.mem.findAny(u8, value, " \t") == null) return value;
+/// Internal: how a value is typed after `prefix` (`milestone:`): as it
+/// is without a blank; with one, for a key that takes part of one
+/// (`milestone:`, a word), by its longest blank-free piece no other of
+/// `others` has, else by every piece, a term each (`multi`); null for a
+/// key that takes all of it (`label:`). `also`: how many others the
+/// terms match too, as the filter matches part of a name.
+pub fn writable(
+    a: Allocator,
+    prefix: []const u8,
+    value: []const u8,
+    part: bool,
+    others: []const []const u8,
+) Allocator.Error!?Typed {
+    if (std.mem.findAny(u8, value, " \t") == null) return .{
+        .text = try std.mem.concat(a, u8, &.{ prefix, value }),
+        .also = alsoMatched(value, &.{value}, others),
+    };
     if (!part) return null;
     var best: []const u8 = "";
-    var best_unique = false;
     var it = std.mem.tokenizeAny(u8, value, " \t");
     while (it.next()) |piece| {
-        const unique = for (others) |o| {
-            if (o.ptr != value.ptr and containsIgnoreCase(o, piece)) break false;
-        } else true;
-        const better = if (unique != best_unique) unique else piece.len > best.len;
-        if (better or best.len == 0) {
-            best = piece;
-            best_unique = unique;
-        }
+        if (alsoMatched(value, &.{piece}, others) == 0 and piece.len > best.len) best = piece;
     }
-    return if (best.len > 0) best else null;
+    if (best.len > 0) return .{ .text = try std.mem.concat(a, u8, &.{ prefix, best }) };
+    // No piece of its own: all of them, which other names have all of less often.
+    var text: std.ArrayList(u8) = .empty;
+    var pieces: std.ArrayList([]const u8) = .empty;
+    it = std.mem.tokenizeAny(u8, value, " \t");
+    while (it.next()) |piece| {
+        if (pieces.items.len >= max_terms) break;
+        if (text.items.len > 0) try text.append(a, ' ');
+        try text.appendSlice(a, prefix);
+        try text.appendSlice(a, piece);
+        try pieces.append(a, piece);
+    }
+    if (pieces.items.len == 0) return null;
+    return .{
+        .text = text.items,
+        .multi = pieces.items.len > 1,
+        .also = alsoMatched(value, pieces.items, others),
+    };
+}
+
+pub const Typed = struct { text: []const u8, multi: bool = false, also: u32 = 0 };
+
+/// The others than `value` that have every one of `pieces`.
+fn alsoMatched(value: []const u8, pieces: []const []const u8, others: []const []const u8) u32 {
+    var n: u32 = 0;
+    for (others) |o| {
+        if (std.ascii.eqlIgnoreCase(o, value)) continue;
+        const all = for (pieces) |p| {
+            if (!containsIgnoreCase(o, p)) break false;
+        } else true;
+        n += @intFromBool(all);
+    }
+    return n;
 }
 
 const max_parent_title = 120;
@@ -1112,6 +1171,8 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
         .word => unreachable,
         .is => {
             for (std.enums.values(Is)) |is| {
+                // `closed` is `done`'s other name: one of them offered.
+                if (is == .closed) continue;
                 var n: u32 = 0;
                 for (proj.issues, 0..) |issue, i| {
                     if (!issue.deleted and isMatches(snap, @intCast(i), @tagName(is))) n += 1;
@@ -1196,11 +1257,11 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
             }
         },
     }
-    const names = tally.map.keys();
+    const names = try tally.names(a);
     for (names, tally.map.values()) |name, e| {
         if (e.status == .retired and e.count == 0) continue;
         const part = key == .milestone or key == .assignee;
-        const typed = writable(name, part, names) orelse continue;
+        const typed = try writable(a, prefix, name, part, names) orelse continue;
         const rank_of: u32 = if (e.status) |st| switch (st) {
             .open => 2,
             .completed => 1,
@@ -1208,9 +1269,11 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
         } else 0;
         try o.add(name, (rank_of << 24) | @min(e.count, (1 << 24) - 1), .{
             .kind = kind,
-            .text = try std.mem.concat(a, u8, &.{ prefix, typed }),
+            .text = typed.text,
             .note = if (e.status) |st| @tagName(st) else "",
             .count = e.count,
+            .multi = typed.multi,
+            .also = typed.also,
         });
     }
 }
@@ -1396,10 +1459,15 @@ test "complete: milestones, open first, by a piece without a blank" {
     defer fx.deinit();
     // Open (v1.0 with its sub-issue's), completed, as issues have them; no
     // retired one no issue is in. One with a blank by the piece no other
-    // has, else by its longest (`2026 Q4`).
+    // has, else by every piece (`2026 Q4`).
     try testing.expectEqualStrings(
-        "milestone:v1.0 milestone:Q3 milestone:later milestone:2026",
+        "milestone:v1.0 milestone:Q3 milestone:later milestone:2026 milestone:Q4",
         try fx.texts("m:"),
+    );
+    // Several terms have no opposite: a negated term doesn't offer them.
+    try testing.expectEqualStrings(
+        "-milestone:v1.0 -milestone:Q3 -milestone:later",
+        try fx.texts("-m:"),
     );
     try testing.expectEqualStrings("milestone:v1.0 milestone:later", try fx.texts("label:ui m:v1"));
     const c = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "m:v1", 4, 8);
@@ -1433,12 +1501,28 @@ test "complete: the cursor's term, in the middle; nothing to offer" {
 }
 
 test writable {
-    const names = [_][]const u8{ "2026 Q3", "2026 Q4", "Q4 v1 later", "v1.0" };
-    try testing.expectEqualStrings("v1.0", writable(names[3], false, &names).?);
-    try testing.expectEqualStrings("Q3", writable(names[0], true, &names).?);
-    try testing.expectEqualStrings("2026", writable(names[1], true, &names).?);
-    try testing.expectEqualStrings("later", writable(names[2], true, &names).?);
-    try testing.expect(writable("needs review", false, &names) == null);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const names = [_][]const u8{ "2026 Q3", "2026 Q4", "Q4 v1 later", "v1.0", "v1" };
+    const m = "milestone:";
+    // As it is; `v1` is in `v1.0` and `Q4 v1 later` too: said.
+    const v1 = (try writable(a, m, "v1", false, &names)).?;
+    try testing.expectEqualStrings("milestone:v1", v1.text);
+    try testing.expectEqual(@as(u32, 2), v1.also);
+    try testing.expectEqual(@as(u32, 0), (try writable(a, m, "v1.0", false, &names)).?.also);
+    // A piece no other has.
+    const q3 = (try writable(a, m, names[0], true, &names)).?;
+    try testing.expectEqualStrings("milestone:Q3", q3.text);
+    const later = (try writable(a, m, names[2], true, &names)).?;
+    try testing.expectEqualStrings("milestone:later", later.text);
+    // None: every piece, a term each, which only it has all of.
+    const q4 = (try writable(a, m, names[1], true, &names)).?;
+    try testing.expectEqualStrings("milestone:2026 milestone:Q4", q4.text);
+    try testing.expect(q4.multi);
+    try testing.expectEqual(@as(u32, 0), q4.also);
+    // A label with a blank can't be typed.
+    try testing.expect(try writable(a, "label:", "needs review", false, &names) == null);
 }
 
 test termAt {

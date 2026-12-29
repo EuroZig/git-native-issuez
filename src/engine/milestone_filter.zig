@@ -431,11 +431,13 @@ pub fn complete(
                 const names = try arena.alloc([]const u8, @min(milestones.len, max_completed));
                 for (names, milestones[0..names.len]) |*n, m| n.* = m.name;
                 for (names, milestones[0..names.len]) |name, m| {
-                    const typed = filter.writable(name, true, names) orelse continue;
+                    const typed = try filter.writable(arena, "", name, true, names) orelse continue;
                     try o.add(name, 2 - @as(u32, @min(@backingInt(m.status), 2)), .{
                         .kind = .milestone,
-                        .text = typed,
+                        .text = typed.text,
                         .note = @tagName(m.status),
+                        .multi = typed.multi,
+                        .also = typed.also,
                     });
                 }
             }

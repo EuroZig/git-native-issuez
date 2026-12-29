@@ -197,6 +197,11 @@ completion: filter.Completion = .{},
 completion_sel: ?u8 = null,
 /// Escape closed the dropdown; typing opens it again.
 completion_closed: bool = false,
+/// ctrl+n opened it for an empty term, which shows none by itself: Tab,
+/// ↓ and Escape there do what they did before the dropdown.
+completion_open: bool = false,
+/// The last frame drew it: its keys act only then.
+completion_drawn: bool = false,
 list: list_view.State = .{},
 board: board_view.State = .{},
 detail: detail_view.State = .{},
@@ -1403,8 +1408,6 @@ fn searchKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     if (k.matches(K.escape, .{})) {
         if (box.text().len > 0) {
             box.clear();
-            // Not the keys for the empty filter: the next Escape leaves.
-            s.completion_closed = true;
             s.filterChanged();
         } else s.search_focused = false;
         return .none;
@@ -1528,7 +1531,8 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
             s.searchBox().clickLine(h.x);
             filter_completion.reset(s);
         },
-        .completion => |n| try filter_completion.insert(s, n),
+        // A double click's second is on the next frame's items: once.
+        .completion => |n| if (!double) try filter_completion.insert(s, n),
         .row => |r| return list_view.click(s, r, double),
         .card => |c| return board_view.click(s, c, double),
         .column => |c| board_view.clickColumn(s, c),

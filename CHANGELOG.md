@@ -56,11 +56,15 @@ typed.
   letters highlighted: the keys, and the labels, milestones (open ones
   first), assignees, priorities, states, workflow states, `is:` values and
   parents the issues have, with how many issues have each; the milestones
-  view's own keys and the milestones' names. `↓↑` (`ctrl+n`/`ctrl+p`)
-  pick, `Tab` or a click puts it in, `Esc` closes the dropdown before it
-  clears the filter; `⏎` is as before. A term ends at a space, so a value
-  with one goes in by its longest piece no other has (milestone `2026 Q4`
-  as `Q4`); a label with one isn't offered. Library: `fuzzy.match`,
+  view's own keys and the milestones' names. It opens once something is
+  typed (`ctrl+n` opens it on an empty term); `↓↑` (`ctrl+n`/`ctrl+p`)
+  pick, `Tab`, `⏎` on a picked one or a click puts it in, `Esc` closes it
+  before it clears the filter. With no list, `⏎`, `↓` and `Tab` leave the
+  filter as before. A term ends at a space, so a value with one goes in by
+  its longest piece no other has (`milestone:2026` for a lone `2026 Q4`),
+  else by all its pieces (`milestone:2026 milestone:Q4`); a term that
+  also matches others says so (`+2 more`). A label with a space isn't
+  offered. Library: `fuzzy.match`,
   `fuzzy.rank`, `filter.complete`, `filter.Completion`,
   `milestone_filter.complete`; C API `issuez_complete_filter`,
   `issuez_complete_milestone_filter`, `issuez_completion_start`, `_end`,
