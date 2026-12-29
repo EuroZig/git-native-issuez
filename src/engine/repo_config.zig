@@ -103,6 +103,16 @@ pub const View = struct {
             };
         }
 
+        /// What is wrong with the filter (`filter.problem`,
+        /// `milestone_filter.problem`); null when nothing is. In `buf`,
+        /// of `filter.problem_max`.
+        pub fn filterProblem(s: Shows, buf: []u8) ?[]const u8 {
+            return switch (s) {
+                .list, .board, .timeline => |x| filter_mod.problem(buf, x.filter),
+                .milestones => |x| milestone_filter.problem(buf, x.filter),
+            };
+        }
+
         pub fn eql(a: Shows, b: Shows) bool {
             if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
             switch (a) {
@@ -530,7 +540,14 @@ fn viewKey(
         } else return bad(arena, problems, e, "5 to 9 or 0"),
         .filter, .scope, .sort, .reverse => switch (v.shows) {
             inline else => |*x| switch (key) {
-                .filter => x.filter = e.value,
+                .filter => {
+                    x.filter = e.value;
+                    // Kept: it matches nothing, as where it was written.
+                    var buf: [filter_mod.problem_max]u8 = undefined;
+                    const why = v.shows.filterProblem(&buf) orelse return;
+                    const msg = try std.fmt.allocPrint(arena, "wrong: {s}", .{why});
+                    try bad(arena, problems, e, msg);
+                },
                 .scope => try enumKey(arena, problems, @TypeOf(x.scope), &x.scope, e),
                 .sort => try enumKey(arena, problems, @TypeOf(x.sort), &x.sort, e),
                 .reverse => x.reverse = parseFlag(e.value) orelse
@@ -1273,11 +1290,14 @@ pub fn validViewName(name: []const u8) bool {
 /// `[view "<name>"]` as `v` has it, in place of what is there: `view`
 /// always, `key` when set, the rest only where they differ from
 /// `viewDefaults`. InvalidValue: a key other than `5`-`9` or `0`, a name
-/// `validViewName` refuses, or a filter of several lines.
+/// `validViewName` refuses, or a filter of several lines or with a
+/// `Shows.filterProblem`.
 pub fn viewEdits(arena: Allocator, v: View) (Allocator.Error || error{InvalidValue})![]const Edit {
     if (!validViewName(v.name)) return error.InvalidValue;
     if (v.key) |k| if (!validViewKey(k)) return error.InvalidValue;
     if (std.mem.findAny(u8, v.shows.filter(), "\r\n") != null) return error.InvalidValue;
+    var why: [filter_mod.problem_max]u8 = undefined;
+    if (v.shows.filterProblem(&why) != null) return error.InvalidValue;
     const Row = struct { []const u8, ?[]const u8 };
     const flag = struct {
         fn f(x: bool, default: bool) ?[]const u8 {
@@ -1864,6 +1884,8 @@ test "viewEdits: what differs from the view's defaults, in place of what was the
         .{ .name = "x", .key = '3', .shows = viewDefaults(.list) },
         .{ .name = "", .shows = viewDefaults(.list) },
         .{ .name = "x", .shows = .{ .milestones = .{ .filter = "a\nb" } } },
+        .{ .name = "x", .shows = .{ .list = .{ .filter = "is:overdue", .sort = .due } } },
+        .{ .name = "x", .shows = .{ .milestones = .{ .filter = "is:child" } } },
     }) |bad_view| try testing.expectError(error.InvalidValue, viewEdits(a, bad_view));
 }
 
@@ -1890,9 +1912,12 @@ test "parse: a view's bad values are problems, the view's defaults in their plac
         \\  view = milestones
         \\[view "abcdefghijklmnopqrstuvwxyz0123456"]
         \\  view = list
+        \\[view "late"]
+        \\  filter = is:overdue p:high
         \\
     );
-    try testing.expectEqual(@as(usize, 2), c.views.len);
+    try testing.expectEqual(@as(usize, 3), c.views.len);
+    try testing.expectEqualStrings("is:overdue p:high", c.views[2].shows.list.filter);
     try testing.expectEqualStrings("x", c.views[0].name);
     try testing.expectEqual(@as(?u8, null), c.views[0].key);
     const x: View.Shows = .{ .list = .{ .filter = "label:bug", .sort = .updated, .tree = true } };
@@ -1911,6 +1936,8 @@ test "parse: a view's bad values are problems, the view's defaults in their plac
         .{ 11, "view.view is list, board, milestones or timeline" },
         .{ 15, "view.tree is not for a milestones view" },
         .{ 19, "a view's name is one line of at most 32 bytes" },
+        .{ 21, "view.filter is wrong: unknown is:overdue, try blocked, child, root, parent, " ++
+            "unassigned, conflict, problem, unpushed, quarantined, open, done, closed" },
     };
     try testing.expectEqual(want.len, c.problems.len);
     for (want, c.problems) |w, p| {

@@ -191,6 +191,12 @@ a dry run previews every phase.
   of an unknown kind, or with a name none can have, is reported and left
   out. Before, nothing was said, though the docs said so, and the TUI left
   out a view with a `key` of 1 to 4 (9a90b80).
+- An issue filter with a value there isn't (`is:overdue`, `p:hgih`) says so
+  in the TUI's status line, as the milestones view's did, instead of
+  showing nothing without a word (3773666). In a view of `.gitissuez`, of
+  issues or milestones, it is reported with its line; sharing, writing or
+  running such a view is refused with the reason (`INVALID_VALUE` in C and
+  Go). Library: `filter.problem`, `View.Shows.filterProblem`.
 - In the TUI, a view of `.gitissuez` stays shown, with its filter and sort
   as you changed them, when the terminal gets the focus back, on a reload
   (`ctrl+r`) or when another view leaves the file; before, each went back

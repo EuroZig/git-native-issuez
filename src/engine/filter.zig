@@ -10,7 +10,9 @@
 //! label. Keys: `label:`/`l:`, `assignee:`/`a:`/`@`, `priority:`/`p:`,
 //! `state:`/`s:`, `workflow:`/`w:`, `milestone:`/`m:`, `parent:` (ID
 //! prefix), and `is:` with `blocked`, `child`, `root`, `parent`,
-//! `unassigned`, `conflict`, `problem`, `unpushed`, `quarantined`.
+//! `unassigned`, `conflict`, `problem`, `unpushed`, `quarantined`, `open`
+//! and `done` (or `closed`). A term with a value it doesn't know is
+//! false, and `problem` says so.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const stableSort = @import("../sort.zig").stable;
 const fields_fmt = @import("../format/fields.zig");
 const order_mod = @import("order.zig");
+const Priority = @import("../format/core.zig").Priority;
 const Issue = @import("../model/issue.zig").Issue;
 const Projection = @import("projection.zig").Projection;
 const Id = @import("store.zig").Id;
@@ -174,6 +177,74 @@ const Term = struct {
     const Key = enum { word, label, assignee, priority, state, workflow, milestone, parent, is };
 };
 
+/// What `is:` takes.
+const Is = enum {
+    blocked,
+    child,
+    root,
+    parent,
+    unassigned,
+    conflict,
+    problem,
+    unpushed,
+    quarantined,
+    open,
+    done,
+    closed,
+};
+
+/// The enum's value of that name, in any case.
+fn known(comptime E: type, v: []const u8) ?E {
+    for (std.enums.values(E)) |x| if (std.ascii.eqlIgnoreCase(@tagName(x), v)) return x;
+    return null;
+}
+
+/// `E`'s names, as a message lists them.
+fn namesOf(comptime E: type) []const u8 {
+    const text = comptime blk: {
+        var out: []const u8 = "";
+        for (std.enums.values(E), 0..) |x, n| out = out ++ (if (n > 0) ", " else "") ++
+            @tagName(x);
+        break :blk out;
+    };
+    return text;
+}
+
+/// What is wrong with the filter text: a term that can match nothing, or
+/// more than are read; null when nothing is. Formatted into `buf`, of
+/// `problem_max` for a value of some length. A word with a colon that is
+/// no key stays a word: titles have them.
+pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
+    var terms_buf: [max_terms]Term = undefined;
+    for (parseTerms(text, &terms_buf)) |t| {
+        const want = switch (t.key) {
+            .is => if (known(Is, t.value) == null) namesOf(Is) else continue,
+            // Empty: without one.
+            .priority => if (t.value.len > 0 and known(Priority, t.value) == null)
+                namesOf(Priority)
+            else
+                continue,
+            else => continue,
+        };
+        return std.fmt.bufPrint(
+            buf,
+            "unknown {t}:{s}, try {s}",
+            .{ t.key, t.value, want },
+        ) catch "unknown filter term";
+    }
+    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var count: usize = 0;
+    while (it.next()) |_| count += 1;
+    if (count > max_terms) return std.fmt.comptimePrint(
+        "only the first {d} filter terms count",
+        .{max_terms},
+    );
+    return null;
+}
+
+/// Room for `problem`'s message.
+pub const problem_max = 256;
+
 fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
     var n: usize = 0;
     var it = std.mem.tokenizeAny(u8, text, " \t");
@@ -215,9 +286,8 @@ pub fn asksRemote(text: []const u8) bool {
     var buf: [max_terms]Term = undefined;
     for (parseTerms(text, &buf)) |t| {
         if (t.key != .is) continue;
-        for ([_][]const u8{ "unpushed", "quarantined" }) |v| {
-            if (std.ascii.eqlIgnoreCase(t.value, v)) return true;
-        }
+        const is = known(Is, t.value) orelse continue;
+        if (is == .unpushed or is == .quarantined) return true;
     }
     return false;
 }
@@ -256,22 +326,21 @@ fn termMatches(snap: Source, i: u32, t: Term) bool {
 }
 
 fn isMatches(snap: Source, i: u32, v: []const u8) bool {
-    const eq = std.ascii.eqlIgnoreCase;
-    if (eq(v, "blocked")) return snap.proj.activelyBlocked(i);
-    if (eq(v, "child")) return snap.proj.parent[i] != none;
-    if (eq(v, "root")) return snap.proj.parent[i] == none;
-    if (eq(v, "parent")) return snap.proj.children[i].len > 0;
-    if (eq(v, "unassigned")) {
-        const assignee = snap.proj.issues[i].field("Assignee");
-        return assignee == null or assignee.?.len == 0;
-    }
-    if (eq(v, "conflict")) return snap.proj.issues[i].conflicts.len > 0;
-    if (eq(v, "problem")) return snap.proj.problemsOf(i).len > 0;
-    if (eq(v, "unpushed")) return snap.isUnpushed(snap.proj.issues[i].id);
-    if (eq(v, "quarantined")) return snap.isQuarantined(snap.proj.issues[i].id);
-    if (eq(v, "open")) return !snap.proj.isDone(i);
-    if (eq(v, "done") or eq(v, "closed")) return snap.proj.isDone(i);
-    return false;
+    const proj = snap.proj;
+    const issue = proj.issues[i];
+    return switch (known(Is, v) orelse return false) {
+        .blocked => proj.activelyBlocked(i),
+        .child => proj.parent[i] != none,
+        .root => proj.parent[i] == none,
+        .parent => proj.children[i].len > 0,
+        .unassigned => if (issue.field("Assignee")) |a| a.len == 0 else true,
+        .conflict => issue.conflicts.len > 0,
+        .problem => proj.problemsOf(i).len > 0,
+        .unpushed => snap.isUnpushed(issue.id),
+        .quarantined => snap.isQuarantined(issue.id),
+        .open => !proj.isDone(i),
+        .done, .closed => proj.isDone(i),
+    };
 }
 
 fn inScope(snap: Source, i: u32, scope: Scope) bool {
@@ -620,4 +689,24 @@ test parseTerms {
     try testing.expectEqualStrings("", t[4].value);
     try testing.expect(asksRemote("login -is:Unpushed"));
     try testing.expect(!asksRemote("unpushed is:blocked"));
+}
+
+test problem {
+    var buf: [problem_max]u8 = undefined;
+    const fine = "login fix:it label:ui -is:Blocked @ada p:HIGH p: s:whatever w:x is:closed";
+    try testing.expect(problem(&buf, fine) == null);
+    try testing.expectEqualStrings(
+        "unknown is:overdue, try blocked, child, root, parent, unassigned, conflict, problem, " ++
+            "unpushed, quarantined, open, done, closed",
+        problem(&buf, "label:ui is:overdue").?,
+    );
+    try testing.expectEqualStrings(
+        "unknown priority:hgih, try low, medium, high, critical",
+        problem(&buf, "-p:hgih").?,
+    );
+    const long = "is:".* ++ @as([300]u8, @splat('x'));
+    try testing.expectEqualStrings("unknown filter term", problem(&buf, &long).?);
+    var many: [2 * (max_terms + 1)]u8 = undefined;
+    for (&many, 0..) |*c, n| c.* = if (n % 2 == 0) 'x' else ' ';
+    try testing.expectEqualStrings("only the first 32 filter terms count", problem(&buf, &many).?);
 }

@@ -2170,7 +2170,8 @@ pub const items = [_]Item{
             "matches, flat: with tree, put them under their parents; on a board, in the " ++
             "columns of their workflow states. limit 0: all of them; after: {NULL,0}, or " ++
             "issuez_issue_list_next_cursor of the page before. Days are those of the repo's " ++
-            "environment (TZ). INVALID_VALUE for a milestones view or a value outside the enums.",
+            "environment (TZ). INVALID_VALUE for a milestones view, a value outside the enums, " ++
+            "or a filter term with a value there isn't (is:overdue).",
     ),
     f(
         "issuez_view_milestones",
@@ -2265,7 +2266,8 @@ pub const items = [_]Item{
         "In place of the view of that name: only what differs from the view's " ++
             "defaults is written. A scope or sort of 0 is the kind's default. " ++
             "INVALID_VALUE for a value outside the enums, a milestones scope or sort on " ++
-            "another view or the other way round, a key other than 5 to 9 or 0, or a bad name.",
+            "another view or the other way round, a filter term with a value there isn't, a " ++
+            "key other than 5 to 9 or 0, or a bad name.",
     ),
     f(
         "issuez_repo_config_remove_view",

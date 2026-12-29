@@ -1563,6 +1563,9 @@ pub fn App(comptime B: type) type {
             for (self.repoConfig(ia).views) |there| {
                 if (std.mem.eql(u8, there.name, r.name)) r.key = there.key;
             }
+            var why: [issuez.filter.problem_max]u8 = undefined;
+            if (r.shows.filterProblem(&why)) |msg|
+                return s.fail("view {s} isn't shared, its filter: {s}", .{ v.name, msg });
             const edits = rc.viewEdits(ia, r) catch |e| return switch (e) {
                 error.OutOfMemory => s.fail("out of memory", .{}),
                 error.InvalidValue => s.fail("that can't go into .gitissuez", .{}),

@@ -5669,3 +5669,34 @@ test "views: a shared one stays shown when .gitissuez is read again, while it is
     try testing.expectEqualStrings("own", s.search.text());
     try testing.expect(!s.query.reverse);
 }
+
+test "filter: a value no term has is said, in each view of issues; such a view isn't shared" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "sync: Alpha", .labels = &.{"bug"} });
+    for ("124") |tab| {
+        try h.press(tab, .{});
+        try h.press('/', .{});
+        try h.typeText("is:overdue");
+        try h.press(K.enter, .{});
+        try testing.expect(h.shows("filter: unknown is:overdue, try blocked"));
+        try h.press('/', .{});
+        // Cleared, then out of the box.
+        try h.press(K.escape, .{});
+        try h.press(K.escape, .{});
+        try testing.expect(!h.shows("filter: unknown"));
+    }
+    // A word with a colon is a word.
+    try h.press('1', .{});
+    try h.press('/', .{});
+    try h.typeText("sync: label:bug");
+    try h.press(K.enter, .{});
+    try testing.expect(!h.shows("filter: unknown"));
+    try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+    _ = try custom_view.load(&h.app.state, &.{.{ .name = "late", .key = 5, .filter = "p:hgih" }});
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view late isn't shared, its filter: unknown priority:hgih"));
+    try testing.expect(h.sim.readFile(".gitissuez") == null);
+}

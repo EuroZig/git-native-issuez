@@ -13,7 +13,7 @@ import (
 const sampleConfig = "# the team's\n[issue]\n\tworkflowStates = todo,doing\n" +
 	"[mirror \"github\"]\n\turl = github:acme/app\n\talias = gh\n" +
 	"[person \"ada\"]\n\tname = Ada\n\tgithub = ada-l\n" +
-	"[view \"Late\"]\n\tview = timeline\n\tfilter = is:overdue\n" +
+	"[view \"Late\"]\n\tview = timeline\n\tfilter = is:blocked\n" +
 	"[nope]\n\tx = 1\n"
 
 func configRepo(t *testing.T) (*issuez.Repo, string) {
@@ -153,6 +153,7 @@ func TestRepo_SetView(t *testing.T) {
 		{Name: "x", Kind: issuez.ViewList, Sort: issuez.SortNumber},
 		{Name: "x", Kind: issuez.ViewList, MilestoneSort: issuez.MilestoneSortDue},
 		{Name: "x", Kind: issuez.ViewMilestones, Scope: issuez.ViewScopeAll},
+		{Name: "x", Kind: issuez.ViewList, Filter: "is:overdue"},
 	} {
 		if _, err := r.SetView(ctx, v); !errors.Is(err, issuez.ErrInvalidValue) {
 			t.Errorf("%+v: %v", v, err)

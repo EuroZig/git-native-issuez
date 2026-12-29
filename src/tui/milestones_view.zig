@@ -119,8 +119,6 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     const data = try mf.Data.of(f.arena, &snap.proj, snap.milestones, s.today, s.utc_offset_s);
     const q = s.currentMilestoneQuery();
     v.rows = try mf.rows(f.arena, snap.milestones, q, data);
-    var why: [160]u8 = undefined;
-    if (s.status_len == 0) if (mf.problem(&why, q.text)) |msg| s.fail("filter: {s}", .{msg});
 
     // Keep the selection on its milestone; while the filter hides it, only
     // the row shown moves.

@@ -121,7 +121,8 @@ only where it differs from that view's defaults the rest.
 `key` (a digit, `5` to `9` or `0`) pins its tab;
 without one it takes a free tab. A value that isn't one of these is
 reported, and the default used; a view whose `view` is another one is
-left out. In the terminal UI, `F` lists the
+left out. A `filter` with a term that can match nothing (`is:late`,
+`p:hgih`) is reported and kept. In the terminal UI, `F` lists the
 views: `⏎` on one of yours writes it here (without your tab, keeping a
 `key` the file has), `d` removes one from the file.
 

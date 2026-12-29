@@ -310,7 +310,8 @@ func cView(pin *runtime.Pinner, v ConfigView) *C.issuez_config_view {
 // your own (its Name and Key don't matter). Only the matches, flat: with
 // Tree, put them under their parents; on a board, in the columns of their
 // workflow states. limit 0 is all of them; after is Page.Next of the page
-// before, or "". ErrInvalidValue for a ViewMilestones view.
+// before, or "". ErrInvalidValue for a ViewMilestones view, or a Filter term
+// with a value there isn't (is:overdue).
 func (r *Repo) ViewIssues(ctx context.Context, v ConfigView, limit int, after string) (Page, error) {
 	var pin runtime.Pinner
 	defer pin.Unpin()
@@ -322,7 +323,7 @@ func (r *Repo) ViewIssues(ctx context.Context, v ConfigView, limit int, after st
 }
 
 // ViewMilestones gives the milestones of a ViewMilestones view, in its
-// order. ErrInvalidValue for another kind.
+// order. ErrInvalidValue for another kind, or as ViewIssues.
 func (r *Repo) ViewMilestones(ctx context.Context, v ConfigView) ([]*Milestone, error) {
 	var pin runtime.Pinner
 	defer pin.Unpin()
@@ -334,7 +335,8 @@ func (r *Repo) ViewMilestones(ctx context.Context, v ConfigView) ([]*Milestone, 
 
 // SetView writes a view in place of the one of that name: only what
 // differs from the view's defaults. ErrInvalidValue for a value outside the
-// enums, or one of milestones on another kind and the other way round.
+// enums, one of milestones on another kind and the other way round, or a
+// Filter term with a value there isn't.
 func (r *Repo) SetView(ctx context.Context, v ConfigView) (*RepoConfig, error) {
 	var pin runtime.Pinner
 	defer pin.Unpin()

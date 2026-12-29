@@ -172,6 +172,14 @@ fn showsOf(v: *const api.ConfigView) error{InvalidValue}!rc.View.Shows {
     return out;
 }
 
+/// The view refused for its filter, when something is wrong with it: a
+/// host gets the reason, not an empty list.
+fn badFilter(err: Err, shows: rc.View.Shows) ?Code {
+    var buf: [issuez.filter.problem_max]u8 = undefined;
+    const why = shows.filterProblem(&buf) orelse return null;
+    return rt.failWith(err, .e_invalid_value, .{}, "the view's filter: {s}", .{why});
+}
+
 const bad_view = "a view's kind, scope, sort and then are those of the enums, the milestones " ++
     "ones only for a milestones view, which has no then and no tree";
 
@@ -550,6 +558,7 @@ pub fn issuez_repo_config_set_view(
         .key = if (v.key == 0) null else v.key,
         .shows = showsOf(v) catch return rt.fail(err, .e_invalid_value, bad_view, .{}),
     };
+    if (badFilter(err, lib.shows)) |code| return code;
     return write(repo, out, err, struct {
         fn f(a: Allocator, _: rc.RepoConfig, e: Err, x: rc.View) !Plan {
             return .{ .edits = rc.viewEdits(a, x) catch |y| switch (y) {
@@ -636,6 +645,7 @@ pub fn issuez_view_issues(
         "a milestones view has no issues: issuez_view_milestones",
         .{},
     );
+    if (badFilter(err, shows)) |code| return code;
     const from = if (after.len == 0) 0 else read.parseCursor(after.slice()) orelse
         return rt.fail(err, .e_invalid_value, "not a cursor of this view", .{});
     var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
@@ -661,6 +671,7 @@ pub fn issuez_view_milestones(
         "not a milestones view: issuez_view_issues",
         .{},
     );
+    if (badFilter(err, shows)) |code| return code;
     var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
     defer c.end();
     const found = milestonesOf(&c, shows.milestones) catch |e| return c.fail(err, e);

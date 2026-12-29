@@ -1391,8 +1391,8 @@ const issuez_config_view *issuez_repo_config_view_at(const issuez_repo_config *c
  * Only the matches, flat: with tree, put them under their parents; on a board,
  * in the columns of their workflow states. limit 0: all of them; after:
  * {NULL,0}, or issuez_issue_list_next_cursor of the page before. Days are those
- * of the repo's environment (TZ). INVALID_VALUE for a milestones view or a
- * value outside the enums.
+ * of the repo's environment (TZ). INVALID_VALUE for a milestones view, a value
+ * outside the enums, or a filter term with a value there isn't (is:overdue).
  */
 issuez_code issuez_view_issues(issuez_repo *repo, const issuez_config_view *view, size_t limit,
                                issuez_str after, issuez_cancel *cancel, issuez_issue_list **out,
@@ -1493,7 +1493,8 @@ issuez_code issuez_repo_config_remove_person(
  * In place of the view of that name: only what differs from the view's defaults
  * is written. A scope or sort of 0 is the kind's default. INVALID_VALUE for a
  * value outside the enums, a milestones scope or sort on another view or the
- * other way round, a key other than 5 to 9 or 0, or a bad name.
+ * other way round, a filter term with a value there isn't, a key other than 5
+ * to 9 or 0, or a bad name.
  */
 issuez_code issuez_repo_config_set_view(
     issuez_repo *repo, const issuez_config_view *view, issuez_repo_config **out,

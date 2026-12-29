@@ -820,12 +820,26 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     // The view first: the top bar shows what it found, like the
     // timeline's pending changes.
     try s.drawView(f, win.child(.{ .y_off = 1, .height = win.height - 2 }));
+    s.sayFilterProblem();
     try s.drawTopBar(f, win.child(.{ .height = 1 }));
     try s.drawStatusBar(f, win.child(.{ .y_off = @intCast(win.height - 1), .height = 1 }));
     if (s.modal) |*m| {
         s.hits.modal();
         try m.draw(s, f, win);
     }
+}
+
+/// A filter term that can match nothing, in the status line while nothing
+/// else is there.
+fn sayFilterProblem(s: *State) void {
+    if (s.status_len > 0 or s.modal != null) return;
+    var buf: [filter.problem_max]u8 = undefined;
+    const why = switch (s.view) {
+        .list, .board, .timeline, .milestone => filter.problem(&buf, s.currentQuery().text),
+        .milestones => milestone_filter.problem(&buf, s.currentMilestoneQuery().text),
+        .detail => null,
+    };
+    if (why) |msg| s.fail("filter: {s}", .{msg});
 }
 
 /// The body of the current view.

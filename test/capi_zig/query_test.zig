@@ -295,7 +295,6 @@ test "issuez_view_issues: a view's filter, scope and sort, paged" {
         .{ "m:v1 is:root", "Login crash" },
         // Without a remote, nothing is known to be unpushed.
         .{ "is:unpushed", "" },
-        .{ "is:whatever", "" },
     };
     for (cases) |case| {
         const got = try w.viewTitles(viewOf(list_kind, case[0]));
@@ -340,6 +339,12 @@ test "issuez_view_issues: a view's filter, scope and sort, paged" {
     v.sort = c.ISSUEZ_SORT_COMMENTS;
     try expect.code(bad, c.issuez_view_issues(h, &v, 0, .{}, null, &list, null), null);
     v.sort = 0;
+    // A term that can match nothing: said, not an empty list.
+    const typo = viewOf(list_kind, "label:bug is:overdue");
+    try expect.code(bad, c.issuez_view_issues(h, &typo, 0, .{}, null, &list, &err), err);
+    const said = fixture.slice(c.issuez_error_message(err));
+    try testing.expect(std.mem.find(u8, said, "unknown is:overdue, try blocked") != null);
+    c.issuez_error_free(err);
     const junk = fixture.str("garbage");
     try expect.code(bad, c.issuez_view_issues(h, &v, 0, junk, null, &list, null), null);
     const arg = c.ISSUEZ_E_INVALID_ARGUMENT;
@@ -388,6 +393,9 @@ test "issuez_view_milestones: a view's filter, scope and sort" {
     v.milestone_scope = c.ISSUEZ_MILESTONE_SCOPE_COMPLETED;
     try testing.expectEqualStrings("", try names(&w, v));
     var list: ?*c.issuez_milestone_list = null;
+    const typo = viewOf(c.ISSUEZ_VIEW_MILESTONES, "is:late");
+    const refused = c.issuez_view_milestones(h, &typo, null, &list, null);
+    try expect.code(c.ISSUEZ_E_INVALID_VALUE, refused, null);
     const issues = viewOf(c.ISSUEZ_VIEW_LIST, "");
     const code = c.issuez_view_milestones(h, &issues, null, &list, null);
     try expect.code(c.ISSUEZ_E_INVALID_VALUE, code, null);
