@@ -50,6 +50,8 @@ can_delete: bool = true,
 private: bool = false,
 /// GitHub has sub-issues; Forgejo doesn't.
 sub_issues: bool = true,
+/// Its relation endpoints answer 502 (a proxy before a forge down).
+links_down: bool = false,
 /// Sub-issues a parent takes (GitHub: 100); null: any.
 max_kids: ?usize = null,
 /// GitHub Enterprise Server before `duplicate` was a close's reason.
@@ -172,6 +174,12 @@ fn fits(f: *FakeForge, body: []const u8, comment: bool) Error!void {
     if (if (comment) body.len <= 262144 else chars <= 65536) return;
     f.last_problem = "body is too long";
     return error.Rejected;
+}
+
+fn linksUp(f: *FakeForge) Error!void {
+    if (!f.links_down) return;
+    f.last_problem = "answered 502";
+    return error.BadResponse;
 }
 
 fn mayWrite(f: *FakeForge, number: u64) Error!void {
@@ -650,6 +658,7 @@ fn patchMilestone(self: *FakeForge, m: *contract.Milestone, p: contract.Mileston
 pub fn blockedBy(self: *FakeForge, arena: Allocator, number: u64) Error![]const u64 {
     _ = arena;
     _ = try self.before();
+    try self.linksUp();
     const i = self.find(number) orelse return self.notFound();
     return i.blockers.items;
 }
@@ -657,6 +666,7 @@ pub fn blockedBy(self: *FakeForge, arena: Allocator, number: u64) Error![]const 
 pub fn children(self: *FakeForge, arena: Allocator, number: u64) Error!?[]const u64 {
     _ = arena;
     _ = try self.before();
+    try self.linksUp();
     if (!self.sub_issues) return null;
     const i = self.find(number) orelse return self.notFound();
     return i.kids.items;
@@ -665,6 +675,7 @@ pub fn children(self: *FakeForge, arena: Allocator, number: u64) Error!?[]const 
 pub fn link(self: *FakeForge, arena: Allocator, l: contract.Link, add: bool) Error!void {
     _ = arena;
     const call = try self.before();
+    try self.linksUp();
     const i = self.find(l.number) orelse return self.notFound();
     const list = switch (l.kind) {
         .blocked_by => &i.blockers,

@@ -1443,15 +1443,18 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (sent) |_| {} else |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     const problem = try arena.dupe(u8, forge.problem());
-                    if (!try linkThere(ctx, i, w, add, err)) {
+                    const there = try linkThere(ctx, i, w, add, err);
+                    if (there != .done) {
                         try ctx.failures.append(arena, .{
                             .target = t.name,
                             .number = w.number,
                             .err = err,
                             .problem = problem,
-                            // The forge's no to this link, not a login or network failure.
-                            .refused = refusal(err),
+                            // Its no to this link, read there; not an outage.
+                            .refused = there == .refused,
                         });
+                        // Down (no answer to the read): the rest waits.
+                        if (there == .unread) break;
                         continue;
                     }
                 }
@@ -1482,10 +1485,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         }
 
         /// A link write the forge refused may be done already: Forgejo
-        /// answers 500 to a dependency it has, GitHub 422 to a link it
-        /// has, both 404 to removing one they don't. Read it there.
-        fn linkThere(ctx: *Ctx, i: usize, w: Write, add: bool, err: anyerror) Error!bool {
-            if (!refusal(err)) return false;
+        /// answers 500 to a dependency it has and to removing one it
+        /// hasn't, GitHub 422 to a link it has, 404 to removing a sub-issue
+        /// it hasn't. Read it there: done, refused (read, not as asked),
+        /// or unread (no answer: down, or a login or network failure).
+        fn linkThere(ctx: *Ctx, i: usize, w: Write, add: bool, err: anyerror) Error!LinkThere {
+            switch (err) {
+                error.Rejected, error.BadResponse, error.NotFound, error.Forbidden => {},
+                else => return .unread,
+            }
             const forge = ctx.self.targets[i].forge;
             const now = blk: {
                 if (w.kind == .child) {
@@ -1494,20 +1502,23 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 }
                 break :blk forge.blockedBy(ctx.arena, w.number) catch |e| return unread(e);
             };
-            return has(now, w.other) == add;
+            return if (has(now, w.other) == add) .done else .refused;
         }
 
-        /// The forge's no to one item, not a login, network or limit.
+        const LinkThere = enum { done, refused, unread };
+
+        /// The forge's no to one item (422, 404, 403), not a login, a
+        /// network or a limit, nor a 5xx: a forge down.
         fn refusal(err: anyerror) bool {
             return switch (err) {
-                error.Rejected, error.BadResponse, error.NotFound, error.Forbidden => true,
+                error.Rejected, error.NotFound, error.Forbidden => true,
                 else => false,
             };
         }
 
-        fn unread(err: anyerror) Allocator.Error!bool {
+        fn unread(err: anyerror) Allocator.Error!LinkThere {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            return false;
+            return .unread;
         }
 
         fn updatedOf(remote: ?ic.Issue) i64 {
@@ -1568,8 +1579,17 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 // again. The budget, a rate limit, the network end them.
                 syncIssueReactions(ctx, i, h, number, snap, account, comments) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (refusal(err)) {
+                        try ctx.failures.append(arena, .{
+                            .target = t.name,
+                            .number = number,
+                            .err = err,
+                            .problem = try arena.dupe(u8, t.forge.problem()),
+                            .refused = true,
+                        });
+                        continue;
+                    }
                     try failure(ctx, i, number, err);
-                    if (refusal(err)) continue;
                     break;
                 };
                 snap.hub_reactions = hub_print;
@@ -1686,7 +1706,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         .target = target_oid,
                         .emoji = emoji,
                         .author = sig,
-                    }, .{}) catch {};
+                    }, .{}) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
                 }
                 for (snap.reactions) |sr| {
                     if (sr.comment != cid) continue;
@@ -1704,7 +1724,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         .emoji = emoji,
                         .present = false,
                         .author = sig,
-                    }, .{}) catch {};
+                    }, .{}) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
                 }
                 // Out: the account shows what people not there reacted with.
                 if (dry and taken_in) continue;
@@ -4337,6 +4357,24 @@ test "mirror: a relation there already, or gone already, is done; a refused one 
     w.gh.get(a).?.updated += 5;
     _ = try w.run(.{});
     try testing.expectEqual(@as(usize, 0), w.gh.get(a).?.blockers.items.len);
+    try w.quiet();
+
+    // Down there (a 502, and no answer to the read back): not refused,
+    // and the next run sends it.
+    w.gh.links_down = true;
+    _ = try w.repo.edit(w.arena, ids[1], .{ .add_blocked_by = &.{ids[2]} }, .{});
+    const down = try w.run(.{});
+    var link_failures: usize = 0;
+    for (down.failures) |f| if (f.err == error.BadResponse) {
+        try testing.expect(!f.refused);
+        link_failures += 1;
+    };
+    try testing.expect(link_failures > 0);
+    w.gh.links_down = false;
+    _ = try w.run(.{});
+    try testing.expectEqualSlices(u64, &.{ a, c }, w.gh.get(b).?.blockers.items);
+    _ = try w.repo.edit(w.arena, ids[1], .{ .remove_blocked_by = &.{ids[2]} }, .{});
+    _ = try w.run(.{});
     try w.quiet();
 
     // GitHub refuses a sub-issue (its limit): only that fails, every run,
