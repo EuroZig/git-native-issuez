@@ -1189,6 +1189,10 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                             sent catch |err| switch (err) {
                                 // Its comment deleted there: nothing to do.
                                 error.NotFound => {},
+                                // Forgejo answers one it has with 500: an
+                                // earlier send that stopped took it.
+                                error.BadResponse => if (!try ctx.reacted(number, cid, x.emoji, on))
+                                    return err,
                                 // One the instance doesn't take (Forgejo: 403
                                 // too, on an issue not locked).
                                 error.Rejected, error.Forbidden => failed = failed orelse err,
@@ -1204,6 +1208,18 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                     }
                 }
                 if (failed) |err| return err;
+            }
+
+            /// The account's reaction `emoji` there is (`on`) or isn't.
+            fn reacted(ctx: *Run, number: u64, cid: ?u64, emoji: []const u8, on: bool) Error!bool {
+                const there = ctx.self.forge.reactions(ctx.arena, number, cid) catch |err|
+                    switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return false,
+                    };
+                for (there) |r| if (ctx.byMe(r.user) and std.mem.eql(u8, r.content, emoji))
+                    return on;
+                return !on;
             }
 
             /// Your reactions in `list`, as the forge names them.
@@ -1770,4 +1786,19 @@ test "send: a reaction on a comment deleted there is done; one refused is said o
     const again = try t.run(.{ .remote = "" });
     try testing.expectEqual(@as(usize, 0), again.failures.len);
     try testing.expectEqual(@as(u32, 0), again.writes);
+}
+
+test "send: a reaction Forgejo has already (a send that stopped) is done" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(73);
+    const a = try t.repo.create(t.arena, .{ .title = "Idea" }, .{});
+    _ = try t.run(.{ .remote = "" });
+    // The last send took it there, and stopped before it recorded it.
+    try t.forge.reactBy(1, null, "ada", "+1");
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "+1" }, .{});
+    const r = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 1), t.forge.get(1).?.reactions.items.len);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{ .remote = "" })).writes);
 }

@@ -456,8 +456,14 @@ pub fn react(
         self.last_problem = "reaction not allowed";
         return error.Forbidden;
     };
+    // GitHub: done; Forgejo answers one it has with 500.
     for (i.reactions.items) |r| if (r.comment == comment and std.mem.eql(u8, r.content, content) and
-        std.mem.eql(u8, r.login, self.account.login)) return;
+        std.mem.eql(u8, r.login, self.account.login))
+    {
+        if (self.repo.forge == .github) return;
+        self.last_problem = "";
+        return error.BadResponse;
+    };
     try i.reactions.append(self.gpa, .{
         .comment = comment,
         .content = try self.gpa.dupe(u8, content),

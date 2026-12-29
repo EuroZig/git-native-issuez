@@ -109,6 +109,9 @@ versions may change the library API; the on-disk format only ever grows (see
 - A GitHub that refuses `duplicate` as a close's reason (GitHub
   Enterprise Server before it had one) gets the close as not planned,
   from then on, instead of failing the issue every run (fe6d690).
+- `git issue send`: a reaction Forgejo has already (a send that stopped
+  after Forgejo took it) is read back there and done; Forgejo answers it
+  with 500, which failed every send (a3f1fb8).
 
 ## [0.9.1] - 2026-12-21
 
