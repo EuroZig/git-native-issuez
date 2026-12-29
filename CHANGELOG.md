@@ -33,6 +33,12 @@ versions may change the library API; the on-disk format only ever grows (see
 - A relation write a forge refuses is read back there: one already there
   (Forgejo's 500, GitHub's 422) or already gone (404) counts as done
   instead of failing every run.
+- Forgejo's 409 to locking a locked issue, or unlocking an unlocked one,
+  counts as done instead of failing the push until a listing reads it
+  (f7486c4).
+- GitHub's read of hidden comments no longer takes writes from the write
+  budget: a large repository's full listing no longer used it up before
+  the push (0f49778).
 
 ## [0.9.1] - 2026-12-21
 
