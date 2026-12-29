@@ -84,8 +84,11 @@ changed in the terminal UI, settings that name the mirror by it
 (`default = gh`, `commitNumbers`) follow it, and name the mirror by its
 name when the alias goes. Changed by hand, change those too.
 
-Names and aliases are compared ignoring case: a `[mirror]` whose name
-differs from an earlier one's only in case is ignored and reported.
+A name is like an alias: a letter, then letters, digits and `-`, at most
+64 (it is a key of every `[person]`). A `[mirror]` with another name is
+ignored and reported. Names and aliases are compared ignoring case: a
+`[mirror]` whose name differs from an earlier one's only in case is
+ignored and reported.
 
 The name is for good: it names the mirror's state
 (`refs/issuez-mirror/<name>`), its trust in each clone and its key in

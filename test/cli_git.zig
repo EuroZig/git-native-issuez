@@ -695,6 +695,9 @@ fn have(sb: *Sandbox, tool: []const u8) bool {
     return out.code == 0;
 }
 
+/// A remote's name that runs `touch pwned` in a shell that expands it.
+const hostile_remote = "x$(touch${IFS}pwned)";
+
 /// zsh's completion system for real: an interactive `zsh -f` in a
 /// zpty, TAB pressed after each line. A `compadd` wrapper prints the
 /// candidates as `@@a,b@@`; `CASE` separates the lines.
@@ -723,7 +726,8 @@ fn zshCompletes(sb: *Sandbox, dir: []const u8, id: []const u8) !void {
         \\    builtin compadd -O m "$@"; (( $#m )) && print -r -- "@""@${{(j:,:)m}}@""@"
         \\    fi; builtin compadd "$@"; }}'
         \\for line in 'git-issue cr' 'git-issue create -p ' 'git-issue show ' \
-        \\    'git-issue attach ' 'git-issue attach -m text ls ' 'git-issue show abcd '; do
+        \\    'git-issue attach ' 'git-issue attach -m text ls ' 'git-issue show abcd ' \
+        \\    'git-issue push ' 'git-issue mirror status '; do
         \\    zpty -w -n z "$line"$'\t'
         \\    out=""
         \\    for i in {{1..50}}; do
@@ -754,6 +758,8 @@ fn zshCompletes(sb: *Sandbox, dir: []const u8, id: []const u8) !void {
         id,
         // show takes one issue: options only.
         null,
+        hostile_remote,
+        "codeberg",
     };
     for (want) |w| {
         const case = cases.next() orelse return error.MissingCase;
@@ -790,6 +796,14 @@ test "completions and man pages" {
     const listed = try gitIssue(&sb, &.{ "ls", "-f", "oneline" });
     const id = listed.stdout[0..7];
     const dir = std.fs.path.dirname(sb.repo).?;
+    // Names from the repository that a shell would run if it expanded them:
+    // a remote, and a mirror of a cloned `.gitissuez` (which is ignored).
+    try sb.git(&.{ "remote", "add", hostile_remote, "https://example.com/x" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fmt.allocPrint(arena, "{s}/.gitissuez", .{sb.repo}),
+        .data = "[mirror \"" ++ hostile_remote ++ "\"]\n\turl = github:acme/app\n" ++
+            "[mirror \"codeberg\"]\n\turl = forgejo:acme/app\n",
+    });
 
     for ([_][]const u8{ "bash", "zsh", "fish" }) |shell| {
         const script = try gitIssue(&sb, &.{ "completion", shell });
@@ -821,6 +835,8 @@ test "completions and man pages" {
             \\t git-issue attach -m text ls ""
             \\t git-issue attach cat abcd ""
             \\t git-issue show abcd ""
+            \\t git-issue push ""
+            \\t git-issue mirror status ""
             \\
         , .{dir});
         const out = try sb.run(&.{ "bash", "-c", harness });
@@ -834,6 +850,8 @@ test "completions and man pages" {
         try testing.expectEqualStrings(id, lines.next().?);
         try testing.expectEqualStrings("", lines.next().?); // an attachment
         try testing.expectEqualStrings("", lines.next().?); // show takes one
+        try testing.expectEqualStrings(hostile_remote, lines.next().?);
+        try testing.expectEqualStrings("codeberg", lines.next().?);
     }
     if (have(&sb, "fish")) {
         const cmd = try std.fmt.allocPrint(
@@ -842,7 +860,8 @@ test "completions and man pages" {
                 "complete -C 'git-issue show '; complete -C 'git-issue cr'; echo ==; " ++
                 "complete -C 'git-issue attach '; echo ==; " ++
                 "complete -C 'git-issue attach -m text ls '; echo ==; " ++
-                "complete -C 'git-issue show abcd '",
+                "complete -C 'git-issue show abcd '; echo ==; " ++
+                "complete -C 'git-issue push '; echo ==; complete -C 'git-issue mirror status '",
             .{dir},
         );
         const out = try sb.run(&.{ "fish", "--no-config", "-c", cmd });
@@ -858,8 +877,13 @@ test "completions and man pages" {
         try testing.expect(std.mem.find(u8, subs, id) == null);
         try testing.expect(std.mem.startsWith(u8, parts.next().?, id));
         try testing.expectEqualStrings("", parts.next().?);
+        try testing.expectEqualStrings(hostile_remote ++ "\n", parts.next().?);
+        try testing.expectEqualStrings("codeberg\n", parts.next().?);
     }
     if (have(&sb, "zsh")) try zshCompletes(&sb, dir, id);
+    // None of them ran the hostile names.
+    const pwned = try std.fmt.allocPrint(arena, "{s}/pwned", .{sb.repo});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, pwned, .{}));
 
     const man = try std.fmt.allocPrint(arena, "{s}/man1", .{dir});
     try expectSuccess(try gitIssue(&sb, &.{ "__manpages", man }));

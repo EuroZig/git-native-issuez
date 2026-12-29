@@ -301,6 +301,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
             .issue => try issueKey(arena, &problems, &issue, e),
         }
     }
+    try invalidNames(arena, &problems, &mirrors);
     try caseOnlyNames(arena, &problems, &mirrors);
     for (mirrors.items) |m| if (m.url.len == 0)
         try problems.append(arena, .{ .line = 0, .message = "a mirror without url" });
@@ -362,6 +363,33 @@ fn mirrorKey(
                 return bad(arena, problems, e, "a letter, then letters, digits and -");
             m.alias = e.value;
         },
+    }
+}
+
+/// A `[mirror]` whose name `validMirrorName` refuses is dropped: such a
+/// name can't be a `[person]` key, and a cloned repository's file must
+/// not hand shell completion anything but a plain word.
+fn invalidNames(
+    arena: Allocator,
+    problems: *Problems,
+    mirrors: *std.ArrayList(Mirror),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < mirrors.items.len) {
+        const m = mirrors.items[i];
+        if (validMirrorName(m.name)) {
+            i += 1;
+            continue;
+        }
+        try problems.append(arena, .{
+            .line = 0,
+            .message = try std.fmt.allocPrint(
+                arena,
+                "[mirror \"{f}\"] is ignored: a name is a letter, then letters, digits and -",
+                .{std.zig.fmtString(m.name)},
+            ),
+        });
+        _ = mirrors.orderedRemove(i);
     }
 }
 
@@ -1607,6 +1635,30 @@ test "parse: mirror names differing only in case: the later is ignored" {
     try testing.expect(std.mem.find(u8, c.problems[0].message, "names ignore case") != null);
     // A name proposed for a new one is free of them too.
     try testing.expectEqualStrings("github-2", try freeName(a, c, "GITHUB"));
+}
+
+test "parse: a mirror name that isn't a plain word is ignored" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Shell completion offers the names: one from a cloned repository
+    // mustn't run anything there.
+    const c = try parse(a,
+        \\[mirrors]
+        \\    default = x$(touch${IFS}pwned)
+        \\[mirror "x$(touch${IFS}pwned)"]
+        \\    url = github:acme/app
+        \\[mirror "a_b"]
+        \\    url = github:acme/other
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+    );
+    try testing.expectEqual(@as(usize, 1), c.mirrors.len);
+    try testing.expectEqualStrings("codeberg", c.mirrors[0].name);
+    try testing.expect(c.settings.default == null);
+    // The two names, then the default that names neither.
+    try testing.expectEqual(@as(usize, 3), c.problems.len);
+    try testing.expect(std.mem.find(u8, c.problems[0].message, "is ignored") != null);
 }
 
 test "aliasEdits: settings naming the old alias follow it" {

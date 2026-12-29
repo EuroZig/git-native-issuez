@@ -358,9 +358,17 @@ fn writeBash(arena: Allocator, w: *Writer, spec: Spec) Error!void {
         \\    git issue ls --all --format oneline 2>/dev/null | cut -d' ' -f1
         \\}
         \\
+        \\# Not `compgen -W`: it expands `$(...)` in the words, and they come from
+        \\# the repository (its mirrors, remotes).
         \\__git_issue_reply() { # <words> (empty: no completion)
-        \\    local cur="${COMP_WORDS[COMP_CWORD]}"
-        \\    COMPREPLY=($(compgen -W "$1" -- "$cur"))
+        \\    local cur="${COMP_WORDS[COMP_CWORD]}" w
+        \\    local -a words
+        \\    IFS=$' \t\n' read -r -d '' -a words <<< "$1"
+        \\    COMPREPLY=()
+        \\    for w in "${words[@]}"; do
+        \\        [[ $w == "$cur"* ]] && COMPREPLY+=("$w")
+        \\    done
+        \\    return 0
         \\}
         \\
         \\# The arguments before the cursor from COMP_WORDS[$1] on: words that
