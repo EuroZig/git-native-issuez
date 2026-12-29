@@ -479,7 +479,7 @@ pub fn react(
     if (!hasComment(i, comment)) return self.notFound();
     try self.mayWrite(number);
     if (self.refused_reaction) |x| if (std.mem.eql(u8, x, content)) {
-        self.last_problem = "reaction not allowed";
+        self.last_problem = "'reaction' is not an allowed reaction";
         return error.Forbidden;
     };
     // GitHub: done; Forgejo answers one it has with 500.

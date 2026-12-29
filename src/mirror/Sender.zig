@@ -1188,14 +1188,20 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                                 ctx.self.forge.unreact(arena, number, cid, x.emoji);
                             sent catch |err| switch (err) {
                                 // Its comment deleted there: nothing to do.
-                                error.NotFound => {},
+                                // The issue gone there is the issue's.
+                                error.NotFound => if (cid == null) return err,
                                 // Forgejo answers one it has with 500: an
                                 // earlier send that stopped took it.
                                 error.BadResponse => if (!try ctx.reacted(number, cid, x.emoji, on))
                                     return err,
-                                // One the instance doesn't take (Forgejo: 403
-                                // too, on an issue not locked).
-                                error.Rejected, error.Forbidden => failed = failed orelse err,
+                                // One the instance doesn't take: said once,
+                                // not sent again. Forgejo says so with 403
+                                // ("'x' is not an allowed reaction"); another
+                                // 403 (the token, a block) waits.
+                                error.Rejected => failed = failed orelse err,
+                                error.Forbidden => if (ctx.notAllowed()) {
+                                    failed = failed orelse err;
+                                } else return err,
                                 else => return err,
                             };
                             try rec.setReaction(arena, x, on);
@@ -1208,6 +1214,11 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                     }
                 }
                 if (failed) |err| return err;
+            }
+
+            fn notAllowed(ctx: *Run) bool {
+                const words = ctx.self.forge.problem();
+                return std.mem.find(u8, words, "not an allowed reaction") != null;
             }
 
             /// The account's reaction `emoji` there is (`on`) or isn't.
@@ -1801,4 +1812,28 @@ test "send: a reaction Forgejo has already (a send that stopped) is done" {
     try testing.expectEqual(@as(usize, 0), r.failures.len);
     try testing.expectEqual(@as(usize, 1), t.forge.get(1).?.reactions.items.len);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{ .remote = "" })).writes);
+}
+
+test "send: a reaction a 403 that isn't the reaction's refuses waits; a locked issue's too" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(74);
+    const a = try t.repo.create(t.arena, .{ .title = "Idea" }, .{});
+    _ = try t.run(.{ .remote = "" });
+    // The issue's author blocked the account there: the 403 is theirs.
+    t.forge.forbidden = 1;
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "+1" }, .{});
+    const blocked = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 1), blocked.failures.len);
+    t.forge.forbidden = null;
+    _ = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 1), t.forge.get(1).?.reactions.items.len);
+    // Locked here: the reactions wait, and go once unlocked.
+    _ = try t.repo.edit(t.arena, a.id, .{ .locked = true }, .{});
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "heart" }, .{});
+    _ = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 1), t.forge.get(1).?.reactions.items.len);
+    _ = try t.repo.edit(t.arena, a.id, .{ .locked = false }, .{});
+    _ = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 2), t.forge.get(1).?.reactions.items.len);
 }
