@@ -49,6 +49,10 @@ versions may change the library API; the on-disk format only ever grows (see
   GitHub admin, say), where the API can't delete it: the mirror's close
   answers 404, and it is dropped instead of failing the push every run
   (5e8fa8c).
+- A 403 on one issue (on Forgejo, its author blocked the mirror's
+  account) fails that issue alone when the forge knows the account and
+  lets it push; before, it stopped the push to that forge at that issue,
+  every run (e2e1f5b).
 
 ## [0.9.1] - 2026-12-21
 

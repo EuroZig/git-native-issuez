@@ -1028,6 +1028,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             }
             std.mem.sort(HubIssue, issues, {}, byCreated);
             const made_before = try ctx.madeBefore();
+            var push: ?bool = null;
             for (issues, 0..) |issue, n| {
                 if (options.progress) |p| p.call(p.context, n, issues.len);
                 if (options.only) |only| if (!only.contains(issue.id)) continue;
@@ -1041,7 +1042,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         .err = err,
                         .problem = problem,
                     });
-                    if (stops(err)) {
+                    // A 403 the account gets everywhere stops the run; one
+                    // issue's (its author blocked the account) is its own,
+                    // for an account the forge knows and lets push.
+                    const alone = err == error.Forbidden and ctx.verified_account and
+                        try mayPush(self.forge, arena, &push);
+                    if (stops(err) and !alone) {
                         result.stopped = err;
                         result.problem = problem;
                         result.not_reached = issues.len - n - 1;
@@ -1063,6 +1069,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             result.failures = failures.items;
             result.writes = budget.used - used_before;
             return result;
+        }
+
+        /// Whether the account may push there, asked once a run.
+        fn mayPush(forge: *F, arena: Allocator, known: *?bool) Allocator.Error!bool {
+            if (known.* == null) known.* = (forge.canPush(arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }) orelse false;
+            return known.*.?;
         }
 
         /// What ends the run: the forge or the budget, not one issue.
@@ -1722,4 +1737,28 @@ test "export: deleted here and there already, where the API can't delete: droppe
     try testing.expectEqual(@as(usize, 0), r.failures.len);
     try testing.expectEqual(@as(usize, 1), r.count(.deleted));
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a 403 on one issue fails it alone; one everywhere stops the run" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(49);
+    const a = try t.repo.create(t.arena, .{ .title = "First" }, .{});
+    const b = try t.repo.create(t.arena, .{ .title = "Second" }, .{});
+    _ = try t.run(.{});
+    // a's author blocked the account there.
+    t.forge.forbidden = (try t.remoteOf(a.id)).number;
+    for ([_][]const u8{ a.id, b.id }) |id| {
+        _ = try t.repo.comment(t.arena, id, .{ .text = "Hi" }, .{});
+    }
+    const r = try t.run(.{});
+    try testing.expect(r.stopped == null);
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expectEqual(error.Forbidden, r.failures[0].err);
+    try testing.expectEqual(@as(usize, 1), (try t.remoteOf(b.id)).comments.items.len);
+    // The account may push nowhere: the run stops.
+    t.forge.collaborators = &.{"ada"};
+    t.forge.forbidden = (try t.remoteOf(b.id)).number;
+    _ = try t.repo.comment(t.arena, b.id, .{ .text = "Again" }, .{});
+    try testing.expectEqual(error.Forbidden, (try t.run(.{})).stopped.?);
 }

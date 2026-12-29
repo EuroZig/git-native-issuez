@@ -52,6 +52,9 @@ private: bool = false,
 sub_issues: bool = true,
 /// Sub-issues a parent takes (GitHub: 100); null: any.
 max_kids: ?usize = null,
+/// Writes to this issue answer 403: its author blocked the account
+/// (Forgejo), say.
+forbidden: ?u64 = null,
 /// GitHub says who edited (GraphQL); Forgejo doesn't.
 says_editors: bool = false,
 /// Forgejo takes image uploads; GitHub's API doesn't.
@@ -146,6 +149,12 @@ fn after(f: *FakeForge, n: u32) Error!void {
 fn find(f: *FakeForge, number: u64) ?*Issue {
     for (f.list.items) |*i| if (i.number == number and !i.deleted) return i;
     return null;
+}
+
+fn mayWrite(f: *FakeForge, number: u64) Error!void {
+    if (f.forbidden != number) return;
+    f.last_problem = "blocked by the issue's author";
+    return error.Forbidden;
 }
 
 fn notFound(f: *FakeForge) Error {
@@ -662,6 +671,7 @@ pub fn editIssue(
 ) Error!contract.Made {
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    try self.mayWrite(number);
     if (p.assignees) |a| self.checkAssignees(a) catch |err| {
         // Forgejo's edit answers an assignee it can't take with 500.
         if (self.repo.forge == .github) return err;
@@ -719,6 +729,7 @@ pub fn createComment(
     _ = arena;
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    try self.mayWrite(number);
     const now = self.tick();
     self.next_id += 1;
     try i.comments.append(self.gpa, .{
