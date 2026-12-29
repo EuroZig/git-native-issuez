@@ -237,6 +237,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             verified_account: bool,
             /// Every issue here, for `#n` references.
             issues: []const HubIssue = &.{},
+            /// An issue's failure the run words itself (a close it holds),
+            /// in place of the forge's last words.
+            note: ?[]const u8 = null,
             /// Catalog milestones' names by ID: an issue linked to one has
             /// its name now, renamed or not.
             milestone_names: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -458,6 +461,30 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{ st, reason };
             }
 
+            /// Forgejo won't close an issue with open dependencies (412): on
+            /// Forgejo its blockers and its children, those there.
+            fn holdsClose(ctx: *const Run, issue: HubIssue) bool {
+                if (ctx.r.forge == .github) return false;
+                for (ctx.issues) |o| {
+                    const blocks = for (issue.blocked_by) |b| {
+                        if (std.mem.eql(u8, b, o.id)) break true;
+                    } else false;
+                    const child = if (o.parent) |p| std.mem.eql(u8, p, issue.id) else false;
+                    if (!blocks and !child) continue;
+                    if (ctx.self.repo.isDone(o) or o.deleted or ctx.numberOf(o) == null) continue;
+                    return true;
+                }
+                return false;
+            }
+
+            /// A close held there (`holdsClose`): the issue's failure,
+            /// refused, after the rest went.
+            fn heldClose(ctx: *Run, held: bool, failed: *?Error) void {
+                if (!held) return;
+                ctx.note = "closed here, held there until its dependencies are closed";
+                if (failed.* == null) failed.* = error.Rejected;
+            }
+
             /// GitHub refused `duplicate` (an older Enterprise Server): not
             /// planned there, from now on.
             fn noDuplicate(ctx: *Run, err: anyerror, reason: ?ic.StateReason) bool {
@@ -651,7 +678,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // Each part fails alone: the issue's next run sends it again.
                 var failed: ?Error = null;
                 const st, var reason = ctx.stateOf(issue);
-                if (st == .closed) close: {
+                const held = st == .closed and ctx.holdsClose(issue);
+                if (st == .closed and !held) close: {
                     try ctx.write();
                     const sent = ctx.self.forge.editIssue(ctx.arena, made.number, .{
                         .state = .closed,
@@ -687,6 +715,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 ctx.syncComments(issue, made.number, &d, false) catch |err| {
                     try keepGoing(err, &failed);
                 };
+                ctx.heldClose(held, &failed);
                 if (failed) |err| return err;
                 return d;
             }
@@ -773,7 +802,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try fields.append(ctx.arena, "body");
                 }
                 const reason_changed = st == .closed and snap.reason != reason and reason != null;
-                if (snap.state != st or reason_changed) {
+                // Forgejo won't close it yet: no request until it would.
+                const held = st == .closed and snap.state != .closed and ctx.holdsClose(issue);
+                if (!held and (snap.state != st or reason_changed)) {
                     patch.state = st;
                     patch.state_reason = reason;
                     try fields.append(ctx.arena, "state");
@@ -916,6 +947,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 }
                 try ctx.state.put(ctx.arena, snap);
                 ctx.syncComments(issue, number, &d, true) catch |err| try keepGoing(err, &failed);
+                ctx.heldClose(held, &failed);
                 if (failed) |err| return err;
                 if (d.fields.len == 0 and d.comments_posted == 0 and d.comments_edited == 0 and
                     d.comments_deleted == 0 and d.repaired == 0) d.action = .unchanged;
@@ -1198,7 +1230,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // Deleted or transferred there since the last full
                     // listing, which is what sees it: the next run lists all.
                     if (err == error.NotFound) ctx.state.full = 0;
-                    const problem = try arena.dupe(u8, self.forge.problem());
+                    const problem = try arena.dupe(u8, ctx.note orelse self.forge.problem());
+                    ctx.note = null;
                     // A 403 the account gets everywhere stops the run; one
                     // issue's (its author blocked the account) is its own,
                     // for an account the forge knows and lets push.

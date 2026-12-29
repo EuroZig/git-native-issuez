@@ -17,6 +17,7 @@ const repo_mod = @import("../engine/repo.zig");
 const mirror_mod = @import("Mirror.zig");
 const text = @import("text.zig");
 const ic = @import("../import/contract.zig");
+const HubIssue = @import("../model/issue.zig").Issue;
 
 const M = mirror_mod.Mirror(GitSim, FakeForge);
 const people = [_][]const u8{ "ada", "bob", "carol" };
@@ -305,6 +306,18 @@ const World = struct {
         return error.NotQuiet;
     }
 
+    fn openDependency(w: *World, hub: []const HubIssue, h: HubIssue) bool {
+        for (hub) |o| {
+            if (o.deleted or w.repo.isDone(o)) continue;
+            const child = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
+            const blocks = for (h.blocked_by) |b| {
+                if (std.mem.eql(u8, b, o.id)) break true;
+            } else false;
+            if (child or blocks) return true;
+        }
+        return false;
+    }
+
     /// A fingerprint of every mirror state ref's tip.
     fn stateTips(w: *World) !u64 {
         var h = std.hash.Wyhash.init(0);
@@ -354,7 +367,11 @@ const World = struct {
                         host, n, copy.locked, h.locked,
                     });
                 const closed = w.repo.isDone(h);
-                if (closed != (copy.state == .closed))
+                // Forgejo holds the close of an issue whose dependencies
+                // (its blockers, its children) are open.
+                const held = closed and copy.state == .open and !f.sub_issues and
+                    openDependency(w, hub, h);
+                if (closed != (copy.state == .closed) and !held)
                     return broke(error.NotConverged, "{s} #{d}: {t}, here closed {}", .{
                         host, n, copy.state, closed,
                     });

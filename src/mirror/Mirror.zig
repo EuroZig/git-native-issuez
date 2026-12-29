@@ -4359,6 +4359,10 @@ test "mirror: closed before its blocker, it waits on Forgejo, refused; the rest 
         try testing.expectEqualStrings("Epic, done", on_cb.title);
         try testing.expectEqual(ic.State.closed, (try w.copy(&w.gh, epic.id)).state);
     }
+    // Held, it costs no write: Forgejo would refuse it.
+    const cw = w.cb.writes;
+    _ = try w.run(.{});
+    try testing.expectEqual(cw, w.cb.writes);
     // The blocker closed: so is it there.
     _ = try w.repo.setState(w.arena, step.id, .{ .state = .closed, .reason = "completed" }, .{});
     const r = try w.run(.{});
