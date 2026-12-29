@@ -177,7 +177,16 @@ pub const Done = struct {
     }
 };
 
-pub const Failure = struct { id: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
+pub const Failure = struct {
+    id: []const u8,
+    number: ?u64,
+    err: anyerror,
+    problem: []const u8,
+    /// The forge refused it for good (a 422; Forgejo's 412 to a close
+    /// with open dependencies; a 403 of that issue's): the rest landed,
+    /// and the next run sends it again.
+    refused: bool = false,
+};
 
 pub const Result = struct {
     target: []const u8,
@@ -738,9 +747,40 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     const forge = ctx.self.forge;
                     const answer = forge.editIssue(ctx.arena, number, patch);
                     const edited = answer catch |err| switch (err) {
+                        // Forgejo won't close an issue with open dependencies
+                        // (412; its parent depends on each child): the close
+                        // waits, the rest goes.
+                        error.Rejected => if (patch.state == .closed and
+                            ctx.r.forge != .github)
+                        blk: {
+                            var again = patch;
+                            again.state = null;
+                            again.state_reason = null;
+                            failed = err;
+                            try ctx.write();
+                            const retried = ctx.self.forge.editIssue(ctx.arena, number, again);
+                            patch = again;
+                            break :blk retried catch |e| {
+                                try keepGoing(e, &failed);
+                                break :edit;
+                            };
+                        } else if (patch.assignees != null) blk: {
+                            var again = patch;
+                            again.assignees = kept;
+                            d.unassigned = try both(ctx.arena, missing, assignees);
+                            try ctx.write();
+                            const retried = ctx.self.forge.editIssue(ctx.arena, number, again);
+                            break :blk retried catch |e| {
+                                try keepGoing(e, &failed);
+                                break :edit;
+                            };
+                        } else {
+                            try keepGoing(err, &failed);
+                            break :edit;
+                        },
                         // Forgejo answers an assignee it can't take with 500.
-                        error.Rejected, error.BadResponse => if (patch.assignees != null and
-                            (err == error.Rejected or ctx.r.forge != .github))
+                        error.BadResponse => if (patch.assignees != null and
+                            ctx.r.forge != .github)
                         blk: {
                             var again = patch;
                             again.assignees = kept;
@@ -1090,17 +1130,18 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // listing, which is what sees it: the next run lists all.
                     if (err == error.NotFound) ctx.state.full = 0;
                     const problem = try arena.dupe(u8, self.forge.problem());
-                    try failures.append(arena, .{
-                        .id = issue.id,
-                        .number = ctx.numberOf(issue),
-                        .err = err,
-                        .problem = problem,
-                    });
                     // A 403 the account gets everywhere stops the run; one
                     // issue's (its author blocked the account) is its own,
                     // for an account the forge knows and lets push.
                     const alone = err == error.Forbidden and ctx.verified_account and
                         try mayPush(self.forge, arena, &push);
+                    try failures.append(arena, .{
+                        .id = issue.id,
+                        .number = ctx.numberOf(issue),
+                        .err = err,
+                        .problem = problem,
+                        .refused = err == error.Rejected or alone,
+                    });
                     if (stops(err) and !alone) {
                         result.stopped = err;
                         result.problem = problem;

@@ -139,7 +139,8 @@ pub fn Rest(comptime T: type) type {
                 301, 302, 307, 308 => self.fail(error.NotFound, "{s}: moved away on {s}", .{
                     target, self.repo.host,
                 }),
-                422 => self.fail(error.Rejected, "{s} refused {s}: {s}", .{
+                // 412: Forgejo's no to closing an issue with open dependencies.
+                412, 422 => self.fail(error.Rejected, "{s} refused {s}: {s}", .{
                     self.repo.host, target, validationText(arena, r.body, message),
                 }),
                 else => self.fail(error.BadResponse, "{s} answered {d} to {s}: {s}", .{

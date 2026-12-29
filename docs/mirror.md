@@ -297,7 +297,7 @@ URL.
 | Comments | new, edited, deleted |
 | Reactions | each person's own; the mirror's account shows an emoji where someone not on that forge reacted |
 | Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child. Forgejo's dependencies come in as blockers, as there is no telling them apart; a parent set here later for one of them reuses that dependency, and the hub keeps both (another mirror gets the blocker and the sub-issue) |
-| Blockers | GitHub's and Forgejo's dependencies |
+| Blockers | GitHub's and Forgejo's dependencies. Forgejo won't close an issue whose dependencies (its blockers, and on Forgejo its children) are open: the close waits there until they are closed, the rest of the issue goes, and the run exits 3 |
 | Images | uploaded to Forgejo; on GitHub, a link into the repository's LFS when the run's git remote is that repository, else a note; images on a forge become attachments here |
 | Closes by commits | a close by a commit whose `fixes #n` names another issue (numbers differ) is undone |
 | Hidden comments | a comment a moderator hid on GitHub (spam, abuse, off-topic...) is deleted here and on the other forges, and stays hidden on GitHub; unhidden there, it is restored here. Seen in the daily full listing (hiding moves no update time). The other forges, which deleted it, don't get it back |
@@ -463,12 +463,14 @@ A bare clone reads `.gitissuez` from `HEAD`. Exit status: 0 done; 1
 something failed (what landed stays); 2 the setup (no mirrors, untrusted,
 visibility) or held deletes; 3 only items a forge refused failed: a
 blocker or sub-issue (GitHub's limit of 100 sub-issues, say), a
-reaction (one the instance doesn't allow) or an image (too large); everything else landed and
+reaction (one the instance doesn't allow), an image (too large), or a
+close Forgejo holds while the issue's dependencies are open; everything else landed and
 the next run sends them again, so a hook can let 3 pass; 75 try again later (rate limit, write budget, another run).
 `--json` gives the result as one JSON object, also when it
 fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 `merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came
-in (`pulled`) and what went out (`pushed`, with each issue that failed),
+in (`pulled`) and what went out (`pushed`, with each issue that failed,
+`refused` when the forge refused it for good),
 issues linked to the catalog milestone their milestone names
 (`milestones_linked`), issues an `--event` showed the mirror had seen (`current`), deletes held (`held`), forges that failed or couldn't run (`failures`:
 `target`, `number`, `error` such as `NotTrusted` or `Network`, `problem`,

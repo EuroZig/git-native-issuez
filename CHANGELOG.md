@@ -90,6 +90,12 @@ versions may change the library API; the on-disk format only ever grows (see
   the forge refuses (not allowed there) is recorded and said once, and
   the reactions of a locked issue wait until it is unlocked, as its
   comments do; before, each failed every send (d24659a).
+- Forgejo won't close an issue whose dependencies are open (412; on
+  Forgejo a parent depends on each child): the close waits there until
+  they are closed, the rest of the edit goes, and the run exits 3; before,
+  the whole edit failed every run (94ea643). `--json`: `refused` on each
+  of `pushed[].failures`; an issue the forge refuses for good (422, its
+  own 403) is `refused` too, and exits 3 when nothing else failed.
 
 ## [0.9.1] - 2026-12-21
 

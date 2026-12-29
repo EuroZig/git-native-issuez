@@ -4298,6 +4298,42 @@ test "mirror: a milestone a forge refuses doesn't keep the later ones off" {
     try testing.expect(w.cb.milestoneBy("v3") != null);
 }
 
+test "mirror: closed before its blocker, it waits on Forgejo, refused; the rest goes" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(234);
+    w.cb.sub_issues = false;
+    const step = try w.repo.create(w.arena, .{ .title = "Step" }, .{});
+    const epic = try w.repo.create(w.arena, .{
+        .title = "Epic",
+        .blocked_by = &.{step.id},
+    }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const on_cb = try w.copy(&w.cb, epic.id);
+    try testing.expectEqual(@as(usize, 1), on_cb.blockers.items.len);
+    // Closed and renamed here while its blocker is open: Forgejo answers 412.
+    _ = try w.repo.edit(w.arena, epic.id, .{ .title = "Epic, done" }, .{});
+    _ = try w.repo.setState(w.arena, epic.id, .{ .state = .closed, .reason = "completed" }, .{});
+    for (0..2) |_| {
+        const r = try w.run(.{});
+        var refused: usize = 0;
+        for (r.pushed) |p| for (p.failures) |f| {
+            try testing.expect(f.refused);
+            refused += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), refused);
+        try testing.expectEqual(ic.State.open, on_cb.state);
+        try testing.expectEqualStrings("Epic, done", on_cb.title);
+        try testing.expectEqual(ic.State.closed, (try w.copy(&w.gh, epic.id)).state);
+    }
+    // The blocker closed: so is it there.
+    _ = try w.repo.setState(w.arena, step.id, .{ .state = .closed, .reason = "completed" }, .{});
+    const r = try w.run(.{});
+    for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
+    try testing.expectEqual(ic.State.closed, on_cb.state);
+}
+
 test "mirror: milestones as objects; renames, due dates, retire" {
     var w: World = .{};
     defer w.fx.deinit();

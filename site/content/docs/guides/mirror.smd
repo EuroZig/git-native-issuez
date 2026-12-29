@@ -79,7 +79,8 @@ A run lists only what changed on each forge since the last run, and every
 issue once a day: deletes, transfers and reactions there move no issue's
 update time. Exit status: 0 done, 1 something failed (what landed stays),
 2 the setup or held deletes, 3 only items a forge refused (a blocker,
-sub-issue, reaction or image; sent again next run), 75 try again later (a rate limit, the write
+sub-issue, reaction, image, or a close Forgejo holds; sent again next
+run), 75 try again later (a rate limit, the write
 budget, another run). `--json` prints one object, also when it fails, with
 the forges that failed or couldn't run in `failures`. Mirrors not trusted
 here are skipped with one note. `git issue mirror status` shows each

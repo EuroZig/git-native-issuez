@@ -654,9 +654,13 @@ pub fn exitOf(result: issuez.mirror.run.Result) u8 {
     // The write budget or a rate limit in a later phase: as a stop.
     for (result.failures) |f| if (!f.refused and stopped(f.err)) return common.exit_tempfail;
     for (result.failures) |f| if (!f.refused) return common.exit_error;
-    for (result.pushed) |p| if (p.failures.len > 0) return common.exit_error;
+    var refused = result.failures.len > 0;
+    for (result.pushed) |p| for (p.failures) |f| {
+        if (!f.refused) return common.exit_error;
+        refused = true;
+    };
     if (result.held.len > 0) return exit_setup;
-    if (result.failures.len > 0) return exit_refused;
+    if (refused) return exit_refused;
     return common.exit_ok;
 }
 
@@ -811,7 +815,13 @@ pub fn resultFields(
         try s.write(p.count(.deleted));
         try s.objectField("failures");
         try s.beginArray();
-        for (p.failures) |f| try failureJson(s, "id", f.id, f.number, f.err, f.problem);
+        for (p.failures) |f| {
+            try s.beginObject();
+            try failureFields(s, "id", f.id, f.number, f.err, f.problem);
+            try s.objectField("refused");
+            try s.write(f.refused);
+            try s.endObject();
+        }
         try s.endArray();
         try s.objectField("stopped");
         try s.write(if (p.stopped) |e| @errorName(e) else null);

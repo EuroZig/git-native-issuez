@@ -703,6 +703,13 @@ pub fn editIssue(
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
     try self.mayWrite(number);
+    // Forgejo won't close an issue with open dependencies: 412.
+    if (p.state == .closed and self.repo.forge != .github) for (i.blockers.items) |b| {
+        const dep = self.find(b) orelse continue;
+        if (dep.state == .closed) continue;
+        self.last_problem = "cannot close this issue because it still has open dependencies";
+        return error.Rejected;
+    };
     if (p.assignees) |a| self.checkAssignees(a) catch |err| {
         // Forgejo's edit answers an assignee it can't take with 500.
         if (self.repo.forge == .github) return err;
