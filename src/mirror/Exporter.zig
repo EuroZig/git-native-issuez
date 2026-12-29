@@ -470,6 +470,82 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{ st, reason };
             }
 
+            const Again = struct {
+                number: u64,
+                patch: *ic.IssuePatch,
+                err: Error,
+                /// The assignees it has and still should.
+                kept: []const []const u8,
+                missing: []const []const u8,
+                assignees: []const []const u8,
+                d: *Done,
+                failed: *?Error,
+                reason: *?ic.StateReason,
+            };
+
+            /// An edit the forge refused, sent again without what it won't
+            /// take, each once: `duplicate` on a GitHub without it (not
+            /// planned, from now on), a close Forgejo holds for open
+            /// dependencies (412; the rest goes), an assignee (the others
+            /// go). Null: it failed, in `failed`; `patch` is what was sent.
+            fn editAgain(ctx: *Run, a: Again) Error!?ic.Made {
+                const gh = ctx.r.forge == .github;
+                var err = a.err;
+                var tried_duplicate = false;
+                var tried_close = false;
+                for (0..3) |_| {
+                    if (err == error.Rejected and gh and a.patch.state_reason == .duplicate and
+                        !tried_duplicate)
+                    {
+                        tried_duplicate = true;
+                        var again = a.patch.*;
+                        again.state_reason = .not_planned;
+                        try ctx.write();
+                        if (ctx.self.forge.editIssue(ctx.arena, a.number, again)) |m| {
+                            ctx.state.no_duplicate = true;
+                            a.patch.* = again;
+                            a.reason.* = .not_planned;
+                            return m;
+                        } else |e| if (e != error.Rejected) {
+                            try keepGoing(e, a.failed);
+                            return null;
+                        }
+                        // Refused for something else: the others.
+                        continue;
+                    }
+                    const closing = a.patch.state == .closed;
+                    if (err == error.Rejected and !gh and closing and !tried_close) {
+                        tried_close = true;
+                        var again = a.patch.*;
+                        again.state = null;
+                        again.state_reason = null;
+                        a.failed.* = a.failed.* orelse err;
+                        a.patch.* = again;
+                        if (again.isEmpty()) return null;
+                        try ctx.write();
+                        const sent = ctx.self.forge.editIssue(ctx.arena, a.number, again);
+                        if (sent) |m| return m else |e| err = e;
+                        continue;
+                    }
+                    // Forgejo answers an assignee it can't take with 500.
+                    const refused = err == error.Rejected or (err == error.BadResponse and !gh);
+                    if (refused and a.patch.assignees != null) {
+                        var again = a.patch.*;
+                        again.assignees = a.kept;
+                        const left = try without(ctx.arena, a.assignees, a.kept);
+                        a.d.unassigned = try both(ctx.arena, a.missing, left);
+                        try ctx.write();
+                        return ctx.self.forge.editIssue(ctx.arena, a.number, again) catch |e| {
+                            try keepGoing(e, a.failed);
+                            return null;
+                        };
+                    }
+                    break;
+                }
+                try keepGoing(err, a.failed);
+                return null;
+            }
+
             /// Forgejo won't close an issue with open dependencies (412): on
             /// Forgejo its blockers and its children, those there.
             fn holdsClose(ctx: *const Run, issue: HubIssue) bool {
@@ -494,13 +570,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (failed.* == null) failed.* = error.Rejected;
             }
 
-            /// GitHub refused `duplicate` (an older Enterprise Server): not
-            /// planned there, from now on.
-            fn noDuplicate(ctx: *Run, err: anyerror, reason: ?ic.StateReason) bool {
-                if (err != error.Rejected or reason != .duplicate) return false;
-                if (ctx.r.forge != .github) return false;
-                ctx.state.no_duplicate = true;
-                return true;
+            /// GitHub refused `duplicate` (an older Enterprise Server?).
+            fn dupRefused(ctx: *const Run, err: anyerror, reason: ?ic.StateReason) bool {
+                return err == error.Rejected and reason == .duplicate and ctx.r.forge == .github;
             }
 
             fn bodyText(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
@@ -697,19 +769,23 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         .state_reason = reason,
                     });
                     const e = sent catch |err| retry: {
-                        if (!ctx.noDuplicate(err, reason)) {
+                        if (!ctx.dupRefused(err, reason)) {
                             try keepGoing(err, &failed);
                             break :close;
                         }
-                        reason = .not_planned;
                         try ctx.write();
-                        break :retry ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                        const m = ctx.self.forge.editIssue(ctx.arena, made.number, .{
                             .state = .closed,
-                            .state_reason = reason,
+                            .state_reason = .not_planned,
                         }) catch |again| {
-                            try keepGoing(again, &failed);
+                            // Refused for something else: the first answer.
+                            try keepGoing(if (again == error.Rejected) err else again, &failed);
                             break :close;
                         };
+                        // A GitHub without `duplicate`: not planned, from now on.
+                        ctx.state.no_duplicate = true;
+                        reason = .not_planned;
+                        break :retry m;
                     };
                     ctx.saw(e.updated);
                     snap.state = if (e.observed) |observed| observed.state else .closed;
@@ -849,69 +925,17 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try ctx.write();
                     const forge = ctx.self.forge;
                     const answer = forge.editIssue(ctx.arena, number, patch);
-                    const edited = answer catch |err| switch (err) {
-                        error.Rejected => if (ctx.noDuplicate(err, patch.state_reason)) blk: {
-                            reason = .not_planned;
-                            patch.state_reason = reason;
-                            try ctx.write();
-                            const retried = ctx.self.forge.editIssue(ctx.arena, number, patch);
-                            break :blk retried catch |e| {
-                                try keepGoing(e, &failed);
-                                break :edit;
-                            };
-                        } else if (patch.state == .closed and
-                            ctx.r.forge != .github)
-                        blk: {
-                            // Forgejo won't close an issue with open
-                            // dependencies (412; a parent depends on each
-                            // child): the close waits, the rest goes.
-                            var again = patch;
-                            again.state = null;
-                            again.state_reason = null;
-                            failed = err;
-                            try ctx.write();
-                            const retried = ctx.self.forge.editIssue(ctx.arena, number, again);
-                            patch = again;
-                            break :blk retried catch |e| {
-                                try keepGoing(e, &failed);
-                                break :edit;
-                            };
-                        } else if (patch.assignees != null) blk: {
-                            var again = patch;
-                            again.assignees = kept;
-                            d.unassigned = try both(ctx.arena, missing, assignees);
-                            try ctx.write();
-                            const retried = ctx.self.forge.editIssue(ctx.arena, number, again);
-                            break :blk retried catch |e| {
-                                try keepGoing(e, &failed);
-                                break :edit;
-                            };
-                        } else {
-                            try keepGoing(err, &failed);
-                            break :edit;
-                        },
-                        // Forgejo answers an assignee it can't take with 500.
-                        error.BadResponse => if (patch.assignees != null and
-                            ctx.r.forge != .github)
-                        blk: {
-                            var again = patch;
-                            again.assignees = kept;
-                            d.unassigned = try both(ctx.arena, missing, assignees);
-                            try ctx.write();
-                            const retried = ctx.self.forge.editIssue(ctx.arena, number, again);
-                            break :blk retried catch |e| {
-                                try keepGoing(e, &failed);
-                                break :edit;
-                            };
-                        } else {
-                            try keepGoing(err, &failed);
-                            break :edit;
-                        },
-                        else => {
-                            try keepGoing(err, &failed);
-                            break :edit;
-                        },
-                    };
+                    const edited = answer catch |err| (try ctx.editAgain(.{
+                        .number = number,
+                        .patch = &patch,
+                        .err = err,
+                        .kept = kept,
+                        .missing = missing,
+                        .assignees = assignees,
+                        .d = &d,
+                        .failed = &failed,
+                        .reason = &reason,
+                    })) orelse break :edit;
                     // What the forge says it shows now, else what was sent.
                     const actual: ?state_mod.Issue = if (edited.observed) |observed|
                         try ctx.snapshotOf(issue.id, observed)
@@ -2086,5 +2110,29 @@ test "export: a GitHub without `duplicate` as a close's reason gets not planned,
     const there = try t.remoteOf(a.id);
     try testing.expectEqual(ic.State.closed, there.state);
     try testing.expectEqual(ic.StateReason.not_planned, there.state_reason.?);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: an assignee GitHub refuses beside a close as duplicate leaves `duplicate` alone" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(52);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    const a = try t.repo.create(t.arena, .{ .title = "Same as the other" }, .{});
+    _ = try t.run(.{});
+    // eve isn't a collaborator: the edit's 422 is about her, not the reason.
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .set_assignees = &.{.byEmail("eve@users.noreply.github.com")},
+    }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(ic.StateReason.duplicate, (try t.remoteOf(a.id)).state_reason.?);
+    try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
+    // The next close as duplicate goes as one.
+    const b = try t.repo.create(t.arena, .{ .title = "Same again" }, .{});
+    _ = try t.repo.setState(t.arena, b.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(ic.StateReason.duplicate, (try t.remoteOf(b.id)).state_reason.?);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }
