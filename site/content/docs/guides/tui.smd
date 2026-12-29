@@ -17,8 +17,10 @@ The list (`1`) is sortable and filterable, optionally as a tree of
 sub-issues. The filter takes words and `key:value` terms:
 
 ```
-label:ui @ada p:high is:blocked -label:wontfix
+label:ui @ada p:high is:blocked -label:wontfix milestone:"v1.0 Launch"
 ```
+
+A value with a space goes in double quotes.
 
 While you type it, a list under the filter offers what may come in place
 of the term at the cursor, best first: the keys, and the labels,
@@ -35,12 +37,9 @@ shows, `⏎`, `↓` and `Tab` leave the filter as before. The milestones
 view's filter offers its own keys (`is:`, `has:`, `no:`, `due:`) and the
 milestones' names.
 
-A term ends at a space, so a milestone named `2026 Q4` goes in by its
-longest piece no other milestone has (`milestone:2026`, or
-`milestone:Q4` when another has `2026`), else by both
-(`milestone:2026 milestone:Q4`). `milestone:` matches part of a name, so
-the list says when a term matches other milestones too (`+2 more`). A
-label with a space can't be typed as a term and isn't offered.
+A value with a space goes in quoted (`milestone:"v1.0 Launch"`).
+`milestone:` matches part of a name, so the list says when a term matches
+other milestones too (`milestone:v1` also `v1.0`: `+1 more`).
 
 A term that can match nothing (`is:overdue`), or a likely typo
 (`label:bgu`, `labl:bug`), is named in the status line after `⏎`.

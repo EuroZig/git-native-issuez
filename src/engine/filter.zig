@@ -2,9 +2,10 @@
 //! what the TUI and a view of `.gitissuez` filter and sort by.
 //!
 //! The filter text is words and `key:value` terms, all of which must
-//! match; a leading `-` negates a term:
+//! match; a leading `-` negates a term, and a value with blanks goes in
+//! double quotes:
 //!
-//!     login bug label:ui -label:wontfix @ada p:high is:blocked
+//!     login bug label:ui -label:wontfix @ada p:high milestone:"v1.0 Launch"
 //!
 //! Plain words match the title (ignoring ASCII case), an ID prefix or a
 //! label. Keys: `label:`/`l:`, `assignee:`/`a:`/`@`, `priority:`/`p:`,
@@ -235,7 +236,7 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
             .{ t.key, t.value, want },
         ) catch "unknown filter term";
     }
-    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var it: Tokens = .{ .text = text };
     var count: usize = 0;
     while (it.next()) |_| count += 1;
     if (count > max_terms) return std.fmt.comptimePrint(
@@ -250,26 +251,63 @@ pub const problem_max = 256;
 
 fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
     var n: usize = 0;
-    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var it: Tokens = .{ .text = text };
     while (it.next()) |raw| {
         if (n == max_terms) break;
         var tok = raw;
         const negate = tok.len > 1 and tok[0] == '-';
         if (negate) tok = tok[1..];
-        var term: Term = .{ .negate = negate, .key = .word, .value = tok };
+        var term: Term = .{ .negate = negate, .key = .word, .value = unquote(tok) };
         if (tok.len > 1 and tok[0] == '@') {
             term.key = .assignee;
-            term.value = tok[1..];
+            term.value = unquote(tok[1..]);
         } else if (std.mem.findScalar(u8, tok, ':')) |colon| {
             if (keyOf(tok[0..colon])) |k| {
                 term.key = k;
-                term.value = tok[colon + 1 ..];
+                term.value = unquote(tok[colon + 1 ..]);
             }
         }
         out[n] = term;
         n += 1;
     }
     return out[0..n];
+}
+
+/// Internal: a filter's terms as written: split at blanks, but not in
+/// double quotes, so a value has blanks in them (`milestone:"v1.0
+/// Launch"`). An unclosed quote runs to the end.
+pub const Tokens = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    pub fn next(t: *Tokens) ?[]const u8 {
+        const r = t.nextRange() orelse return null;
+        return t.text[r.start..r.end];
+    }
+
+    pub fn nextRange(t: *Tokens) ?Range {
+        while (t.at < t.text.len and blank(t.text[t.at])) t.at += 1;
+        if (t.at >= t.text.len) return null;
+        const start = t.at;
+        var quoted = false;
+        while (t.at < t.text.len) : (t.at += 1) {
+            const c = t.text[t.at];
+            if (c == '"') quoted = !quoted else if (!quoted and blank(c)) break;
+        }
+        return .{ .start = start, .end = t.at };
+    }
+};
+
+fn blank(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
+
+/// Internal: a value without the double quotes around it, or the opening
+/// one of an unclosed quote.
+pub fn unquote(v: []const u8) []const u8 {
+    if (v.len == 0 or v[0] != '"') return v;
+    if (v.len >= 2 and v[v.len - 1] == '"') return v[1 .. v.len - 1];
+    return v[1..];
 }
 
 const key_names = [_]struct { []const u8, Term.Key }{
@@ -892,17 +930,14 @@ pub const Completion = struct {
 /// Internal: the cursor's term in the text, as `parseTerms` splits it:
 /// from the blank before it to the one after.
 pub fn termAt(text: []const u8, cursor: usize) Range {
-    const blank = struct {
-        fn f(c: u8) bool {
-            return c == ' ' or c == '\t';
-        }
-    }.f;
     const at = @min(cursor, text.len);
-    var start = at;
-    while (start > 0 and !blank(text[start - 1])) start -= 1;
-    var end = at;
-    while (end < text.len and !blank(text[end])) end += 1;
-    return .{ .start = start, .end = end };
+    var it: Tokens = .{ .text = text };
+    // The terms as the parser splits them, quotes kept together.
+    while (it.nextRange()) |r| {
+        if (r.start > at) break;
+        if (at <= r.end) return r;
+    }
+    return .{ .start = at, .end = at };
 }
 
 /// Internal: what a completion offers, collected, then ranked by `finish`.
@@ -919,9 +954,6 @@ pub const Offers = struct {
         /// Shown after the note: `3 issues`.
         count: ?u32 = null,
         unit: []const u8 = "issue",
-        /// Several terms (`milestone:2026 milestone:Q4`): no `-` makes
-        /// them its opposite, so a negated term has no such item.
-        multi: bool = false,
         /// Other values the term matches too (`milestone:v1` also
         /// `v1.0`): said in the detail.
         also: u32 = 0,
@@ -952,7 +984,6 @@ pub const Offers = struct {
         for (ranked) |r| {
             if (items.items.len >= limit) break;
             const info = o.infos.items[r.index];
-            if (negate and info.multi) continue;
             const text = if (negate) try std.mem.concat(a, u8, &.{ "-", info.text }) else info.text;
             const plain = if (negate) text[1..] else text;
             const eq = std.ascii.eqlIgnoreCase;
@@ -1017,11 +1048,10 @@ pub const Tally = struct {
 };
 
 /// Internal: how a value is typed after `prefix` (`milestone:`): as it
-/// is without a blank; with one, for a key that takes part of one
-/// (`milestone:`, a word), by its longest blank-free piece no other of
-/// `others` has, else by every piece, a term each (`multi`); null for a
-/// key that takes all of it (`label:`). `also`: how many others the
-/// terms match too, as the filter matches part of a name.
+/// is, in double quotes when it has a blank (`milestone:"v1.0 Launch"`);
+/// null when it has a quote itself. `part`: the key matches part of a
+/// name (`milestone:`, a word); `also` says how many of `others` the term
+/// matches too (`milestone:v1` also `v1.0`).
 pub fn writable(
     a: Allocator,
     prefix: []const u8,
@@ -1029,37 +1059,15 @@ pub fn writable(
     part: bool,
     others: []const []const u8,
 ) Allocator.Error!?Typed {
-    if (std.mem.findAny(u8, value, " \t") == null) return .{
-        .text = try std.mem.concat(a, u8, &.{ prefix, value }),
-        .also = alsoMatched(value, &.{value}, others),
-    };
-    if (!part) return null;
-    var best: []const u8 = "";
-    var it = std.mem.tokenizeAny(u8, value, " \t");
-    while (it.next()) |piece| {
-        if (alsoMatched(value, &.{piece}, others) == 0 and piece.len > best.len) best = piece;
-    }
-    if (best.len > 0) return .{ .text = try std.mem.concat(a, u8, &.{ prefix, best }) };
-    // No piece of its own: all of them, which other names have all of less often.
-    var text: std.ArrayList(u8) = .empty;
-    var pieces: std.ArrayList([]const u8) = .empty;
-    it = std.mem.tokenizeAny(u8, value, " \t");
-    while (it.next()) |piece| {
-        if (pieces.items.len >= max_terms) break;
-        if (text.items.len > 0) try text.append(a, ' ');
-        try text.appendSlice(a, prefix);
-        try text.appendSlice(a, piece);
-        try pieces.append(a, piece);
-    }
-    if (pieces.items.len == 0) return null;
+    if (std.mem.findScalar(u8, value, '"') != null) return null;
+    const q: []const u8 = if (std.mem.findAny(u8, value, " \t") != null) "\"" else "";
     return .{
-        .text = text.items,
-        .multi = pieces.items.len > 1,
-        .also = alsoMatched(value, pieces.items, others),
+        .text = try std.mem.concat(a, u8, &.{ prefix, q, value, q }),
+        .also = if (part) alsoMatched(value, &.{value}, others) else 0,
     };
 }
 
-pub const Typed = struct { text: []const u8, multi: bool = false, also: u32 = 0 };
+pub const Typed = struct { text: []const u8, also: u32 = 0 };
 
 /// The others than `value` that have every one of `pieces`.
 fn alsoMatched(value: []const u8, pieces: []const []const u8, others: []const []const u8) u32 {
@@ -1083,10 +1091,8 @@ const max_parent_title = 120;
 /// (`l:` and `@` too) the key's values, all of them by how many issues
 /// have each while the value is empty. Milestones: the catalog's open
 /// ones, then completed ones, then the names issues have as text;
-/// retired ones only as issues have them. A value with a blank can't be
-/// typed as one term: a milestone or assignee by its longest piece no
-/// other has (`writable`), a label or state not at all. A leading `-`
-/// stays. The term as typed is no item.
+/// retired ones only as issues have them. A value with a blank goes in
+/// quoted (`writable`). A leading `-` stays. The term as typed is no item.
 pub fn complete(
     arena: Allocator,
     snap: Source,
@@ -1120,7 +1126,7 @@ pub fn complete(
             try offerValues(&o, snap, .milestone);
         }
     }
-    return o.finish(range, term, same, negate, value, limit);
+    return o.finish(range, term, same, negate, unquote(value), limit);
 }
 
 /// What a whole term of `key` starts with.
@@ -1272,7 +1278,6 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
             .text = typed.text,
             .note = if (e.status) |st| @tagName(st) else "",
             .count = e.count,
-            .multi = typed.multi,
             .also = typed.also,
         });
     }
@@ -1430,9 +1435,12 @@ test "complete: a key's values, short keys, negation" {
     defer fx.deinit();
     try testing.expectEqualStrings("label:bug label:rebuild", try fx.texts("l:bu"));
     try testing.expectEqualStrings("-label:bug -label:rebuild", try fx.texts("-LABEL:bu"));
-    // By how many issues have each; not the deleted one's, not one with a blank.
-    try testing.expectEqualStrings("label:bug label:rebuild label:ui", try fx.texts("l:"));
-    try testing.expectEqualStrings("", try fx.texts("l:need"));
+    // By how many issues have each; not the deleted one's; one with a blank quoted.
+    try testing.expectEqualStrings(
+        "label:bug label:\"needs review\" label:rebuild label:ui",
+        try fx.texts("l:"),
+    );
+    try testing.expectEqualStrings("label:\"needs review\"", try fx.texts("l:need"));
     try testing.expectEqualStrings("@ada@example.com", try fx.texts("@"));
     try testing.expectEqualStrings("@ada@example.com", try fx.texts("a:ad"));
     try testing.expectEqualStrings(
@@ -1453,23 +1461,25 @@ test "complete: a key's values, short keys, negation" {
     try testing.expectEqual(Completion.Kind.parent, c.items[0].kind);
 }
 
-test "complete: milestones, open first, by a piece without a blank" {
+test "complete: milestones, open first; one with a blank in quotes" {
     var fx: CompleteFixture = undefined;
     try fx.init();
     defer fx.deinit();
     // Open (v1.0 with its sub-issue's), completed, as issues have them; no
-    // retired one no issue is in. One with a blank by the piece no other
-    // has, else by every piece (`2026 Q4`).
+    // retired one no issue is in. One with a blank whole, in quotes.
     try testing.expectEqualStrings(
-        "milestone:v1.0 milestone:Q3 milestone:later milestone:2026 milestone:Q4",
+        "milestone:v1.0 milestone:\"2026 Q3\" milestone:\"Q4 v1 later\" " ++
+            "milestone:\"2026 Q4\"",
         try fx.texts("m:"),
     );
-    // Several terms have no opposite: a negated term doesn't offer them.
     try testing.expectEqualStrings(
-        "-milestone:v1.0 -milestone:Q3 -milestone:later",
-        try fx.texts("-m:"),
+        "-milestone:\"2026 Q3\" -milestone:\"2026 Q4\"",
+        try fx.texts("-m:\"2026"),
     );
-    try testing.expectEqualStrings("milestone:v1.0 milestone:later", try fx.texts("label:ui m:v1"));
+    try testing.expectEqualStrings(
+        "milestone:v1.0 milestone:\"Q4 v1 later\"",
+        try fx.texts("label:ui m:v1"),
+    );
     const c = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "m:v1", 4, 8);
     try testing.expectEqualStrings("open, 2 issues", c.items[0].detail);
     try testing.expectEqualStrings("Q4 v1 later", c.items[1].display);
@@ -1507,22 +1517,40 @@ test writable {
     const names = [_][]const u8{ "2026 Q3", "2026 Q4", "Q4 v1 later", "v1.0", "v1" };
     const m = "milestone:";
     // As it is; `v1` is in `v1.0` and `Q4 v1 later` too: said.
-    const v1 = (try writable(a, m, "v1", false, &names)).?;
+    const v1 = (try writable(a, m, "v1", true, &names)).?;
     try testing.expectEqualStrings("milestone:v1", v1.text);
     try testing.expectEqual(@as(u32, 2), v1.also);
-    try testing.expectEqual(@as(u32, 0), (try writable(a, m, "v1.0", false, &names)).?.also);
-    // A piece no other has.
-    const q3 = (try writable(a, m, names[0], true, &names)).?;
-    try testing.expectEqualStrings("milestone:Q3", q3.text);
-    const later = (try writable(a, m, names[2], true, &names)).?;
-    try testing.expectEqualStrings("milestone:later", later.text);
-    // None: every piece, a term each, which only it has all of.
+    try testing.expectEqual(@as(u32, 0), (try writable(a, m, "v1.0", true, &names)).?.also);
+    // With a blank: quoted, whole.
     const q4 = (try writable(a, m, names[1], true, &names)).?;
-    try testing.expectEqualStrings("milestone:2026 milestone:Q4", q4.text);
-    try testing.expect(q4.multi);
+    try testing.expectEqualStrings("milestone:\"2026 Q4\"", q4.text);
     try testing.expectEqual(@as(u32, 0), q4.also);
-    // A label with a blank can't be typed.
-    try testing.expect(try writable(a, "label:", "needs review", false, &names) == null);
+    const label = (try writable(a, "label:", "needs review", false, &names)).?;
+    try testing.expectEqualStrings("label:\"needs review\"", label.text);
+    // A quote in it can't be typed.
+    try testing.expect(try writable(a, "label:", "say \"hi\"", false, &names) == null);
+}
+
+test "parseTerms: a value in double quotes has its blanks" {
+    var buf: [max_terms]Term = undefined;
+    const text = "milestone:\"v1.0 Launch\" -label:\"needs review\" \"two words\" bug";
+    const t = parseTerms(text, &buf);
+    try testing.expectEqual(@as(usize, 4), t.len);
+    try testing.expectEqual(Term.Key.milestone, t[0].key);
+    try testing.expectEqualStrings("v1.0 Launch", t[0].value);
+    try testing.expect(t[1].negate);
+    try testing.expectEqualStrings("needs review", t[1].value);
+    try testing.expectEqual(Term.Key.word, t[2].key);
+    try testing.expectEqualStrings("two words", t[2].value);
+    try testing.expectEqualStrings("bug", t[3].value);
+    // Unclosed: to the end.
+    const u = parseTerms("m:\"v1.0 La", &buf);
+    try testing.expectEqual(@as(usize, 1), u.len);
+    try testing.expectEqualStrings("v1.0 La", u[0].value);
+    // The cursor's term keeps its quotes together.
+    const r = termAt("p:high m:\"v1.0 Launch\" bug", 14);
+    try testing.expectEqual(@as(usize, 7), r.start);
+    try testing.expectEqual(@as(usize, 22), r.end);
 }
 
 test termAt {

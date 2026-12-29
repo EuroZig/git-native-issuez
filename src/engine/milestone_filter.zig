@@ -117,16 +117,16 @@ const Term = struct {
 
 fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
     var n: usize = 0;
-    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var it: filter.Tokens = .{ .text = text };
     while (it.next()) |raw| {
         if (n == max_terms) break;
         var tok = raw;
         const negate = tok.len > 1 and tok[0] == '-';
         if (negate) tok = tok[1..];
-        var term: Term = .{ .negate = negate, .key = .word, .value = tok };
+        var term: Term = .{ .negate = negate, .key = .word, .value = filter.unquote(tok) };
         if (std.mem.findScalar(u8, tok, ':')) |colon| {
             const k = tok[0..colon];
-            const v = tok[colon + 1 ..];
+            const v = filter.unquote(tok[colon + 1 ..]);
             const eq = std.ascii.eqlIgnoreCase;
             if (eq(k, "is")) term = .{ .negate = negate, .key = .is, .value = v };
             if (eq(k, "has")) term = .{ .negate = negate, .key = .has, .value = v };
@@ -169,7 +169,7 @@ fn dueTerm(v: []const u8) ?struct { op: u8, date: Date } {
 /// nothing is. Formatted into `buf`.
 pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
     var count: usize = 0;
-    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var it: filter.Tokens = .{ .text = text };
     while (it.next()) |_| count += 1;
     var terms_buf: [max_terms]Term = undefined;
     for (parseTerms(text, &terms_buf)) |t| {
@@ -436,7 +436,6 @@ pub fn complete(
                         .kind = .milestone,
                         .text = typed.text,
                         .note = @tagName(m.status),
-                        .multi = typed.multi,
                         .also = typed.also,
                     });
                 }

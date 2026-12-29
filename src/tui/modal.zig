@@ -2637,6 +2637,7 @@ const help_lines = [_]HelpLine{
     helpBinding("is:", "blocked child root parent unassigned"),
     helpBinding("", "conflict problem unpushed quarantined"),
     helpBinding("-", "negates: -label:wontfix"),
+    helpBinding("\"…\"", "a value with spaces: m:\"v1.0 Launch\""),
     helpBinding("↓↑  ctrl+n p", "while typing: pick what the list offers"),
     helpBinding("tab  ⏎  click", "put it in; esc closes the list"),
     helpBinding("ctrl+n", "the list for an empty term"),

@@ -2321,9 +2321,8 @@ pub const items = [_]Item{
         "Filter completion",
         "What may come in place of the filter term at the cursor, as the terminal UI's " ++
             "filter offers it: keys, and the values the issues and milestones have, ranked by " ++
-            "a fuzzy match of what is typed. A value with a blank can't be typed as one term: " ++
-            "a milestone or assignee is offered by its longest blank-free piece no other value " ++
-            "has, a label or state not at all.",
+            "a fuzzy match of what is typed. A value with a blank goes in double quotes " ++
+            "(milestone:\"v1.0 Launch\"), as the filter reads it.",
     } },
     .{ .type = CompletionKind },
     .{ .type = CompletionItem },

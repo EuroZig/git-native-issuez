@@ -98,7 +98,7 @@ test "issuez_complete_milestone_filter: keys, values, names" {
     const name = try complete(h, true, "q4", 2);
     defer c.issuez_completion_free(name);
     const it = c.issuez_completion_at(name, 0).*;
-    try expect.str("2026", it.text);
+    try expect.str("\"2026 Q4\"", it.text);
     try expect.str("2026 Q4", it.display);
     try expect.str("open", it.detail);
 }

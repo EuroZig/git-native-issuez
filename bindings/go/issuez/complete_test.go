@@ -57,9 +57,9 @@ func TestRepo_CompleteMilestoneFilter(t *testing.T) {
 	if err != nil || len(c.Items) == 0 || c.Items[0].Text != "is:overdue" || c.Items[0].Kind != issuez.CompletionIs {
 		t.Fatalf("is: %v %+v", err, c)
 	}
-	// A name with a blank, by its longest piece.
+	// A name with a blank, quoted.
 	c, err = r.CompleteMilestoneFilter(ctx, "q4", 2, 0)
-	if err != nil || len(c.Items) != 1 || c.Items[0].Text != "2026" || c.Items[0].Display != "2026 Q4" ||
+	if err != nil || len(c.Items) != 1 || c.Items[0].Text != `"2026 Q4"` || c.Items[0].Display != "2026 Q4" ||
 		c.Items[0].Kind != issuez.CompletionMilestone {
 		t.Fatalf("name: %v %+v", err, c)
 	}

@@ -5922,7 +5922,7 @@ test "filter completion: the board, an issue's milestone view, the milestones vi
     try h.press(K.tab, .{});
     try testing.expectEqualStrings("is:overdue ", s.ms_search.text());
     try h.typeText("q4");
-    try testing.expectEqualStrings("2026", s.completion.items[0].text);
+    try testing.expectEqualStrings("\"2026 Q4\"", s.completion.items[0].text);
     try testing.expect(h.shows("2026 Q4"));
     try h.press(K.escape, .{});
     try h.press(K.escape, .{});
@@ -5935,4 +5935,24 @@ test "filter completion: the board, an issue's milestone view, the milestones vi
     try testing.expectEqualStrings("label:bug", s.completion.items[0].text);
     try h.press(K.tab, .{});
     try testing.expectEqualStrings("label:bug ", s.mv_search.text());
+}
+
+test "filter completion: a milestone with a blank goes in whole, quoted, and filters" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const launch = try st.createMilestone(.{ .name = "v1.0 Launch" });
+    _ = try st.createMilestone(.{ .name = "v1.1 Sharing" });
+    _ = try st.create(.{ .title = "Work", .milestone_id = launch.slice() });
+    _ = try st.create(.{ .title = "Other" });
+    try h.draw();
+    const s = &h.app.state;
+    try h.press('/', .{});
+    try h.typeText("m:v1");
+    try testing.expectEqualStrings("milestone:\"v1.0 Launch\"", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("milestone:\"v1.0 Launch\" ", s.search.text());
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(usize, 1), s.list.rows.len);
+    try testing.expect(h.shows("Work"));
 }

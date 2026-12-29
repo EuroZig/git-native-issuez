@@ -60,11 +60,10 @@ typed.
   typed (`ctrl+n` opens it on an empty term); `↓↑` (`ctrl+n`/`ctrl+p`)
   pick, `Tab`, `⏎` on a picked one or a click puts it in, `Esc` closes it
   before it clears the filter. With no list, `⏎`, `↓` and `Tab` leave the
-  filter as before. A term ends at a space, so a value with one goes in by
-  its longest piece no other has (`milestone:2026` for a lone `2026 Q4`),
-  else by all its pieces (`milestone:2026 milestone:Q4`); a term that
-  also matches others says so (`+2 more`). A label with a space isn't
-  offered. Library: `fuzzy.match`,
+  filter as before. Filters take a value with a space in double quotes
+  (`milestone:"v1.0 Launch"`, `label:"needs review"`), and the list puts
+  such values in that way; a term that also matches others says so
+  (`+1 more`). Library: `fuzzy.match`,
   `fuzzy.rank`, `filter.complete`, `filter.Completion`,
   `milestone_filter.complete`; C API `issuez_complete_filter`,
   `issuez_complete_milestone_filter`, `issuez_completion_start`, `_end`,
