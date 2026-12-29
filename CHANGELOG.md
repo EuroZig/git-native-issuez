@@ -93,7 +93,8 @@ a dry run previews every phase.
   they are closed, the rest of the edit goes, and the run exits 3; before,
   the whole edit failed every run (94ea643). An issue deleted here that
   Forgejo can't delete has its dependencies there taken off, and closes
-  with the note; what it blocked there can close.
+  with the note; what it blocked there can close. One that won't go
+  leaves the note, and the close waits for a later run (exit 3).
 - On GitHub, labels that differ only in case are one, as GitHub has them:
   a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
   on the other forges, and neither spelling is a change; before, the

@@ -186,14 +186,11 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             return null;
         }
 
-        /// A catalog milestone not paired on this forge yet, by name.
-        /// An unpaired catalog milestone for a title there: its name, else
-        /// one whose title that is (`v2 (2)`, when a lost state pairs them
-        /// again); of several, one open or closed as it is there.
-        /// `exact`: its name, of several the one open or closed as it is
-        /// there, else the first. Else one whose title that is (`v2 (2)`,
-        /// a lost state's), open or closed as it is there only: a retired
-        /// one never sent doesn't take a new `v2 (3)` there.
+        /// A catalog milestone not paired on this forge yet for a title
+        /// there: `exact`, its name; else one whose title that is (`v2 (2)`,
+        /// a lost state's). Of several, the one open or closed as it is
+        /// there, else the first; a retired one only as closed there, so a
+        /// new open one there isn't closed for it.
         fn unpairedByName(
             st: *state_mod.State,
             all: []const Hub,
@@ -206,7 +203,9 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                 const named = if (exact) std.mem.eql(u8, m.name, title) else fits(m.name, title);
                 if (!named or st.milestoneOf(m.id) != null) continue;
                 if (stateOf(m.status) == state) return m;
-                if (exact) first = first orelse m;
+                // A retired one only as closed there: an open one is new.
+                if (m.status == .retired) continue;
+                first = first orelse m;
             }
             return first;
         }
@@ -398,7 +397,8 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                     const named = if (exact)
                         std.mem.eql(u8, r.title, m.name)
                     else
-                        fits(m.name, r.title) and r.state == stateOf(m.status);
+                        fits(m.name, r.title) and
+                            (r.state == stateOf(m.status) or m.status != .retired);
                     if (!named or byId(st, r.id) != null) continue;
                     try st.milestones.append(arena, snapOf(m.id, r));
                     out.changed[i] = true;

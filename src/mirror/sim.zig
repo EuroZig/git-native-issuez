@@ -339,7 +339,6 @@ const World = struct {
         return h.final();
     }
 
-    /// A fingerprint of every issue ref's tip.
     /// Every ref: issues, milestones, attachments, the mirror states.
     fn allRefs(w: *World) !u64 {
         var h = std.hash.Wyhash.init(0);
@@ -350,6 +349,7 @@ const World = struct {
         return h.final();
     }
 
+    /// A fingerprint of every issue ref's tip.
     fn hubTips(w: *World) !u64 {
         var h = std.hash.Wyhash.init(0);
         for (try w.hubIssues()) |i| h.update(&i.tip.bytes);

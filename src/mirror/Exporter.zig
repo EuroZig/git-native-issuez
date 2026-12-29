@@ -595,9 +595,11 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// deleted here. One that won't go stays, and the close waits.
             fn dropDependencies(ctx: *Run, number: u64) Error!void {
                 const forge = ctx.self.forge;
-                const deps = forge.blockedBy(ctx.arena, number) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return,
+                // What ends the run (the network, a limit) ends it here too;
+                // one that won't go is left, and the close waits.
+                const deps = forge.blockedBy(ctx.arena, number) catch |err| {
+                    if (err == error.OutOfMemory or stops(err)) return err;
+                    return;
                 };
                 for (deps) |other| {
                     try ctx.write();
@@ -605,7 +607,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         .kind = .blocked_by,
                         .number = number,
                         .other = other,
-                    }, false) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                    }, false) catch |err| if (err == error.OutOfMemory or stops(err)) return err;
                 }
             }
 
@@ -1269,9 +1271,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (!gone) {
                     // The API can't: closed, with a note in place of the body.
                     // Forgejo won't close one with open dependencies (412):
-                    // its own go first, as it is gone here; with one that
-                    // won't, the note alone, open there.
-                    if (try ctx.holdsClose(issue)) try ctx.dropDependencies(number);
+                    // its own go first, as it is gone here (before the close
+                    // when the hub says so, else after its 412). One that
+                    // won't go: the note alone, and the close waits for the
+                    // next run (its snapshot stays).
+                    const forgejo = ctx.r.forge != .github;
+                    if (forgejo and try ctx.holdsClose(issue)) try ctx.dropDependencies(number);
                     var note: ic.IssuePatch = .{
                         .state = .closed,
                         .state_reason = .not_planned,
@@ -1283,12 +1288,20 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     };
                     try ctx.write();
                     var closed = ctx.self.forge.editIssue(ctx.arena, number, note);
-                    const refused = if (closed) |_| false else |err| err == error.Rejected;
-                    if (refused and note.state != null and ctx.r.forge != .github) {
+                    if (refusedClose(closed) and forgejo) {
+                        try ctx.dropDependencies(number);
+                        try ctx.write();
+                        closed = ctx.self.forge.editIssue(ctx.arena, number, note);
+                    }
+                    if (refusedClose(closed) and forgejo) {
                         note.state = null;
                         note.state_reason = null;
                         try ctx.write();
-                        closed = ctx.self.forge.editIssue(ctx.arena, number, note);
+                        _ = ctx.self.forge.editIssue(ctx.arena, number, note) catch |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                        };
+                        ctx.note = "deleted here; its close there waits for its dependencies";
+                        return error.Rejected;
                     }
                     // Deleted there already (GitHub's admins can): gone.
                     if (closed) |_| {
@@ -1472,6 +1485,10 @@ fn setCut(
         return;
     };
     if (on) try cuts.append(arena, oid);
+}
+
+fn refusedClose(answer: anytype) bool {
+    return if (answer) |_| false else |err| err == error.Rejected;
 }
 
 fn kept1(oid: []const u8, id: u64, body: []const u8) state_mod.Comment {

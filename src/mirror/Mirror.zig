@@ -1454,9 +1454,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .refused = there == .refused,
                         });
                         // Down (no answer to the read), or the token's: the
-                        // rest waits. Gone there: the next run lists all.
+                        // rest waits. Gone there (the issue, or the other):
+                        // the next run lists all, and takes the delete in.
                         if (there == .unread) break;
-                        if (there == .gone) st.full = 0;
+                        if (there == .gone or err == error.NotFound) {
+                            st.full = 0;
+                            moved = true;
+                        }
                         continue;
                     }
                 }
@@ -4069,7 +4073,7 @@ test "mirror: copies recorded without their instance are linked again, not made 
     st.host = "git.example.com";
     try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "host\n");
     // A dry run says so: linked, nothing to make.
-    const dry = try w.run(.{ .full = true, .dry_run = true });
+    const dry = try w.dryRun(.{ .full = true });
     try testing.expectEqual(@as(u32, 2), dry.pulled[1].linked);
     try testing.expectEqual(@as(usize, 0), dry.pushed[1].count(.created));
     const r = try w.run(.{ .full = true });
@@ -4953,6 +4957,7 @@ test "mirror: a link to an issue gone there fails alone; a token's 403 isn't a r
     // A token that can't write issues there: its 403 on a reaction is no refusal.
     w.gh.forbidden_all = "Resource not accessible by personal access token";
     _ = try w.repo.react(w.arena, ids[1], .{ .emoji = "rocket" }, .{});
+    _ = try w.repo.edit(w.arena, ids[1], .{ .remove_blocked_by = &.{ids[0]} }, .{});
     const t = try w.run(.{});
     var token: usize = 0;
     for (t.failures) |f| if (f.err == error.Forbidden) {
@@ -4960,6 +4965,80 @@ test "mirror: a link to an issue gone there fails alone; a token's 403 isn't a r
         token += 1;
     };
     try testing.expect(token > 0);
+}
+
+test "mirror: lost state: a `v2 (2)` closed there pairs again; a new `Sprint` isn't a retired one" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(245);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    _ = try cat.create(w.arena, .{ .name = "v2" }, .{});
+    _ = try cat.create(w.arena, .{ .name = "v2", .allow_taken_name = true }, .{});
+    const sprint = try cat.create(w.arena, .{ .name = "Sprint" }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // v2 (2) closed there, then the states lost: paired again, none doubled.
+    try w.gh.editMilestone(w.arena, w.gh.milestoneBy("v2 (2)").?.id, .{ .state = .closed });
+    try w.dropStates();
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expectEqual(@as(usize, 3), (try cat.list(w.arena)).len);
+    try testing.expectEqual(@as(usize, 3), w.gh.ms.items.len);
+    // Sprint deleted on GitHub (retired here), then a new open one there.
+    for (w.gh.ms.items, 0..) |m, n| if (std.mem.eql(u8, m.title, "Sprint")) {
+        _ = w.gh.ms.orderedRemove(n);
+        break;
+    };
+    _ = try w.run(.{ .full = true });
+    const Status = fields_fmt.MilestoneStatus;
+    try testing.expectEqual(Status.retired, (try cat.find(w.arena, sprint.id)).?.status);
+    _ = try w.gh.createMilestone(w.arena, .{ .title = "Sprint", .description = "" });
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(ic.State.open, w.gh.milestoneBy("Sprint").?.state);
+}
+
+test "mirror: a lone link to an issue gone there makes the next run list everything" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(246);
+    const a = try w.gh.openBy("ada", "A", "");
+    const c = try w.gh.openBy("ada", "C", "");
+    _ = try w.run(.{});
+    try w.quiet();
+    var ids: [2][]const u8 = undefined;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        ids[if (World.numberOn(&w.gh, h).? == a) 0 else 1] = h.id;
+    }
+    w.gh.get(c).?.deleted = true;
+    _ = try w.repo.edit(w.arena, ids[1], .{ .add_blocked_by = &.{ids[0]} }, .{});
+    _ = try w.run(.{});
+    const next = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), next.failures.len);
+    try testing.expect((try w.repo.find(w.arena, ids[1])).?.deleted);
+}
+
+test "mirror: deleted here, its blocker closed here but held open on Forgejo: it closes there" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(247);
+    w.cb.delete_forbidden = true;
+    const first = try w.repo.create(w.arena, .{ .title = "First" }, .{});
+    const then = try w.repo.create(w.arena, .{ .title = "Then", .blocked_by = &.{first.id} }, .{});
+    const doomed = try w.repo.create(w.arena, .{
+        .title = "Doomed",
+        .blocked_by = &.{then.id},
+    }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    // Then closed here: Forgejo holds it, First is open there.
+    _ = try w.repo.setState(w.arena, then.id, .{ .state = .closed, .reason = "completed" }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(ic.State.open, (try w.copy(&w.cb, then.id)).state);
+    const on_cb = try w.copy(&w.cb, doomed.id);
+    _ = try w.repo.setDeleted(w.arena, doomed.id, .{}, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(ic.State.closed, on_cb.state);
+    try testing.expectEqual(@as(usize, 0), on_cb.blockers.items.len);
 }
 
 test "mirror: milestones as objects; renames, due dates, retire" {
