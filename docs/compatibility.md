@@ -77,7 +77,8 @@ are installed.
   `X-` trailer ([format.md](format.md) §3) that upstream keeps and shows as
   a plain trailer line.
 - `-a` also takes `<uuid> <email>`, which names a person independently of
-  their address.
+  their address. An email with a comma is refused, which upstream lets
+  pass: `X-Assignees` separates the assignees by one.
 - Writes that would break the hierarchy are refused: a parent or blocker
   loop, a missing or deleted parent, an open issue under a closed one.
 - `--milestone <name>` links the milestone of that name

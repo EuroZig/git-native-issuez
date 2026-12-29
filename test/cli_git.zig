@@ -140,7 +140,12 @@ test "create --ref, edit --add-ref, --remove-ref and --ref" {
     try expectFailure(
         try gitIssue(&sb, &.{ "edit", id, "--add-ref", "a,b" }),
         1,
-        "error: --add-ref 'a,b': refs with a comma can't be one of several\n",
+        "error: --add-ref 'a,b': a ref name must not contain a comma\n",
+    );
+    try expectFailure(
+        try gitIssue(&sb, &.{ "edit", id, "--ref", "a,b" }),
+        1,
+        "error: --ref 'a,b': a ref name must not contain a comma\n",
     );
     try expectSuccess(try gitIssue(&sb, &.{ "edit", id, "--ref", "only" }));
     const one = try gitIssue(&sb, &.{ "show", id });

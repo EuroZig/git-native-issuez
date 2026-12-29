@@ -132,8 +132,8 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 return common.fail(ctx.err, "error: lock reason must be one line\n");
         } else if (common.isFlag(arg, "--ref")) {
             const v = parser.value(arg) orelse return common.exit_error;
-            if (v.len > 0 and !issuez.format.fields.isRefName(v))
-                return common.fail(ctx.err, "error: --ref takes a branch or tag name\n");
+            if (v.len > 0 and !common.validateRefs(ctx.err, "--ref", &.{v}))
+                return common.exit_error;
             spec.ref = .fromInput(v);
         } else if (common.isFlag(arg, "--add-assignee")) {
             const v = parser.value(arg) orelse return common.exit_error;
@@ -167,8 +167,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     spec.add_assignees = add_assignees.items;
     spec.remove_assignees = remove_assignees.items;
     spec.extra = extras.fields.items;
-    // A comma can't go in the set the refs are written as.
-    if (!common.validateRefs(ctx.err, "--add-ref", add_refs.items, true)) return common.exit_error;
+    if (!common.validateRefs(ctx.err, "--add-ref", add_refs.items)) return common.exit_error;
     spec.add_refs = add_refs.items;
     spec.remove_refs = remove_refs.items;
     const clears = ext.no;

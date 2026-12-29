@@ -221,6 +221,7 @@ const email_pool = [_][]const u8{
     "a@b",
     "@x.y",
     uuid_email,
+    "a,b@e.x",
 };
 /// The `<uuid> <email>` form: removing `a@e.x` removes it too.
 const uuid_email = "0c8d7a52-3f1e-4b6a-9d2c-5e4f3a2b1c0d a@e.x";
@@ -715,7 +716,7 @@ fn generateEdit(
         const reasons = [_][]const u8{ "too heated", "", "spam\nmore" };
         if (rand.boolean()) x.lock_reason = pick(rand, &reasons);
     }
-    if (oneIn(rand, 6)) x.ref = pick(rand, &.{ "main", "refs/tags/v1", "a b", "" });
+    if (oneIn(rand, 6)) x.ref = pick(rand, &.{ "main", "refs/tags/v1", "a b", "", "a,b" });
     const branches = [_][]const u8{ "main", "feature/x", "refs/tags/v1", "a,b", "a b" };
     if (oneIn(rand, 5)) x.add_refs = try pickSome(arena, rand, 2, &branches);
     if (oneIn(rand, 6)) x.remove_refs = try pickSome(arena, rand, 2, &branches);

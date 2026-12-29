@@ -1238,6 +1238,15 @@ fn checkCreate(
         try report.fail("create wrote message\n{s}\nexpected\n{s}", .{ c.message, expected });
     for (x.fields) |f| if (!commands.hostFieldOk(f))
         try report.fail("create succeeded with field '{s}'", .{f});
+    for (x.more_assignees) |e| if (hasComma(e))
+        try report.fail("create succeeded with assignee '{s}'", .{e});
+    if (x.assignee) |e| if (hasComma(e))
+        try report.fail("create succeeded with assignee '{s}'", .{e});
+}
+
+/// A set's separator (format.md §3): an assignee or a ref can't have one.
+fn hasComma(v: []const u8) bool {
+    return std.mem.findScalar(u8, v, ',') != null;
 }
 
 /// The one commit `cmd` must have added on top of issue `id`: a single
@@ -1385,9 +1394,14 @@ fn checkEdit(
     for (x.fields) |f| if (!commands.hostFieldOk(f))
         return report.fail("edit succeeded with field '{s}'", .{f});
     for (x.add_refs) |r| {
-        const bad = !issuez.format.fields.isRefName(r) or std.mem.findScalar(u8, r, ',') != null;
+        const bad = !issuez.format.fields.isRefName(r) or hasComma(r);
         if (bad) return report.fail("edit succeeded with --add-ref '{s}'", .{r});
     }
+    if (x.ref) |r| if (hasComma(r)) return report.fail("edit succeeded with --ref '{s}'", .{r});
+    for (x.add_assignees) |e| if (hasComma(e))
+        return report.fail("edit succeeded with assignee '{s}'", .{e});
+    if (x.assignee) |e| if (hasComma(e))
+        return report.fail("edit succeeded with assignee '{s}'", .{e});
     if (x.comment.len == 0 and (try refChanges(arena, b, a)).len == 0) {
         const name = (try targetRef(b, x.id, report, "edit")) orelse return;
         const previous = try b.naive(b.ref(name).?);
