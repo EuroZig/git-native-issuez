@@ -271,9 +271,9 @@ typed.
   and an `@` in an author's name pings nobody on the forge.
 - Bash completion runs nothing a cloned repository wrote: a `[mirror]` in
   `.gitissuez` or a git remote named `x$(touch pwned)` ran that command on
-  `TAB`. A `[mirror]` whose name isn't a letter, then letters, digits and
-  `-` is ignored and reported (`mirror add` and the TUI refused such names
-  already), and the bash script matches the words itself instead of
+  `TAB`. A `[mirror]` whose name has other than letters, digits, `-`, `_`
+  and `.` (or starts with `-` or `.`) is ignored and reported, and the
+  bash script matches the words itself instead of
   `compgen -W`. zsh and fish were not affected.
 - `import` and `mirror` over `gh` or `gt`: a next page (`Link`) that isn't
   on the forge's host stops paging with an error, instead of going to the

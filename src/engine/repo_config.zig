@@ -366,9 +366,9 @@ fn mirrorKey(
     }
 }
 
-/// A `[mirror]` whose name `validMirrorName` refuses is dropped: such a
-/// name can't be a `[person]` key, and a cloned repository's file must
-/// not hand shell completion anything but a plain word.
+/// A `[mirror]` whose name `readableMirrorName` refuses is dropped: a
+/// cloned repository's file must not hand shell completion anything but a
+/// plain word.
 fn invalidNames(
     arena: Allocator,
     problems: *Problems,
@@ -377,7 +377,7 @@ fn invalidNames(
     var i: usize = 0;
     while (i < mirrors.items.len) {
         const m = mirrors.items[i];
-        if (validMirrorName(m.name)) {
+        if (readableMirrorName(m.name)) {
             i += 1;
             continue;
         }
@@ -385,7 +385,7 @@ fn invalidNames(
             .line = 0,
             .message = try std.fmt.allocPrint(
                 arena,
-                "[mirror \"{f}\"] is ignored: a name is a letter, then letters, digits and -",
+                "[mirror \"{f}\"] is ignored: a name is letters, digits, -, _ and .",
                 .{std.zig.fmtString(m.name)},
             ),
         });
@@ -760,6 +760,17 @@ pub fn validMirrorName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64 or !std.ascii.isAlphabetic(name[0])) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
     return true;
+}
+
+/// A name a `[mirror]` written by hand may have, wider than
+/// `validMirrorName` as 0.9 took them (`my_forge`, `codeberg.org`): letters,
+/// digits, `-`, `_` and `.`, as its state ref takes them (not first `-` or
+/// `.`, no `..`). Nothing in it a shell expands.
+pub fn readableMirrorName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '-' or name[0] == '.') return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.')
+        return false;
+    return !std.mem.endsWith(u8, name, ".lock") and std.mem.find(u8, name, "..") == null;
 }
 
 /// What `proposeMirror` makes of what was typed or pasted.
@@ -1648,16 +1659,25 @@ test "parse: a mirror name that isn't a plain word is ignored" {
         \\    default = x$(touch${IFS}pwned)
         \\[mirror "x$(touch${IFS}pwned)"]
         \\    url = github:acme/app
-        \\[mirror "a_b"]
+        \\[mirror "a b"]
         \\    url = github:acme/other
+        \\[mirror "-x"]
+        \\    url = github:acme/third
         \\[mirror "codeberg"]
         \\    url = forgejo:acme/app
+        \\[mirror "my_forge"]
+        \\    url = forgejo:acme/more
+        \\[mirror "codeberg.org"]
+        \\    url = forgejo:acme/last
     );
-    try testing.expectEqual(@as(usize, 1), c.mirrors.len);
+    // What 0.9 took by hand stays.
+    try testing.expectEqual(@as(usize, 3), c.mirrors.len);
     try testing.expectEqualStrings("codeberg", c.mirrors[0].name);
+    try testing.expectEqualStrings("my_forge", c.mirrors[1].name);
+    try testing.expectEqualStrings("codeberg.org", c.mirrors[2].name);
     try testing.expect(c.settings.default == null);
-    // The two names, then the default that names neither.
-    try testing.expectEqual(@as(usize, 3), c.problems.len);
+    // The three names, then the default that names none.
+    try testing.expectEqual(@as(usize, 4), c.problems.len);
     try testing.expect(std.mem.find(u8, c.problems[0].message, "is ignored") != null);
 }
 

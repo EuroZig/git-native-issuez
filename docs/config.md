@@ -85,8 +85,11 @@ changed in the terminal UI, settings that name the mirror by it
 name when the alias goes. Changed by hand, change those too.
 
 A name is like an alias: a letter, then letters, digits and `-`, at most
-64 (it is a key of every `[person]`). A `[mirror]` with another name is
-ignored and reported. Names and aliases are compared ignoring case: a
+64 (it is a key of every `[person]`); `mirror add` and the terminal UI
+give it so. Written by hand, it may also have `_` and `.` (`my_forge`,
+`codeberg.org`), though such a mirror has no `[person]` key. A `[mirror]`
+with another name (a blank, a `$`, first `-` or `.`) is ignored and
+reported. Names and aliases are compared ignoring case: a
 `[mirror]` whose name differs from an earlier one's only in case is
 ignored and reported.
 
