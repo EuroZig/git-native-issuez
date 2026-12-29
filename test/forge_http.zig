@@ -704,6 +704,32 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
         std.mem.endsWith(u8, s.target, "/issues"));
     try testing.expectEqual(@as(usize, 2), posts);
+
+    // Another host's state there, not on top of ours: 75, but not over a
+    // mirror's own failure (no route is left for a third issue).
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "issue.mirror.github.allowPublic", "true",
+    }));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = hook, .data = "#!/bin/sh\n" });
+    const state_ref = "refs/issuez-mirror/github";
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "--mirror", "github", "origin" }));
+    const other = try sb.runIn(hub, &.{
+        "git", "commit-tree", state_ref ++ "^{tree}", "-m", "Another host",
+    });
+    try Sandbox.expectSuccess(other);
+    const other_oid = std.mem.trim(u8, other.stdout, "\n");
+    try Sandbox.expectSuccess(try sb.runIn(hub, &.{ "git", "update-ref", state_ref, other_oid }));
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "--json", "origin" });
+    try testing.expectEqual(@as(u8, 75), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "moved meanwhile") != null);
+    const moved = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("publish-state", moved.object.get("failed_phase").?.string);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Third" }));
+    out = try sb.run(&.{ exe, "sync", "--mirror", "github", "--json", "origin" });
+    try testing.expect(std.mem.find(u8, out.stderr, "moved meanwhile") != null);
+    try testing.expectEqual(@as(u8, 1), out.code);
+    const both = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("mirror", both.object.get("failed_phase").?.string);
 }
 
 test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {

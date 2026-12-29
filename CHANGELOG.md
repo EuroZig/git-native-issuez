@@ -159,6 +159,9 @@ typed.
   whose issue edit answers such an assignee with 500, the edit is sent
   again without it, as after GitHub's 422; before, the issue failed every
   run (f675902).
+- A login a forge writes in another case (`janbeelte` for `JanBeelte`) is
+  the same assignee: before, each run sent it again, and a login whose
+  case changed there was unassigned here and on the other forges.
 - An issue deleted here that is gone on the forge already (deleted by a
   GitHub admin, say), where the API can't delete it: the mirror's close
   answers 404, and it is dropped instead of failing the push every run
@@ -187,7 +190,8 @@ typed.
   (a6a34e7).
 - The write budget or a rate limit running out after the push (among
   relations or reactions) exits 75, as at any other point; before, 1.
-  Any run where something else failed too exits 1 (1f52cd8).
+  Any run where something else failed too exits 1 (1f52cd8), also when
+  another host moved the mirror states meanwhile.
 - Images go to Forgejo with an extension from their type: one that came
   in from GitHub or Forgejo is named after its URL (`<uuid>`), and
   Forgejo, which allows attachment types by their extension, refused it

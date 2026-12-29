@@ -2571,7 +2571,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (ladd.len > 0 or lremove.len > 0) try add.change(.labels, ri.author, at, .{
                 .labels = .{ .add = ladd, .remove = lremove },
             });
-            const aadd, const aremove = try delta(arena, base.assignees, seen.assignees);
+            // Logins ignore case, as GitHub's labels do.
+            const aadd, const aremove =
+                try labelDelta(arena, true, base.assignees, seen.assignees);
             if (aadd.len > 0 or aremove.len > 0) {
                 var users: std.ArrayList(ic.User) = .empty;
                 for (ri.assignees) |u| for (aadd) |x| if (std.mem.eql(u8, u.login, x)) {
@@ -4068,6 +4070,25 @@ test "mirror: people, and @mentions across forges" {
     const on_gh = try w.copy(&w.gh, hub.id);
     try testing.expectEqualStrings("Hi @ada and zed (Codeberg)", text.strip(on_gh.body).text);
     _ = n;
+    try w.quiet();
+}
+
+test "mirror: a login a forge writes in another case is the same assignee" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(254);
+    const n = try w.gh.openBy("ada", "Crash", "");
+    w.gh.get(n).?.assignees = &.{"ada"};
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const on_cb = try w.copy(&w.cb, hub.id);
+    on_cb.assignees = &.{"ADA"};
+    on_cb.updated += 5;
+    _ = try w.run(.{});
+    // Still assigned, here and there, and nothing sent for it again.
+    try testing.expectEqual(@as(usize, 1), (try w.repo.find(w.arena, hub.id)).?.assignees.len);
+    try testing.expectEqualStrings("ADA", on_cb.assignees[0]);
+    try testing.expectEqualStrings("ada", w.gh.get(n).?.assignees[0]);
     try w.quiet();
 }
 

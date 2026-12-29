@@ -719,8 +719,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{ .forge = o.siteName(), .number = n, .url = url };
             }
 
-            /// Logins for the assignees, and the emails without one.
-            fn desiredAssignees(ctx: *Run, issue: HubIssue) Allocator.Error!struct {
+            /// Logins for the assignees, and the emails without one. A login
+            /// ignores case: one in `there` is as the forge writes it.
+            fn desiredAssignees(
+                ctx: *Run,
+                issue: HubIssue,
+                there: []const []const u8,
+            ) Allocator.Error!struct {
                 []const []const u8,
                 []const []const u8,
             } {
@@ -736,7 +741,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // One person behind two addresses: one login.
                     for (logins.items) |y| {
                         if (std.ascii.eqlIgnoreCase(x, y)) break;
-                    } else try logins.append(ctx.arena, x);
+                    } else try logins.append(ctx.arena, for (there) |y| {
+                        if (std.ascii.eqlIgnoreCase(x, y)) break y;
+                    } else x);
                 }
                 return .{ logins.items, missing.items };
             }
@@ -795,7 +802,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             // --- Writes.
 
             fn create(ctx: *Run, issue: HubIssue) Error!Done {
-                const assignees, const missing = try ctx.desiredAssignees(issue);
+                const assignees, const missing = try ctx.desiredAssignees(issue, &.{});
                 const body = try ctx.desiredBody(issue, false);
                 const body_cut = ctx.cut;
                 var d = Done.of(issue, null, .created);
@@ -968,7 +975,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     s.comments = cs.items;
                     break :blk s;
                 };
-                const assignees, const missing = try ctx.desiredAssignees(issue);
+                const tried = try both(ctx.arena, snap.assignees, snap.refused);
+                const assignees, const missing = try ctx.desiredAssignees(issue, tried);
                 // Seen without a header: posted by its author, not copied.
                 const own = if (snap.header) |h| std.mem.eql(u8, &h, &fingerprint("")) else false;
                 const body = try ctx.desiredBody(issue, own);
@@ -1014,7 +1022,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     patch.labels = want_labels;
                     try fields.append(ctx.arena, "labels");
                 }
-                const tried = try both(ctx.arena, snap.assignees, snap.refused);
                 if (!sameSet(tried, assignees)) {
                     patch.assignees = assignees;
                     try fields.append(ctx.arena, "assignees");
