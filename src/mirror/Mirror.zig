@@ -1028,7 +1028,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         }) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             try ctx.upload_failed.put(arena, tried, {});
-                            const refused = refusal(err);
+                            const refused = refusal(t.forge, err);
                             try ctx.failures.append(arena, .{
                                 .target = t.name,
                                 .number = number,
@@ -1453,8 +1453,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             // Its no to this link, read there; not an outage.
                             .refused = there == .refused,
                         });
-                        // Down (no answer to the read): the rest waits.
+                        // Down (no answer to the read), or the token's: the
+                        // rest waits. Gone there: the next run lists all.
                         if (there == .unread) break;
+                        if (there == .gone) st.full = 0;
                         continue;
                     }
                 }
@@ -1488,13 +1490,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// answers 500 to a dependency it has and to removing one it
         /// hasn't, GitHub 422 to a link it has, 404 to removing a sub-issue
         /// it hasn't. Read it there: done, refused (read, not as asked),
-        /// or unread (no answer: down, or a login or network failure).
+        /// gone (the issue there isn't, or can't be read: its own failure),
+        /// or unread (no answer: down, the token's, a login or the network).
         fn linkThere(ctx: *Ctx, i: usize, w: Write, add: bool, err: anyerror) Error!LinkThere {
+            const forge = ctx.self.targets[i].forge;
             switch (err) {
-                error.Rejected, error.BadResponse, error.NotFound, error.Forbidden => {},
+                error.Rejected, error.BadResponse, error.NotFound => {},
+                error.Forbidden => if (exporter.tokenRefused(forge.problem())) return .unread,
                 else => return .unread,
             }
-            const forge = ctx.self.targets[i].forge;
             const now = blk: {
                 if (w.kind == .child) {
                     const kids = forge.children(ctx.arena, w.number) catch |e| return unread(e);
@@ -1505,20 +1509,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return if (has(now, w.other) == add) .done else .refused;
         }
 
-        const LinkThere = enum { done, refused, unread };
+        const LinkThere = enum { done, refused, gone, unread };
 
         /// The forge's no to one item (422, 404, 403), not a login, a
-        /// network or a limit, nor a 5xx: a forge down.
-        fn refusal(err: anyerror) bool {
+        /// network or a limit, nor a 5xx (a forge down), nor a 403 that
+        /// is the token's (`exporter.tokenRefused`).
+        fn refusal(forge: *F, err: anyerror) bool {
             return switch (err) {
-                error.Rejected, error.NotFound, error.Forbidden => true,
+                error.Rejected, error.NotFound => true,
+                error.Forbidden => !exporter.tokenRefused(forge.problem()),
                 else => false,
             };
         }
 
         fn unread(err: anyerror) Allocator.Error!LinkThere {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return .unread;
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.NotFound, error.Forbidden => .gone,
+                else => .unread,
+            };
         }
 
         fn updatedOf(remote: ?ic.Issue) i64 {
@@ -1579,7 +1588,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 // again. The budget, a rate limit, the network end them.
                 syncIssueReactions(ctx, i, h, number, snap, account, comments) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    if (refusal(err)) {
+                    if (refusal(t.forge, err)) {
                         try ctx.failures.append(arena, .{
                             .target = t.name,
                             .number = number,
@@ -1768,7 +1777,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     // One it won't take (not allowed there, the author
                     // blocked the account): the others go.
                     sent catch |err| {
-                        if (!refusal(err)) return err;
+                        if (!refusal(forge, err)) return err;
                         try ctx.failures.append(arena, .{
                             .target = ctx.self.targets[i].name,
                             .number = number,
@@ -4861,6 +4870,44 @@ test "mirror: a dry run after a milestone's rename or delete there plans no writ
         retires += @intFromBool(std.mem.find(u8, p.what, "retired here") != null);
     }
     try testing.expectEqual(@as(usize, 1), retires);
+}
+
+test "mirror: a link to an issue gone there fails alone; a token's 403 isn't a refusal" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(243);
+    const a = try w.gh.openBy("ada", "A", "");
+    const b = try w.gh.openBy("ada", "B", "");
+    const c = try w.gh.openBy("ada", "C", "");
+    _ = try w.run(.{});
+    try w.quiet();
+    var ids: [3][]const u8 = undefined;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        const num = World.numberOn(&w.gh, h).?;
+        ids[if (num == a) 0 else if (num == b) 1 else 2] = h.id;
+    }
+    // c deleted on GitHub, unseen by a listing of changes; both get a blocker here.
+    w.gh.get(c).?.deleted = true;
+    _ = try w.repo.edit(w.arena, ids[2], .{ .add_blocked_by = &.{ids[0]} }, .{});
+    _ = try w.repo.edit(w.arena, ids[1], .{ .add_blocked_by = &.{ids[0]} }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqualSlices(u64, &.{a}, w.gh.get(b).?.blockers.items);
+    for (r.failures) |f| try testing.expect(!f.refused);
+    // The next run lists everything: c's delete comes in, nothing fails.
+    const next = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), next.failures.len);
+    try testing.expect((try w.repo.find(w.arena, ids[2])).?.deleted);
+
+    // A token that can't write issues there: its 403 on a reaction is no refusal.
+    w.gh.forbidden_all = "Resource not accessible by personal access token";
+    _ = try w.repo.react(w.arena, ids[1], .{ .emoji = "rocket" }, .{});
+    const t = try w.run(.{});
+    var token: usize = 0;
+    for (t.failures) |f| if (f.err == error.Forbidden) {
+        try testing.expect(!f.refused);
+        token += 1;
+    };
+    try testing.expect(token > 0);
 }
 
 test "mirror: milestones as objects; renames, due dates, retire" {

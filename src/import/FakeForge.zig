@@ -678,6 +678,7 @@ pub fn link(self: *FakeForge, arena: Allocator, l: contract.Link, add: bool) Err
     _ = arena;
     const call = try self.before();
     try self.linksUp();
+    try self.mayWrite(l.number);
     const i = self.find(l.number) orelse return self.notFound();
     const list = switch (l.kind) {
         .blocked_by => &i.blockers,

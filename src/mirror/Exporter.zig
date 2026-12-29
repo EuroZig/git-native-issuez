@@ -1346,8 +1346,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // account) is its own, for an account the forge knows
                     // and lets push.
                     if (err == error.Forbidden and !held) forbidden_row += 1;
-                    const scope = std.mem.find(u8, problem, "scope") != null or
-                        std.mem.find(u8, problem, "not accessible by") != null;
+                    const scope = tokenRefused(problem);
                     // A held create stops it as before, in its own words.
                     const alone = !held and err == error.Forbidden and !scope and
                         forbidden_row < 3 and ctx.verified_account and
@@ -1496,6 +1495,15 @@ fn without(
 fn contains(set: []const []const u8, x: []const u8) bool {
     for (set) |y| if (std.mem.eql(u8, x, y)) return true;
     return false;
+}
+
+/// A 403 in the words a forge says the token can't (Forgejo: "does not
+/// have at least one of required scope(s)"; GitHub: "Resource not
+/// accessible by personal access token" or "by integration"): the
+/// token's, not one item's. The forge's words, not a URL's.
+pub fn tokenRefused(problem: []const u8) bool {
+    return std.mem.find(u8, problem, "required scope") != null or
+        std.mem.find(u8, problem, "Resource not accessible by") != null;
 }
 
 /// GitHub's limits (checked on github.com): an issue's body 65536
@@ -2293,4 +2301,12 @@ test "export: a comment over GitHub's bytes is cut on a UTF-8 boundary" {
     try testing.expect(body.len <= 262_144);
     try testing.expect(std.unicode.utf8ValidateSlice(body));
     try testing.expect(std.mem.find(u8, body, cut_note) != null);
+}
+
+test tokenRefused {
+    try testing.expect(tokenRefused("token does not have at least one of required scope(s)"));
+    try testing.expect(tokenRefused("Resource not accessible by integration"));
+    // A URL's words aren't the forge's.
+    const url = "github.com refused repos/telescope/scope-lab/issues/1: blocked";
+    try testing.expect(!tokenRefused(url));
 }
