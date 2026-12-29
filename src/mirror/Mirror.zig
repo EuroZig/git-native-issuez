@@ -570,6 +570,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             now: i64,
             failures: std.ArrayList(Failure) = .empty,
             links: std.ArrayList(LinkWrite) = .empty,
+            /// Uploads that failed this run ("<target> <attachment>"): not
+            /// tried again in its next push pass.
+            upload_failed: std.StringHashMapUnmanaged(void) = .empty,
             label_map: labels_mod.Map,
             /// Per target and issue (`editorOf`).
             editors: std.AutoHashMapUnmanaged(u64, ?[]const ic.Editor) = .empty,
@@ -946,6 +949,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     };
                     for (wanted.items) |id| {
                         if (st.imageUrl(id) != null) continue;
+                        const tried = try std.fmt.allocPrint(arena, "{d} {s}", .{ i, id });
+                        if (ctx.upload_failed.contains(tried)) continue;
                         const a = for (h.attachments) |x| {
                             if (std.mem.eql(u8, x.id, id)) break x;
                         } else continue;
@@ -954,13 +959,31 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             else => continue,
                         };
                         ic.WriteBudget.before(F, &ctx.budgets[i]) catch break :each;
+                        // Named after a URL's last part (`<uuid>`), it has no
+                        // extension, and Forgejo allows types by theirs.
+                        const name = if (std.fs.path.extension(a.name).len > 0)
+                            a.name
+                        else
+                            try std.fmt.allocPrint(arena, "{s}.{s}", .{
+                                a.name, a.media.extension(),
+                            });
                         const url = t.forge.uploadImage(arena, number, .{
-                            .name = a.name,
+                            .name = name,
                             .media_type = a.media.mediaType(),
                             .data = data,
                         }) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
-                            try failure(ctx, i, number, err);
+                            try ctx.upload_failed.put(arena, tried, {});
+                            const refused = refusal(err);
+                            try ctx.failures.append(arena, .{
+                                .target = t.name,
+                                .number = number,
+                                .err = err,
+                                .problem = try arena.dupe(u8, t.forge.problem()),
+                                .refused = refused,
+                            });
+                            // One it won't take (too large): the next goes.
+                            if (refused) continue;
                             break :each;
                         } orelse break :each; // It can't: links or notes.
                         const entry: state_mod.Image = .{ .uuid = id, .url = url };
@@ -4276,6 +4299,35 @@ test "mirror: milestones as objects; renames, due dates, retire" {
     try testing.expectEqual(ic.State.closed, w.cb.milestoneBy("v1.1").?.state);
     try w.quiet();
     try testing.expectEqual(@as(usize, 2), (try cat.list(w.arena)).len);
+}
+
+test "mirror: an image named without an extension goes to Forgejo; one refused fails alone" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(231);
+    w.gh.uploads = false;
+    const samples = @import("../format/attachment.zig").samples;
+    w.cb.max_upload = samples.png.len;
+    const Att = attachments_mod.Attachments(GitSim);
+    const att = Att.fromRepo(w.repo);
+    const made = try w.repo.create(w.arena, .{ .title = "Looks off" }, .{});
+    // As one that came in from GitHub (`/user-attachments/assets/<uuid>`).
+    const pad: [64]u8 = @splat(0);
+    const big = samples.png ++ pad;
+    const added = try att.add(w.arena, made.id, .{ .files = &.{
+        .{ .name = "big.png", .data = big },
+        .{ .name = "0f9e8d7c-6b5a-4c3d-9e2f-1a0b9c8d7e6f", .data = samples.png },
+    } }, .{});
+    const link = try std.fmt.allocPrint(w.arena, "![b](attachment:{s}) ![s](attachment:{s})", .{
+        added.ids[0], added.ids[1],
+    });
+    _ = try w.repo.edit(w.arena, made.id, .{ .description = link }, .{});
+    for (0..2) |_| {
+        const r = try w.run(.{});
+        try testing.expectEqual(@as(usize, 1), r.failures.len);
+        try testing.expect(r.failures[0].refused);
+        try testing.expectEqual(@as(u32, 1), w.cb.uploaded);
+    }
 }
 
 test "mirror: images uploaded to Forgejo, downloaded from forges, notes on GitHub" {

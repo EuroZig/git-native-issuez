@@ -11,7 +11,7 @@ versions may change the library API; the on-disk format only ever grows (see
 ### Added
 
 - `git issue sync` exits with 3 when only items a forge refused failed
-  (relations: blockers, sub-issues; reactions): everything else landed and
+  (blockers, sub-issues, reactions, images): everything else landed and
   the next run sends them again, so a pre-push hook can let 3 pass.
   `--json`: `refused` on each of `failures`, and `links`, the relation
   writes sent. Library: `mirror.run.Failure.refused`, `Result.links`,
@@ -73,6 +73,11 @@ versions may change the library API; the on-disk format only ever grows (see
 - The write budget or a rate limit running out after the push (among
   relations or reactions) exits 75, as at any other point; before, 1
   (1f52cd8).
+- Images go to Forgejo with an extension from their type: one that came
+  in from GitHub or Forgejo is named after its URL (`<uuid>`), and
+  Forgejo, which allows attachment types by their extension, refused it
+  every run. An image the forge refuses (too large) fails alone, exit 3,
+  and the next one goes; before, it ended that forge's uploads (d50d6e7).
 
 ## [0.9.1] - 2026-12-21
 

@@ -54,6 +54,8 @@ sub_issues: bool = true,
 max_kids: ?usize = null,
 /// Comment bodies it takes (GitHub: 65536 characters); null: any.
 max_body: ?usize = null,
+/// Uploads it takes, in bytes; null: any.
+max_upload: ?usize = null,
 /// A reaction the instance doesn't allow (Forgejo's `[ui] REACTIONS`):
 /// adding it answers 403.
 refused_reaction: ?[]const u8 = null,
@@ -490,6 +492,12 @@ pub fn uploadImage(
     const call = try self.before();
     if (!self.uploads) return null;
     _ = self.find(number) orelse return self.notFound();
+    // Forgejo allows attachment types by their extension.
+    const too_big = if (self.max_upload) |m| image.data.len > m else false;
+    if (std.fs.path.extension(image.name).len == 0 or too_big) {
+        self.last_problem = "file type or size not allowed";
+        return error.Rejected;
+    }
     const url = try self.host(image.data);
     self.uploaded += 1;
     self.writes += 1;
