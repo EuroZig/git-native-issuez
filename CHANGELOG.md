@@ -96,6 +96,11 @@ versions may change the library API; the on-disk format only ever grows (see
   the whole edit failed every run (94ea643). `--json`: `refused` on each
   of `pushed[].failures`; an issue the forge refuses for good (422, its
   own 403) is `refused` too, and exits 3 when nothing else failed.
+- On GitHub, labels that differ only in case are one, as GitHub has them:
+  a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
+  on the other forges, and neither spelling is a change; before, the
+  mirror made `Bug` there, GitHub answered 422 `already_exists`, and the
+  issue failed every run (bb53cbf).
 
 ## [0.9.1] - 2026-12-21
 

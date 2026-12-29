@@ -2389,7 +2389,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 try add.change(.labels, ri.author, at, .{ .priority = now.priority });
             const wf_moved = !sameOpt(was.workflow, now.workflow);
             if (wf_moved) try add.change(.labels, ri.author, at, .{ .workflow = now.workflow });
-            const ladd, const lremove = try delta(arena, was.plain, now.plain);
+            const gh = ctx.self.targets[i].forge.repository().forge == .github;
+            const ladd, const lremove = try labelDelta(arena, gh, was.plain, now.plain);
             if (ladd.len > 0 or lremove.len > 0) try add.change(.labels, ri.author, at, .{
                 .labels = .{ .add = ladd, .remove = lremove },
             });
@@ -2792,15 +2793,18 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     }, .{});
                 },
                 .labels => |v| {
+                    // GitHub's `bug` is the hub's `Bug`.
+                    const r = ctx.self.targets[c.target].forge.repository();
+                    const gh = r.forge == .github;
                     var add: std.ArrayList([]const u8) = .empty;
                     // One the hub can't take (a comma) is left there, as
                     // an import leaves it.
-                    for (v.add) |l| if (!contains(issue.labels, l)) {
+                    for (v.add) |l| if (labelIn(issue.labels, l, gh) == null) {
                         if (labels_fmt.validate(l)) |_| try add.append(arena, l) else |_| {}
                     };
                     var remove: std.ArrayList([]const u8) = .empty;
                     if (!hold) for (v.remove) |l| {
-                        if (contains(issue.labels, l)) try remove.append(arena, l);
+                        if (labelIn(issue.labels, l, gh)) |here| try remove.append(arena, here);
                     };
                     if (add.items.len == 0 and remove.items.len == 0) return;
                     _ = repo.edit(arena, c.uuid, .{
@@ -3008,6 +3012,30 @@ fn sameText(a: []const u8, b: []const u8) bool {
 const contains = importer.contains;
 
 /// What `now` has that `base` hasn't, and the other way round.
+/// GitHub's label names ignore case: `bug` there is `Bug` here.
+fn labelDelta(
+    arena: Allocator,
+    ignore_case: bool,
+    base: []const []const u8,
+    now: []const []const u8,
+) Allocator.Error!struct { []const []const u8, []const []const u8 } {
+    if (!ignore_case) return delta(arena, base, now);
+    var add: std.ArrayList([]const u8) = .empty;
+    var remove: std.ArrayList([]const u8) = .empty;
+    for (now) |x| if (labelIn(base, x, true) == null) try add.append(arena, x);
+    for (base) |x| if (labelIn(now, x, true) == null) try remove.append(arena, x);
+    return .{ add.items, remove.items };
+}
+
+/// `x` in `set` (ignoring case when asked), as `set` spells it.
+fn labelIn(set: []const []const u8, x: []const u8, ignore_case: bool) ?[]const u8 {
+    for (set) |y| {
+        const same = if (ignore_case) std.ascii.eqlIgnoreCase(x, y) else std.mem.eql(u8, x, y);
+        if (same) return y;
+    }
+    return null;
+}
+
 fn delta(
     arena: Allocator,
     base: []const []const u8,
@@ -4332,6 +4360,28 @@ test "mirror: closed before its blocker, it waits on Forgejo, refused; the rest 
     const r = try w.run(.{});
     for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
     try testing.expectEqual(ic.State.closed, on_cb.state);
+}
+
+test "mirror: GitHub's label names ignore case: its `bug` is our `Bug`, nothing loops" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(235);
+    // GitHub has `bug` on an issue of its own.
+    const n = try w.gh.openBy("ada", "Theirs", "");
+    w.gh.get(n).?.labels = &.{"bug"};
+    const mine = try w.repo.create(w.arena, .{ .title = "Ours", .labels = &.{"Bug"} }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const copy = try w.copy(&w.gh, mine.id);
+    try testing.expectEqualStrings("bug", copy.labels[0]);
+    try testing.expectEqualStrings("Bug", (try w.repo.find(w.arena, mine.id)).?.labels[0]);
+    try testing.expectEqualStrings("Bug", (try w.copy(&w.cb, mine.id)).labels[0]);
+    // Taken off on GitHub: off here.
+    copy.labels = &.{};
+    copy.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, mine.id)).?.labels.len);
+    try w.quiet();
 }
 
 test "mirror: milestones as objects; renames, due dates, retire" {

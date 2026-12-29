@@ -291,7 +291,7 @@ URL.
 | What | How |
 | --- | --- |
 | Title, description, state and reason | latest wins |
-| Labels, assignees | adds and removes |
+| Labels, assignees | adds and removes. GitHub's label names ignore case: its `bug` is the hub's `Bug`, which keeps its spelling here and on the other forges |
 | Priority, workflow state | as prefixed labels (`priority:high`, `status:review`; `mirrors.priorityLabel`, `workflowLabel`) |
 | Milestones | as objects: name, description, due date, open or closed; renames follow |
 | Comments | new, edited, deleted |

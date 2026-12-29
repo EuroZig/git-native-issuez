@@ -169,6 +169,19 @@ fn notFound(f: *FakeForge) Error {
     return error.NotFound;
 }
 
+/// GitHub's label names ignore case: one it has keeps its spelling.
+fn labelsAs(f: *FakeForge, names: []const []const u8) Allocator.Error![]const []const u8 {
+    if (f.repo.forge != .github) return f.dupeList(names);
+    const out = try f.gpa.alloc([]const u8, names.len);
+    for (names, out) |name, *o| {
+        o.* = try f.gpa.dupe(u8, name);
+        for (f.list.items) |i| for (i.labels) |have| {
+            if (std.ascii.eqlIgnoreCase(have, name)) o.* = have;
+        };
+    }
+    return out;
+}
+
 fn dupeList(f: *FakeForge, l: []const []const u8) Allocator.Error![]const []const u8 {
     const out = try f.gpa.alloc([]const u8, l.len);
     for (l, out) |x, *o| o.* = try f.gpa.dupe(u8, x);
@@ -677,7 +690,7 @@ pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Err
         .title = try self.gpa.dupe(u8, n.title),
         .body = try self.gpa.dupe(u8, n.body),
         .author = self.account.login,
-        .labels = try self.dupeList(n.labels),
+        .labels = try self.labelsAs(n.labels),
         .assignees = try self.dupeList(n.assignees),
         .milestone = if (n.milestone) |m| try self.useMilestone(m) else null,
         .created = now,
@@ -719,7 +732,7 @@ pub fn editIssue(
     const now = self.tick();
     if (p.title) |t| i.title = try self.gpa.dupe(u8, t);
     if (p.body) |b| i.body = try self.gpa.dupe(u8, b);
-    if (p.labels) |l| i.labels = try self.dupeList(l);
+    if (p.labels) |l| i.labels = try self.labelsAs(l);
     if (p.assignees) |a| i.assignees = try self.dupeList(a);
     if (p.milestone) |m| i.milestone = if (m.len == 0) null else try self.useMilestone(m);
     if (p.state) |st| {

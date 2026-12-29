@@ -720,7 +720,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try fields.append(ctx.arena, "state");
                 }
                 const want_labels = try ctx.desiredLabels(issue);
-                if (!sameSet(snap.labels, want_labels)) {
+                // GitHub's label names ignore case: its `bug` is our `Bug`.
+                if (!sameLabels(ctx.r.forge, snap.labels, want_labels)) {
                     patch.labels = want_labels;
                     try fields.append(ctx.arena, "labels");
                 }
@@ -1261,6 +1262,17 @@ fn without(
 fn contains(set: []const []const u8, x: []const u8) bool {
     for (set) |y| if (std.mem.eql(u8, x, y)) return true;
     return false;
+}
+
+fn sameLabels(forge: ic.Forge, a: []const []const u8, b: []const []const u8) bool {
+    if (forge != .github) return sameSet(a, b);
+    if (a.len != b.len) return false;
+    for (a) |x| {
+        for (b) |y| {
+            if (std.ascii.eqlIgnoreCase(x, y)) break;
+        } else return false;
+    }
+    return true;
 }
 
 fn sameSet(a: []const []const u8, b: []const []const u8) bool {

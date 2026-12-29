@@ -367,7 +367,7 @@ pub fn Rest(comptime T: type) type {
             }
             const ids = try arena.alloc(u64, names.len);
             for (names, ids) |name, *id| {
-                if (self.labels.?.get(name)) |known| {
+                if (self.labelId(name)) |known| {
                     id.* = known;
                     continue;
                 }
@@ -384,6 +384,18 @@ pub fn Rest(comptime T: type) type {
                 try self.labels.?.put(arena, try arena.dupe(u8, name), id.*);
             }
             return ids;
+        }
+
+        /// GitHub's label names ignore case (`bug` is `Bug`): it has one,
+        /// and refuses to make another (422 `already_exists`).
+        fn labelId(self: *const Self, name: []const u8) ?u64 {
+            if (self.labels.?.get(name)) |id| return id;
+            if (self.dialect != .github) return null;
+            var it = self.labels.?.iterator();
+            while (it.next()) |e| if (std.ascii.eqlIgnoreCase(e.key_ptr.*, name)) {
+                return e.value_ptr.*;
+            };
+            return null;
         }
 
         /// GitHub's GraphQL `editor` of the body and the comments; Gitea
@@ -1889,6 +1901,31 @@ test "lock: Forgejo's 409 is done; a write's redirect is NotFound; hidden takes 
     var budget: contract.WriteBudget = .{ .limit = 0 };
     gh.setWriteBudget(&budget);
     try testing.expectEqual(@as(usize, 0), (try gh.hidden(arena)).len);
+}
+
+test "labels: GitHub's names ignore case, so `Bug` is its `bug`; Gitea's don't" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: FixtureTransport = .{ .answers = &.{
+        .{ .target = "repos/o/r/labels?per_page=100", .response = .{
+            .status = 200,
+            .body = "[{\"name\": \"bug\", \"id\": 5}]",
+        } },
+        .{ .target = "PATCH repos/o/r/issues/9", .response = .{
+            .status = 200,
+            .body = "{\"number\": 9, \"id\": 90, \"title\": \"x\"}",
+        } },
+    } };
+    var gh = Rest(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
+    _ = try gh.editIssue(arena, 9, .{ .labels = &.{"Bug"} });
+    for (t.requests.items) |r| try testing.expect(!std.mem.startsWith(u8, r, "POST"));
+    try testing.expectEqual(@as(?u64, null), blk: {
+        var fj = Rest(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
+        fj.labels = .empty;
+        try fj.labels.?.put(arena, "bug", 5);
+        break :blk fj.labelId("Bug");
+    });
 }
 
 test "images: Gitea's issue assets, none on GitHub" {
