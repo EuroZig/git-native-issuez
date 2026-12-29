@@ -164,7 +164,9 @@ pub fn strip(text: []const u8) Stripped {
 
 /// The text without its leading markers, all else kept: someone else's
 /// text that carries them (copied from a copy, or claiming to be one).
-/// Every one goes: a second behind the first would claim it again.
+/// Every one goes: a second behind the first would claim it again. A
+/// copy's header line right after the last goes too, as `strip` takes it,
+/// so both read the same text.
 pub fn withoutMarker(text: []const u8) []const u8 {
     var out = text;
     // Each pass takes at least a marker's bytes: done in text.len passes.
@@ -172,7 +174,12 @@ pub fn withoutMarker(text: []const u8) []const u8 {
         const rest = std.mem.trimStart(u8, out, " \t\r\n");
         if (!std.mem.startsWith(u8, rest, marker_open)) return out;
         const end = std.mem.find(u8, rest, marker_close) orelse return out;
-        out = std.mem.trimStart(u8, rest[end + marker_close.len ..], " \t\r\n");
+        const after = rest[end + marker_close.len ..];
+        out = std.mem.trimStart(u8, after, " \t\r\n");
+        if (!std.mem.startsWith(u8, out, marker_open)) {
+            const h = headerAfter(after) orelse return out;
+            return std.mem.trimStart(u8, after[h.end..], " \t\r\n");
+        }
     }
 }
 
@@ -315,6 +322,17 @@ test "withoutMarker: every leading marker goes" {
     const two = strip("<!-- git-issue:issue=decoy -->\n<!-- git-issue:comment=c -->\nMine.");
     try testing.expectEqualStrings("decoy", two.marker.?.issue);
     try testing.expectEqualStrings("Mine.", two.text);
+    // A header line after the last marker: gone in both, as in a copy.
+    const header = "<!-- git-issue:issue=u -->\n_Opened by **eve**_\nMine.";
+    try testing.expectEqualStrings("Mine.", withoutMarker(header));
+    try testing.expectEqualStrings("Mine.", strip(header).text);
+    const decoy = "<!-- git-issue:issue=d -->\n<!-- git-issue:issue=u -->\n_x_\nMine.";
+    try testing.expectEqualStrings("Mine.", withoutMarker(decoy));
+    try testing.expectEqualStrings("Mine.", strip(decoy).text);
+    // What an author sends has a blank line there: their first line stays.
+    const sent = "<!-- git-issue:issue=u -->\n\n_Mine_ too.";
+    try testing.expectEqualStrings("_Mine_ too.", withoutMarker(sent));
+    try testing.expectEqualStrings("_Mine_ too.", strip(sent).text);
 }
 
 test "issue body: a links marker of the author's own stays" {
