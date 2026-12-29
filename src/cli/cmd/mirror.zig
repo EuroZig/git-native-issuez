@@ -671,7 +671,7 @@ fn stopped(err: anyerror) bool {
 pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFlags) void {
     const w = ctx.out;
     var changed = result.held.len > 0 or result.failures.len > 0 or result.stopped != null or
-        result.milestones_linked > 0 or result.links.len > 0;
+        result.milestones_linked > 0 or result.links.len > 0 or result.planned.len > 0;
     for (result.pulled) |p| {
         changed = changed or p.imported + p.applied + p.linked + p.transferred > 0;
     }
@@ -746,6 +746,10 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         },
         l.other,
     }) catch {};
+    for (result.planned) |p| if (p.number) |n|
+        w.print("{s}{s} #{d}: {s}\n", .{ pre, p.target, n, p.what }) catch {}
+    else
+        w.print("{s}{s}: {s}\n", .{ pre, p.target, p.what }) catch {};
     for (result.held) |h| w.print(
         "held: {s} #{d}: {s} (more than mirrors.maxDeletes; --confirm lets them through)\n",
         .{ h.target, h.number, h.what },
@@ -780,7 +784,7 @@ pub fn resultFields(
     problem: ?[]const u8,
 ) json.Error!void {
     const result = run_result orelse {
-        for ([_][]const u8{ "pulled", "pushed", "held", "failures", "links" }) |f| {
+        for ([_][]const u8{ "pulled", "pushed", "held", "failures", "links", "planned" }) |f| {
             try s.objectField(f);
             try s.beginArray();
             try s.endArray();
@@ -844,6 +848,8 @@ pub fn resultFields(
     try s.endArray();
     try s.objectField("links");
     try s.write(result.links);
+    try s.objectField("planned");
+    try s.write(result.planned);
     try s.objectField("milestones_linked");
     try s.write(result.milestones_linked);
     try s.objectField("current");

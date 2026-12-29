@@ -16,10 +16,14 @@ versions may change the library API; the on-disk format only ever grows (see
   `--json`: `refused` on each of `failures`, and `links`, the relation
   writes sent. Library: `mirror.run.Failure.refused`, `Result.links`,
   `LinkWrite`.
-- `git issue sync --dry-run` lists the relation writes it would send
-  (`codeberg: #12 parent of #14`); before, it showed none. Relations
-  changed on a forge come in first, and the preview leaves those issues
-  out.
+- `git issue sync --dry-run` previews every phase: the relation writes
+  it would send (`codeberg: #12 parent of #14`), those a forge's change
+  makes on another forge too, and the reactions, images and milestones it
+  would write (`planned` in `--json`); an issue transferred away shows as
+  a new copy there. Before, it skipped those phases and could end with 0
+  where the run then failed. Changes to fields and comments taken in from
+  one forge still show as taken in, not as the writes to the other
+  (f6ae157).
 
 ### Fixed
 

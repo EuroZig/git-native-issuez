@@ -341,7 +341,8 @@ pub fn issues(self: *FakeForge, arena: Allocator, q: contract.Query) Error!contr
     self.listed += 1;
     var all: std.ArrayList(contract.Issue) = .empty;
     for (self.list.items) |i| {
-        if (i.deleted) continue;
+        // Transferred away: in the other repository's listing.
+        if (i.deleted or i.moved_to != null) continue;
         if (q.since) |t| if (i.updated < t) continue;
         const keep = switch (q.state) {
             .all => true,

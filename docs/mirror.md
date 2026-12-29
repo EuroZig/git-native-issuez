@@ -477,7 +477,9 @@ issues linked to the catalog milestone their milestone names
 `target`, `number`, `error` such as `NotTrusted` or `Network`, `problem`,
 and `refused`, true for one item a forge refused), the relations
 written, or with `--dry-run` to write (`links`: `target`, `number`,
-`other`, `kind` `blocked_by` or `child`, `add`), why the
+`other`, `kind` `blocked_by` or `child`, `add`), with `--dry-run` the
+other writes the run would make after the push (`planned`: `target`,
+`number`, `what`: reactions, images in and out, milestones), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
 `push`, `mirror` or `as_you`; else null), and the git remote's part

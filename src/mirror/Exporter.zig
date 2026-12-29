@@ -137,6 +137,9 @@ pub const Options = struct {
     /// A dry run's: copies its pull would link (issue UUID → number here),
     /// so they show as updated, not created.
     would_link: ?*const std.StringHashMapUnmanaged(u64) = null,
+    /// A dry run's: the state as its pull left it (transferred, deleted
+    /// there), to preview the push against instead of the saved one.
+    preview: ?*const state_mod.State = null,
 };
 
 pub const Logins = struct {
@@ -1169,7 +1172,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             const r = self.forge.repository();
             var store = try Store.init(self.repo.backend, self.name);
             var rebuilt = false;
-            var state = (try store.load(arena, &rebuilt)) orelse state_mod.State{};
+            var state = if (options.preview) |p|
+                state_mod.State.parse(arena, try p.serialize(arena)) catch return error.InvalidValue
+            else
+                (try store.load(arena, &rebuilt)) orelse state_mod.State{};
             const url = try std.fmt.allocPrint(arena, "{f}", .{r});
             if (state.url.len == 0) {
                 state = .{ .url = url, .host = r.host };
