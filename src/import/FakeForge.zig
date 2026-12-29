@@ -191,14 +191,17 @@ fn notFound(f: *FakeForge) Error {
 /// GitHub's label names ignore case: one it has keeps its spelling.
 fn labelsAs(f: *FakeForge, names: []const []const u8) Allocator.Error![]const []const u8 {
     if (f.repo.forge != .github) return f.dupeList(names);
-    const out = try f.gpa.alloc([]const u8, names.len);
-    for (names, out) |name, *o| {
-        o.* = try f.gpa.dupe(u8, name);
+    var out: std.ArrayList([]const u8) = .empty;
+    each: for (names) |name| {
+        // One of names alike: the first.
+        for (out.items) |o| if (std.ascii.eqlIgnoreCase(o, name)) continue :each;
+        var spelled = try f.gpa.dupe(u8, name);
         for (f.list.items) |i| for (i.labels) |have| {
-            if (std.ascii.eqlIgnoreCase(have, name)) o.* = have;
+            if (std.ascii.eqlIgnoreCase(have, name)) spelled = @constCast(have);
         };
+        try out.append(f.gpa, spelled);
     }
-    return out;
+    return out.items;
 }
 
 fn dupeList(f: *FakeForge, l: []const []const u8) Allocator.Error![]const []const u8 {

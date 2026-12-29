@@ -2886,8 +2886,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         if (labels_fmt.validate(l)) |_| try add.append(arena, l) else |_| {}
                     };
                     var remove: std.ArrayList([]const u8) = .empty;
-                    if (!hold) for (v.remove) |l| {
-                        if (labelIn(issue.labels, l, gh)) |here| try remove.append(arena, here);
+                    // Each spelling here (`Bug` and `bug`): GitHub had one for them.
+                    if (!hold) for (v.remove) |l| for (issue.labels) |here| {
+                        const same = if (gh)
+                            std.ascii.eqlIgnoreCase(l, here)
+                        else
+                            std.mem.eql(u8, l, here);
+                        if (same and !contains(remove.items, here)) try remove.append(arena, here);
                     };
                     if (add.items.len == 0 and remove.items.len == 0) return;
                     _ = repo.edit(arena, c.uuid, .{
@@ -4535,11 +4540,28 @@ test "mirror: GitHub's label names ignore case: its `bug` is our `Bug`, nothing 
     try testing.expectEqualStrings("bug", copy.labels[0]);
     try testing.expectEqualStrings("Bug", (try w.repo.find(w.arena, mine.id)).?.labels[0]);
     try testing.expectEqualStrings("Bug", (try w.copy(&w.cb, mine.id)).labels[0]);
+    // Spelled otherwise there: no change here.
+    copy.labels = &.{"BUG"};
+    copy.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Bug", (try w.repo.find(w.arena, mine.id)).?.labels[0]);
+    try w.quiet();
     // Taken off on GitHub: off here.
     copy.labels = &.{};
     copy.updated += 5;
     _ = try w.run(.{});
     try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, mine.id)).?.labels.len);
+    try w.quiet();
+    // Two spellings here are one label there; taken off there, both go.
+    _ = try w.repo.edit(w.arena, mine.id, .{ .add_labels = &.{ "Bug", "bug" } }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), copy.labels.len);
+    try w.quiet();
+    copy.labels = &.{};
+    copy.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, mine.id)).?.labels.len);
+    try testing.expectEqual(@as(usize, 0), copy.labels.len);
     try w.quiet();
 }
 

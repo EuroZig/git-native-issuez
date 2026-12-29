@@ -719,7 +719,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const new: ic.NewIssue = .{
                     .title = issue.title,
                     .body = body,
-                    .labels = try ctx.desiredLabels(issue),
+                    .labels = try oneCase(ctx.arena, ctx.r.forge, try ctx.desiredLabels(issue)),
                     .assignees = assignees,
                     .milestone = ctx.milestoneOf(issue),
                 };
@@ -897,7 +897,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     patch.state_reason = reason;
                     try fields.append(ctx.arena, "state");
                 }
-                const want_labels = try ctx.desiredLabels(issue);
+                const all_labels = try ctx.desiredLabels(issue);
+                const want_labels = try oneCase(ctx.arena, ctx.r.forge, all_labels);
                 // GitHub's label names ignore case: its `bug` is our `Bug`.
                 if (!sameLabels(ctx.r.forge, snap.labels, want_labels)) {
                     patch.labels = want_labels;
@@ -1474,15 +1475,32 @@ test "fit: cut at a code point, with room for the note" {
     try testing.expectEqual(@as(usize, 1), boundary("aé", 2));
 }
 
+/// GitHub keeps one label of names that differ only in case (`Bug` and
+/// `bug` here): as sets, ignoring case, either way round.
 fn sameLabels(forge: ic.Forge, a: []const []const u8, b: []const []const u8) bool {
     if (forge != .github) return sameSet(a, b);
-    if (a.len != b.len) return false;
+    return within(a, b) and within(b, a);
+}
+
+fn within(a: []const []const u8, b: []const []const u8) bool {
     for (a) |x| {
         for (b) |y| {
             if (std.ascii.eqlIgnoreCase(x, y)) break;
         } else return false;
     }
     return true;
+}
+
+/// On GitHub, the first of labels that differ only in case: it takes one.
+fn oneCase(
+    arena: Allocator,
+    forge: ic.Forge,
+    labels: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    if (forge != .github) return labels;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (labels) |l| if (!within(&.{l}, out.items)) try out.append(arena, l);
+    return out.items;
 }
 
 fn sameSet(a: []const []const u8, b: []const []const u8) bool {
