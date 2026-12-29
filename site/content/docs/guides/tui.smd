@@ -20,7 +20,8 @@ sub-issues. The filter takes words and `key:value` terms:
 label:ui @ada p:high is:blocked -label:wontfix milestone:"v1.0 Launch"
 ```
 
-A value with a space goes in double quotes.
+A value with a space goes in double quotes, and the list below puts it in
+that way.
 
 While you type it, a list under the filter offers what may come in place
 of the term at the cursor, best first: the keys, and the labels,
@@ -37,7 +38,6 @@ shows, `⏎`, `↓` and `Tab` leave the filter as before. The milestones
 view's filter offers its own keys (`is:`, `has:`, `no:`, `due:`) and the
 milestones' names.
 
-A value with a space goes in quoted (`milestone:"v1.0 Launch"`).
 `milestone:` matches part of a name, so the list says when a term matches
 other milestones too (`milestone:v1` also `v1.0`: `+1 more`).
 

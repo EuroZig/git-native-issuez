@@ -94,7 +94,7 @@ test "issuez_complete_milestone_filter: keys, values, names" {
     defer c.issuez_completion_free(is);
     try expect.str("is:overdue", c.issuez_completion_at(is, 0).*.text);
     try testing.expectEqual(@as(u32, c.ISSUEZ_COMPLETION_IS), c.issuez_completion_at(is, 0).*.kind);
-    // A name with a blank, by its longest piece.
+    // A name with a blank goes in whole, quoted.
     const name = try complete(h, true, "q4", 2);
     defer c.issuez_completion_free(name);
     const it = c.issuez_completion_at(name, 0).*;
