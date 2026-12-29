@@ -291,14 +291,14 @@ URL.
 | What | How |
 | --- | --- |
 | Title, description, state and reason | latest wins |
-| Labels, assignees | adds and removes. GitHub's label names ignore case: its `bug` is the hub's `Bug`, which keeps its spelling here and on the other forges |
+| Labels, assignees | adds and removes. A label there that can't be one here (with a comma, or over the limit of 64) stays there. GitHub's label names ignore case: its `bug` is the hub's `Bug`, which keeps its spelling here and on the other forges |
 | Priority, workflow state | as prefixed labels (`priority:high`, `status:review`; `mirrors.priorityLabel`, `workflowLabel`) |
-| Milestones | as objects: name, description, due date, open or closed; renames follow. Forgejo's API can't clear a due date: one cleared here stays there, and doesn't come back. Two with one name here go as `v2` and `v2 (2)` there; a title that is a name so (`v2 (3)`), a rename there included, is that name here |
+| Milestones | as objects: name, description, due date, open or closed; renames follow. Forgejo's API can't clear a due date: one cleared here stays there, and doesn't come back. Two with one name here go as `v2` and `v2 (2)` there; while there are two, a title that is the name so (`v2 (3)`), a rename there included, is that name here |
 | Comments | new, edited, deleted |
 | Long text | GitHub takes 65536 characters in a description and 262144 bytes in a comment: longer, the copy there is cut, with a note that says so and how to read the whole (`git issue show`). The other forges get the whole. An edit of the cut copy on GitHub isn't taken in, note or no note (the mirror's state says which copies it cut): the whole text stays here and goes back |
 | Reactions | each person's own; the mirror's account shows an emoji where someone not on that forge reacted |
 | Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child. Forgejo's dependencies come in as blockers, as there is no telling them apart; a parent set here later for one of them reuses that dependency, and the hub keeps both (another mirror gets the blocker and the sub-issue) |
-| Blockers | GitHub's and Forgejo's dependencies. Forgejo won't close an issue whose dependencies (its blockers, and on Forgejo its children) are open: the close waits there until they are closed, the rest of the issue goes, and the run exits 3 |
+| Blockers | GitHub's and Forgejo's dependencies. Forgejo won't close an issue whose dependencies (its blockers, and on Forgejo its children) are open: the close waits there until they are closed, the rest of the issue goes, and the run exits 3. Closed here together, they close there in one run |
 | Images | uploaded to Forgejo; on GitHub, a link into the repository's LFS when the run's git remote is that repository, else a note; images on a forge become attachments here |
 | Closes by commits | a close by a commit whose `fixes #n` names another issue (numbers differ) is undone |
 | Hidden comments | a comment a moderator hid on GitHub (spam, abuse, off-topic...) is deleted here and on the other forges, and stays hidden on GitHub; unhidden there, it is restored here. Seen in the daily full listing (hiding moves no update time). The other forges, which deleted it, don't get it back |
@@ -309,13 +309,14 @@ retired one is closed on the forges.
 
 A forge's milestone titles are kept apart, on every forge alike: GitHub
 refuses a title it has, open or closed, and Forgejo's issues would name
-either. A milestone here whose name the forge already uses for another
-one (two clones each made a `v2`, or a retired `v2` is closed there) goes
-as `v2 (2)`, `v2 (3)`, ..., the first title free there, and its issues
-name that title there. A run compares with the title it sent, so it isn't
-sent again, and the milestone keeps its name here; a rename here gets a
-fresh free title. A forge's two milestones with one title come here as
-two (`git issue fsck` notes them).
+either. A milestone here whose name the forge already uses for another one
+(two clones each made a `v2`, or a retired `v2` is closed there) goes as `v2
+(2)`, `v2 (3)`, ..., the first title free there, and its issues name that
+title there. A run compares with the title it sent, so it isn't sent again,
+and the milestone keeps its name here; a rename here gets a fresh free
+title. With the name to itself (the other renamed), it gets the name there
+too, and a `v2 (2)` made on a forge is a milestone of its own. A forge's two
+milestones with one title come here as two (`git issue fsck` notes them).
 
 ### Pairing
 
@@ -474,9 +475,10 @@ A bare clone reads `.gitissuez` from `HEAD`. Exit status: 0 done; 1
 something failed (what landed stays); 2 the setup (no mirrors, untrusted,
 visibility) or held deletes; 3 only items a forge refused failed: a
 blocker or sub-issue (GitHub's limit of 100 sub-issues, say), a
-reaction (one the instance doesn't allow), an image (too large), or a
-close Forgejo holds while the issue's dependencies are open; everything else landed and
-the next run sends them again, so a hook can let 3 pass; 75 try again later (rate limit, write budget, another run).
+reaction (one the instance doesn't allow), an image (too large), a
+milestone, or a close Forgejo holds while the issue's dependencies are open; everything else landed and
+the next run sends them again, so a hook can let 3 pass; 75 try again later (rate limit, write budget,
+another run), when nothing else failed.
 `--json` gives the result as one JSON object, also when it
 fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 `merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came

@@ -29,18 +29,17 @@ a dry run previews every phase.
   `ISSUEZ_FSCK_MILESTONE_NAME`, Go `ProblemMilestoneNameTaken` and
   `FsckMilestoneName`.
 - `git issue sync` exits with 3 when only items a forge refused failed
-  (blockers, sub-issues, reactions, images, a close Forgejo holds, an
-  issue it refuses with 422): everything else landed and the next run
-  sends them again, so a pre-push hook can let 3 pass. A forge down (a
-  5xx with no answer to the read back) or a token without the scope (a
-  403 in the words a forge says so) isn't a refusal: exit 1, as before.
-  A link to an issue gone there fails alone, and the next run lists
-  everything.
-  issuez-sync before 1.3.0 fails the step on 3, as on 1; 1.3.0 takes it
-  for a warning (`fail-on-refused`). `--json`:
-  `refused` on each of `failures` and `pushed[].failures`, and `links`,
-  the relation writes sent. Library: `mirror.run.Failure.refused`,
-  `exporter.Failure.refused`, `Result.links`, `LinkWrite`.
+  (blockers, sub-issues, reactions, images, milestones, a close Forgejo
+  holds, an issue it refuses with 422): everything else landed and the next
+  run sends them again, so a pre-push hook can let 3 pass. A forge down (a
+  5xx with no answer to the read back) or a token without the scope (a 403 in
+  the words a forge says so) isn't a refusal: exit 1, as before. A link to an
+  issue gone there fails alone, and the next run lists everything.
+  issuez-sync before 1.3.0 fails the step on 3, as on 1; 1.3.0 takes it for a
+  warning (`fail-on-refused`). `--json`: `refused` on each of `failures` and
+  `pushed[].failures`, and `links`, the relation writes sent. Library:
+  `mirror.run.Failure.refused`, `exporter.Failure.refused`, `Result.links`,
+  `LinkWrite`.
 - A likely typo in a filter is hinted at in the TUI's status line, after
   `⏎` or when a saved view opens (a6c549b): a label, assignee, milestone,
   state, workflow state or parent no issue has, negated or not, with the
@@ -88,13 +87,14 @@ a dry run previews every phase.
 - Writing a view with a scope or sort there isn't, or a milestones one on
   another view, is refused with `INVALID_VALUE` by C and Go; before, it
   went into `.gitissuez` (e55717b).
-- Forgejo won't close an issue whose dependencies are open (412; on
-  Forgejo a parent depends on each child): the close waits there until
-  they are closed, the rest of the edit goes, and the run exits 3; before,
-  the whole edit failed every run (94ea643). An issue deleted here that
-  Forgejo can't delete has its dependencies there taken off, and closes
-  with the note; what it blocked there can close. One that won't go
-  leaves the note, and the close waits for a later run (exit 3).
+- Forgejo won't close an issue whose dependencies are open (412; on Forgejo a
+  parent depends on each child): the close waits there until they are closed,
+  the rest of the edit goes, and the run exits 3; before, the whole edit
+  failed every run (94ea643). An issue closed together with its dependencies,
+  or freed of them, closes in the same run. An issue deleted here that
+  Forgejo can't delete has its dependencies there taken off, and closes with
+  the note; what it blocked there can close. One that won't go leaves the
+  note, and the close waits for a later run (exit 3).
 - On GitHub, labels that differ only in case are one, as GitHub has them:
   a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
   on the other forges, and neither spelling is a change; before, the
@@ -145,7 +145,9 @@ a dry run previews every phase.
 - The push sends each part of an issue on its own: a close, lock, edit or
   comment edit the forge refuses no longer keeps the issue's other parts
   off, and a new comment it refuses for good (too long) no longer keeps
-  the comments after it off, every run (073ee1f).
+  the comments after it off, every run (073ee1f). An issue with a part
+  refused and one that failed otherwise (an outage) counts as failed: exit
+  1.
 - A write to an issue deleted on the forge since the last full listing
   (404) makes the next run list everything, which takes the delete in;
   before, the push failed every run until the daily full listing
@@ -159,21 +161,22 @@ a dry run previews every phase.
   ended that forge's reactions and lost what the run had recorded
   (a6a34e7).
 - The write budget or a rate limit running out after the push (among
-  relations or reactions) exits 75, as at any other point; before, 1
-  (1f52cd8).
+  relations or reactions) exits 75, as at any other point; before, 1.
+  Any run where something else failed too exits 1 (1f52cd8).
 - Images go to Forgejo with an extension from their type: one that came
   in from GitHub or Forgejo is named after its URL (`<uuid>`), and
   Forgejo, which allows attachment types by their extension, refused it
   every run. An image the forge refuses (too large) fails alone, exit 3,
   and the next one goes; before, it ended that forge's uploads (d50d6e7).
 - A label added on a forge that the hub can't take (with a comma, or more
-  than it allows) is left there, as an import leaves it; before, the
+  than it allows) is left there, and stays when the push sends the issue's
+  other labels, as one an import left does now; before, the
   issue was held and the change failed every run. A comment edited there
   to text the hub can't take stays as it is here, as a new one does
   (e77e89a).
 - A milestone a forge refuses (on GitHub, a second catalog milestone with
-  a title it has) no longer keeps every later milestone off that forge
-  (9d00fd5).
+  a title it has) no longer keeps every later milestone off that forge; the
+  error names it, and it alone exits 3 (9d00fd5).
 - `git issue send`: a reaction on a comment deleted there is done, one
   the instance doesn't allow is recorded and said once (another 403, a
   token's or a block, waits and goes once it's gone), and the reactions
