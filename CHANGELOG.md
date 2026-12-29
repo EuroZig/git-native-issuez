@@ -8,6 +8,32 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `git issue sync` exits with 3 when only relations (blockers,
+  sub-issues) a forge refused failed: everything else landed and the next
+  run sends them again, so a pre-push hook can let 3 pass. `--json`:
+  `relation` on each of `failures`, and `links`, the relation writes sent.
+  Library: `mirror.run.Failure.relation`, `Result.links`, `LinkWrite`.
+- `git issue sync --dry-run` lists the relation writes it would send
+  (`codeberg: #12 parent of #14`); before, it showed none. Relations
+  changed on a forge come in first, and the preview leaves those issues
+  out.
+
+### Fixed
+
+- On Forgejo, an issue whose dependencies came in as blockers and that
+  got children here among them (`git issue edit A --parent E`) made every
+  sync fail with `answered 500 to …/issues/E/dependencies`: the mirror
+  sent each dependency Forgejo already had again, every run. The one
+  dependency is now both the blocker and the child, and nothing is sent;
+  removing the parent while the blocker stays keeps it (4748a2c). Deleted
+  on Forgejo, that dependency goes here as both the blocker and the
+  parent; before, the blocker stayed and was sent back.
+- A relation write a forge refuses is read back there: one already there
+  (Forgejo's 500, GitHub's 422) or already gone (404) counts as done
+  instead of failing every run.
+
 ## [0.9.1] - 2026-12-21
 
 Event runs that bring nothing new end without asking any forge, and

@@ -78,7 +78,8 @@ $ git issue sync --json
 A run lists only what changed on each forge since the last run, and every
 issue once a day: deletes, transfers and reactions there move no issue's
 update time. Exit status: 0 done, 1 something failed (what landed stays),
-2 the setup or held deletes, 75 try again later (a rate limit, the write
+2 the setup or held deletes, 3 only a blocker or sub-issue a forge refused
+(sent again next run), 75 try again later (a rate limit, the write
 budget, another run). `--json` prints one object, also when it fails, with
 the forges that failed or couldn't run in `failures`. Mirrors not trusted
 here are skipped with one note. `git issue mirror status` shows each
@@ -407,7 +408,7 @@ covers the forge the workflow runs on.
 | --- | --- |
 | `version` | the installed `git-issue` version |
 | `mode` | what the run did: `incremental`, `full`, `issue` or `none` |
-| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 75 try again later |
+| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 3 relations refused, 75 try again later |
 | `changed` | `true` when the run changed something here or on a forge |
 | `result` | `git issue sync --json`'s result |
 

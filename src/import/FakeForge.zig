@@ -50,6 +50,8 @@ can_delete: bool = true,
 private: bool = false,
 /// GitHub has sub-issues; Forgejo doesn't.
 sub_issues: bool = true,
+/// Sub-issues a parent takes (GitHub: 100); null: any.
+max_kids: ?usize = null,
 /// GitHub says who edited (GraphQL); Forgejo doesn't.
 says_editors: bool = false,
 /// Forgejo takes image uploads; GitHub's API doesn't.
@@ -567,14 +569,29 @@ pub fn link(self: *FakeForge, arena: Allocator, l: contract.Link, add: bool) Err
         .child => if (self.sub_issues) &i.kids else &i.blockers,
     };
     const at = std.mem.findScalar(u64, list.items, l.other);
+    // As the real ones: Forgejo answers 500 with no message to a
+    // dependency it has, GitHub 422 to a link it has, both 404 to
+    // removing one they don't.
+    if (add and at != null) {
+        self.last_problem = "";
+        return if (self.sub_issues) error.Rejected else error.BadResponse;
+    }
+    if (!add and at == null) return self.notFound();
+    if (add and l.kind == .child and self.sub_issues) if (self.max_kids) |m| {
+        if (i.kids.items.len >= m) {
+            self.last_problem = "too many sub-issues";
+            return error.Rejected;
+        }
+    };
     // A child has one parent (GitHub's `replace_parent`).
-    if (add and at == null and l.kind == .child) for (self.list.items) |*o| {
+    if (add and l.kind == .child) for (self.list.items) |*o| {
         if (std.mem.findScalar(u64, o.kids.items, l.other)) |k| _ = o.kids.orderedRemove(k);
     };
-    if (add and at == null) try list.append(self.gpa, l.other);
-    if (!add) if (at) |k| {
-        _ = list.orderedRemove(k);
-    };
+    if (add) {
+        try list.append(self.gpa, l.other);
+    } else {
+        _ = list.orderedRemove(at.?);
+    }
     i.updated = self.tick();
     self.writes += 1;
     try self.after(call);

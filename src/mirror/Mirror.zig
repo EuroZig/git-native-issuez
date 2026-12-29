@@ -155,10 +155,29 @@ pub const Result = struct {
     /// Issues of `Options.only` whose event the mirror had seen (`Seen`):
     /// not read.
     current: u32 = 0,
+    /// Relations written to the forges, or with `dry_run` to write.
+    links: []const LinkWrite = &.{},
 };
 
 pub const Held = struct { target: []const u8, number: u64, what: []const u8 };
-pub const Failure = struct { target: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
+pub const Failure = struct {
+    target: []const u8,
+    number: ?u64,
+    err: anyerror,
+    problem: []const u8,
+    /// A relation the forge refused (`LinkWrite`); retried next run.
+    relation: bool = false,
+};
+
+/// Issue `number` there gets (`add`) or loses `other` as a blocker or
+/// a child. On Forgejo both are the one dependency of `number` on `other`.
+pub const LinkWrite = struct {
+    target: []const u8,
+    number: u64,
+    other: u64,
+    kind: @FieldType(ic.Link, "kind"),
+    add: bool,
+};
 
 pub fn Mirror(comptime B: type, comptime F: type) type {
     ic.assertForge(F);
@@ -549,6 +568,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             examined: []std.StringHashMapUnmanaged(void),
             now: i64,
             failures: std.ArrayList(Failure) = .empty,
+            links: std.ArrayList(LinkWrite) = .empty,
             label_map: labels_mod.Map,
             /// Per target and issue (`editorOf`).
             editors: std.AutoHashMapUnmanaged(u64, ?[]const ic.Editor) = .empty,
@@ -788,7 +808,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     try failure(&ctx, i, null, err);
                 };
             };
-            if (result.stopped == null and !options.dry_run) try syncRelations(&ctx);
+            // With dry_run: the relation writes it would send, nothing sent.
+            if (result.stopped == null) try syncRelations(&ctx);
             const reports = try arena.alloc(exporter.Result, n);
             var len: usize = 0;
             for (pushed, ctx.budgets) |report, budget| {
@@ -798,6 +819,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
             result.pushed = reports[0..len];
             result.failures = ctx.failures.items;
+            result.links = ctx.links.items;
             return result;
         }
 
@@ -1076,10 +1098,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const states = try arena.alloc(?state_mod.State, n);
             const stores = try arena.alloc(Store, n);
             const seen = try arena.alloc(std.AutoHashMapUnmanaged(u64, Sets), n);
+            // Per target, in a dry run: issues whose relations changed
+            // there. A run takes those in first; the preview leaves them.
+            const taken = try arena.alloc(std.AutoHashMapUnmanaged(u64, void), n);
             const hub = try ctx.self.repo.loadAll(arena);
             // In: what changed there, from every forge.
             for (ctx.self.targets, 0..) |t, i| {
                 seen[i] = .empty;
+                taken[i] = .empty;
                 stores[i] = try Store.init(ctx.self.repo.backend, t.name);
                 states[i] = try stores[i].load(arena, null);
                 const st = if (states[i]) |*x| x else continue;
@@ -1103,7 +1129,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         break;
                     };
                     try seen[i].put(arena, number, s);
-                    try relationsIn(ctx, i, &map, e.value_ptr.*, s, snap);
+                    const changed = try relationsIn(ctx, i, &map, e.value_ptr.*, s, snap);
+                    if (changed and ctx.options.dry_run) try taken[i].put(arena, number, {});
                 }
             }
             // Out: the hub's, to every forge.
@@ -1111,7 +1138,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (ctx.self.targets, 0..) |t, i| {
                 const st = if (states[i]) |*x| x else continue;
                 const map: Numbering = try .init(arena, st, t.forge.repository(), after);
-                const wrote = try relationsOut(ctx, i, st, &map, &seen[i]);
+                const wrote = try relationsOut(ctx, i, st, &map, &seen[i], &taken[i]);
+                if (ctx.options.dry_run) continue;
                 if (!wrote and seen[i].count() == 0) continue;
                 const who = try ctx.self.repo.identity(arena, null);
                 stores[i].save(arena, st, who, "Mirror relations\n") catch |e| switch (e) {
@@ -1147,7 +1175,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return .{ .blocked = blocked.items, .children = kids.items };
         }
 
-        /// Changes there since the snapshot, to the hub.
+        /// Changes there since the snapshot, to the hub (with `dry_run`,
+        /// only whether there are any).
         fn relationsIn(
             ctx: *Ctx,
             i: usize,
@@ -1155,7 +1184,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             h: *const HubIssue,
             now: Sets,
             snap: ?*state_mod.Relations,
-        ) Error!void {
+        ) Error!bool {
             const arena = ctx.arena;
             const base: Sets = if (snap) |x|
                 .{ .blocked = x.blocked_by, .children = x.children }
@@ -1167,11 +1196,26 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 const o = map.by_number.get(b) orelse continue;
                 if (!contains(h.blocked_by, o.id)) try add.append(arena, o.id);
             };
+            // Forgejo: a dependency gone there was the blocker and the
+            // child alike, whichever the snapshot had it as.
+            const shared = ctx.self.targets[i].forge.repository().forge != .github;
+            var unblocked: std.ArrayList(u64) = .empty;
+            var orphaned: std.ArrayList(u64) = .empty;
             for (base.blocked) |b| if (!has(now.blocked, b)) {
+                try unblocked.append(arena, b);
+                if (shared and !has(now.children, b)) try orphaned.append(arena, b);
+            };
+            for (base.children) |c| if (!has(now.children, c)) {
+                try orphaned.append(arena, c);
+                if (shared and !has(now.blocked, c)) try unblocked.append(arena, c);
+            };
+            for (unblocked.items) |b| {
                 const o = map.by_number.get(b) orelse continue;
                 if (contains(h.blocked_by, o.id)) try remove.append(arena, o.id);
-            };
-            if (add.items.len + remove.items.len > 0) {
+            }
+            const dry = ctx.options.dry_run;
+            var changed = add.items.len + remove.items.len > 0;
+            if (changed and !dry) {
                 const spec: repo_mod.EditSpec = .{
                     .add_blocked_by = add.items,
                     .remove_blocked_by = remove.items,
@@ -1181,13 +1225,18 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             for (now.children) |c| if (!has(base.children, c)) {
                 const o = map.by_number.get(c) orelse continue;
                 const same = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
-                if (!same) try hubEdit(ctx, i, o.id, .{ .parent = .{ .set = h.id } });
+                if (same) continue;
+                changed = true;
+                if (!dry) try hubEdit(ctx, i, o.id, .{ .parent = .{ .set = h.id } });
             };
-            for (base.children) |c| if (!has(now.children, c)) {
+            for (orphaned.items) |c| {
                 const o = map.by_number.get(c) orelse continue;
                 const same = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
-                if (same) try hubEdit(ctx, i, o.id, .{ .parent = .clear });
-            };
+                if (!same) continue;
+                changed = true;
+                if (!dry) try hubEdit(ctx, i, o.id, .{ .parent = .clear });
+            }
+            return changed;
         }
 
         /// A change from a forge the hub may refuse (a cycle, say): then
@@ -1202,42 +1251,69 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         const Write = struct { kind: @FieldType(ic.Link, "kind"), number: u64, other: u64 };
 
+        /// Forgejo: one dependency is a blocker and a child alike, so one
+        /// there is the hub's either way. A child where the hub has that
+        /// child (a blocker imported, parented here since), else a blocker
+        /// where the hub has that blocker, else as it was. `moved`: not as
+        /// it was, for the snapshot.
+        fn asWanted(arena: Allocator, have: Sets, want: Sets, moved: *bool) !Sets {
+            var blocked: std.ArrayList(u64) = .empty;
+            var kids: std.ArrayList(u64) = .empty;
+            for ([_][]const u64{ have.blocked, have.children }, 0..) |set, k| for (set) |o| {
+                const child = if (has(want.children, o))
+                    true
+                else if (has(want.blocked, o)) false else k == 1;
+                if (child != (k == 1)) moved.* = true;
+                try (if (child) &kids else &blocked).append(arena, o);
+            };
+            return .{ .blocked = blocked.items, .children = kids.items };
+        }
+
         /// The hub's to forge `i`: removals first (a child moving to
-        /// another parent leaves the old one first), then additions.
+        /// another parent leaves the old one first), then additions. With
+        /// `dry_run`, listed in `links` and not sent, and without the
+        /// issues in `taken` (their changes there come in first). True:
+        /// the snapshot changed.
         fn relationsOut(
             ctx: *Ctx,
             i: usize,
             st: *state_mod.State,
             map: *const Numbering,
             seen: *std.AutoHashMapUnmanaged(u64, Sets),
+            taken: *const std.AutoHashMapUnmanaged(u64, void),
         ) Error!bool {
             const arena = ctx.arena;
-            const forge = ctx.self.targets[i].forge;
+            const t = ctx.self.targets[i];
+            const forge = t.forge;
+            const dry = ctx.options.dry_run;
             // Without sub-issues, children and blockers share dependencies.
             const shared = forge.repository().forge != .github;
             var removes: std.ArrayList(Write) = .empty;
             var adds: std.ArrayList(Write) = .empty;
             var result: std.AutoArrayHashMapUnmanaged(u64, Sets) = .empty;
+            var moved = false;
             var it = map.by_number.iterator();
             while (it.next()) |e| {
                 const number = e.key_ptr.*;
                 const h = e.value_ptr.*;
                 if (!ctx.canWrite(i, h.*) or !ctx.inScope(h.id)) continue;
+                if (taken.contains(number)) continue;
                 const want = try map.want(arena, h);
-                const have: Sets = if (seen.get(number)) |x| x else if (st.relationsOf(number)) |x|
+                const read: Sets = if (seen.get(number)) |x| x else if (st.relationsOf(number)) |x|
                     .{ .blocked = x.blocked_by, .children = x.children }
                 else blk: {
                     // Never read there (not listed since it was made, a
                     // listing of changes): read now what the hub wants.
                     if (want.blocked.len == 0 and want.children.len == 0) continue;
-                    const read = readRelations(ctx, i, number, null) catch |err| {
+                    const now = readRelations(ctx, i, number, null) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         try failure(ctx, i, number, err);
                         continue;
                     };
-                    try seen.put(arena, number, read);
-                    break :blk read;
+                    try seen.put(arena, number, now);
+                    break :blk now;
                 };
+                const have = if (shared) try asWanted(arena, read, want, &moved) else read;
                 try result.put(arena, number, have);
                 inline for (.{ .blocked_by, .child }) |kind| {
                     const w = if (kind == .blocked_by) want.blocked else want.children;
@@ -1254,7 +1330,6 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     for (hv) |o| if (!has(w, o)) {
                         const other = map.by_number.get(o) orelse continue;
                         if (!ctx.canWrite(i, other.*)) continue;
-                        if (shared and kind == .blocked_by and has(want.children, o)) continue;
                         try removes.append(arena, .{ .kind = kind, .number = number, .other = o });
                     };
                 }
@@ -1262,27 +1337,50 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             var wrote = false;
             for ([_][]const Write{ removes.items, adds.items }, 0..) |list, pass| for (list) |w| {
                 const add = pass == 1;
+                const l: LinkWrite = .{
+                    .target = t.name,
+                    .number = w.number,
+                    .other = w.other,
+                    .kind = w.kind,
+                    .add = add,
+                };
+                if (dry) {
+                    try ctx.links.append(arena, l);
+                    continue;
+                }
                 ic.WriteBudget.before(F, &ctx.budgets[i]) catch |err| {
                     try failure(ctx, i, w.number, err);
                     break;
                 };
-                forge.link(arena, .{
+                const sent = forge.link(arena, .{
                     .kind = w.kind,
                     .number = w.number,
                     .other = w.other,
                     .other_id = forgeId(ctx, i, st, w.other),
-                }, add) catch |err| {
+                }, add);
+                if (sent) |_| {} else |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try failure(ctx, i, w.number, err);
-                    continue;
-                };
+                    const problem = try arena.dupe(u8, forge.problem());
+                    if (!try linkThere(ctx, i, w, add, err)) {
+                        try ctx.failures.append(arena, .{
+                            .target = t.name,
+                            .number = w.number,
+                            .err = err,
+                            .problem = problem,
+                            // The forge's no to this link, not a login or network failure.
+                            .relation = refusal(err),
+                        });
+                        continue;
+                    }
+                }
+                try ctx.links.append(arena, l);
                 wrote = true;
                 const r = result.getPtr(w.number).?;
                 const set = if (w.kind == .blocked_by) &r.blocked else &r.children;
-                var l: std.ArrayList(u64) = .empty;
-                for (set.*) |o| if (o != w.other) try l.append(arena, o);
-                if (add) try l.append(arena, w.other);
-                set.* = l.items;
+                var kept: std.ArrayList(u64) = .empty;
+                for (set.*) |o| if (o != w.other) try kept.append(arena, o);
+                if (add) try kept.append(arena, w.other);
+                set.* = kept.items;
             };
             var ri = result.iterator();
             while (ri.next()) |e| {
@@ -1298,7 +1396,35 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .children = e.value_ptr.children,
                 });
             }
-            return wrote;
+            return wrote or moved;
+        }
+
+        /// A link write the forge refused may be done already: Forgejo
+        /// answers 500 to a dependency it has, GitHub 422 to a link it
+        /// has, both 404 to removing one they don't. Read it there.
+        fn linkThere(ctx: *Ctx, i: usize, w: Write, add: bool, err: anyerror) Error!bool {
+            if (!refusal(err)) return false;
+            const forge = ctx.self.targets[i].forge;
+            const now = blk: {
+                if (w.kind == .child) {
+                    const kids = forge.children(ctx.arena, w.number) catch |e| return unread(e);
+                    if (kids) |k| break :blk k;
+                }
+                break :blk forge.blockedBy(ctx.arena, w.number) catch |e| return unread(e);
+            };
+            return has(now, w.other) == add;
+        }
+
+        fn refusal(err: anyerror) bool {
+            return switch (err) {
+                error.Rejected, error.BadResponse, error.NotFound => true,
+                else => false,
+            };
+        }
+
+        fn unread(err: anyerror) Allocator.Error!bool {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return false;
         }
 
         fn updatedOf(remote: ?ic.Issue) i64 {
@@ -3884,6 +4010,138 @@ test "mirror: sub-issues and blockers; on Forgejo a parent depends on its child"
     try testing.expectEqual(@as(usize, 0), w.cb.get(ca).?.blockers.items.len);
     try testing.expect((try w.repo.find(w.arena, ids[2])).?.parent == null);
     _ = try w.run(.{});
+    try w.quiet();
+}
+
+test "mirror: Forgejo blockers imported, then parented here, keep their dependency" {
+    // 4748a2c: Forgejo answers 500 to a dependency it has; every run sent it again.
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(227);
+    w.cb.sub_issues = false;
+    const e = try w.cb.openBy("ada", "Epic", "");
+    const a = try w.cb.openBy("ada", "Step A", "");
+    const b = try w.cb.openBy("ada", "Step B", "");
+    try w.cb.get(e).?.blockers.appendSlice(w.cb.gpa, &.{ a, b });
+    _ = try w.run(.{});
+    try w.quiet();
+    var ids: [3][]const u8 = undefined;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        const num = World.numberOn(&w.cb, h).?;
+        ids[if (num == e) 0 else if (num == a) 1 else 2] = h.id;
+    }
+    try testing.expectEqual(@as(usize, 2), (try w.repo.find(w.arena, ids[0])).?.blocked_by.len);
+
+    // Parented here: the dependencies there are the children's already.
+    for (ids[1..]) |id| _ = try w.repo.edit(w.arena, id, .{ .parent = .{ .set = ids[0] } }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqualSlices(u64, &.{ a, b }, w.cb.get(e).?.blockers.items);
+    // The hub has both, and so has GitHub.
+    const ge = w.gh.get((try w.copy(&w.gh, ids[0])).number).?;
+    try testing.expectEqual(@as(usize, 2), ge.kids.items.len);
+    try testing.expectEqual(@as(usize, 2), ge.blockers.items.len);
+    try w.quiet();
+
+    // A leaves its parent here, still blocking it: the dependency stays.
+    _ = try w.repo.edit(w.arena, ids[1], .{ .parent = .clear }, .{});
+    try testing.expectEqual(@as(usize, 0), (try w.run(.{})).failures.len);
+    try testing.expectEqualSlices(u64, &.{ a, b }, w.cb.get(e).?.blockers.items);
+    try w.quiet();
+    // Read there again, the dependencies change nothing here.
+    w.cb.get(e).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), (try w.repo.find(w.arena, ids[0])).?.blocked_by.len);
+    try testing.expect((try w.repo.find(w.arena, ids[1])).?.parent == null);
+    try testing.expectEqualStrings(ids[0], (try w.repo.find(w.arena, ids[2])).?.parent.?);
+    try w.quiet();
+
+    // Deleted on Forgejo, B's dependency was its blocker and its parent.
+    const deps = &w.cb.get(e).?.blockers;
+    _ = deps.orderedRemove(std.mem.findScalar(u64, deps.items, b).?);
+    w.cb.get(e).?.updated += 5;
+    _ = try w.run(.{});
+    const unblocked = (try w.repo.find(w.arena, ids[0])).?;
+    try testing.expectEqual(@as(usize, 1), unblocked.blocked_by.len);
+    try testing.expect((try w.repo.find(w.arena, ids[2])).?.parent == null);
+    try testing.expectEqualSlices(u64, &.{a}, w.cb.get(e).?.blockers.items);
+    try testing.expectEqual(@as(usize, 1), ge.blockers.items.len);
+    try testing.expectEqual(@as(usize, 0), ge.kids.items.len);
+    try w.quiet();
+
+    // B back here, as blocker and child: a dry run lists the writes and
+    // sends none, and the run sends those.
+    _ = try w.repo.edit(w.arena, ids[0], .{ .add_blocked_by = &.{ids[2]} }, .{});
+    _ = try w.repo.edit(w.arena, ids[2], .{ .parent = .{ .set = ids[0] } }, .{});
+    const gw = w.gh.writes;
+    const cw = w.cb.writes;
+    const dry = try w.run(.{ .dry_run = true });
+    try testing.expectEqual(gw, w.gh.writes);
+    try testing.expectEqual(cw, w.cb.writes);
+    var on_cb: usize = 0;
+    for (dry.links) |l| if (std.mem.eql(u8, l.target, "codeberg")) {
+        on_cb += 1;
+        try testing.expectEqual(e, l.number);
+        try testing.expectEqual(b, l.other);
+        try testing.expect(l.add);
+    };
+    try testing.expectEqual(@as(usize, 1), on_cb);
+    try testing.expectEqual(@as(usize, 3), dry.links.len);
+    const real = try w.run(.{});
+    try testing.expectEqual(dry.links.len, real.links.len);
+    try testing.expectEqualSlices(u64, &.{ a, b }, w.cb.get(e).?.blockers.items);
+    try w.quiet();
+}
+
+test "mirror: a relation there already, or gone already, is done; a refused one fails alone" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(228);
+    const a = try w.gh.openBy("ada", "Epic", "");
+    const b = try w.gh.openBy("ada", "Blocked", "");
+    const c = try w.gh.openBy("ada", "Other", "");
+    try w.gh.get(b).?.blockers.append(w.gh.gpa, c);
+    _ = try w.run(.{});
+    try w.quiet();
+    var ids: [3][]const u8 = undefined;
+    for (try w.repo.loadAll(w.arena)) |h| {
+        const num = World.numberOn(&w.gh, h).?;
+        ids[if (num == a) 0 else if (num == b) 1 else 2] = h.id;
+    }
+    // On GitHub, unseen (its time and count unmoved), c's blocker became
+    // a's; here too. The snapshot says c: removing c and adding a both fail.
+    w.gh.get(b).?.blockers.items[0] = a;
+    _ = try w.repo.edit(w.arena, ids[1], .{
+        .add_blocked_by = &.{ids[0]},
+        .remove_blocked_by = &.{ids[2]},
+    }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqualSlices(u64, &.{a}, w.gh.get(b).?.blockers.items);
+    try w.quiet();
+
+    // A cycle made there: the hub refuses it, and the same run takes it
+    // off there.
+    try w.gh.get(a).?.blockers.append(w.gh.gpa, b);
+    w.gh.get(a).?.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), w.gh.get(a).?.blockers.items.len);
+    try w.quiet();
+
+    // GitHub refuses a sub-issue (its limit): only that fails, every run,
+    // and goes once it takes it.
+    w.gh.max_kids = 0;
+    _ = try w.repo.edit(w.arena, ids[2], .{ .parent = .{ .set = ids[0] } }, .{});
+    for (0..2) |_| {
+        const refused = try w.run(.{});
+        try testing.expectEqual(@as(usize, 1), refused.failures.len);
+        try testing.expect(refused.failures[0].relation);
+        try testing.expectEqual(error.Rejected, refused.failures[0].err);
+        try testing.expectEqual(@as(usize, 0), w.gh.get(a).?.kids.items.len);
+    }
+    w.gh.max_kids = null;
+    try testing.expectEqual(@as(usize, 0), (try w.run(.{})).failures.len);
+    try testing.expectEqualSlices(u64, &.{c}, w.gh.get(a).?.kids.items);
     try w.quiet();
 }
 

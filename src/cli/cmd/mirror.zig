@@ -163,6 +163,9 @@ pub fn onlyAll(
 }
 
 pub const exit_setup: u8 = 2;
+/// Only relations (blockers, sub-issues) a forge refused failed: the
+/// rest landed, and they are sent again next run. A hook may let it pass.
+pub const exit_relation: u8 = 3;
 
 pub const RunFlags = struct {
     dry_run: bool = false,
@@ -648,16 +651,17 @@ pub fn exitOf(result: issuez.mirror.run.Result) u8 {
         if (e == error.RateLimited or e == error.WriteBudget) return common.exit_tempfail;
         return common.exit_error;
     };
-    if (result.failures.len > 0) return common.exit_error;
+    for (result.failures) |f| if (!f.relation) return common.exit_error;
     for (result.pushed) |p| if (p.failures.len > 0) return common.exit_error;
     if (result.held.len > 0) return exit_setup;
+    if (result.failures.len > 0) return exit_relation;
     return common.exit_ok;
 }
 
 pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFlags) void {
     const w = ctx.out;
     var changed = result.held.len > 0 or result.failures.len > 0 or result.stopped != null or
-        result.milestones_linked > 0;
+        result.milestones_linked > 0 or result.links.len > 0;
     for (result.pulled) |p| {
         changed = changed or p.imported + p.applied + p.linked + p.transferred > 0;
     }
@@ -722,6 +726,16 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         w.print("{s}{f}:\n", .{ pre, p.repository }) catch {};
         cmd_export.printResult(ctx, p, flags.dry_run);
     }
+    for (result.links) |l| w.print("{s}{s}: #{d} {s} #{d}\n", .{
+        pre,
+        l.target,
+        l.number,
+        switch (l.kind) {
+            .blocked_by => if (l.add) "blocked by" else "no longer blocked by",
+            .child => if (l.add) "parent of" else "no longer parent of",
+        },
+        l.other,
+    }) catch {};
     for (result.held) |h| w.print(
         "held: {s} #{d}: {s} (more than mirrors.maxDeletes; --confirm lets them through)\n",
         .{ h.target, h.number, h.what },
@@ -731,7 +745,9 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         if (result.stopped) |e| if (f.err == e and f.number == null) continue;
         // A problem is " (resets at ...)" to follow the error, or its own words.
         const sep: []const u8 = if (f.problem.len == 0 or f.problem[0] == ' ') "" else ": ";
-        ctx.err.print("error: {s}: {s}{s}{s}\n", .{
+        if (f.relation) ctx.err.print("error: {s}: #{d}: a relation refused: {s}{s}{s}\n", .{
+            f.target, f.number orelse 0, @errorName(f.err), sep, f.problem,
+        }) catch {} else ctx.err.print("error: {s}: {s}{s}{s}\n", .{
             f.target, @errorName(f.err), sep, f.problem,
         }) catch {};
     }
@@ -754,7 +770,7 @@ pub fn resultFields(
     problem: ?[]const u8,
 ) json.Error!void {
     const result = run_result orelse {
-        for ([_][]const u8{ "pulled", "pushed", "held", "failures" }) |f| {
+        for ([_][]const u8{ "pulled", "pushed", "held", "failures", "links" }) |f| {
             try s.objectField(f);
             try s.beginArray();
             try s.endArray();
@@ -802,8 +818,16 @@ pub fn resultFields(
     try s.write(result.held);
     try s.objectField("failures");
     try s.beginArray();
-    for (result.failures) |f| try failureJson(s, "target", f.target, f.number, f.err, f.problem);
+    for (result.failures) |f| {
+        try s.beginObject();
+        try failureFields(s, "target", f.target, f.number, f.err, f.problem);
+        try s.objectField("relation");
+        try s.write(f.relation);
+        try s.endObject();
+    }
     try s.endArray();
+    try s.objectField("links");
+    try s.write(result.links);
     try s.objectField("milestones_linked");
     try s.write(result.milestones_linked);
     try s.objectField("current");
@@ -825,6 +849,18 @@ pub fn failureJson(
     problem: []const u8,
 ) json.Error!void {
     try s.beginObject();
+    try failureFields(s, key, value, number, err, problem);
+    try s.endObject();
+}
+
+fn failureFields(
+    s: *json.Stringify,
+    key: []const u8,
+    value: []const u8,
+    number: ?u64,
+    err: anyerror,
+    problem: []const u8,
+) json.Error!void {
     try s.objectField(key);
     try s.write(value);
     try s.objectField("number");
@@ -833,7 +869,6 @@ pub fn failureJson(
     try s.write(@errorName(err));
     try s.objectField("problem");
     try s.write(if (problem.len > 0) problem else null);
-    try s.endObject();
 }
 
 fn status(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
@@ -1245,4 +1280,27 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
         .transport = transport,
         .remote = false,
     });
+}
+
+test "exitOf: refused relations alone exit 3; any other failure 1" {
+    const Failure = issuez.mirror.run.Failure;
+    const relation: Failure = .{
+        .target = "codeberg",
+        .number = 5,
+        .err = error.Rejected,
+        .problem = "",
+        .relation = true,
+    };
+    var other = relation;
+    other.relation = false;
+    try std.testing.expectEqual(exit_relation, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{relation},
+    }));
+    try std.testing.expectEqual(common.exit_error, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{ relation, other },
+    }));
 }

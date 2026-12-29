@@ -98,8 +98,9 @@ pub const sync_help =
     \\   -h, --help          Show this help
     \\
     \\Exit status: 0 done; 1 something failed (what landed stays); 2 the
-    \\setup (no or untrusted mirrors, visibility) or held deletes; 75 try
-    \\again later (a rate limit, the write budget, another run). Made for
+    \\setup (no or untrusted mirrors, visibility) or held deletes; 3 only
+    \\relations a forge refused (sent again next run); 75 try again later
+    \\(a rate limit, the write budget, another run). Made for
     \\cron and CI too: a run that stops goes on with the next.
     \\
 ;

@@ -296,7 +296,7 @@ URL.
 | Milestones | as objects: name, description, due date, open or closed; renames follow |
 | Comments | new, edited, deleted |
 | Reactions | each person's own; the mirror's account shows an emoji where someone not on that forge reacted |
-| Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child |
+| Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child. Forgejo's dependencies come in as blockers, as there is no telling them apart; a parent set here later for one of them reuses that dependency, and the hub keeps both (another mirror gets the blocker and the sub-issue) |
 | Blockers | GitHub's and Forgejo's dependencies |
 | Images | uploaded to Forgejo; on GitHub, a link into the repository's LFS when the run's git remote is that repository, else a note; images on a forge become attachments here |
 | Closes by commits | a close by a commit whose `fixes #n` names another issue (numbers differ) is undone |
@@ -461,14 +461,20 @@ Cron isn't CI: that clone runs its mirrors with
 `git config issue.mirrorOnSync true` (or `--mirror <name>` in the line).
 A bare clone reads `.gitissuez` from `HEAD`. Exit status: 0 done; 1
 something failed (what landed stays); 2 the setup (no mirrors, untrusted,
-visibility) or held deletes; 75 try again later (rate limit, write budget,
-another run). `--json` gives the result as one JSON object, also when it
+visibility) or held deletes; 3 only relations failed: a blocker or
+sub-issue a forge refused (GitHub's limit of 100 sub-issues, say),
+everything else landed and the next run sends them again, so a hook can
+let 3 pass; 75 try again later (rate limit, write budget, another run).
+`--json` gives the result as one JSON object, also when it
 fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 `merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came
 in (`pulled`) and what went out (`pushed`, with each issue that failed),
 issues linked to the catalog milestone their milestone names
 (`milestones_linked`), issues an `--event` showed the mirror had seen (`current`), deletes held (`held`), forges that failed or couldn't run (`failures`:
-`target`, `error` such as `NotTrusted` or `Network`, `problem`), why the
+`target`, `number`, `error` such as `NotTrusted` or `Network`, `problem`,
+and `relation`, true for a relation a forge refused), the relations
+written, or with `--dry-run` to write (`links`: `target`, `number`,
+`other`, `kind` `blocked_by` or `child`, `add`), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
 `push`, `mirror` or `as_you`; else null), and the git remote's part
@@ -691,7 +697,7 @@ covers the forge the workflow runs on.
 | --- | --- |
 | `version` | the installed `git-issue` version |
 | `mode` | what the run did: `incremental`, `full`, `issue` or `none` |
-| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 75 try again later |
+| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 3 relations refused, 75 try again later |
 | `changed` | `true` when the run changed something here or on a forge |
 | `result` | `git issue sync --json`'s result |
 
