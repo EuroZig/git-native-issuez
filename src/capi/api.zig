@@ -755,6 +755,28 @@ pub const PushAction = enum(u32) {
     pub const c_prefix = "ISSUEZ_PUSH_";
 };
 
+pub const CompletionKind = enum(u32) {
+    unknown = 0,
+    /// "label:": a key, its value to follow
+    key,
+    label,
+    milestone,
+    assignee,
+    priority,
+    state,
+    workflow,
+    is,
+    parent,
+    /// the milestones filter's has: and no:
+    field,
+    /// the milestones filter's due:
+    due,
+    _,
+
+    pub const c_name = "issuez_completion_kind";
+    pub const c_prefix = "ISSUEZ_COMPLETION_";
+};
+
 // ─── Handles ───────────────────────────────────────────────────────────
 
 fn Handle(comptime name: []const u8) type {
@@ -778,6 +800,7 @@ pub const FsckReport = Handle("issuez_fsck_report");
 pub const PushVerdicts = Handle("issuez_push_verdicts");
 pub const PurgeResult = Handle("issuez_purge_result");
 pub const RepoConfig = Handle("issuez_repo_config");
+pub const Completion = Handle("issuez_completion");
 
 // ─── Records ───────────────────────────────────────────────────────────
 
@@ -1017,6 +1040,24 @@ pub const MilestoneInfo = extern struct {
     blocked: bool,
 
     pub const c_name = "issuez_milestone_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const CompletionItem = extern struct {
+    /// in place of the term: a whole term ("label:bug", "-@ada"), or a key ("label:")
+    text: Str,
+    /// what a list shows: the value ("bug"), the key; a parent's ID and title
+    display: Str,
+    /// issuez_completion_kind
+    kind: u32,
+    /// how many issues have it, a milestone's status; {"",0} for none
+    detail: Str,
+    /// higher is better; the items come best first
+    score: i32,
+    /// the typed characters' offsets into display: issuez_completion_position_at
+    position_count: usize,
+
+    pub const c_name = "issuez_completion_item";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -2274,6 +2315,74 @@ pub const items = [_]Item{
         fn (?*Repo, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
         &.{ "repo", "name", "out", "err" },
         "",
+    ),
+
+    .{ .section = .{
+        "Filter completion",
+        "What may come in place of the filter term at the cursor, as the terminal UI's " ++
+            "filter offers it: keys, and the values the issues and milestones have, ranked by " ++
+            "a fuzzy match of what is typed. A value with a blank can't be typed as one term: " ++
+            "a milestone or assignee is offered by its longest blank-free piece no other value " ++
+            "has, a label or state not at all.",
+    } },
+    .{ .type = CompletionKind },
+    .{ .type = CompletionItem },
+    .{ .handles = &.{Completion} },
+    f(
+        "issuez_complete_filter",
+        fn (?*Repo, Str, usize, usize, Can, ?*?*Completion, Err) callconv(.c) Code,
+        &.{ "repo", "text", "cursor", "limit", "cancel", "out", "err" },
+        "For an issue filter (a list, board or timeline view's): the term at cursor, a byte " ++
+            "offset into text (past the end: the end), with its leading -. limit 0: up to " ++
+            "ISSUEZ_FUZZY_MAX_CANDIDATES. is:unpushed and is:quarantined count no issues " ++
+            "here.",
+    ),
+    f(
+        "issuez_complete_milestone_filter",
+        fn (?*Repo, Str, usize, usize, Can, ?*?*Completion, Err) callconv(.c) Code,
+        &.{ "repo", "text", "cursor", "limit", "cancel", "out", "err" },
+        "For a milestones view's filter (is:, has:, no:, due:, names). As " ++
+            "issuez_complete_filter.",
+    ),
+    f(
+        "issuez_completion_start",
+        fn (?*const Completion) callconv(.c) usize,
+        &.{"c"},
+        "The term's first byte in the text: what an item's text replaces, up to " ++
+            "issuez_completion_end. Equal to it for an empty term.",
+    ),
+    f("issuez_completion_end", fn (?*const Completion) callconv(.c) usize, &.{"c"}, ""),
+    f("issuez_completion_len", fn (?*const Completion) callconv(.c) usize, &.{"c"}, ""),
+    f(
+        "issuez_completion_at",
+        fn (?*const Completion, usize) callconv(.c) ?*const CompletionItem,
+        &.{ "c", "i" },
+        "Best first. NULL out of range.",
+    ),
+    f(
+        "issuez_completion_position_at",
+        fn (?*const Completion, usize, usize) callconv(.c) u32,
+        &.{ "c", "i", "k" },
+        "Item i's k-th typed character: a byte offset into its display. UINT32_MAX out of " ++
+            "range.",
+    ),
+    f("issuez_completion_free", fn (?*Completion) callconv(.c) void, &.{"c"}, ""),
+    .{ .raw =
+    \\/* issuez_fuzzy_match: longer queries and candidates match nothing; the
+    \\   completions look at this many candidates at most. */
+    \\#define ISSUEZ_FUZZY_MAX_QUERY 32
+    \\#define ISSUEZ_FUZZY_MAX_CANDIDATE 256
+    \\#define ISSUEZ_FUZZY_MAX_CANDIDATES 1024
+    },
+    f(
+        "issuez_fuzzy_match",
+        fn (Str, Str, ?*i32, ?[*]u32, ?*usize) callconv(.c) bool,
+        &.{ "query", "candidate", "score", "positions", "position_count" },
+        "Whether query's characters are in candidate in order, ASCII letters in any case, " ++
+            "other bytes as they are; the best match's score (higher is better: at the start, " ++
+            "at word starts, in runs) and the byte offsets in candidate of the query's " ++
+            "characters. positions: NULL or room for ISSUEZ_FUZZY_MAX_QUERY. An empty query " ++
+            "matches, with score 0.",
     ),
 
     .{ .section = .{

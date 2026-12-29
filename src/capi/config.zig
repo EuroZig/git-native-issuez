@@ -694,3 +694,122 @@ fn milestonesOf(c: *Call, view: rc.View.Milestones) ![]const issuez.milestone.Mi
     }
     return out.items;
 }
+
+// ─── Completing a filter ───────────────────────────────────────────────
+
+const ItemObj = extern struct {
+    public: api.CompletionItem,
+    positions: [*]const u16,
+};
+
+pub const CompletionObj = struct {
+    arena: *std.heap.ArenaAllocator,
+    start: usize,
+    end: usize,
+    items: []const ItemObj,
+};
+
+fn completionObj(a: Allocator, done: issuez.filter.Completion) !CompletionObj {
+    const items = try a.alloc(ItemObj, done.items.len);
+    for (done.items, items) |it, *o| o.* = .{
+        .public = .{
+            .text = try rt.dupeZ(a, it.text),
+            .display = try rt.dupeZ(a, it.display),
+            .kind = @backingInt(rt.mirrored(api.CompletionKind, it.kind)),
+            .detail = try rt.dupeZ(a, it.detail),
+            .score = it.score,
+            .position_count = it.positions.len,
+        },
+        .positions = (try a.dupe(u16, it.positions)).ptr,
+    };
+    return .{ .arena = undefined, .start = done.start, .end = done.end, .items = items };
+}
+
+fn limitOf(limit: usize) usize {
+    return if (limit == 0) issuez.fuzzy.max_candidates else limit;
+}
+
+pub fn issuez_complete_filter(
+    repo: ?*api.Repo,
+    text: Str,
+    cursor: usize,
+    limit: usize,
+    cancel: ?*api.Cancel,
+    out: ?*?*api.Completion,
+    err: Err,
+) callconv(.c) Code {
+    const o = out orelse return rt.badArgument(err, "out is NULL");
+    var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
+    defer c.end();
+    const a = c.arena();
+    var skipped: std.ArrayList([]const u8) = .empty;
+    const all = read.loadEvery(&c, &skipped) catch |e| return c.fail(err, e);
+    const proj = c.catalog().project(a, all, .{}) catch |e| return c.fail(err, e);
+    const done = issuez.filter.complete(
+        a,
+        .{ .proj = &proj },
+        text.slice(),
+        cursor,
+        limitOf(limit),
+    ) catch |e| return c.fail(err, e);
+    return rt.give(o, rt.owned(CompletionObj, completionObj, .{done}), err);
+}
+
+pub fn issuez_complete_milestone_filter(
+    repo: ?*api.Repo,
+    text: Str,
+    cursor: usize,
+    limit: usize,
+    cancel: ?*api.Cancel,
+    out: ?*?*api.Completion,
+    err: Err,
+) callconv(.c) Code {
+    const o = out orelse return rt.badArgument(err, "out is NULL");
+    var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
+    defer c.end();
+    const a = c.arena();
+    const all = c.catalog().list(a) catch |e| return c.fail(err, e);
+    const done = issuez.milestone_filter.complete(
+        a,
+        all,
+        text.slice(),
+        cursor,
+        limitOf(limit),
+    ) catch |e| return c.fail(err, e);
+    return rt.give(o, rt.owned(CompletionObj, completionObj, .{done}), err);
+}
+
+const CompletionReads = rt.Reads(api.Completion, CompletionObj);
+pub const issuez_completion_start = CompletionReads.field("start");
+pub const issuez_completion_end = CompletionReads.field("end");
+pub const issuez_completion_len = CompletionReads.count("items");
+pub const issuez_completion_at = CompletionReads.publicAt("items");
+pub const issuez_completion_free = CompletionReads.free();
+
+pub fn issuez_completion_position_at(
+    c: ?*const api.Completion,
+    i: usize,
+    k: usize,
+) callconv(.c) u32 {
+    const none = std.math.maxInt(u32);
+    const done = rt.obj(CompletionObj, c) orelse return none;
+    if (i >= done.items.len) return none;
+    const it = done.items[i];
+    return if (k < it.public.position_count) it.positions[k] else none;
+}
+
+pub fn issuez_fuzzy_match(
+    query: Str,
+    candidate: Str,
+    score: ?*i32,
+    positions: ?[*]u32,
+    position_count: ?*usize,
+) callconv(.c) bool {
+    const m = issuez.fuzzy.match(query.slice(), candidate.slice()) orelse return false;
+    if (score) |s| s.* = m.score;
+    if (positions) |p| for (m.positions(), 0..) |x, k| {
+        p[k] = x;
+    };
+    if (position_count) |n| n.* = m.len;
+    return true;
+}

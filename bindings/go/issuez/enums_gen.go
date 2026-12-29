@@ -30,6 +30,35 @@ func (v ChangeKind) String() string {
 	return "ChangeKind(" + strconv.Itoa(int(v)) + ")"
 }
 
+// String is the value's name, "key" for CompletionKey.
+func (v CompletionKind) String() string {
+	switch v {
+	case CompletionKey:
+		return "key"
+	case CompletionLabel:
+		return "label"
+	case CompletionMilestone:
+		return "milestone"
+	case CompletionAssignee:
+		return "assignee"
+	case CompletionPriority:
+		return "priority"
+	case CompletionState:
+		return "state"
+	case CompletionWorkflow:
+		return "workflow"
+	case CompletionIs:
+		return "is"
+	case CompletionParent:
+		return "parent"
+	case CompletionField:
+		return "field"
+	case CompletionDue:
+		return "due"
+	}
+	return "CompletionKind(" + strconv.Itoa(int(v)) + ")"
+}
+
 // String is the value's name, "default_mirror" for ConfigDefaultMirror.
 func (v ConfigSetting) String() string {
 	switch v {

@@ -1504,6 +1504,101 @@ issuez_code issuez_repo_config_remove_view(
     issuez_repo *repo, issuez_str name, issuez_repo_config **out, issuez_error **err);
 
 
+/* ---------------------------------------- Filter completion -------------------------------- */
+/*
+ * What may come in place of the filter term at the cursor, as the terminal UI's
+ * filter offers it: keys, and the values the issues and milestones have, ranked
+ * by a fuzzy match of what is typed. A value with a blank can't be typed as one
+ * term: a milestone or assignee is offered by its longest blank-free piece no
+ * other value has, a label or state not at all.
+ */
+
+typedef enum issuez_completion_kind {
+    ISSUEZ_COMPLETION_UNKNOWN = 0,
+    ISSUEZ_COMPLETION_KEY = 1, /* "label:": a key, its value to follow */
+    ISSUEZ_COMPLETION_LABEL = 2,
+    ISSUEZ_COMPLETION_MILESTONE = 3,
+    ISSUEZ_COMPLETION_ASSIGNEE = 4,
+    ISSUEZ_COMPLETION_PRIORITY = 5,
+    ISSUEZ_COMPLETION_STATE = 6,
+    ISSUEZ_COMPLETION_WORKFLOW = 7,
+    ISSUEZ_COMPLETION_IS = 8,
+    ISSUEZ_COMPLETION_PARENT = 9,
+    ISSUEZ_COMPLETION_FIELD = 10, /* the milestones filter's has: and no: */
+    ISSUEZ_COMPLETION_DUE = 11, /* the milestones filter's due: */
+} issuez_completion_kind;
+
+typedef struct issuez_completion_item {
+    /* in place of the term: a whole term ("label:bug", "-@ada"), or a key ("label:") */
+    issuez_str text;
+    issuez_str display; /* what a list shows: the value ("bug"), the key; a parent's ID and title */
+    uint32_t kind; /* issuez_completion_kind */
+    issuez_str detail; /* how many issues have it, a milestone's status; {"",0} for none */
+    int32_t score; /* higher is better; the items come best first */
+    /* the typed characters' offsets into display: issuez_completion_position_at */
+    size_t position_count;
+} issuez_completion_item;
+
+typedef struct issuez_completion issuez_completion;
+
+/*
+ * For an issue filter (a list, board or timeline view's): the term at cursor, a
+ * byte offset into text (past the end: the end), with its leading -. limit 0:
+ * up to ISSUEZ_FUZZY_MAX_CANDIDATES. is:unpushed and is:quarantined count no
+ * issues here.
+ */
+issuez_code issuez_complete_filter(issuez_repo *repo, issuez_str text, size_t cursor, size_t limit,
+                                   issuez_cancel *cancel, issuez_completion **out,
+                                   issuez_error **err);
+
+/*
+ * For a milestones view's filter (is:, has:, no:, due:, names). As
+ * issuez_complete_filter.
+ */
+issuez_code issuez_complete_milestone_filter(
+    issuez_repo *repo, issuez_str text, size_t cursor, size_t limit, issuez_cancel *cancel,
+    issuez_completion **out, issuez_error **err);
+
+/*
+ * The term's first byte in the text: what an item's text replaces, up to
+ * issuez_completion_end. Equal to it for an empty term.
+ */
+size_t issuez_completion_start(const issuez_completion *c);
+
+size_t issuez_completion_end(const issuez_completion *c);
+
+size_t issuez_completion_len(const issuez_completion *c);
+
+/*
+ * Best first. NULL out of range.
+ */
+const issuez_completion_item *issuez_completion_at(const issuez_completion *c, size_t i);
+
+/*
+ * Item i's k-th typed character: a byte offset into its display. UINT32_MAX out
+ * of range.
+ */
+uint32_t issuez_completion_position_at(const issuez_completion *c, size_t i, size_t k);
+
+void issuez_completion_free(issuez_completion *c);
+
+/* issuez_fuzzy_match: longer queries and candidates match nothing; the
+   completions look at this many candidates at most. */
+#define ISSUEZ_FUZZY_MAX_QUERY 32
+#define ISSUEZ_FUZZY_MAX_CANDIDATE 256
+#define ISSUEZ_FUZZY_MAX_CANDIDATES 1024
+
+/*
+ * Whether query's characters are in candidate in order, ASCII letters in any
+ * case, other bytes as they are; the best match's score (higher is better: at
+ * the start, at word starts, in runs) and the byte offsets in candidate of the
+ * query's characters. positions: NULL or room for ISSUEZ_FUZZY_MAX_QUERY. An
+ * empty query matches, with score 0.
+ */
+bool issuez_fuzzy_match(issuez_str query, issuez_str candidate, int32_t *score, uint32_t *positions,
+                        size_t *position_count);
+
+
 /* ---------------------------------------- Fsck --------------------------------------------- */
 /*
  * Checking the issue data, as git issue fsck does: upstream fsck's checks on

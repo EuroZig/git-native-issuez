@@ -115,6 +115,11 @@ var handWritten = map[string]map[string]string{
 		"commit": "Revision.Commit", "author": "Revision.Author", "at": "Revision.At",
 		"kind": "Revision.Kind", "text": "Revision.Text (Previous from the one before)",
 	},
+	"issuez_completion_item": {
+		"text": "CompletionItem.Text", "display": "CompletionItem.Display",
+		"kind": "CompletionItem.Kind", "detail": "CompletionItem.Detail",
+		"score": "CompletionItem.Score", "position_count": "CompletionItem.Positions",
+	},
 	"issuez_push_verdict": {
 		"ref": "PushVerdict.Ref", "kind": "PushVerdict.Kind", "id": "PushVerdict.ID",
 		"action": "PushVerdict.Action", "accept": "PushVerdict.Accept",

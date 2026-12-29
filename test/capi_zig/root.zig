@@ -17,6 +17,7 @@ test {
     _ = @import("issue_write_test.zig");
     _ = @import("milestone_test.zig");
     _ = @import("config_test.zig");
+    _ = @import("completion_test.zig");
     _ = @import("push_check_test.zig");
     _ = @import("purge_test.zig");
     _ = @import("attachment_test.zig");
