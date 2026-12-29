@@ -10,6 +10,7 @@
 //! `blocked`, `open`, `done`; `has:` and `no:` take `due` and
 //! `description`; `due:<D`, `due:>D` and `due:D` compare with a date. A
 //! term with a value it doesn't know is false, and `problem` says so.
+//! `complete` offers what may come at the cursor.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -383,6 +384,143 @@ fn fracOrder(a: schedule.Summary, b: schedule.Summary) std.math.Order {
     return std.math.order(x, y);
 }
 
+/// What may come in place of the term at `cursor` in the filter `text`,
+/// as `filter.complete`: the keys (`is:`, `has:`, `no:`, `due:`) and,
+/// once something is typed, the milestones' names as words (by a piece
+/// without a blank, `filter.writable`); after a key, its values: `due:`
+/// the dates milestones are due, keeping a `<` or `>`.
+pub fn complete(
+    arena: Allocator,
+    milestones: []const Milestone,
+    text: []const u8,
+    cursor: usize,
+    limit: usize,
+) Allocator.Error!filter.Completion {
+    const range = filter.termAt(text, cursor);
+    const term = text[range.start..range.end];
+    var tok = term;
+    const negate = tok.len > 0 and tok[0] == '-';
+    if (negate) tok = tok[1..];
+    var key: Term.Key = .word;
+    var value = tok;
+    if (std.mem.findScalar(u8, tok, ':')) |colon| {
+        for ([_]Term.Key{ .is, .has, .no, .due }) |k| {
+            if (std.ascii.eqlIgnoreCase(tok[0..colon], @tagName(k))) {
+                key = k;
+                value = tok[colon + 1 ..];
+            }
+        }
+    }
+    const print = std.fmt.allocPrint;
+    var o: filter.Offers = .{ .arena = arena };
+    const counted = Count{ .milestones = milestones };
+    switch (key) {
+        .word => {
+            const keys = [_]struct { []const u8, []const u8 }{
+                .{ "is:", "overdue, at-risk, ..." },
+                .{ "has:", "due, description" },
+                .{ "no:", "due, description" },
+                .{ "due:", "<date, >date or date" },
+            };
+            for (keys, 0..) |k, n| try o.add(k[0], @intCast(keys.len - n), .{
+                .kind = .key,
+                .text = k[0],
+                .note = k[1],
+            });
+            if (value.len > 0) {
+                const names = try arena.alloc([]const u8, @min(milestones.len, max_completed));
+                for (names, milestones[0..names.len]) |*n, m| n.* = m.name;
+                for (names, milestones[0..names.len]) |name, m| {
+                    const typed = filter.writable(name, true, names) orelse continue;
+                    try o.add(name, 2 - @as(u32, @min(@backingInt(m.status), 2)), .{
+                        .kind = .milestone,
+                        .text = typed,
+                        .note = @tagName(m.status),
+                    });
+                }
+            }
+        },
+        .is => for (is_shown) |v| {
+            const n = counted.of(v[0]);
+            try o.add(v[0], n orelse 0, .{
+                .kind = .is,
+                .text = try print(arena, "is:{s}", .{v[0]}),
+                .note = v[1],
+                .count = n,
+                .unit = "milestone",
+            });
+        },
+        .has, .no => for (has_values) |v| {
+            var n: u32 = 0;
+            for (milestones) |m| {
+                const has = if (std.mem.eql(u8, v, "due")) m.due != null else m.description.len > 0;
+                if (has == (key == .has)) n += 1;
+            }
+            try o.add(v, n, .{
+                .kind = .field,
+                .text = try print(arena, "{t}:{s}", .{ key, v }),
+                .count = n,
+                .unit = "milestone",
+            });
+        },
+        .due => {
+            const op: []const u8 = if (value.len > 0 and (value[0] == '<' or value[0] == '>'))
+                value[0..1]
+            else
+                "";
+            var tally: filter.Tally = .{};
+            for (milestones) |m| {
+                const d = m.due orelse continue;
+                _ = try tally.add(arena, try print(arena, "{s}{f}", .{ op, d }), 1);
+            }
+            for (tally.map.keys(), tally.map.values()) |date, e| try o.add(date, e.count, .{
+                .kind = .due,
+                .text = try print(arena, "due:{s}", .{date}),
+                .count = e.count,
+                .unit = "milestone",
+            });
+        },
+    }
+    const same = if (key == .word)
+        tok
+    else
+        try print(arena, "{t}:{s}", .{ key, value });
+    return o.finish(range, term, same, negate, value, limit);
+}
+
+/// The names `complete` takes of a catalog: the rest are left out.
+const max_completed = 1024;
+
+/// `is:`'s values `complete` offers, without the other spellings.
+const is_shown = [_]struct { []const u8, []const u8 }{
+    .{ "overdue", "past the due date" },
+    .{ "at-risk", "behind schedule" },
+    .{ "on-track", "on schedule" },
+    .{ "empty", "no issues" },
+    .{ "blocked", "an issue blocked" },
+    .{ "open", "" },
+    .{ "done", "completed" },
+};
+
+/// What `complete` can count without the issues: the statuses.
+const Count = struct {
+    milestones: []const Milestone,
+
+    fn of(c: Count, v: []const u8) ?u32 {
+        const status: fields_fmt.MilestoneStatus = if (std.mem.eql(u8, v, "open"))
+            .open
+        else if (std.mem.eql(u8, v, "done"))
+            .completed
+        else
+            return null;
+        var n: u32 = 0;
+        for (c.milestones) |m| if (m.status == status) {
+            n += 1;
+        };
+        return n;
+    }
+};
+
 const testing = std.testing;
 
 /// Four milestones and the summaries the tests need.
@@ -527,4 +665,47 @@ test hint {
     try testing.expectEqualStrings("no milestone has si:overdue, did you mean is:overdue?", said);
     // A value the key doesn't take, a word one has, a plain word, a key.
     try testing.expect(hint(&buf, &fx.milestones, "si:late du:2026-12-01 zeta is:open") == null);
+}
+
+test complete {
+    var fx: Fixture = undefined;
+    fx.init();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const texts = struct {
+        fn f(al: Allocator, ms: []const Milestone, text: []const u8, cursor: usize) ![]const u8 {
+            const c = try complete(al, ms, text, cursor, 8);
+            var out: std.ArrayList(u8) = .empty;
+            for (c.items, 0..) |it, n| {
+                if (n > 0) try out.append(al, ' ');
+                try out.appendSlice(al, it.text);
+            }
+            return out.items;
+        }
+    }.f;
+    const ms = &fx.milestones;
+    try testing.expectEqualStrings("is: has: no: due:", try texts(a, ms, "", 0));
+    // Names as words, open ones first; keys that match too.
+    try testing.expectEqualStrings("Alpha", try texts(a, ms, "alp", 3));
+    try testing.expectEqualStrings("-Delta -due:", try texts(a, ms, "-de", 3));
+    try testing.expectEqualStrings(
+        "is:open is:on-track is:overdue is:done is:blocked",
+        try texts(a, ms, "is:o", 4),
+    );
+    try testing.expectEqualStrings("no:description no:due", try texts(a, ms, "no:", 3));
+    const has = try complete(a, ms, "x has:d", 7, 8);
+    try testing.expectEqual(@as(usize, 2), has.start);
+    try testing.expectEqualStrings("has:due", has.items[0].text);
+    try testing.expectEqualStrings("3 milestones", has.items[0].detail);
+    try testing.expectEqual(filter.Completion.Kind.field, has.items[0].kind);
+    // Dates milestones are due, the operator kept.
+    try testing.expectEqualStrings(
+        "due:<2026-10-01 due:<2026-11-01 due:<2026-12-01",
+        try texts(a, ms, "due:<", 5),
+    );
+    try testing.expectEqualStrings("", try texts(a, ms, "is:overdue", 10));
+    try testing.expectEqualStrings("", try texts(a, ms, "zzz", 3));
+    const open = try complete(a, ms, "is:op", 5, 8);
+    try testing.expectEqualStrings("3 milestones", open.items[0].detail);
 }

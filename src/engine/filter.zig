@@ -12,7 +12,8 @@
 //! prefix), and `is:` with `blocked`, `child`, `root`, `parent`,
 //! `unassigned`, `conflict`, `problem`, `unpushed`, `quarantined`, `open`
 //! and `done` (or `closed`). A term with a value it doesn't know is
-//! false, and `problem` says so.
+//! false, and `problem` says so. `complete` offers what may come in
+//! place of the term at the cursor, the values issues have.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,6 +25,8 @@ const Priority = @import("../format/core.zig").Priority;
 const Issue = @import("../model/issue.zig").Issue;
 const Projection = @import("projection.zig").Projection;
 const Id = @import("store.zig").Id;
+const fuzzy = @import("fuzzy.zig");
+const shortId = @import("../format/uuid.zig").shortId;
 
 /// What a filter reads: the projection over the issues (`Catalog.project`,
 /// `store.Snapshot`), and what a remote doesn't have.
@@ -258,26 +261,31 @@ fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
             term.key = .assignee;
             term.value = tok[1..];
         } else if (std.mem.findScalar(u8, tok, ':')) |colon| {
-            const k = tok[0..colon];
-            const map = [_]struct { []const u8, Term.Key }{
-                .{ "label", .label },         .{ "l", .label },
-                .{ "assignee", .assignee },   .{ "a", .assignee },
-                .{ "priority", .priority },   .{ "p", .priority },
-                .{ "state", .state },         .{ "s", .state },
-                .{ "workflow", .workflow },   .{ "w", .workflow },
-                .{ "milestone", .milestone }, .{ "m", .milestone },
-                .{ "parent", .parent },       .{ "is", .is },
-            };
-            for (map) |entry| if (std.ascii.eqlIgnoreCase(k, entry[0])) {
-                term.key = entry[1];
+            if (keyOf(tok[0..colon])) |k| {
+                term.key = k;
                 term.value = tok[colon + 1 ..];
-                break;
-            };
+            }
         }
         out[n] = term;
         n += 1;
     }
     return out[0..n];
+}
+
+const key_names = [_]struct { []const u8, Term.Key }{
+    .{ "label", .label },         .{ "l", .label },
+    .{ "assignee", .assignee },   .{ "a", .assignee },
+    .{ "priority", .priority },   .{ "p", .priority },
+    .{ "state", .state },         .{ "s", .state },
+    .{ "workflow", .workflow },   .{ "w", .workflow },
+    .{ "milestone", .milestone }, .{ "m", .milestone },
+    .{ "parent", .parent },       .{ "is", .is },
+};
+
+/// The key a term's text before its colon names, in any case.
+fn keyOf(name: []const u8) ?Term.Key {
+    for (key_names) |entry| if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
+    return null;
 }
 
 /// Whether the filter text asks what a remote has (`is:unpushed`,
@@ -833,6 +841,380 @@ pub fn board(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const C
     return out;
 }
 
+// ─── Completion ────────────────────────────────────────────────────────
+
+/// What may come in place of the term the cursor is in, best first.
+pub const Completion = struct {
+    /// The term's bytes in the text, what an item replaces: the cursor's
+    /// term as `parseTerms` splits the text, empty between two blanks.
+    start: usize = 0,
+    end: usize = 0,
+    items: []const Item = &.{},
+
+    pub const Kind = enum {
+        /// `label:`: a key, a value to follow.
+        key,
+        label,
+        milestone,
+        assignee,
+        priority,
+        state,
+        workflow,
+        is,
+        parent,
+        /// The milestones view's `has:` and `no:`.
+        field,
+        /// The milestones view's `due:`.
+        due,
+    };
+
+    pub const Item = struct {
+        /// In place of the term: a whole term (`label:bug`, `-@ada`), or a
+        /// key (`label:`) for its value to follow.
+        text: []const u8,
+        /// What a list shows: the value (`bug`), the key (`label:`); for
+        /// a parent, its ID and title.
+        display: []const u8,
+        kind: Kind,
+        /// How many issues have it, a milestone's status; "" for none.
+        detail: []const u8,
+        score: i32,
+        /// Byte offsets into `display` of the typed characters.
+        positions: []const u16,
+
+        /// A whole term: a space goes after it.
+        pub fn whole(it: Item) bool {
+            return it.kind != .key;
+        }
+    };
+};
+
+/// Internal: the cursor's term in the text, as `parseTerms` splits it:
+/// from the blank before it to the one after.
+pub fn termAt(text: []const u8, cursor: usize) Range {
+    const blank = struct {
+        fn f(c: u8) bool {
+            return c == ' ' or c == '\t';
+        }
+    }.f;
+    const at = @min(cursor, text.len);
+    var start = at;
+    while (start > 0 and !blank(text[start - 1])) start -= 1;
+    var end = at;
+    while (end < text.len and !blank(text[end])) end += 1;
+    return .{ .start = start, .end = end };
+}
+
+/// Internal: what a completion offers, collected, then ranked by `finish`.
+pub const Offers = struct {
+    arena: Allocator,
+    cands: std.ArrayList(fuzzy.Candidate) = .empty,
+    infos: std.ArrayList(Info) = .empty,
+
+    pub const Info = struct {
+        kind: Completion.Kind,
+        /// The term, without a `-`.
+        text: []const u8,
+        note: []const u8 = "",
+        /// Shown after the note: `3 issues`.
+        count: ?u32 = null,
+        unit: []const u8 = "issue",
+    };
+
+    /// Over `fuzzy.max_candidates`, it is left out.
+    pub fn add(o: *Offers, display: []const u8, weight: u32, info: Info) Allocator.Error!void {
+        if (o.cands.items.len >= fuzzy.max_candidates) return;
+        try o.cands.append(o.arena, .{ .text = display, .weight = weight });
+        try o.infos.append(o.arena, info);
+    }
+
+    /// The best `limit` of them for `query`, negated with `negate`; not
+    /// the term as it is, nor as `same` writes it (`p:high` as
+    /// `priority:high`).
+    pub fn finish(
+        o: *Offers,
+        range: Range,
+        term: []const u8,
+        same: []const u8,
+        negate: bool,
+        query: []const u8,
+        limit: usize,
+    ) Allocator.Error!Completion {
+        const a = o.arena;
+        const ranked = try fuzzy.rank(a, query, o.cands.items, fuzzy.max_candidates);
+        var items: std.ArrayList(Completion.Item) = .empty;
+        for (ranked) |r| {
+            if (items.items.len >= limit) break;
+            const info = o.infos.items[r.index];
+            const text = if (negate) try std.mem.concat(a, u8, &.{ "-", info.text }) else info.text;
+            const plain = if (negate) text[1..] else text;
+            const eq = std.ascii.eqlIgnoreCase;
+            if (eq(text, term) or eq(plain, same)) continue;
+            const detail = if (info.count) |n| try std.fmt.allocPrint(a, "{s}{s}{d} {s}{s}", .{
+                info.note,
+                if (info.note.len > 0) ", " else "",
+                n,
+                info.unit,
+                if (n == 1) "" else "s",
+            }) else info.note;
+            try items.append(a, .{
+                .text = text,
+                .display = o.cands.items[r.index].text,
+                .kind = info.kind,
+                .detail = detail,
+                .score = r.match.score,
+                .positions = try a.dupe(u16, r.match.positions()),
+            });
+        }
+        return .{ .start = range.start, .end = range.end, .items = items.items };
+    }
+};
+
+/// Internal: names counted in the order first seen, at most
+/// `fuzzy.max_candidates` of them.
+pub const Tally = struct {
+    map: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+
+    pub const Entry = struct {
+        count: u32 = 0,
+        status: ?fields_fmt.MilestoneStatus = null,
+    };
+
+    /// Null when there are too many already.
+    pub fn add(t: *Tally, a: Allocator, name: []const u8, n: u32) Allocator.Error!?*Entry {
+        if (t.map.getPtr(name)) |e| {
+            e.count += n;
+            return e;
+        }
+        if (t.map.count() >= fuzzy.max_candidates) return null;
+        try t.map.put(a, name, .{ .count = n });
+        return t.map.getPtr(name);
+    }
+};
+
+/// Internal: what can be typed of a value as one term: the value without
+/// a blank; else, for a key that takes part of one (`milestone:`, a
+/// word), its longest blank-free piece no other of `others` has, or its
+/// longest; null for a key that takes all of it (`label:`).
+pub fn writable(value: []const u8, part: bool, others: []const []const u8) ?[]const u8 {
+    if (std.mem.findAny(u8, value, " \t") == null) return value;
+    if (!part) return null;
+    var best: []const u8 = "";
+    var best_unique = false;
+    var it = std.mem.tokenizeAny(u8, value, " \t");
+    while (it.next()) |piece| {
+        const unique = for (others) |o| {
+            if (o.ptr != value.ptr and containsIgnoreCase(o, piece)) break false;
+        } else true;
+        const better = if (unique != best_unique) unique else piece.len > best.len;
+        if (better or best.len == 0) {
+            best = piece;
+            best_unique = unique;
+        }
+    }
+    return if (best.len > 0) best else null;
+}
+
+const max_parent_title = 120;
+
+/// What may come in place of the term at `cursor` in the filter `text`:
+/// at most `limit` items, from at most `fuzzy.max_candidates` candidates.
+/// A term without a key yet offers the keys and, once something is typed,
+/// the labels and milestones as whole terms (`label:bug`); `key:value`
+/// (`l:` and `@` too) the key's values, all of them by how many issues
+/// have each while the value is empty. Milestones: the catalog's open
+/// ones, then completed ones, then the names issues have as text;
+/// retired ones only as issues have them. A value with a blank can't be
+/// typed as one term: a milestone or assignee by its longest piece no
+/// other has (`writable`), a label or state not at all. A leading `-`
+/// stays. The term as typed is no item.
+pub fn complete(
+    arena: Allocator,
+    snap: Source,
+    text: []const u8,
+    cursor: usize,
+    limit: usize,
+) Allocator.Error!Completion {
+    const range = termAt(text, cursor);
+    const term = text[range.start..range.end];
+    var tok = term;
+    const negate = tok.len > 0 and tok[0] == '-';
+    if (negate) tok = tok[1..];
+    var key: ?Term.Key = null;
+    var value = tok;
+    if (tok.len > 0 and tok[0] == '@') {
+        key = .assignee;
+        value = tok[1..];
+    } else if (std.mem.findScalar(u8, tok, ':')) |colon| if (keyOf(tok[0..colon])) |k| {
+        key = k;
+        value = tok[colon + 1 ..];
+    };
+    var o: Offers = .{ .arena = arena };
+    var same = tok;
+    if (key) |k| {
+        try offerValues(&o, snap, k);
+        same = try std.mem.concat(arena, u8, &.{ prefixOf(k), value });
+    } else {
+        try offerKeys(&o);
+        if (value.len > 0) {
+            try offerValues(&o, snap, .label);
+            try offerValues(&o, snap, .milestone);
+        }
+    }
+    return o.finish(range, term, same, negate, value, limit);
+}
+
+/// What a whole term of `key` starts with.
+fn prefixOf(key: Term.Key) []const u8 {
+    return switch (key) {
+        .label => "label:",
+        .milestone => "milestone:",
+        .assignee => "@",
+        .priority => "priority:",
+        .state => "state:",
+        .workflow => "workflow:",
+        .is => "is:",
+        .parent => "parent:",
+        .word => unreachable,
+    };
+}
+
+fn offerKeys(o: *Offers) Allocator.Error!void {
+    const keys = [_]struct { []const u8, []const u8 }{
+        .{ "label:", "or l:" },
+        .{ "milestone:", "or m:" },
+        .{ "assignee:", "or a:, @" },
+        .{ "priority:", "or p:" },
+        .{ "state:", "or s:" },
+        .{ "workflow:", "or w:" },
+        .{ "is:", "" },
+        .{ "parent:", "" },
+    };
+    for (keys, 0..) |k, n| try o.add(k[0], @intCast(keys.len - n), .{
+        .kind = .key,
+        .text = k[0],
+        .note = k[1],
+    });
+}
+
+/// `key`'s values, as whole terms.
+fn offerValues(o: *Offers, snap: Source, key: Term.Key) Allocator.Error!void {
+    const a = o.arena;
+    const proj = snap.proj;
+    const print = std.fmt.allocPrint;
+    var tally: Tally = .{};
+    const prefix = prefixOf(key);
+    const kind: Completion.Kind = switch (key) {
+        .word => unreachable,
+        inline else => |k| @field(Completion.Kind, @tagName(k)),
+    };
+    switch (key) {
+        .word => unreachable,
+        .is => {
+            for (std.enums.values(Is)) |is| {
+                var n: u32 = 0;
+                for (proj.issues, 0..) |issue, i| {
+                    if (!issue.deleted and isMatches(snap, @intCast(i), @tagName(is))) n += 1;
+                }
+                try o.add(@tagName(is), n, .{
+                    .kind = .is,
+                    .text = try print(a, "is:{t}", .{is}),
+                    .count = n,
+                });
+            }
+            return;
+        },
+        .priority => {
+            var counts: [std.enums.values(Priority).len]u32 = @splat(0);
+            for (proj.issues) |issue| {
+                if (issue.deleted) continue;
+                const p = known(Priority, issue.field("Priority") orelse continue) orelse continue;
+                counts[@backingInt(p)] += 1;
+            }
+            for (std.enums.values(Priority), counts) |p, n| try o.add(@tagName(p), n, .{
+                .kind = .priority,
+                .text = try print(a, "priority:{t}", .{p}),
+                .count = n,
+            });
+            return;
+        },
+        .parent => {
+            for (proj.issues, 0..) |issue, i| {
+                if (issue.deleted or proj.children[i].len == 0) continue;
+                var title = issue.title[0..@min(issue.title.len, max_parent_title)];
+                while (title.len < issue.title.len and title.len > 0 and
+                    issue.title[title.len] & 0xC0 == 0x80) title = title[0 .. title.len - 1];
+                const short = shortId(issue.id);
+                const n: u32 = @intCast(proj.children[i].len);
+                try o.add(try print(a, "{s} {s}", .{ short, title }), n, .{
+                    .kind = .parent,
+                    .text = try std.mem.concat(a, u8, &.{ "parent:", short }),
+                    .count = n,
+                    .unit = "sub-issue",
+                });
+            }
+            return;
+        },
+        .state => {
+            for (base_states) |x| _ = try tally.add(a, x, 0);
+            for (proj.options.done_states) |x| _ = try tally.add(a, x, 0);
+            for (proj.issues, 0..) |issue, i| {
+                if (issue.deleted) continue;
+                _ = try tally.add(a, issue.state.text(), 1);
+                if (proj.isDone(@intCast(i))) _ = try tally.add(a, "done", 1);
+            }
+        },
+        .workflow => {
+            for (proj.options.workflow) |w| _ = try tally.add(a, w, 0);
+            for (proj.issues, 0..) |issue, i| {
+                if (issue.deleted) continue;
+                _ = try tally.add(a, proj.workflow(@intCast(i)) orelse continue, 1);
+            }
+        },
+        .label => for (proj.issues) |issue| {
+            if (issue.deleted) continue;
+            for (issue.labels) |l| _ = try tally.add(a, l, 1);
+        },
+        .assignee => for (proj.issues) |issue| {
+            if (issue.deleted) continue;
+            const field = issue.field("Assignee") orelse continue;
+            // `<uuid> <email>`: the email.
+            const email = field[if (std.mem.findScalarLast(u8, field, ' ')) |sp| sp + 1 else 0..];
+            if (email.len > 0) _ = try tally.add(a, email, 1);
+        },
+        .milestone => {
+            for ([_]fields_fmt.MilestoneStatus{ .open, .completed, .retired }) |status| {
+                for (proj.options.milestones orelse &.{}) |m| {
+                    if (m.status != status or m.name.len == 0) continue;
+                    const e = try tally.add(a, m.name, 0) orelse continue;
+                    if (e.status == null) e.status = status;
+                }
+            }
+            for (proj.issues, 0..) |issue, i| {
+                if (issue.deleted) continue;
+                _ = try tally.add(a, proj.milestoneName(@intCast(i)) orelse continue, 1);
+            }
+        },
+    }
+    const names = tally.map.keys();
+    for (names, tally.map.values()) |name, e| {
+        if (e.status == .retired and e.count == 0) continue;
+        const part = key == .milestone or key == .assignee;
+        const typed = writable(name, part, names) orelse continue;
+        const rank_of: u32 = if (e.status) |st| switch (st) {
+            .open => 2,
+            .completed => 1,
+            .retired => 0,
+        } else 0;
+        try o.add(name, (rank_of << 24) | @min(e.count, (1 << 24) - 1), .{
+            .kind = kind,
+            .text = try std.mem.concat(a, u8, &.{ prefix, typed }),
+            .note = if (e.status) |st| @tagName(st) else "",
+            .count = e.count,
+        });
+    }
+}
+
 const testing = std.testing;
 
 test parseTerms {
@@ -879,4 +1261,190 @@ test typos {
     try testing.expectEqual(@as(?usize, 3), typos("", "bug"));
     const long: [65]u8 = @splat('x');
     try testing.expectEqual(@as(?usize, null), typos(&long, "x"));
+}
+
+/// Four issues, one deleted, over four milestones, for `complete`.
+const CompleteFixture = struct {
+    arena_state: std.heap.ArenaAllocator,
+    proj: Projection,
+
+    fn init(fx: *CompleteFixture) !void {
+        fx.arena_state = .init(testing.allocator);
+        const a = fx.arena_state.allocator();
+        const of = struct {
+            fn f(id: []const u8, title: []const u8, labels: []const []const u8) Issue {
+                return .{
+                    .id = id,
+                    .tip = undefined,
+                    .root = undefined,
+                    .roots = 1,
+                    .title = title,
+                    .title_override = null,
+                    .description = "",
+                    .state = .open,
+                    .labels = labels,
+                    .fields = &.{},
+                    .conflicts = &.{},
+                    .author = undefined,
+                    .created = 1,
+                    .updated = 1,
+                    .comments = &.{},
+                    .format_version = "1",
+                    .commit_count = 1,
+                    .log = &.{},
+                };
+            }
+        }.f;
+        const issues = try a.alloc(Issue, 4);
+        issues[0] = of("aaaa1111", "Login page", &.{ "bug", "ui" });
+        issues[0].fields = &.{
+            .{ .key = "Assignee", .value = "ada@example.com" },
+            .{ .key = "Priority", .value = "high" },
+        };
+        issues[0].setExtensions(.{ .milestone_id = "m1" });
+        issues[1] = of("bbbb2222", "Rebuild docs", &.{ "rebuild", "needs review" });
+        issues[1].setExtensions(.{ .parent = "aaaa1111" });
+        issues[2] = of("cccc3333", "Crash", &.{"bug"});
+        issues[2].state = .closed;
+        issues[2].milestone = "2026 Q4";
+        issues[3] = of("dddd4444", "Gone", &.{"ghost"});
+        issues[3].deleted = true;
+        fx.proj = try @import("projection.zig").build(a, issues, .{ .milestones = &.{
+            .{ .id = "m1", .status = .open, .name = "v1.0" },
+            .{ .id = "m2", .status = .completed, .name = "Q4 v1 later" },
+            .{ .id = "m3", .status = .retired, .name = "old" },
+            .{ .id = "m4", .status = .open, .name = "2026 Q3" },
+        } });
+    }
+
+    fn deinit(fx: *CompleteFixture) void {
+        fx.arena_state.deinit();
+    }
+
+    /// The items' texts, space-separated, with the cursor at the end.
+    fn texts(fx: *CompleteFixture, text: []const u8) ![]const u8 {
+        return fx.textsAt(text, text.len);
+    }
+
+    fn textsAt(fx: *CompleteFixture, text: []const u8, cursor: usize) ![]const u8 {
+        const a = fx.arena_state.allocator();
+        const c = try complete(a, .{ .proj = &fx.proj }, text, cursor, 8);
+        var out: std.ArrayList(u8) = .empty;
+        for (c.items, 0..) |it, n| {
+            if (n > 0) try out.append(a, ' ');
+            try out.appendSlice(a, it.text);
+        }
+        return out.items;
+    }
+};
+
+test "complete: keys, and labels and milestones as whole terms" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try testing.expectEqualStrings(
+        "label: milestone: assignee: priority: state: workflow: is: parent:",
+        try fx.texts(""),
+    );
+    try testing.expectEqualStrings("label:bug label:rebuild", try fx.texts("bu"));
+    try testing.expectEqualStrings("milestone:", try fx.texts("mi"));
+    try testing.expectEqualStrings("-label:bug -label:rebuild", try fx.texts("-bu"));
+    const c = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "bu", 2, 8);
+    try testing.expectEqual(Completion.Kind.label, c.items[0].kind);
+    try testing.expectEqualStrings("bug", c.items[0].display);
+    try testing.expectEqualStrings("2 issues", c.items[0].detail);
+    try testing.expectEqualSlices(u16, &.{ 0, 1 }, c.items[0].positions);
+    try testing.expect(c.items[0].whole());
+    const keys = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "-", 1, 2);
+    try testing.expectEqualStrings("-label:", keys.items[0].text);
+    try testing.expect(!keys.items[0].whole());
+    try testing.expectEqual(@as(usize, 2), keys.items.len);
+}
+
+test "complete: a key's values, short keys, negation" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try testing.expectEqualStrings("label:bug label:rebuild", try fx.texts("l:bu"));
+    try testing.expectEqualStrings("-label:bug -label:rebuild", try fx.texts("-LABEL:bu"));
+    // By how many issues have each; not the deleted one's, not one with a blank.
+    try testing.expectEqualStrings("label:bug label:rebuild label:ui", try fx.texts("l:"));
+    try testing.expectEqualStrings("", try fx.texts("l:need"));
+    try testing.expectEqualStrings("@ada@example.com", try fx.texts("@"));
+    try testing.expectEqualStrings("@ada@example.com", try fx.texts("a:ad"));
+    try testing.expectEqualStrings(
+        "priority:high priority:critical priority:low priority:medium",
+        try fx.texts("p:"),
+    );
+    try testing.expectEqualStrings("state:done", (try fx.texts("s:do"))[0..10]);
+    try testing.expectEqualStrings(
+        "workflow:ready workflow:review workflow:in-progress",
+        try fx.texts("w:re"),
+    );
+    try testing.expectEqualStrings("is:blocked is:problem", try fx.texts("is:bl"));
+    // A parent by its ID or its title, with how many sub-issues it has.
+    try testing.expectEqualStrings("parent:aaaa111", try fx.texts("parent:"));
+    const c = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "parent:log", 10, 8);
+    try testing.expectEqualStrings("aaaa111 Login page", c.items[0].display);
+    try testing.expectEqualStrings("1 sub-issue", c.items[0].detail);
+    try testing.expectEqual(Completion.Kind.parent, c.items[0].kind);
+}
+
+test "complete: milestones, open first, by a piece without a blank" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    // Open (v1.0 with its sub-issue's), completed, as issues have them; no
+    // retired one no issue is in. One with a blank by the piece no other
+    // has, else by its longest (`2026 Q4`).
+    try testing.expectEqualStrings(
+        "milestone:v1.0 milestone:Q3 milestone:later milestone:2026",
+        try fx.texts("m:"),
+    );
+    try testing.expectEqualStrings("milestone:v1.0 milestone:later", try fx.texts("label:ui m:v1"));
+    const c = try complete(fx.arena_state.allocator(), .{ .proj = &fx.proj }, "m:v1", 4, 8);
+    try testing.expectEqualStrings("open, 2 issues", c.items[0].detail);
+    try testing.expectEqualStrings("Q4 v1 later", c.items[1].display);
+    try testing.expectEqualStrings("completed, 0 issues", c.items[1].detail);
+}
+
+test "complete: the cursor's term, in the middle; nothing to offer" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    const text = "p:high bu @ada";
+    const c = try complete(a, .{ .proj = &fx.proj }, text, 8, 8);
+    try testing.expectEqual(@as(usize, 7), c.start);
+    try testing.expectEqual(@as(usize, 9), c.end);
+    try testing.expectEqualStrings("label:bug", c.items[0].text);
+    // At a term's start, that term; between two blanks, an empty one.
+    try testing.expectEqualStrings("label:bug label:rebuild", try fx.textsAt(text, 7));
+    const empty = try complete(a, .{ .proj = &fx.proj }, "p:high  bu", 7, 8);
+    try testing.expectEqual(@as(usize, 7), empty.start);
+    try testing.expectEqual(@as(usize, 7), empty.end);
+    try testing.expectEqualStrings("label:", empty.items[0].text);
+    // Nothing matches; the term as typed is no item.
+    try testing.expectEqualStrings("", try fx.texts("zzz"));
+    try testing.expectEqualStrings("", try fx.texts("label:bug"));
+    try testing.expectEqualStrings("", try fx.texts("p:high"));
+    const none_ = try complete(a, .{ .proj = &fx.proj }, "bu", 2, 0);
+    try testing.expectEqual(@as(usize, 0), none_.items.len);
+}
+
+test writable {
+    const names = [_][]const u8{ "2026 Q3", "2026 Q4", "Q4 v1 later", "v1.0" };
+    try testing.expectEqualStrings("v1.0", writable(names[3], false, &names).?);
+    try testing.expectEqualStrings("Q3", writable(names[0], true, &names).?);
+    try testing.expectEqualStrings("2026", writable(names[1], true, &names).?);
+    try testing.expectEqualStrings("later", writable(names[2], true, &names).?);
+    try testing.expect(writable("needs review", false, &names) == null);
+}
+
+test termAt {
+    try testing.expectEqual(Range{ .start = 0, .end = 0 }, termAt("", 0));
+    try testing.expectEqual(Range{ .start = 3, .end = 6 }, termAt("ab xyz", 4));
+    try testing.expectEqual(Range{ .start = 0, .end = 2 }, termAt("ab xyz", 2));
+    try testing.expectEqual(Range{ .start = 3, .end = 3 }, termAt("ab  x", 3));
+    try testing.expectEqual(Range{ .start = 3, .end = 6 }, termAt("ab\txyz", 99));
 }
