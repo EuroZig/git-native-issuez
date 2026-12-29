@@ -52,6 +52,8 @@ private: bool = false,
 sub_issues: bool = true,
 /// Sub-issues a parent takes (GitHub: 100); null: any.
 max_kids: ?usize = null,
+/// Comment bodies it takes (GitHub: 65536 characters); null: any.
+max_body: ?usize = null,
 /// Writes to this issue answer 403: its author blocked the account
 /// (Forgejo), say.
 forbidden: ?u64 = null,
@@ -730,6 +732,10 @@ pub fn createComment(
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
     try self.mayWrite(number);
+    if (self.max_body) |m| if (body.len > m) {
+        self.last_problem = "body is too long";
+        return error.Rejected;
+    };
     const now = self.tick();
     self.next_id += 1;
     try i.comments.append(self.gpa, .{

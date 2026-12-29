@@ -53,6 +53,10 @@ versions may change the library API; the on-disk format only ever grows (see
   account) fails that issue alone when the forge knows the account and
   lets it push; before, it stopped the push to that forge at that issue,
   every run (e2e1f5b).
+- The push sends each part of an issue on its own: a close, lock, edit or
+  comment edit the forge refuses no longer keeps the issue's other parts
+  off, and a new comment it refuses for good (too long) no longer keeps
+  the comments after it off, every run (073ee1f).
 
 ## [0.9.1] - 2026-12-21
 

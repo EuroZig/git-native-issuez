@@ -592,13 +592,18 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     snap.refused = refused;
                 }
                 try ctx.checkpoint(snap);
+                // Each part fails alone: the issue's next run sends it again.
+                var failed: ?Error = null;
                 const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
-                if (st == .closed) {
+                if (st == .closed) close: {
                     try ctx.write();
-                    const e = try ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                    const e = ctx.self.forge.editIssue(ctx.arena, made.number, .{
                         .state = .closed,
                         .state_reason = reason,
-                    });
+                    }) catch |err| {
+                        try keepGoing(err, &failed);
+                        break :close;
+                    };
                     ctx.saw(e.updated);
                     snap.state = if (e.observed) |observed| observed.state else .closed;
                     snap.reason = if (e.observed) |observed| observed.state_reason else reason;
@@ -606,11 +611,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 }
                 if (issue.locked) {
                     try ctx.write();
-                    try ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason);
-                    snap.locked = true;
+                    if (ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason)) {
+                        snap.locked = true;
+                    } else |err| try keepGoing(err, &failed);
                 }
                 try ctx.checkpoint(snap);
-                try ctx.syncComments(issue, made.number, &d, false);
+                ctx.syncComments(issue, made.number, &d, false) catch |err| {
+                    try keepGoing(err, &failed);
+                };
+                if (failed) |err| return err;
                 return d;
             }
 
@@ -722,7 +731,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // Refused, the assignees it has and still should: the
                 // others go, and the refused aren't tried again.
                 const kept = try common(ctx.arena, snap.assignees, assignees);
-                if (!patch.isEmpty() and !ctx.options.dry_run) {
+                // Each part fails alone: the issue's next run sends it again.
+                var failed: ?Error = null;
+                if (!patch.isEmpty() and !ctx.options.dry_run) edit: {
                     try ctx.write();
                     const forge = ctx.self.forge;
                     const answer = forge.editIssue(ctx.arena, number, patch);
@@ -735,9 +746,19 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             again.assignees = kept;
                             d.unassigned = try both(ctx.arena, missing, assignees);
                             try ctx.write();
-                            break :blk try ctx.self.forge.editIssue(ctx.arena, number, again);
-                        } else return err,
-                        else => return err,
+                            const retried = ctx.self.forge.editIssue(ctx.arena, number, again);
+                            break :blk retried catch |e| {
+                                try keepGoing(e, &failed);
+                                break :edit;
+                            };
+                        } else {
+                            try keepGoing(err, &failed);
+                            break :edit;
+                        },
+                        else => {
+                            try keepGoing(err, &failed);
+                            break :edit;
+                        },
                     };
                     // What the forge says it shows now, else what was sent.
                     const actual: ?state_mod.Issue = if (edited.observed) |observed|
@@ -778,12 +799,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     d.fields = with.items;
                     if (!ctx.options.dry_run) {
                         try ctx.write();
-                        try ctx.self.forge.lock(ctx.arena, number, issue.locked, issue.lock_reason);
-                        snap.locked = issue.locked;
+                        const forge = ctx.self.forge;
+                        if (forge.lock(ctx.arena, number, issue.locked, issue.lock_reason)) {
+                            snap.locked = issue.locked;
+                        } else |err| try keepGoing(err, &failed);
                     }
                 }
                 try ctx.state.put(ctx.arena, snap);
-                try ctx.syncComments(issue, number, &d, true);
+                ctx.syncComments(issue, number, &d, true) catch |err| try keepGoing(err, &failed);
+                if (failed) |err| return err;
                 if (d.fields.len == 0 and d.comments_posted == 0 and d.comments_edited == 0 and
                     d.comments_deleted == 0 and d.repaired == 0) d.action = .unchanged;
                 return d;
@@ -805,6 +829,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 try kept.appendSlice(ctx.arena, snap.comments);
                 // What a stopped run posted, including its observed body.
                 var posted: ?std.StringHashMapUnmanaged(ic.Comment) = null;
+                // An edit or delete fails alone; a new comment refused for
+                // good (too long) too, but any other failure stops the
+                // new ones: they go in order.
+                var failed: ?Error = null;
                 for (issue.comments) |c| {
                     if (!isText(c)) continue;
                     const hex = c.oid.hex();
@@ -822,7 +850,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         try ctx.write();
                         forge.deleteComment(ctx.arena, number, id) catch |err| switch (err) {
                             error.NotFound => {},
-                            else => return err,
+                            else => {
+                                try keepGoing(err, &failed);
+                                continue;
+                            },
                         };
                         removeKept(&kept, oid);
                         snap.comments = kept.items;
@@ -866,7 +897,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                                     removeKept(&kept, oid);
                                     continue;
                                 },
-                                else => return err,
+                                else => {
+                                    try keepGoing(err, &failed);
+                                    continue;
+                                },
                             };
                         setKept(&kept, oid, id, edited.body orelse want);
                         snap.comments = kept.items;
@@ -891,7 +925,11 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         try ctx.checkpoint(snap);
                         if (!std.mem.eql(u8, &content(rc.body), &content(want))) {
                             try ctx.write();
-                            const edited = try forge.editComment(ctx.arena, number, rc.id, want);
+                            const sent = forge.editComment(ctx.arena, number, rc.id, want);
+                            const edited = sent catch |err| {
+                                try keepGoing(err, &failed);
+                                continue;
+                            };
                             setKept(&kept, oid, rc.id, edited.body orelse want);
                             try ctx.checkpoint(snap);
                             d.comments_edited += 1;
@@ -899,7 +937,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         continue;
                     }
                     try ctx.write();
-                    const made = try ctx.self.forge.createComment(ctx.arena, number, want);
+                    const made = ctx.self.forge.createComment(ctx.arena, number, want) catch |err| {
+                        if (err != error.Rejected) return err;
+                        d.comments_posted -= 1;
+                        try keepGoing(err, &failed);
+                        continue;
+                    };
                     ctx.saw(made.updated);
                     try ctx.learn(made.author);
                     try ctx.recordComment(issue, number, c.oid, made.id);
@@ -909,6 +952,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 }
                 snap.comments = kept.items;
                 try ctx.state.put(ctx.arena, snap);
+                if (failed) |err| return err;
+            }
+
+            /// A part of an issue failed: the first failure is the issue's,
+            /// unless it ends the run.
+            fn keepGoing(err: Error, failed: *?Error) Error!void {
+                if (err == error.OutOfMemory or stops(err)) return err;
+                if (failed.* == null) failed.* = err;
             }
 
             fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(ic.Comment) {
@@ -1761,4 +1812,21 @@ test "export: a 403 on one issue fails it alone; one everywhere stops the run" {
     t.forge.forbidden = (try t.remoteOf(b.id)).number;
     _ = try t.repo.comment(t.arena, b.id, .{ .text = "Again" }, .{});
     try testing.expectEqual(error.Forbidden, (try t.run(.{})).stopped.?);
+}
+
+test "export: a comment the forge refuses fails alone; the ones after it go" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(50);
+    t.forge.max_body = 200;
+    const a = try t.repo.create(t.arena, .{ .title = "Logs" }, .{});
+    const long: [300]u8 = @splat('x');
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = &long }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Short" }, .{});
+    for (0..2) |_| {
+        const r = try t.run(.{});
+        try testing.expectEqual(@as(usize, 1), r.failures.len);
+        try testing.expectEqual(error.Rejected, r.failures[0].err);
+        try testing.expectEqual(@as(usize, 1), (try t.remoteOf(a.id)).comments.items.len);
+    }
 }
