@@ -9,7 +9,7 @@ const issuez = @import("issuez");
 const ui = @import("ui.zig");
 const store = @import("store.zig");
 const dates = issuez.format.dates;
-const mf = @import("milestone_filter.zig");
+const mf = @import("issuez").milestone_filter;
 const modal_mod = @import("modal.zig");
 const AppState = @import("State.zig");
 
@@ -116,9 +116,9 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     const v = &s.milestones;
     const snap = s.snap;
     try drawFilterBar(s, f, win.child(.{ .height = 1 }));
-    const data = try mf.Data.of(f.arena, snap, s.today, s.utc_offset_s);
+    const data = try mf.Data.of(f.arena, &snap.proj, snap.milestones, s.today, s.utc_offset_s);
     const q = s.currentMilestoneQuery();
-    v.rows = try mf.rows(f.arena, snap, q, data);
+    v.rows = try mf.rows(f.arena, snap.milestones, q, data);
     var why: [160]u8 = undefined;
     if (s.status_len == 0) if (mf.problem(&why, q.text)) |msg| s.fail("filter: {s}", .{msg});
 

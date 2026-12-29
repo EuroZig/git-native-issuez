@@ -7,7 +7,7 @@ const vaxis = @import("vaxis");
 const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const store = @import("store.zig");
 const text_mod = @import("text.zig");
 const list_view = @import("list_view.zig");
@@ -63,7 +63,7 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     _ = try list_view.drawFilterBar(s, f, win.child(.{ .height = 1 }), false);
     var q = s.currentQuery();
     q.tree = false;
-    b.columns = try capped(f.arena, try filter.board(f.arena, snap, q));
+    b.columns = try capped(f.arena, try filter.board(f.arena, snap.source(), q));
     const ncols: u16 = @intCast(b.columns.len);
 
     // Keep the selection on its card.
@@ -188,13 +188,13 @@ fn drawColumn(s: *AppState, f: ui.Frame, win: ui.Window, c: u16) Allocator.Error
         try drawCard(s, f, card, col.cards[index], selected, dragged);
         try f.hit(card, .{ .card = .{ .column = c, .index = index } });
         if (grouped and (index == 0 or
-            !filter.sameGroup(snap, q, col.cards[index - 1], col.cards[index])))
+            !filter.sameGroup(snap.source(), q, col.cards[index - 1], col.cards[index])))
         {
             // In the gap above the card, or under the header for the top.
             const win_y, const at = if (y == 0) .{ inner, @as(u16, 1) } else .{ body, y - 1 };
             ui.divider(win_y.child(.{ .y_off = at, .height = 1 }), try filter.groupName(
                 f.arena,
-                snap,
+                snap.source(),
                 q,
                 col.cards[index],
             ));
@@ -261,7 +261,7 @@ fn lands(s: *const AppState, d: AppState.Drag) ?Landing {
     const slot = @min(d.slot orelse return null, col.cards.len);
     // Sorted by a key then by rank: among the cards of its group.
     const i = s.snap.find(d.id.slice()) orelse return null;
-    const g = filter.groupIn(s.snap, s.currentQuery(), col.cards, i) orelse return null;
+    const g = filter.groupIn(s.snap.source(), s.currentQuery(), col.cards, i) orelse return null;
     if (slot < g.start or slot > g.end) return null;
     const cards = col.cards[g.start..g.end];
     const local = slot - g.start;
@@ -281,9 +281,9 @@ fn outsideGroup(s: *AppState, d: AppState.Drag, column: u16) ?[]const u8 {
     const cards = s.board.columns[column].cards;
     const slot = @min(d.slot orelse return null, cards.len);
     const i = s.snap.find(d.id.slice()) orelse return null;
-    const g = filter.groupIn(s.snap, q, cards, i) orelse return null;
+    const g = filter.groupIn(s.snap.source(), q, cards, i) orelse return null;
     if (slot >= g.start and slot <= g.end) return null;
-    return filter.groupName(s.input_arena.allocator(), s.snap, q, i) catch "its group";
+    return filter.groupName(s.input_arena.allocator(), s.snap.source(), q, i) catch "its group";
 }
 
 /// Where the issue is in a column, if it is there.
@@ -441,11 +441,11 @@ fn reorder(s: *AppState, delta: i32) Allocator.Error!AppState.Action {
     if (notInYourOrder(s)) |why| return s.noted("{s}", .{why});
     const cards = b.columns[b.column].cards;
     const q = s.currentQuery();
-    const g = filter.groupIn(s.snap, q, cards, i).?;
+    const g = filter.groupIn(s.snap.source(), q, cards, i).?;
     const to = @as(i64, b.index) + delta;
     if (to >= 0 and to < cards.len and (to < g.start or to >= g.end)) return s.noted(
         "rank orders cards within {s}",
-        .{try filter.groupName(s.input_arena.allocator(), s.snap, q, i)},
+        .{try filter.groupName(s.input_arena.allocator(), s.snap.source(), q, i)},
     );
     const action = try s.reorderStep(cards[g.start..g.end], b.index - g.start, delta);
     if (action != .none) b.follow = true;

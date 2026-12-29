@@ -10,7 +10,7 @@ const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
 const store = @import("store.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const draft_mod = @import("timeline_draft.zig");
 const AppState = @import("State.zig");
 
@@ -486,7 +486,7 @@ fn buildRows(
     // Every match with its ancestors, sorted, once: each group takes its
     // own matches from it, with their ancestors as context.
     q.milestone = null;
-    const all = try filter.rows(arena, snap, q);
+    const all = try filter.rows(arena, snap.source(), q);
     const n = snap.issues.len;
     var scopes: std.ArrayList(Scope) = .empty;
     // Each issue's group, by its effective milestone; none when not shown.

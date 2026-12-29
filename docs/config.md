@@ -106,11 +106,22 @@ under two people is reported.
 
 ### `[view "<name>"]`
 
-A view of the terminal UI everyone gets beside their own (⌂): `view`
-(`list`, `board`, `milestones`, `timeline`), and only where it differs
-from that view's defaults `filter`, `scope`, `sort`, `reverse`, `then`,
-`thenReverse`, `tree`. `key` (a digit, `5` to `9` or `0`) pins its tab;
-without one it takes a free tab. In the terminal UI, `F` lists the
+A view of the terminal UI everyone gets beside their own (⌂): `view`, and
+only where it differs from that view's defaults the rest.
+
+| Key | `list`, `board`, `timeline` | `milestones` |
+| --- | --- | --- |
+| `filter` | what you type after `/`: `label:bug -is:blocked` | the same there: `is:at-risk` |
+| `scope` | `open` (default), `done`, `all` | `open` (default), `completed`, `retired`, `all` |
+| `sort` | `updated` (the list's default), `created`, `priority`, `title`, `state`, `due`, `start` (the timeline's), `id`, `rank` (the board's) | `due` (default), `name`, `progress`, `open`, `health`, `created` |
+| `reverse` | `true` or `false` | `true` or `false` |
+| `then`, `thenReverse` | a second sort, for issues equal in the first, and its reverse | not there |
+| `tree` | sub-issues under their parents (the timeline's default) | not there |
+
+`key` (a digit, `5` to `9` or `0`) pins its tab;
+without one it takes a free tab. A value that isn't one of these is
+reported, and the default used; a view whose `view` is another one is
+left out. In the terminal UI, `F` lists the
 views: `⏎` on one of yours writes it here (without your tab, keeping a
 `key` the file has), `d` removes one from the file.
 
@@ -127,6 +138,14 @@ The library reads it with `repo_config.load` and edits it with
 edit, and the Go binding `Repo.Config` and a method for each; both check
 what they write as `git issue` does. A program writes the work tree's
 file; committing it is up to you.
+
+A view comes typed: `View.shows` is a union of `list`, `board`,
+`timeline` and `milestones` with enums for the scope and the sorts,
+`issuez_config_view` has a `kind` and `issuez_*` enums, and Go's
+`ConfigView` the same. To show what the terminal UI shows for one, run it:
+`filter.rows` and `milestone_filter.rows` in Zig, `issuez_view_issues` and
+`issuez_view_milestones` in C, `Repo.ViewIssues` and `Repo.ViewMilestones`
+in Go ([embedding.md](embedding.md#views)).
 
 ## Trust
 

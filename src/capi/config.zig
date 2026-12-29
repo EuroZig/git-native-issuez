@@ -5,6 +5,8 @@ const std = @import("std");
 const api = @import("api.zig");
 const rt = @import("rt.zig");
 const repo_mod = @import("repo.zig");
+const read = @import("read.zig");
+const more = @import("more.zig");
 const issuez = @import("issuez");
 
 const Allocator = std.mem.Allocator;
@@ -61,18 +63,28 @@ fn build(a: Allocator, cfg: rc.RepoConfig) !RepoConfigObj {
         }, .logins = logins };
     }
     const views = try a.alloc(api.ConfigView, cfg.views.len);
-    for (cfg.views, views) |v, *o| o.* = .{
-        .name = try rt.dupeZ(a, v.name),
-        .key = v.key orelse 0,
-        .view = try rt.dupeZ(a, v.view),
-        .filter = try rt.dupeZ(a, v.filter),
-        .scope = try rt.dupeZ(a, v.scope),
-        .sort = try rt.dupeZ(a, v.sort),
-        .reverse = v.reverse,
-        .then = try rt.dupeZ(a, v.then),
-        .then_reverse = v.then_reverse,
-        .tree = v.tree,
-    };
+    for (cfg.views, views) |v, *o| {
+        o.* = std.mem.zeroes(api.ConfigView);
+        o.name = try rt.dupeZ(a, v.name);
+        o.key = v.key orelse 0;
+        o.kind = toC(api.ViewKind, std.meta.activeTag(v.shows));
+        o.filter = try rt.dupeZ(a, v.shows.filter());
+        switch (v.shows) {
+            .list, .board, .timeline => |x| {
+                o.scope = toC(api.ViewScope, x.scope);
+                o.sort = toC(api.Sort, x.sort);
+                o.reverse = x.reverse;
+                o.then = if (x.then) |t| toC(api.Sort, t) else 0;
+                o.then_reverse = x.then_reverse;
+                o.tree = x.tree;
+            },
+            .milestones => |x| {
+                o.milestone_scope = toC(api.MilestoneScope, x.scope);
+                o.milestone_sort = toC(api.MilestoneSort, x.sort);
+                o.reverse = x.reverse;
+            },
+        }
+    }
     const problems = try a.alloc(api.ConfigProblem, cfg.problems.len);
     for (cfg.problems, problems) |p, *o| o.* = .{
         .line = p.line,
@@ -95,6 +107,73 @@ fn build(a: Allocator, cfg: rc.RepoConfig) !RepoConfigObj {
         .problems = problems,
     };
 }
+
+/// The C name of a view's enum value.
+fn cName(comptime x: anytype) []const u8 {
+    if (@TypeOf(x) == issuez.filter.SortKey) switch (x) {
+        .due => return "due_date",
+        .start => return "start_date",
+        else => {},
+    };
+    return @tagName(x);
+}
+
+fn toC(comptime C: type, value: anytype) u32 {
+    return switch (value) {
+        inline else => |x| @backingInt(@field(C, cName(x))),
+    };
+}
+
+/// Null for a number `L` has no value for, 0 too.
+fn fromC(comptime L: type, comptime C: type, n: u32) ?L {
+    inline for (comptime std.enums.values(L)) |x| {
+        if (n == @backingInt(@field(C, cName(x)))) return x;
+    }
+    return null;
+}
+
+/// 0 is `default`.
+fn fromCOr(comptime L: type, comptime C: type, n: u32, default: L) error{InvalidValue}!L {
+    return if (n == 0) default else fromC(L, C, n) orelse error.InvalidValue;
+}
+
+fn showsOf(v: *const api.ConfigView) error{InvalidValue}!rc.View.Shows {
+    const kind = fromC(rc.View.Kind, api.ViewKind, v.kind) orelse return error.InvalidValue;
+    var out = rc.viewDefaults(kind);
+    const issues_only = v.scope != 0 or v.sort != 0 or v.then != 0 or v.then_reverse or v.tree;
+    switch (out) {
+        .list, .board, .timeline => |*x| {
+            if (v.milestone_scope != 0 or v.milestone_sort != 0) return error.InvalidValue;
+            const SortKey = issuez.filter.SortKey;
+            x.* = .{
+                .filter = v.filter.slice(),
+                .scope = try fromCOr(issuez.filter.Scope, api.ViewScope, v.scope, x.scope),
+                .sort = try fromCOr(SortKey, api.Sort, v.sort, x.sort),
+                .reverse = v.reverse,
+                .then = if (v.then == 0)
+                    null
+                else
+                    fromC(SortKey, api.Sort, v.then) orelse return error.InvalidValue,
+                .then_reverse = v.then_reverse,
+                .tree = v.tree,
+            };
+        },
+        .milestones => |*x| {
+            if (issues_only) return error.InvalidValue;
+            const mf = issuez.milestone_filter;
+            x.* = .{
+                .filter = v.filter.slice(),
+                .scope = try fromCOr(mf.Scope, api.MilestoneScope, v.milestone_scope, x.scope),
+                .sort = try fromCOr(mf.SortKey, api.MilestoneSort, v.milestone_sort, x.sort),
+                .reverse = v.reverse,
+            };
+        },
+    }
+    return out;
+}
+
+const bad_view = "a view's kind, scope, sort and then are those of the enums, the milestones " ++
+    "ones only for a milestones view, which has no then and no tree";
 
 fn toApi(k: rc.IssueSetting) api.IssueSetting {
     return switch (k) {
@@ -469,22 +548,15 @@ pub fn issuez_repo_config_set_view(
     const lib: rc.View = .{
         .name = v.name.slice(),
         .key = if (v.key == 0) null else v.key,
-        .view = v.view.slice(),
-        .filter = v.filter.slice(),
-        .scope = if (v.scope.len == 0) "open" else v.scope.slice(),
-        .sort = v.sort.slice(),
-        .reverse = v.reverse,
-        .then = v.then.slice(),
-        .then_reverse = v.then_reverse,
-        .tree = v.tree,
+        .shows = showsOf(v) catch return rt.fail(err, .e_invalid_value, bad_view, .{}),
     };
     return write(repo, out, err, struct {
         fn f(a: Allocator, _: rc.RepoConfig, e: Err, x: rc.View) !Plan {
             return .{ .edits = rc.viewEdits(a, x) catch |y| switch (y) {
                 error.InvalidValue => return invalid(
                     e,
-                    "a view is list, board, milestones or timeline, its key 5 to 9 or 0, " ++
-                        "its name one line of at most 32 bytes",
+                    "a view's key is 5 to 9 or 0, its name one line of at most 32 bytes, " ++
+                        "its filter one line",
                 ),
                 else => |z| return z,
             } };
@@ -506,4 +578,108 @@ pub fn issuez_repo_config_remove_view(
             return .{ .failed = rt.notFound(e, n, "no such view in .gitissuez") };
         }
     }.f, .{name.slice()});
+}
+
+// ─── Running a view ────────────────────────────────────────────────────
+
+const IssueRows = struct { issues: []const issuez.Issue, skipped: []const []const u8 };
+
+fn issuesOf(c: *Call, view: rc.View.Issues) !IssueRows {
+    const a = c.arena();
+    var skipped: std.ArrayList([]const u8) = .empty;
+    const all = try read.loadEvery(c, &skipped);
+    const proj = try c.catalog().project(a, all, .{});
+    var held: issuez.sync.HeldBack = .{};
+    if (issuez.filter.asksRemote(view.filter)) {
+        const b = &c.session.backend;
+        if (try issuez.sync.defaultRemote(Backend, a, b)) |name| {
+            held = try issuez.Sync(Backend).init(b).heldBack(a, name);
+        }
+    }
+    var q = view.query();
+    // Flat: how to nest them is the caller's.
+    q.tree = false;
+    q.utc_offset_s = clockOf(c).utc_offset_s;
+    const rows = try issuez.filter.rows(a, .{
+        .proj = &proj,
+        .unpushed = &held.unpushed,
+        .quarantined = &held.quarantined,
+    }, q);
+    const out = try a.alloc(issuez.Issue, rows.len);
+    for (rows, out) |r, *o| o.* = all[r.issue];
+    return .{ .issues = out, .skipped = skipped.items };
+}
+
+const Clock = struct { today: issuez.format.fields.Date, utc_offset_s: i32 };
+
+fn clockOf(c: *Call) Clock {
+    const now = issuez.local_time.nowS(rt.io());
+    const zone = issuez.local_time.load(rt.io(), c.arena(), &c.repo.env);
+    return .{ .today = zone.today(now), .utc_offset_s = zone.offsetAt(now) };
+}
+
+pub fn issuez_view_issues(
+    repo: ?*api.Repo,
+    view: ?*const api.ConfigView,
+    limit: usize,
+    after: Str,
+    cancel: ?*api.Cancel,
+    out: ?*?*api.IssueList,
+    err: Err,
+) callconv(.c) Code {
+    const o = out orelse return rt.badArgument(err, "out is NULL");
+    const v = view orelse return rt.badArgument(err, "view is NULL");
+    const shows = showsOf(v) catch return rt.fail(err, .e_invalid_value, bad_view, .{});
+    const issues = shows.issues() orelse return rt.fail(
+        err,
+        .e_invalid_value,
+        "a milestones view has no issues: issuez_view_milestones",
+        .{},
+    );
+    const from = if (after.len == 0) 0 else read.parseCursor(after.slice()) orelse
+        return rt.fail(err, .e_invalid_value, "not a cursor of this view", .{});
+    var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
+    defer c.end();
+    const rows = issuesOf(&c, issues) catch |e| return c.fail(err, e);
+    const page = read.pageOf(rows.issues, from, limit);
+    return read.giveList(&c, page.issues, rows.skipped, page.next, o, err);
+}
+
+pub fn issuez_view_milestones(
+    repo: ?*api.Repo,
+    view: ?*const api.ConfigView,
+    cancel: ?*api.Cancel,
+    out: ?*?*api.MilestoneList,
+    err: Err,
+) callconv(.c) Code {
+    const o = out orelse return rt.badArgument(err, "out is NULL");
+    const v = view orelse return rt.badArgument(err, "view is NULL");
+    const shows = showsOf(v) catch return rt.fail(err, .e_invalid_value, bad_view, .{});
+    if (shows != .milestones) return rt.fail(
+        err,
+        .e_invalid_value,
+        "not a milestones view: issuez_view_issues",
+        .{},
+    );
+    var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
+    defer c.end();
+    const found = milestonesOf(&c, shows.milestones) catch |e| return c.fail(err, e);
+    return more.giveMilestones(found, o, err);
+}
+
+fn milestonesOf(c: *Call, view: rc.View.Milestones) ![]const issuez.milestone.Milestone {
+    const a = c.arena();
+    const mf = issuez.milestone_filter;
+    var skipped: std.ArrayList([]const u8) = .empty;
+    const issues = try read.loadEvery(c, &skipped);
+    const all = try c.catalog().list(a);
+    const proj = try c.catalog().project(a, issues, .{ .milestones = all });
+    const clock = clockOf(c);
+    const data = try mf.Data.of(a, &proj, all, clock.today, clock.utc_offset_s);
+    var out: std.ArrayList(issuez.milestone.Milestone) = .empty;
+    for (try mf.rows(a, all, view.query(), data)) |n| {
+        // One past the last: the issues in none.
+        if (n < all.len) try out.append(a, all[n]);
+    }
+    return out.items;
 }

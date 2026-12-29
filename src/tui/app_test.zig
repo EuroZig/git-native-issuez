@@ -10,14 +10,14 @@ const store_mod = @import("store.zig");
 const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
 const modal = @import("modal.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const timeline_view = @import("timeline_view.zig");
 const timeline_edit = @import("timeline_edit.zig");
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const mirror_setup = @import("mirror_setup.zig");
 const user_state = @import("user_state.zig");
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const App = @import("app.zig").App;
 
 const core = issuez.format.core;
@@ -1617,9 +1617,9 @@ test "sort then by a second key: by day, each key in its own order" {
     try expectRows(h, &.{ "New high", "New none", "Old high", "New low", "Old low" });
     const rows = h.app.state.list.rows;
     const cq = h.app.state.currentQuery();
-    try testing.expect(filter.sameGroup(h.snap(), cq, rows[0].issue, rows[1].issue));
-    try testing.expect(!filter.sameGroup(h.snap(), cq, rows[1].issue, rows[2].issue));
-    try testing.expect(filter.sameGroup(h.snap(), cq, rows[2].issue, rows[4].issue));
+    try testing.expect(filter.sameGroup(h.snap().source(), cq, rows[0].issue, rows[1].issue));
+    try testing.expect(!filter.sameGroup(h.snap().source(), cq, rows[1].issue, rows[2].issue));
+    try testing.expect(filter.sameGroup(h.snap().source(), cq, rows[2].issue, rows[4].issue));
     h.app.state.utc_offset_s = 0;
 
     // A key without equal issues leaves nothing to `then`.
@@ -5660,7 +5660,7 @@ test "views: a shared one stays shown when .gitissuez is read again, while it is
     // On another of the four views now: that isn't the one shown.
     const rc = issuez.repo_config;
     const a = h.arena_state.allocator();
-    const board = try rc.viewEdits(a, .{ .name = "bugs", .view = "board" });
+    const board = try rc.viewEdits(a, .{ .name = "bugs", .shows = rc.viewDefaults(.board) });
     try rc.editFile(@TypeOf(h.app.store.backend.*), a, h.app.store.backend, board);
     h.app.changedElsewhere(true);
     try testing.expect(s.custom == null);

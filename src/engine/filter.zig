@@ -1,4 +1,5 @@
-//! Which issues the list and the board show, and in what order.
+//! Which issues a list, a board or a timeline shows, and in what order:
+//! what the TUI and a view of `.gitissuez` filter and sort by.
 //!
 //! The filter text is words and `key:value` terms, all of which must
 //! match; a leading `-` negates a term:
@@ -12,16 +13,32 @@
 //! `unassigned`, `conflict`, `problem`, `unpushed`, `quarantined`.
 
 const std = @import("std");
-const stableSort = @import("issuez").sort.stable;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const issuez = @import("issuez");
-const Snapshot = @import("store.zig").Snapshot;
+const stableSort = @import("../sort.zig").stable;
+const fields_fmt = @import("../format/fields.zig");
+const order_mod = @import("order.zig");
+const Issue = @import("../model/issue.zig").Issue;
+const Projection = @import("projection.zig").Projection;
 const Id = @import("store.zig").Id;
 
-const Issue = issuez.engine.Issue;
-const labels_fmt = issuez.format.labels;
-const fields_fmt = issuez.format.fields;
+/// What a filter reads: the projection over the issues (`Catalog.project`,
+/// `store.Snapshot`), and what a remote doesn't have.
+pub const Source = struct {
+    proj: *const Projection,
+    /// By issue ID, for `is:unpushed` and `is:quarantined`
+    /// (`Sync.heldBack`); null: they match nothing.
+    unpushed: ?*const std.StringHashMapUnmanaged(bool) = null,
+    quarantined: ?*const std.StringHashMapUnmanaged(void) = null,
+
+    fn isUnpushed(s: Source, id: []const u8) bool {
+        return if (s.unpushed) |m| m.contains(id) else false;
+    }
+
+    fn isQuarantined(s: Source, id: []const u8) bool {
+        return if (s.quarantined) |m| m.contains(id) else false;
+    }
+};
 
 pub const Scope = enum {
     open,
@@ -103,7 +120,7 @@ pub const MilestoneScope = union(enum) {
         };
     }
 
-    pub fn holds(m: MilestoneScope, snap: *const Snapshot, i: u32) bool {
+    pub fn holds(m: MilestoneScope, snap: Source, i: u32) bool {
         return m.holdsIn(snap.proj.milestone, i);
     }
 
@@ -117,8 +134,8 @@ pub const MilestoneScope = union(enum) {
 };
 
 /// No milestone link of its own: it has its parent's, if any.
-pub fn followsParent(snap: *const Snapshot, i: u32) bool {
-    const ext = &snap.issues[i];
+pub fn followsParent(snap: Source, i: u32) bool {
+    const ext = &snap.proj.issues[i];
     return fields_fmt.MilestoneMode.of(
         ext.milestone_mode,
         .{ .has_id = ext.milestone_id != null, .has_parent = snap.proj.parent[i] != none },
@@ -126,11 +143,11 @@ pub fn followsParent(snap: *const Snapshot, i: u32) bool {
 }
 
 /// Its milestone is its parent's: no link of its own.
-pub fn inherits(snap: *const Snapshot, i: u32) bool {
+pub fn inherits(snap: Source, i: u32) bool {
     return followsParent(snap, i) and snap.proj.milestone[i] != null;
 }
 
-fn shown(snap: *const Snapshot, i: u32, q: Query, terms: []const Term) bool {
+fn shown(snap: Source, i: u32, q: Query, terms: []const Term) bool {
     if (q.milestone) |m| if (!m.holdsIn(q.effective orelse snap.proj.milestone, i)) return false;
     return matches(snap, i, q.scope, terms);
 }
@@ -192,12 +209,25 @@ fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
     return out[0..n];
 }
 
+/// Whether the filter text asks what a remote has (`is:unpushed`,
+/// `is:quarantined`), so needs a `Source` that knows.
+pub fn asksRemote(text: []const u8) bool {
+    var buf: [max_terms]Term = undefined;
+    for (parseTerms(text, &buf)) |t| {
+        if (t.key != .is) continue;
+        for ([_][]const u8{ "unpushed", "quarantined" }) |v| {
+            if (std.ascii.eqlIgnoreCase(t.value, v)) return true;
+        }
+    }
+    return false;
+}
+
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
-fn termMatches(snap: *const Snapshot, i: u32, t: Term) bool {
-    const issue = snap.issues[i];
+fn termMatches(snap: Source, i: u32, t: Term) bool {
+    const issue = snap.proj.issues[i];
     const v = t.value;
     return switch (t.key) {
         .word => containsIgnoreCase(issue.title, v) or std.mem.startsWith(u8, issue.id, v) or
@@ -213,47 +243,47 @@ fn termMatches(snap: *const Snapshot, i: u32, t: Term) bool {
         },
         .priority => std.ascii.eqlIgnoreCase(issue.field("Priority") orelse "", v),
         .state => std.ascii.eqlIgnoreCase(issue.state.text(), v) or
-            (std.ascii.eqlIgnoreCase(v, "done") and snap.isDone(i)),
+            (std.ascii.eqlIgnoreCase(v, "done") and snap.proj.isDone(i)),
         .workflow => std.ascii.eqlIgnoreCase(snap.proj.workflow(i) orelse "", v),
         .milestone => blk: {
-            const m = snap.milestoneName(i) orelse "";
+            const m = snap.proj.milestoneName(i) orelse "";
             break :blk if (v.len == 0) m.len == 0 else containsIgnoreCase(m, v);
         },
         .parent => snap.proj.parent[i] != none and
-            std.mem.startsWith(u8, snap.issues[snap.proj.parent[i]].id, v),
+            std.mem.startsWith(u8, snap.proj.issues[snap.proj.parent[i]].id, v),
         .is => isMatches(snap, i, v),
     };
 }
 
-fn isMatches(snap: *const Snapshot, i: u32, v: []const u8) bool {
+fn isMatches(snap: Source, i: u32, v: []const u8) bool {
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(v, "blocked")) return snap.proj.activelyBlocked(i);
     if (eq(v, "child")) return snap.proj.parent[i] != none;
     if (eq(v, "root")) return snap.proj.parent[i] == none;
     if (eq(v, "parent")) return snap.proj.children[i].len > 0;
     if (eq(v, "unassigned")) {
-        const assignee = snap.issues[i].field("Assignee");
+        const assignee = snap.proj.issues[i].field("Assignee");
         return assignee == null or assignee.?.len == 0;
     }
-    if (eq(v, "conflict")) return snap.issues[i].conflicts.len > 0;
+    if (eq(v, "conflict")) return snap.proj.issues[i].conflicts.len > 0;
     if (eq(v, "problem")) return snap.proj.problemsOf(i).len > 0;
-    if (eq(v, "unpushed")) return snap.remote.isUnpushed(snap.issues[i].id);
-    if (eq(v, "quarantined")) return snap.remote.isQuarantined(snap.issues[i].id);
-    if (eq(v, "open")) return !snap.isDone(i);
-    if (eq(v, "done") or eq(v, "closed")) return snap.isDone(i);
+    if (eq(v, "unpushed")) return snap.isUnpushed(snap.proj.issues[i].id);
+    if (eq(v, "quarantined")) return snap.isQuarantined(snap.proj.issues[i].id);
+    if (eq(v, "open")) return !snap.proj.isDone(i);
+    if (eq(v, "done") or eq(v, "closed")) return snap.proj.isDone(i);
     return false;
 }
 
-fn inScope(snap: *const Snapshot, i: u32, scope: Scope) bool {
-    if (snap.issues[i].deleted) return false;
+fn inScope(snap: Source, i: u32, scope: Scope) bool {
+    if (snap.proj.issues[i].deleted) return false;
     return switch (scope) {
-        .open => !snap.isDone(i),
-        .done => snap.isDone(i),
+        .open => !snap.proj.isDone(i),
+        .done => snap.proj.isDone(i),
         .all => true,
     };
 }
 
-pub fn matches(snap: *const Snapshot, i: u32, scope: Scope, terms: []const Term) bool {
+pub fn matches(snap: Source, i: u32, scope: Scope, terms: []const Term) bool {
     if (!inScope(snap, i, scope)) return false;
     for (terms) |t| if (termMatches(snap, i, t) == t.negate) return false;
     return true;
@@ -261,7 +291,7 @@ pub fn matches(snap: *const Snapshot, i: u32, scope: Scope, terms: []const Term)
 
 /// Whether `a` and `b` are in one group: equal in the query's key, as
 /// they are compared with a `then`.
-pub fn sameGroup(snap: *const Snapshot, q: Query, a: u32, b: u32) bool {
+pub fn sameGroup(snap: Source, q: Query, a: u32, b: u32) bool {
     return Order.of(snap, q).keyOrder(q.key, a, b) == .eq;
 }
 
@@ -291,7 +321,7 @@ pub const Range = struct { start: usize, end: usize };
 
 /// Where in `issues`, sorted by `q`, the ones in `i`'s group are; null
 /// when none is. Sorted by rank, all of them.
-pub fn groupIn(snap: *const Snapshot, q: Query, issues: []const u32, i: u32) ?Range {
+pub fn groupIn(snap: Source, q: Query, issues: []const u32, i: u32) ?Range {
     if (q.key == .rank) return .{ .start = 0, .end = issues.len };
     const start = for (issues, 0..) |x, n| {
         if (sameGroup(snap, q, x, i)) break n;
@@ -304,17 +334,17 @@ pub fn groupIn(snap: *const Snapshot, q: Query, issues: []const u32, i: u32) ?Ra
 /// What the issues of `i`'s group share, for its divider.
 pub fn groupName(
     arena: Allocator,
-    snap: *const Snapshot,
+    snap: Source,
     q: Query,
     i: u32,
 ) Allocator.Error![]const u8 {
-    const issue = snap.issues[i];
+    const issue = snap.proj.issues[i];
     const print = std.fmt.allocPrint;
     const day = fields_fmt.Date.fromUnixLocal;
     const off = q.utc_offset_s;
     return switch (q.key) {
         .priority => issue.field("Priority") orelse "no priority",
-        .state => if (snap.isDone(i)) "done" else snap.proj.workflow(i) orelse "no state",
+        .state => if (snap.proj.isDone(i)) "done" else snap.proj.workflow(i) orelse "no state",
         .due => if (issue.due_date) |d| try print(arena, "due {f}", .{d}) else "no due date",
         .start => if (issue.start_date orelse issue.due_date) |d|
             try print(arena, "from {f}", .{d})
@@ -327,14 +357,14 @@ pub fn groupName(
 }
 
 const Order = struct {
-    snap: *const Snapshot,
+    snap: Source,
     key: SortKey,
     reverse: bool,
     then: ?SortKey = null,
     then_reverse: bool = false,
     utc_offset_s: i32 = 0,
 
-    fn of(snap: *const Snapshot, q: Query) Order {
+    fn of(snap: Source, q: Query) Order {
         return .{
             .snap = snap,
             .key = q.key,
@@ -360,30 +390,34 @@ const Order = struct {
 
     /// Ties: the most recently touched first.
     fn ties(o: Order, a: u32, b: u32) std.math.Order {
-        const x = o.snap.issues[a];
-        const y = o.snap.issues[b];
+        const x = o.snap.proj.issues[a];
+        const y = o.snap.proj.issues[b];
         return std.math.order(y.updated, x.updated).differ() orelse std.mem.order(u8, x.id, y.id);
     }
 
     /// Negative: `a` comes first, in the key's natural order. Times by
     /// local day when there is a `then` to order the day's issues.
     fn keyOrder(o: Order, key: SortKey, a: u32, b: u32) std.math.Order {
-        const x = o.snap.issues[a];
-        const y = o.snap.issues[b];
+        const x = o.snap.proj.issues[a];
+        const y = o.snap.proj.issues[b];
         return switch (key) {
             .updated => o.timeOrder(y.updated, x.updated),
             .created => o.timeOrder(y.created, x.created),
             .priority => std.math.order(rank(y), rank(x)),
             .title => titleOrder(x.title, y.title),
-            .state => std.math.order(@intFromBool(o.snap.isDone(a)), @intFromBool(o.snap.isDone(b)))
-                .differ() orelse o.workflowOrder(a, b).differ() orelse
+            .state => o.doneOrder(a, b).differ() orelse o.workflowOrder(a, b).differ() orelse
                 std.mem.order(u8, x.state.text(), y.state.text()),
             .due => dateOrder(x.due_date, y.due_date),
             .start => dateOrder(x.start_date orelse x.due_date, y.start_date orelse y.due_date),
             .id => std.mem.order(u8, x.id, y.id),
             // Equal keys go by ID (format.md §3), whatever else differs.
-            .rank => issuez.order.compare(.of(x), .of(y)),
+            .rank => order_mod.compare(.of(x), .of(y)),
         };
+    }
+
+    fn doneOrder(o: Order, a: u32, b: u32) std.math.Order {
+        const proj = o.snap.proj;
+        return std.math.order(@intFromBool(proj.isDone(a)), @intFromBool(proj.isDone(b)));
     }
 
     fn timeOrder(o: Order, a: i64, b: i64) std.math.Order {
@@ -406,7 +440,7 @@ const Order = struct {
             @intFromBool(wa == null),
             @intFromBool(wb == null),
         );
-        const states = o.snap.settings.workflow_states;
+        const states = o.snap.proj.options.workflow;
         const pa = position(states, wa.?);
         const pb = position(states, wb.?);
         return std.math.order(pa, pb).differ() orelse std.mem.order(u8, wa.?, wb.?);
@@ -438,7 +472,7 @@ const Order = struct {
     }
 };
 
-fn sort(snap: *const Snapshot, items: []u32, q: Query) void {
+fn sort(snap: Source, items: []u32, q: Query) void {
     stableSort(
         u32,
         items,
@@ -448,10 +482,10 @@ fn sort(snap: *const Snapshot, items: []u32, q: Query) void {
 }
 
 /// The list's rows.
-pub fn rows(arena: Allocator, snap: *const Snapshot, q: Query) Allocator.Error![]const Row {
+pub fn rows(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const Row {
     var buf: [max_terms]Term = undefined;
     const terms = parseTerms(q.text, &buf);
-    const n: u32 = @intCast(snap.issues.len);
+    const n: u32 = @intCast(snap.proj.issues.len);
     var out: std.ArrayList(Row) = .empty;
     if (!q.tree) {
         var hits: std.ArrayList(u32) = .empty;
@@ -527,19 +561,19 @@ pub const Column = struct {
 
 /// The board's columns: the workflow states in order, states issues have
 /// that aren't configured, and done work last.
-pub fn board(arena: Allocator, snap: *const Snapshot, q: Query) Allocator.Error![]const Column {
+pub fn board(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const Column {
     var buf: [max_terms]Term = undefined;
     const terms = parseTerms(q.text, &buf);
     var names: std.ArrayList([]const u8) = .empty;
-    try names.appendSlice(arena, snap.settings.workflow_states);
+    try names.appendSlice(arena, snap.proj.options.workflow);
     var cards: std.ArrayList(std.ArrayList(u32)) = .empty;
     for (names.items) |_| try cards.append(arena, .empty);
     var done: std.ArrayList(u32) = .empty;
 
-    for (0..snap.issues.len) |idx| {
+    for (0..snap.proj.issues.len) |idx| {
         const i: u32 = @intCast(idx);
         if (!shown(snap, i, q, terms)) continue;
-        if (snap.isDone(i)) {
+        if (snap.proj.isDone(i)) {
             try done.append(arena, i);
             continue;
         }
@@ -554,7 +588,7 @@ pub fn board(arena: Allocator, snap: *const Snapshot, q: Query) Allocator.Error!
         try cards.items[col].append(arena, i);
     }
 
-    const configured = snap.settings.workflow_states.len;
+    const configured = snap.proj.options.workflow.len;
     const out = try arena.alloc(Column, names.items.len + 1);
     for (names.items, cards.items, out[0..names.items.len], 0..) |name, *c, *col, n| {
         sort(snap, c.items, q);
@@ -584,4 +618,6 @@ test parseTerms {
     try testing.expectEqualStrings("ada", t[2].value);
     try testing.expectEqual(Term.Key.is, t[3].key);
     try testing.expectEqualStrings("", t[4].value);
+    try testing.expect(asksRemote("login -is:Unpushed"));
+    try testing.expect(!asksRemote("unpushed is:blocked"));
 }

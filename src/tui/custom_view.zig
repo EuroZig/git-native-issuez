@@ -13,8 +13,8 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
-const milestone_filter = @import("milestone_filter.zig");
+const filter = @import("issuez").filter;
+const milestone_filter = @import("issuez").milestone_filter;
 const text_mod = @import("text.zig");
 const AppState = @import("State.zig");
 
@@ -48,41 +48,37 @@ pub const Saved = struct {
     tree: bool = false,
 };
 
-pub const Base = enum {
-    list,
-    board,
-    milestones,
-    timeline,
+pub const Base = RepoView.Kind;
 
-    pub fn of(v: ui.View) ?Base {
-        return switch (v) {
-            .list => .list,
-            .board => .board,
-            .milestones => .milestones,
-            .timeline => .timeline,
-            .milestone, .detail => null,
-        };
-    }
+/// The base a tab is; null for a milestone and an issue.
+pub fn baseOf(v: ui.View) ?Base {
+    return switch (v) {
+        .list => .list,
+        .board => .board,
+        .milestones => .milestones,
+        .timeline => .timeline,
+        .milestone, .detail => null,
+    };
+}
 
-    pub fn view(b: Base) ui.View {
-        return switch (b) {
-            .list => .list,
-            .board => .board,
-            .milestones => .milestones,
-            .timeline => .timeline,
-        };
-    }
+pub fn tabOf(b: Base) ui.View {
+    return switch (b) {
+        .list => .list,
+        .board => .board,
+        .milestones => .milestones,
+        .timeline => .timeline,
+    };
+}
 
-    /// The default view's query as a session starts.
-    fn defaults(b: Base) filter.Query {
-        return switch (b) {
-            .list => .{},
-            .board => AppState.default_bd_query,
-            .timeline => AppState.default_tl_query,
-            .milestones => unreachable,
-        };
-    }
-};
+/// The default view's query as a session starts.
+fn defaultsOf(b: Base) filter.Query {
+    return switch (b) {
+        .list => .{},
+        .board => AppState.default_bd_query,
+        .timeline => AppState.default_tl_query,
+        .milestones => unreachable,
+    };
+}
 
 /// A view in memory. `filter` is the gpa's; the queries' texts are unused.
 pub const View = struct {
@@ -115,7 +111,7 @@ pub const View = struct {
             q.reverse = saved.reverse;
         } else {
             const q = &v.issues;
-            q.* = base.defaults();
+            q.* = defaultsOf(base);
             q.scope = std.meta.stringToEnum(filter.Scope, saved.scope) orelse q.scope;
             q.key = std.meta.stringToEnum(filter.SortKey, saved.sort) orelse q.key;
             q.reverse = saved.reverse;
@@ -155,33 +151,43 @@ pub const View = struct {
         return out;
     }
 
-    /// As `.gitissuez` has it, without a tab: the digit is the user's own.
-    pub fn toRepo(v: *const View) RepoView {
-        const saved = v.toSaved(0);
-        return .{
-            .name = saved.name,
-            .view = saved.view,
-            .filter = saved.filter,
-            .scope = saved.scope,
-            .sort = saved.sort,
-            .reverse = saved.reverse,
-            .then = saved.then,
-            .then_reverse = saved.then_reverse,
-            .tree = saved.tree,
-        };
+    fn fromRepo(gpa: Allocator, r: RepoView) Allocator.Error!View {
+        var v: View = .{ .name = undefined, .base = r.shows, .filter = undefined, .shared = true };
+        switch (r.shows) {
+            .milestones => |x| v.milestones = x.query(),
+            .list, .board, .timeline => |x| v.issues = x.query(),
+        }
+        v.milestones.text = "";
+        v.issues.text = "";
+        v.name = try gpa.dupe(u8, r.name);
+        errdefer gpa.free(v.name);
+        v.filter = try gpa.dupe(u8, r.shows.filter());
+        return v;
     }
 
-    /// Whether `.gitissuez`'s `r` shows what this one does; the tab and
-    /// the name aside.
-    pub fn sameAs(v: *const View, r: RepoView) bool {
-        const m = v.toRepo();
-        for ([_][2][]const u8{
-            .{ m.view, r.view }, .{ m.filter, r.filter }, .{ m.scope, r.scope },
-            .{ m.sort, r.sort }, .{ m.then, r.then },
-        }) |t| if (!std.mem.eql(u8, t[0], t[1])) return false;
-        // thenReverse without a `then` says nothing.
-        return m.reverse == r.reverse and m.tree == r.tree and
-            (m.then.len == 0 or m.then_reverse == r.then_reverse);
+    /// As `.gitissuez` has it, without a tab: the digit is the user's own.
+    pub fn toRepo(v: *const View) RepoView {
+        const q = &v.issues;
+        const issues: RepoView.Issues = .{
+            .filter = v.filter,
+            .scope = q.scope,
+            .sort = q.key,
+            .reverse = q.reverse,
+            .then = q.then,
+            .then_reverse = q.then != null and q.then_reverse,
+            .tree = q.tree,
+        };
+        return .{ .name = v.name, .shows = switch (v.base) {
+            .list => .{ .list = issues },
+            .board => .{ .board = issues },
+            .timeline => .{ .timeline = issues },
+            .milestones => .{ .milestones = .{
+                .filter = v.filter,
+                .scope = v.milestones.scope,
+                .sort = v.milestones.key,
+                .reverse = v.milestones.reverse,
+            } },
+        } };
     }
 };
 
@@ -228,7 +234,7 @@ pub fn load(s: *AppState, saved: []const Saved) Allocator.Error!usize {
 /// the user's own leave free; a view of theirs with the same name hides
 /// one. The one shown stays shown, its filter and sort as they are, while
 /// it is still there, on another key too. How many there are now.
-pub fn loadShared(s: *AppState, team: []const Saved) Allocator.Error!usize {
+pub fn loadShared(s: *AppState, team: []const RepoView) Allocator.Error!usize {
     var was: ?View = null;
     for (&s.views, 0..) |*slot, n| if (slot.*) |*v| if (v.shared) {
         if (s.custom == @as(u8, @intCast(n))) was = v.* else v.deinit(s.gpa);
@@ -245,22 +251,19 @@ pub fn loadShared(s: *AppState, team: []const Saved) Allocator.Error!usize {
         w.deinit(s.gpa);
     };
     var added: usize = 0;
-    for (team) |sv| {
+    for (team) |r| {
         const taken = for (s.views) |maybe| {
             const v = maybe orelse continue;
-            if (std.mem.eql(u8, v.name, sv.name)) break true;
+            if (std.mem.eql(u8, v.name, r.name)) break true;
         } else false;
         if (taken) continue;
-        const n = if (sv.key) |key| blk: {
-            if (key > 9) continue;
-            break :blk slotOf('0' + @as(u21, key)) orelse continue;
-        } else for (s.views, 0..) |v, k| {
+        const n = if (r.key) |key|
+            slotOf(key).?
+        else for (s.views, 0..) |v, k| {
             if (v == null) break @as(u8, @intCast(k));
         } else continue;
         if (s.views[n] != null) continue;
-        var v = try View.fromSaved(s.gpa, sv) orelse continue;
-        v.shared = true;
-        s.views[n] = v;
+        s.views[n] = try View.fromRepo(s.gpa, r);
         added += 1;
     }
     return added;
@@ -292,7 +295,7 @@ pub fn deinit(s: *AppState) void {
 pub fn shown(s: *const AppState, slot: u8) bool {
     if (s.custom != slot) return false;
     const v = s.views[slot] orelse return false;
-    if (s.view == v.base.view()) return true;
+    if (s.view == tabOf(v.base)) return true;
     return v.base == .milestones and s.view == .milestone;
 }
 
@@ -300,7 +303,7 @@ pub fn shown(s: *const AppState, slot: u8) bool {
 /// that after the filter or sort was changed.
 pub fn open(s: *AppState, slot: u8) void {
     const v = &(s.views[slot] orelse return);
-    const base = v.base.view();
+    const base = tabOf(v.base);
     if (!@import("timeline_view.zig").edit.mayLeave(s, .{ .custom = slot })) return;
     // Leaves the one shown, if any.
     s.switchView(base);
@@ -383,23 +386,14 @@ fn apply(s: *AppState, v: *const View) Allocator.Error!void {
     }
 }
 
-/// What a view on `base` is with nothing set: what `.gitissuez` leaves out.
-pub fn defaultSaved(base: Base) Saved {
-    var v: View = .{ .name = "", .base = base, .filter = "" };
-    if (base != .milestones) v.issues = base.defaults();
-    var out = v.toSaved(0);
-    out.key = null;
-    return out;
-}
-
 /// The filter and sort shown now as the view on `slot`, named `name`,
 /// in place of the one there: then it is the one shown. Only from one of
 /// the four views.
 pub fn save(s: *AppState, slot: u8, name: []const u8) Allocator.Error!void {
     assert(validName(name));
-    const base = Base.of(s.view).?;
+    const base = baseOf(s.view).?;
     // A view shown is on its own default view.
-    if (s.custom) |c| assert(s.views[c].?.base.view() == s.view);
+    if (s.custom) |c| assert(tabOf(s.views[c].?.base) == s.view);
     var v: View = .{ .name = undefined, .base = base, .filter = undefined };
     if (base == .milestones) {
         v.milestones = s.currentMilestoneQuery();
@@ -496,14 +490,8 @@ test "names: one line, not blank, at most 32 bytes" {
 
 test "the library's view defaults are the views' own" {
     for (std.enums.values(Base)) |base| {
-        const ours = defaultSaved(base);
-        const lib = issuez.repo_config.viewDefaults(@tagName(base));
-        try testing.expectEqualStrings(ours.view, lib.view);
-        try testing.expectEqualStrings(ours.filter, lib.filter);
-        try testing.expectEqualStrings(ours.scope, lib.scope);
-        try testing.expectEqualStrings(ours.sort, lib.sort);
-        try testing.expectEqual(ours.reverse, lib.reverse);
-        try testing.expectEqualStrings(ours.then, lib.then);
-        try testing.expectEqual(ours.tree, lib.tree);
+        var v: View = .{ .name = "", .base = base, .filter = "" };
+        if (base != .milestones) v.issues = defaultsOf(base);
+        try testing.expect(v.toRepo().shows.eql(issuez.repo_config.viewDefaults(base)));
     }
 }

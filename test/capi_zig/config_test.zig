@@ -81,7 +81,11 @@ test "issuez_repo_config_load: every section, and what was skipped" {
     try testing.expectEqual(@as(usize, 1), c.issuez_repo_config_view_count(cfg));
     const v = c.issuez_repo_config_view_at(cfg, 0).*;
     try expect.str("Bugs", v.name);
-    try expect.str("board", v.view);
+    try testing.expectEqual(@as(u32, c.ISSUEZ_VIEW_BOARD), v.kind);
+    try testing.expectEqual(@as(u32, c.ISSUEZ_VIEW_SCOPE_OPEN), v.scope);
+    try testing.expectEqual(@as(u32, c.ISSUEZ_SORT_RANK), v.sort);
+    try testing.expectEqual(@as(u32, 0), v.milestone_scope);
+    try testing.expectEqual(@as(u32, 0), v.then);
     try expect.str("label:bug", v.filter);
     try testing.expectEqual(@as(u8, '5'), v.key);
     try testing.expect(c.issuez_repo_config_view_at(cfg, 1) == null);
@@ -356,20 +360,52 @@ test "issuez_repo_config_set_view: only what differs from the view's defaults" {
     var cfg: ?*c.issuez_repo_config = null;
     var v: c.issuez_config_view = std.mem.zeroes(c.issuez_config_view);
     v.name = fixture.str("Late");
-    v.view = fixture.str("timeline");
-    v.filter = fixture.str("is:overdue");
+    v.kind = c.ISSUEZ_VIEW_TIMELINE;
+    v.filter = fixture.str("is:blocked");
     v.tree = true;
     try ok(c.issuez_repo_config_set_view(h, &v, &cfg, &err), err);
     const got = c.issuez_repo_config_view_at(cfg, 0).*;
-    try expect.str("is:overdue", got.filter);
+    try expect.str("is:blocked", got.filter);
+    try testing.expectEqual(@as(u32, c.ISSUEZ_SORT_START_DATE), got.sort);
     try testing.expect(got.tree);
     c.issuez_repo_config_free(cfg);
     const text = try file(&r);
     try testing.expect(std.mem.indexOf(u8, text, "tree") == null);
     try testing.expect(std.mem.indexOf(u8, text, "sort") == null);
-    v.view = fixture.str("kanban");
-    try fails(c.ISSUEZ_E_INVALID_VALUE, c.issuez_repo_config_set_view(h, &v, null, &err), err);
-    err = null;
+    // Outside the enums, or a milestones value on another view: refused,
+    // and nothing written.
+    const bad = [_]struct { []const u8, u32 }{
+        .{ "kind", 0 },
+        .{ "kind", 9 },
+        .{ "scope", 9 },
+        .{ "sort", c.ISSUEZ_SORT_NUMBER },
+        .{ "sort", 99 },
+        .{ "then", c.ISSUEZ_SORT_COMMENTS },
+        .{ "milestone_scope", c.ISSUEZ_MILESTONE_SCOPE_RETIRED },
+        .{ "milestone_sort", c.ISSUEZ_MILESTONE_SORT_NAME },
+        // The view's tree is set.
+        .{ "kind", c.ISSUEZ_VIEW_MILESTONES },
+    };
+    inline for (bad) |b| {
+        var x = v;
+        @field(x, b[0]) = b[1];
+        try fails(c.ISSUEZ_E_INVALID_VALUE, c.issuez_repo_config_set_view(h, &x, null, &err), err);
+        err = null;
+    }
+    try testing.expectEqualStrings(text, try file(&r));
+    // A milestones view, its own scope and sort.
+    var ms: c.issuez_config_view = std.mem.zeroes(c.issuez_config_view);
+    ms.name = fixture.str("Health");
+    ms.kind = c.ISSUEZ_VIEW_MILESTONES;
+    ms.milestone_scope = c.ISSUEZ_MILESTONE_SCOPE_ALL;
+    ms.milestone_sort = c.ISSUEZ_MILESTONE_SORT_HEALTH;
+    try ok(c.issuez_repo_config_set_view(h, &ms, &cfg, &err), err);
+    const back = c.issuez_repo_config_view_at(cfg, 1).*;
+    try testing.expectEqual(ms.milestone_scope, back.milestone_scope);
+    try testing.expectEqual(ms.milestone_sort, back.milestone_sort);
+    try testing.expectEqual(@as(u32, 0), back.sort);
+    c.issuez_repo_config_free(cfg);
+    try ok(c.issuez_repo_config_remove_view(h, fixture.str("Health"), null, &err), err);
     try fails(c.ISSUEZ_E_INVALID_ARGUMENT, c.issuez_repo_config_set_view(h, null, null, &err), err);
     err = null;
     try ok(c.issuez_repo_config_remove_view(h, fixture.str("Late"), &cfg, &err), err);

@@ -1004,6 +1004,10 @@ typedef enum issuez_sort {
     ISSUEZ_SORT_STATE = 7,
     /* your order (X-Rank): issues with a key by key, then the rest oldest first; ascending reverses it, as for due dates and state */
     ISSUEZ_SORT_RANK = 8,
+    ISSUEZ_SORT_TITLE = 9, /* A to Z, ignoring ASCII case; ascending reverses it */
+    /* earliest first, the due date where there is no start date; ascending reverses it */
+    ISSUEZ_SORT_START_DATE = 10,
+    ISSUEZ_SORT_ID = 11, /* ascending reverses it */
 } issuez_sort;
 
 /*
@@ -1324,25 +1328,82 @@ typedef struct issuez_config_login {
 const issuez_config_login *issuez_repo_config_login_at(
     const issuez_repo_config *c, size_t person, size_t k);
 
+typedef enum issuez_view_kind {
+    ISSUEZ_VIEW_UNKNOWN = 0,
+    ISSUEZ_VIEW_LIST = 1,
+    ISSUEZ_VIEW_BOARD = 2,
+    ISSUEZ_VIEW_MILESTONES = 3,
+    ISSUEZ_VIEW_TIMELINE = 4,
+} issuez_view_kind;
+
+typedef enum issuez_view_scope {
+    ISSUEZ_VIEW_SCOPE_UNKNOWN = 0,
+    ISSUEZ_VIEW_SCOPE_OPEN = 1,
+    ISSUEZ_VIEW_SCOPE_DONE = 2,
+    ISSUEZ_VIEW_SCOPE_ALL = 3,
+} issuez_view_scope;
+
+typedef enum issuez_milestone_scope {
+    ISSUEZ_MILESTONE_SCOPE_UNKNOWN = 0,
+    ISSUEZ_MILESTONE_SCOPE_OPEN = 1,
+    ISSUEZ_MILESTONE_SCOPE_COMPLETED = 2,
+    ISSUEZ_MILESTONE_SCOPE_RETIRED = 3,
+    ISSUEZ_MILESTONE_SCOPE_ALL = 4,
+} issuez_milestone_scope;
+
+typedef enum issuez_milestone_sort {
+    ISSUEZ_MILESTONE_SORT_UNKNOWN = 0,
+    ISSUEZ_MILESTONE_SORT_DUE = 1, /* earliest first */
+    ISSUEZ_MILESTONE_SORT_NAME = 2, /* A to Z */
+    ISSUEZ_MILESTONE_SORT_PROGRESS = 3, /* least done first */
+    ISSUEZ_MILESTONE_SORT_OPEN = 4, /* most open work first */
+    ISSUEZ_MILESTONE_SORT_HEALTH = 5, /* worst first */
+    ISSUEZ_MILESTONE_SORT_CREATED = 6, /* newest first */
+} issuez_milestone_sort;
+
 typedef struct issuez_config_view {
     issuez_str name; /* the section's subsection: one line, at most 32 bytes */
     uint8_t key; /* the tab's digit, '5' to '9' or '0'; 0: none */
-    issuez_str view; /* list, board, milestones or timeline */
-    issuez_str filter;
-    issuez_str scope;
-    issuez_str sort; /* {NULL,0}: the view's own */
-    bool reverse;
-    issuez_str then; /* {NULL,0}: none */
+    uint32_t kind; /* issuez_view_kind */
+    issuez_str filter; /* words and key:value terms, as in the terminal UI's filter */
+    uint32_t scope; /* issuez_view_scope; 0 for milestones */
+    uint32_t milestone_scope; /* issuez_milestone_scope; 0 unless milestones */
+    uint32_t sort; /* issuez_sort, but not NUMBER or COMMENTS; 0 for milestones */
+    uint32_t milestone_sort; /* issuez_milestone_sort; 0 unless milestones */
+    bool reverse; /* the sort's natural order the other way round */
+    uint32_t then; /* issuez_sort: orders the issues equal in sort; 0: none */
     bool then_reverse;
-    bool tree;
+    bool tree; /* sub-issues under their parents */
 } issuez_config_view;
 
 size_t issuez_repo_config_view_count(const issuez_repo_config *c);
 
 /*
- * Borrowed from c. NULL out of range.
+ * Borrowed from c, what the file leaves out as the view's default. A view of a
+ * kind this version doesn't know is a problem, not here. NULL out of range.
  */
 const issuez_config_view *issuez_repo_config_view_at(const issuez_repo_config *c, size_t k);
+
+/*
+ * The issues of a list, board or timeline view, in its order: what the terminal
+ * UI shows for it. The view is one of issuez_repo_config_view_at or your own
+ * (its name and key don't matter; a scope or sort of 0 is the kind's default).
+ * Only the matches, flat: with tree, put them under their parents; on a board,
+ * in the columns of their workflow states. limit 0: all of them; after:
+ * {NULL,0}, or issuez_issue_list_next_cursor of the page before. Days are those
+ * of the repo's environment (TZ). INVALID_VALUE for a milestones view or a
+ * value outside the enums.
+ */
+issuez_code issuez_view_issues(issuez_repo *repo, const issuez_config_view *view, size_t limit,
+                               issuez_str after, issuez_cancel *cancel, issuez_issue_list **out,
+                               issuez_error **err);
+
+/*
+ * The milestones of a milestones view, in its order. As issuez_view_issues.
+ */
+issuez_code issuez_view_milestones(issuez_repo *repo, const issuez_config_view *view,
+                                   issuez_cancel *cancel, issuez_milestone_list **out,
+                                   issuez_error **err);
 
 typedef struct issuez_config_problem {
     uint32_t line; /* the line of .gitissuez */
@@ -1430,8 +1491,9 @@ issuez_code issuez_repo_config_remove_person(
 
 /*
  * In place of the view of that name: only what differs from the view's defaults
- * is written. INVALID_VALUE for an unknown view, a key other than 5 to 9 or 0,
- * or a bad name.
+ * is written. A scope or sort of 0 is the kind's default. INVALID_VALUE for a
+ * value outside the enums, a milestones scope or sort on another view or the
+ * other way round, a key other than 5 to 9 or 0, or a bad name.
  */
 issuez_code issuez_repo_config_set_view(
     issuez_repo *repo, const issuez_config_view *view, issuez_repo_config **out,

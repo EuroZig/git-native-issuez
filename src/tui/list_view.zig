@@ -6,7 +6,7 @@ const vaxis = @import("vaxis");
 const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const store = @import("store.zig");
 const AppState = @import("State.zig");
 
@@ -128,7 +128,7 @@ pub fn drawFilterBar(s: *AppState, f: ui.Frame, bar: ui.Window, tree: bool) Allo
 
 pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     _ = try drawFilterBar(s, f, win.child(.{ .height = 1 }), true);
-    const rows = try filter.rows(f.arena, s.snap, s.currentQuery());
+    const rows = try filter.rows(f.arena, s.snap.source(), s.currentQuery());
     try drawTable(
         s,
         f,
@@ -229,7 +229,7 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
         if (grouped and startsGroup(snap, q, l.rows, index)) {
             ui.divider(
                 body.child(.{ .y_off = y, .width = body.width -| 1, .height = 1 }),
-                try filter.groupName(f.arena, snap, q, l.rows[index].issue),
+                try filter.groupName(f.arena, snap.source(), q, l.rows[index].issue),
             );
             y += 1;
             if (y >= body.height) break;
@@ -354,7 +354,8 @@ fn startsGroup(
     rows: []const filter.Row,
     index: usize,
 ) bool {
-    return index == 0 or !filter.sameGroup(snap, q, rows[index - 1].issue, rows[index].issue);
+    return index == 0 or
+        !filter.sameGroup(snap.source(), q, rows[index - 1].issue, rows[index].issue);
 }
 
 /// Screen lines from `from` to `to`, both rows and the dividers above them;
@@ -561,10 +562,11 @@ fn groupOf(s: *const AppState, i: u32) filter.Range {
     const rows = s.list.rows;
     const q = s.currentQuery();
     if (q.key == .rank) return .{ .start = 0, .end = rows.len };
+    const src = s.snap.source();
     var start: usize = 0;
-    while (start < rows.len and !filter.sameGroup(s.snap, q, rows[start].issue, i)) start += 1;
+    while (start < rows.len and !filter.sameGroup(src, q, rows[start].issue, i)) start += 1;
     var end = start;
-    while (end < rows.len and filter.sameGroup(s.snap, q, rows[end].issue, i)) end += 1;
+    while (end < rows.len and filter.sameGroup(src, q, rows[end].issue, i)) end += 1;
     return .{ .start = start, .end = end };
 }
 
@@ -572,7 +574,7 @@ fn groupOf(s: *const AppState, i: u32) filter.Range {
 fn outsideGroup(s: *AppState, i: u32, to: usize) Allocator.Error!?[]const u8 {
     const g = groupOf(s, i);
     if (to >= g.start and to < g.end) return null;
-    return try filter.groupName(s.input_arena.allocator(), s.snap, s.currentQuery(), i);
+    return try filter.groupName(s.input_arena.allocator(), s.snap.source(), s.currentQuery(), i);
 }
 
 /// Where the issue's row is now, if it is shown.

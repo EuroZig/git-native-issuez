@@ -10,10 +10,10 @@ const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
 const store = @import("store.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const text_mod = @import("text.zig");
 const dates = issuez.format.dates;
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const draft_mod = @import("timeline_draft.zig");
 const star = @import("star.zig");
 const AppState = @import("State.zig");

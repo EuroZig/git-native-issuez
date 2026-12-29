@@ -25,7 +25,8 @@ func configRepo(t *testing.T) (*issuez.Repo, string) {
 	return open(t, dir), dir
 }
 
-// covers: ConfigSetting_String, IssueSetting_String, PersonField_String
+// covers: ConfigSetting_String, IssueSetting_String, PersonField_String, ViewKind_String
+// covers: ViewScope_String, MilestoneScope_String, MilestoneSort_String
 func TestRepo_Config(t *testing.T) {
 	ctx := t.Context()
 	r, _ := configRepo(t)
@@ -47,14 +48,17 @@ func TestRepo_Config(t *testing.T) {
 		t.Errorf("people: %+v", c.People)
 	}
 	// What the file leaves out is the view's own default: a timeline's tree.
-	if len(c.Views) != 1 || c.Views[0].Sort != "start" || !c.Views[0].Tree || c.Views[0].Key != 0 {
+	if len(c.Views) != 1 || c.Views[0].Kind != issuez.ViewTimeline ||
+		c.Views[0].Sort != issuez.SortStartDate || c.Views[0].Scope != issuez.ViewScopeOpen || !c.Views[0].Tree || c.Views[0].Key != 0 {
 		t.Errorf("views: %+v", c.Views)
 	}
 	if len(c.Problems) != 1 || c.Problems[0].Line == 0 {
 		t.Errorf("problems: %+v", c.Problems)
 	}
 	if issuez.ConfigMaxWrites.String() != "max_writes" || issuez.IssueWorkDays.String() != "work_days" ||
-		issuez.PersonEmail.String() != "email" {
+		issuez.PersonEmail.String() != "email" || issuez.ViewBoard.String() != "board" ||
+		issuez.ViewScopeDone.String() != "done" || issuez.MilestoneScopeRetired.String() != "retired" ||
+		issuez.MilestoneSortHealth.String() != "health" {
 		t.Error("enum names")
 	}
 }
@@ -136,17 +140,65 @@ func TestRepo_AddPerson(t *testing.T) {
 func TestRepo_SetView(t *testing.T) {
 	ctx := t.Context()
 	r, dir := configRepo(t)
-	c, err := r.SetView(ctx, issuez.ConfigView{Name: "Bugs", Key: '6', View: "board", Filter: "label:bug", Reverse: true})
-	if err != nil || len(c.Views) != 2 || c.Views[1].Key != '6' || !c.Views[1].Reverse || c.Views[1].Sort != "rank" {
+	c, err := r.SetView(ctx, issuez.ConfigView{Name: "Bugs", Key: '6', Kind: issuez.ViewBoard, Filter: "label:bug", Reverse: true})
+	if err != nil || len(c.Views) != 2 || c.Views[1].Key != '6' || !c.Views[1].Reverse || c.Views[1].Sort != issuez.SortRank {
 		t.Fatalf("set: %v %+v", err, c)
 	}
 	if text, _ := os.ReadFile(filepath.Join(dir, ".gitissuez")); strings.Contains(string(text), "sort") {
 		t.Errorf("a default written: %q", text)
 	}
-	if _, err := r.SetView(ctx, issuez.ConfigView{Name: "x", View: "kanban"}); !errors.Is(err, issuez.ErrInvalidValue) {
-		t.Errorf("bad: %v", err)
+	for _, v := range []issuez.ConfigView{
+		{Name: "x"},
+		{Name: "x", Kind: 99},
+		{Name: "x", Kind: issuez.ViewList, Sort: issuez.SortNumber},
+		{Name: "x", Kind: issuez.ViewList, MilestoneSort: issuez.MilestoneSortDue},
+		{Name: "x", Kind: issuez.ViewMilestones, Scope: issuez.ViewScopeAll},
+	} {
+		if _, err := r.SetView(ctx, v); !errors.Is(err, issuez.ErrInvalidValue) {
+			t.Errorf("%+v: %v", v, err)
+		}
 	}
 	if c, err = r.RemoveView(ctx, "Bugs"); err != nil || len(c.Views) != 1 {
 		t.Errorf("removed: %v %+v", err, c)
+	}
+}
+
+// covers: Repo_ViewMilestones
+func TestRepo_ViewIssues(t *testing.T) {
+	ctx := t.Context()
+	r, _ := configRepo(t)
+	for _, title := range []string{"b", "a", "c"} {
+		if _, err := r.Create(ctx, new(issuez.Edit).SetTitle(title).AddLabel("bug"), ada); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Create(ctx, new(issuez.Edit).SetTitle("other"), ada); err != nil {
+		t.Fatal(err)
+	}
+	v := issuez.ConfigView{Kind: issuez.ViewList, Filter: "label:bug", Sort: issuez.SortTitle}
+	page, err := r.ViewIssues(ctx, v, 2, "")
+	if err != nil || len(page.Issues) != 2 || page.Issues[0].Title != "a" || page.Next == "" {
+		t.Fatalf("page 1: %v %+v", err, page)
+	}
+	if page, err = r.ViewIssues(ctx, v, 2, page.Next); err != nil || len(page.Issues) != 1 ||
+		page.Issues[0].Title != "c" || page.Next != "" {
+		t.Fatalf("page 2: %v %+v", err, page)
+	}
+	if page, err = r.ViewIssues(ctx, v, 0, ""); err != nil || len(page.Issues) != 3 {
+		t.Fatalf("all: %v %+v", err, page)
+	}
+	if _, err := r.CreateMilestone(ctx, new(issuez.MilestoneEdit).SetName("v1"), ada); err != nil {
+		t.Fatal(err)
+	}
+	ms := issuez.ConfigView{Kind: issuez.ViewMilestones, Filter: "is:empty"}
+	list, err := r.ViewMilestones(ctx, ms)
+	if err != nil || len(list) != 1 || list[0].Name != "v1" {
+		t.Fatalf("milestones: %v %+v", err, list)
+	}
+	if _, err := r.ViewIssues(ctx, ms, 0, ""); !errors.Is(err, issuez.ErrInvalidValue) {
+		t.Errorf("a milestones view's issues: %v", err)
+	}
+	if _, err := r.ViewMilestones(ctx, v); !errors.Is(err, issuez.ErrInvalidValue) {
+		t.Errorf("a list's milestones: %v", err)
 	}
 }

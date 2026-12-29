@@ -85,8 +85,9 @@ var handWritten = map[string]map[string]string{
 	},
 	"issuez_config_login": {"mirror": "ConfigLogin.Mirror", "login": "ConfigLogin.Login"},
 	"issuez_config_view": {
-		"name": "ConfigView.Name", "key": "ConfigView.Key", "view": "ConfigView.View",
+		"name": "ConfigView.Name", "key": "ConfigView.Key", "kind": "ConfigView.Kind",
 		"filter": "ConfigView.Filter", "scope": "ConfigView.Scope", "sort": "ConfigView.Sort",
+		"milestone_scope": "ConfigView.MilestoneScope", "milestone_sort": "ConfigView.MilestoneSort",
 		"reverse": "ConfigView.Reverse", "then": "ConfigView.Then",
 		"then_reverse": "ConfigView.ThenReverse", "tree": "ConfigView.Tree",
 	},

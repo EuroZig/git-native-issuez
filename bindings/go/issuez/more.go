@@ -75,15 +75,17 @@ func (r *Repo) LoadMilestone(ctx context.Context, id string) (*Milestone, error)
 func (r *Repo) Milestones(ctx context.Context) ([]*Milestone, error) {
 	return fetch(ctx, r, func(a cArgs, l **C.issuez_milestone_list) C.issuez_code {
 		return C.issuez_milestone_list_all(a.repo, a.tok, l, a.cerr)
-	}, func(l *C.issuez_milestone_list) []*Milestone {
-		defer C.issuez_milestone_list_free(l)
-		n := C.issuez_milestone_list_len(l)
-		list := make([]*Milestone, 0, int(n))
-		for i := C.size_t(0); i < n; i++ {
-			list = append(list, goMilestone(C.issuez_milestone_list_at(l, i)))
-		}
-		return list
-	})
+	}, takeMilestones)
+}
+
+func takeMilestones(l *C.issuez_milestone_list) []*Milestone {
+	defer C.issuez_milestone_list_free(l)
+	n := C.issuez_milestone_list_len(l)
+	list := make([]*Milestone, 0, int(n))
+	for i := C.size_t(0); i < n; i++ {
+		list = append(list, goMilestone(C.issuez_milestone_list_at(l, i)))
+	}
+	return list
 }
 
 // ─── Purge ─────────────────────────────────────────────────────────────

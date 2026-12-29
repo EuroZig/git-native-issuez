@@ -6,9 +6,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const TextArea = @import("text.zig").TextArea;
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const timeline_view = @import("timeline_view.zig");
 const issuez = @import("issuez");
 

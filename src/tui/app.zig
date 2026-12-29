@@ -12,7 +12,7 @@ const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
 const modal = @import("modal.zig");
 const milestone_view = @import("milestone_view.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const timeline_edit = @import("timeline_edit.zig");
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
@@ -775,20 +775,7 @@ pub fn App(comptime B: type) type {
             const a = arena_state.allocator();
             const read = issuez.repo_config.load(B, a, self.store.backend);
             const cfg = (read catch null) orelse issuez.repo_config.RepoConfig{};
-            var team: std.ArrayList(custom_view.Saved) = .empty;
-            for (cfg.views) |v| team.append(a, .{
-                .name = v.name,
-                .key = if (v.key) |k| k - '0' else null,
-                .view = v.view,
-                .filter = v.filter,
-                .scope = v.scope,
-                .sort = v.sort,
-                .reverse = v.reverse,
-                .then = v.then,
-                .then_reverse = v.then_reverse,
-                .tree = v.tree,
-            }) catch return s.fail("out of memory", .{});
-            _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
+            _ = custom_view.loadShared(s, cfg.views) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
             // Read: the hidden ones of mirrors gone go too.
@@ -1532,8 +1519,8 @@ pub fn App(comptime B: type) type {
                 if (!own) rows.append(a, .{ .view = .{
                     .name = r.name,
                     .slot = null,
-                    .view = r.view,
-                    .filter = r.filter,
+                    .view = @tagName(r.shows),
+                    .filter = r.shows.filter(),
                     .shared = .yes,
                 } }) catch {};
             }
@@ -1547,7 +1534,10 @@ pub fn App(comptime B: type) type {
                     .slot = @intCast(n),
                     .view = @tagName(v.base),
                     .filter = a.dupe(u8, v.filter) catch "",
-                    .shared = if (there) |r| if (v.sameAs(r)) .yes else .differs else .no,
+                    .shared = if (there) |r|
+                        if (v.toRepo().shows.eql(r.shows)) .yes else .differs
+                    else
+                        .no,
                 } }) catch {};
             };
             if (rows.items.len == before) rows.append(a, .{
@@ -2042,8 +2032,9 @@ pub fn App(comptime B: type) type {
                         m,
                         mid,
                     ) and st.snap.issues[i].milestone_id != null else false,
-                    .none => st.snap.proj.milestone[i] == null and !filter.inherits(&st.snap, i),
-                    .inherit => filter.inherits(&st.snap, i),
+                    .none => st.snap.proj.milestone[i] == null and
+                        !filter.inherits(st.snap.source(), i),
+                    .inherit => filter.inherits(st.snap.source(), i),
                 };
                 if (there) continue;
                 moved[i] = true;
@@ -2112,7 +2103,7 @@ pub fn App(comptime B: type) type {
             // Each issue has one parent: none is reached twice.
             while (stack.pop()) |i| {
                 for (snap.proj.children[i]) |c| {
-                    if (moved[c] or !filter.followsParent(snap, c)) continue;
+                    if (moved[c] or !filter.followsParent(snap.source(), c)) continue;
                     count += 1;
                     try stack.append(a, c);
                 }

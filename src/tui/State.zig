@@ -9,7 +9,7 @@ const vaxis = @import("vaxis");
 const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const store = @import("store.zig");
 const text_mod = @import("text.zig");
 const list_view = @import("list_view.zig");
@@ -18,7 +18,7 @@ const detail_view = @import("detail_view.zig");
 const context_menu = @import("context_menu.zig");
 const milestones_view = @import("milestones_view.zig");
 const milestone_view = @import("milestone_view.zig");
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const timeline_view = @import("timeline_view.zig");
 const sync_job = @import("sync_job.zig");
 const modal_mod = @import("modal.zig");
@@ -651,7 +651,7 @@ pub fn back(s: *State) void {
     s.view = s.pop() orelse fallback: {
         const tab: ui.View = if (s.view == .milestone) .milestones else .list;
         // Your own view is only shown on its base.
-        if (s.custom) |c| if (s.views[c].?.base.view() != tab) custom_view.leave(s);
+        if (s.custom) |c| if (custom_view.tabOf(s.views[c].?.base) != tab) custom_view.leave(s);
         break :fallback tab;
     };
     s.search_focused = false;
@@ -922,7 +922,7 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             l.x += 1;
         };
         // Where `V` saves one.
-        if (custom_view.Base.of(s.view) != null and fits(&l, bar.gwidth("+ View") + 3, keep)) {
+        if (custom_view.baseOf(s.view) != null and fits(&l, bar.gwidth("+ View") + 3, keep)) {
             try l.button("+ View", .{ .command = .save_view }, ui.buttonStyle(false));
             l.x += 1;
             // Templates: a menu of them, in a column.
@@ -1321,7 +1321,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
             return .none;
         }
     }
-    if (custom_view.Base.of(s.view) != null and !(s.view == .timeline and s.timeline.editing)) {
+    if (custom_view.baseOf(s.view) != null and !(s.view == .timeline and s.timeline.editing)) {
         if (k.matches('V', .{})) {
             modal_mod.openSaveView(s);
             return .none;
@@ -1561,8 +1561,8 @@ pub fn command(s: *State, c: ui.Command) Action {
         .pick_pane => milestone_view.openPaneMenu(s),
         .ms_add => milestone_view.openAddPicker(s),
         .ms_move => milestone_view.openMoveMenu(s),
-        .save_view => if (custom_view.Base.of(s.view) != null) modal_mod.openSaveView(s),
-        .templates => return if (custom_view.Base.of(s.view) != null) .templates_menu else .none,
+        .save_view => if (custom_view.baseOf(s.view) != null) modal_mod.openSaveView(s),
+        .templates => return if (custom_view.baseOf(s.view) != null) .templates_menu else .none,
         .delete_view => if (s.custom) |slot| modal_mod.confirmDeleteView(s, slot),
     }
     return .none;

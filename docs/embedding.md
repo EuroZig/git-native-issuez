@@ -172,3 +172,47 @@ return err
 A successful commit closes staging. A failed commit leaves it open for
 retry or `Close`. The target may be closed while staging is alive. Do not
 write to staging concurrently with commit or close.
+
+## Views
+
+The views a repository shares in `.gitissuez`
+([config.md](config.md#view-name)), and the terminal UI's filter text, run
+in every language, with the terminal UI's own code. In Zig, over a
+projection of the issues:
+
+```zig
+const cfg = (try issuez.repo_config.load(GitProcess, arena, &git)) orelse return;
+const issues = try h.repo.loadAll(arena);
+const proj = try h.milestones().project(arena, issues, .{});
+for (cfg.views) |v| switch (v.shows) {
+    .list, .board, .timeline => |x| {
+        const rows = try issuez.filter.rows(arena, .{ .proj = &proj }, x.query());
+        for (rows) |r| std.debug.print("{s}: {s}\n", .{ v.name, issues[r.issue].title });
+    },
+    .milestones => |x| std.debug.print("{s} by {t}\n", .{ v.name, x.sort }),
+};
+```
+
+`filter.board` gives the same issues in the board's columns, and
+`milestone_filter.rows` a milestones view's. With `Sync.heldBack`'s maps in
+the `Source`, `is:unpushed` and `is:quarantined` know the remote. The query
+takes days as UTC's unless its `utc_offset_s` says otherwise.
+
+In C and Go the matches come as a flat list in the view's order: with
+`tree`, put them under their parents; on a board, in the columns of their
+workflow states.
+
+```c
+const issuez_config_view *v = issuez_repo_config_view_at(cfg, 0);
+issuez_issue_list *list = NULL;
+if (v && v->kind != ISSUEZ_VIEW_MILESTONES)
+    rc = issuez_view_issues(repo, v, 50, after, cancel, &list, &err);
+```
+
+```go
+page, err := repo.ViewIssues(ctx, cfg.Views[0], 50, "")
+// Or a filter of your own.
+bugs, err := repo.ViewIssues(ctx, issuez.ConfigView{
+    Kind: issuez.ViewList, Filter: "label:bug -is:blocked", Sort: issuez.SortPriority,
+}, 0, "")
+```

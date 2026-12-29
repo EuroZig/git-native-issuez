@@ -1743,11 +1743,9 @@ test {
     _ = @import("markdown.zig");
     _ = @import("copy.zig");
     _ = @import("context_menu.zig");
-    _ = @import("filter.zig");
     _ = @import("list_view.zig");
     _ = @import("ui.zig");
     _ = @import("store.zig");
-    _ = @import("milestone_filter.zig");
     _ = @import("timeline_view.zig");
     _ = @import("timeline_draft.zig");
     _ = @import("sync_job.zig");

@@ -22,6 +22,28 @@ const Projection = projection_mod.Projection;
 const Milestone = milestone_mod.Milestone;
 const Oid = @import("../backend/object.zig").Oid;
 
+/// An issue ID kept across refreshes. IDs are UUIDs; longer ones (another
+/// tool's refs) are cut, and then simply aren't found again.
+pub const Id = struct {
+    buf: [64]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn of(id: []const u8) Id {
+        var out: Id = .{};
+        out.len = @intCast(@min(id.len, out.buf.len));
+        @memcpy(out.buf[0..out.len], id[0..out.len]);
+        return out;
+    }
+
+    pub fn slice(i: *const Id) []const u8 {
+        return i.buf[0..i.len];
+    }
+
+    pub fn eql(a: *const Id, b: []const u8) bool {
+        return std.mem.eql(u8, a.slice(), b);
+    }
+};
+
 pub const Snapshot = struct {
     /// Deleted ones too; views leave those out.
     issues: []const Issue = &.{},

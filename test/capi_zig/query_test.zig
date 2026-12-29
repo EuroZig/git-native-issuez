@@ -149,6 +149,21 @@ const World = struct {
             err,
         );
         defer c.issuez_issue_list_free(list);
+        return w.titlesOf(list);
+    }
+
+    /// A view's, as `titles`.
+    fn viewTitles(w: *World, view: c.issuez_config_view) ![]const u8 {
+        var list: ?*c.issuez_issue_list = null;
+        var err: ?*c.issuez_error = null;
+        const h = w.r.handle;
+        const code = c.issuez_view_issues(h, &view, 0, .{}, null, &list, &err);
+        try expect.code(c.ISSUEZ_OK, code, err);
+        defer c.issuez_issue_list_free(list);
+        return w.titlesOf(list);
+    }
+
+    fn titlesOf(w: *World, list: ?*c.issuez_issue_list) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         for (0..c.issuez_issue_list_len(list)) |i| {
             if (i > 0) try out.append(w.r.arena(), ',');
@@ -240,6 +255,9 @@ test "issuez_query_run: every sort" {
             &.{ c.issuez_q_done(-1), c.issuez_q_label(fixture.str("bug")) },
             "Login crash,Old bug",
         },
+        .{ c.ISSUEZ_SORT_TITLE, 0, &.{}, "Child,Dark mode,Login crash" },
+        .{ c.ISSUEZ_SORT_TITLE, 1, &.{}, "Login crash,Dark mode,Child" },
+        .{ c.ISSUEZ_SORT_START_DATE, 0, &.{}, "Dark mode,Login crash,Child" },
     };
     for (cases, 0..) |case, i| {
         var order = num(c.ISSUEZ_OPT_Q_ORDER, case[0]);
@@ -253,6 +271,128 @@ test "issuez_query_run: every sort" {
             return e;
         };
     }
+}
+
+fn viewOf(kind: u32, filter: []const u8) c.issuez_config_view {
+    var v = std.mem.zeroes(c.issuez_config_view);
+    v.kind = kind;
+    v.filter = fixture.str(filter);
+    return v;
+}
+
+test "issuez_view_issues: a view's filter, scope and sort, paged" {
+    var w = try World.init();
+    defer w.deinit();
+    const h = w.r.handle;
+    const list_kind = c.ISSUEZ_VIEW_LIST;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "", "Child,Dark mode,Login crash" },
+        .{ "label:bug", "Login crash" },
+        .{ "-label:bug is:root", "Dark mode" },
+        .{ "@grace p:high", "Login crash" },
+        .{ "is:blocked", "Child" },
+        .{ "w:review", "Dark mode" },
+        .{ "m:v1 is:root", "Login crash" },
+        // Without a remote, nothing is known to be unpushed.
+        .{ "is:unpushed", "" },
+        .{ "is:whatever", "" },
+    };
+    for (cases) |case| {
+        const got = try w.viewTitles(viewOf(list_kind, case[0]));
+        try testing.expectEqualStrings(case[1], got);
+    }
+    // Scope, sort, reverse, then.
+    var v = viewOf(list_kind, "label:bug");
+    v.scope = c.ISSUEZ_VIEW_SCOPE_ALL;
+    v.sort = c.ISSUEZ_SORT_TITLE;
+    try testing.expectEqualStrings("Login crash,Old bug", try w.viewTitles(v));
+    v.reverse = true;
+    try testing.expectEqualStrings("Old bug,Login crash", try w.viewTitles(v));
+    v = viewOf(c.ISSUEZ_VIEW_BOARD, "");
+    v.sort = c.ISSUEZ_SORT_STATE;
+    v.then = c.ISSUEZ_SORT_TITLE;
+    // Backlog, then review.
+    try testing.expectEqualStrings("Child,Login crash,Dark mode", try w.viewTitles(v));
+    // A timeline starts by start date, its tree flat.
+    v = viewOf(c.ISSUEZ_VIEW_TIMELINE, "");
+    v.tree = true;
+    try testing.expectEqualStrings("Dark mode,Login crash,Child", try w.viewTitles(v));
+
+    // Two pages.
+    v = viewOf(list_kind, "");
+    v.sort = c.ISSUEZ_SORT_TITLE;
+    var list: ?*c.issuez_issue_list = null;
+    var err: ?*c.issuez_error = null;
+    try expect.code(c.ISSUEZ_OK, c.issuez_view_issues(h, &v, 2, .{}, null, &list, &err), err);
+    try testing.expectEqualStrings("Child,Dark mode", try w.titlesOf(list));
+    const cursor = c.issuez_issue_list_next_cursor(list);
+    const next = fixture.str(try w.r.arena().dupe(u8, fixture.slice(cursor)));
+    c.issuez_issue_list_free(list);
+    try expect.code(c.ISSUEZ_OK, c.issuez_view_issues(h, &v, 2, next, null, &list, &err), err);
+    try testing.expectEqualStrings("Login crash", try w.titlesOf(list));
+    try expect.str("", c.issuez_issue_list_next_cursor(list));
+    c.issuez_issue_list_free(list);
+
+    // A milestones view, a value outside the enums, a bad cursor, NULL.
+    const bad = c.ISSUEZ_E_INVALID_VALUE;
+    const ms = viewOf(c.ISSUEZ_VIEW_MILESTONES, "");
+    try expect.code(bad, c.issuez_view_issues(h, &ms, 0, .{}, null, &list, null), null);
+    v.sort = c.ISSUEZ_SORT_COMMENTS;
+    try expect.code(bad, c.issuez_view_issues(h, &v, 0, .{}, null, &list, null), null);
+    v.sort = 0;
+    const junk = fixture.str("garbage");
+    try expect.code(bad, c.issuez_view_issues(h, &v, 0, junk, null, &list, null), null);
+    const arg = c.ISSUEZ_E_INVALID_ARGUMENT;
+    try expect.code(arg, c.issuez_view_issues(h, null, 0, .{}, null, &list, null), null);
+    try expect.code(arg, c.issuez_view_issues(h, &v, 0, .{}, null, null, null), null);
+}
+
+test "issuez_view_issues: is:unpushed knows the remote" {
+    var w = try World.init();
+    defer w.deinit();
+    _ = try w.r.git(&.{ "remote", "add", "origin", "/nonexistent/hub" });
+    const v = viewOf(c.ISSUEZ_VIEW_LIST, "is:unpushed label:feature");
+    try testing.expectEqualStrings("Dark mode", try w.viewTitles(v));
+}
+
+test "issuez_view_milestones: a view's filter, scope and sort" {
+    var w = try World.init();
+    defer w.deinit();
+    const h = w.r.handle;
+    _ = try fixture.milestone(h, "Alpha");
+    var v = viewOf(c.ISSUEZ_VIEW_MILESTONES, "");
+    v.milestone_sort = c.ISSUEZ_MILESTONE_SORT_NAME;
+    const names = struct {
+        fn of(ww: *World, view: c.issuez_config_view) ![]const u8 {
+            var list: ?*c.issuez_milestone_list = null;
+            var err: ?*c.issuez_error = null;
+            const code = c.issuez_view_milestones(ww.r.handle, &view, null, &list, &err);
+            try expect.code(c.ISSUEZ_OK, code, err);
+            defer c.issuez_milestone_list_free(list);
+            var out: std.ArrayList(u8) = .empty;
+            for (0..c.issuez_milestone_list_len(list)) |i| {
+                const m = c.issuez_milestone_info_of(c.issuez_milestone_list_at(list, i));
+                if (i > 0) try out.append(ww.r.arena(), ',');
+                try out.appendSlice(ww.r.arena(), fixture.slice(m.*.name));
+            }
+            return out.items;
+        }
+    }.of;
+    // Without the terminal UI's row for the issues in none.
+    try testing.expectEqualStrings("Alpha,v1", try names(&w, v));
+    v.reverse = true;
+    try testing.expectEqualStrings("v1,Alpha", try names(&w, v));
+    v.filter = fixture.str("is:empty");
+    try testing.expectEqualStrings("Alpha", try names(&w, v));
+    v.filter = .{};
+    v.milestone_scope = c.ISSUEZ_MILESTONE_SCOPE_COMPLETED;
+    try testing.expectEqualStrings("", try names(&w, v));
+    var list: ?*c.issuez_milestone_list = null;
+    const issues = viewOf(c.ISSUEZ_VIEW_LIST, "");
+    const code = c.issuez_view_milestones(h, &issues, null, &list, null);
+    try expect.code(c.ISSUEZ_E_INVALID_VALUE, code, null);
+    const none = c.issuez_view_milestones(h, null, null, &list, null);
+    try expect.code(c.ISSUEZ_E_INVALID_ARGUMENT, none, null);
 }
 
 // covers: issuez_issue_list_at, issuez_issue_list_next_cursor, issuez_issue_list_free

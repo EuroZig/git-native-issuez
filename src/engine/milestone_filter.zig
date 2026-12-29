@@ -1,4 +1,4 @@
-//! Which milestones the milestones view shows, and in what order.
+//! Which milestones a milestones view shows, and in what order.
 //!
 //! The filter text is words and terms, all of which must match; a
 //! leading `-` negates one:
@@ -12,13 +12,14 @@
 //! term with a value it doesn't know is false, and `problem` says so.
 
 const std = @import("std");
-const stableSort = @import("issuez").sort.stable;
 const Allocator = std.mem.Allocator;
-const issuez = @import("issuez");
-const Snapshot = @import("store.zig").Snapshot;
+const stableSort = @import("../sort.zig").stable;
+const schedule = @import("schedule.zig");
+const fields_fmt = @import("../format/fields.zig");
+const Milestone = @import("milestone.zig").Milestone;
+const Projection = @import("projection.zig").Projection;
 
-const schedule = issuez.schedule;
-const Date = issuez.format.fields.Date;
+const Date = fields_fmt.Date;
 const Health = schedule.Health;
 
 pub const Scope = enum {
@@ -77,8 +78,8 @@ pub const Query = struct {
     reverse: bool = false,
 };
 
-/// What the view shows of each milestone, computed once a frame:
-/// `summaries` and `health` are parallel to the snapshot's milestones,
+/// What a view shows of each milestone, computed once (the TUI, once a
+/// frame): `summaries` and `health` are parallel to the milestones,
 /// `summaries` with one more for the issues in none.
 pub const Data = struct {
     summaries: []const schedule.Summary,
@@ -88,13 +89,14 @@ pub const Data = struct {
     /// `today` is the local date, `utc_offset_s` its clock's lead on UTC.
     pub fn of(
         arena: Allocator,
-        snap: *const Snapshot,
+        proj: *const Projection,
+        milestones: []const Milestone,
         today: Date,
         utc_offset_s: i32,
     ) Allocator.Error!Data {
-        const summaries = try schedule.summarize(arena, &snap.proj, snap.milestones, today);
-        const health = try arena.alloc(Health, snap.milestones.len);
-        for (snap.milestones, summaries[0..snap.milestones.len], health) |m, sum, *h| {
+        const summaries = try schedule.summarize(arena, proj, milestones, today);
+        const health = try arena.alloc(Health, milestones.len);
+        for (milestones, summaries[0..milestones.len], health) |m, sum, *h| {
             h.* = schedule.health(m, sum, today, utc_offset_s);
         }
         return .{ .summaries = summaries, .health = health, .today = today };
@@ -194,8 +196,7 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
     return null;
 }
 
-fn termMatches(snap: *const Snapshot, data: Data, n: u32, t: Term) bool {
-    const m = snap.milestones[n];
+fn termMatches(m: Milestone, data: Data, n: u32, t: Term) bool {
     const sum = data.summaries[n];
     const eq = std.ascii.eqlIgnoreCase;
     const v = t.value;
@@ -237,7 +238,7 @@ fn termMatches(snap: *const Snapshot, data: Data, n: u32, t: Term) bool {
     };
 }
 
-fn inScope(status: issuez.format.fields.MilestoneStatus, scope: Scope) bool {
+fn inScope(status: fields_fmt.MilestoneStatus, scope: Scope) bool {
     return switch (scope) {
         .open => status == .open,
         .completed => status == .completed,
@@ -246,41 +247,46 @@ fn inScope(status: issuez.format.fields.MilestoneStatus, scope: Scope) bool {
     };
 }
 
-/// The milestones shown, by position in the snapshot's. `snap.milestones
-/// .len` stands for the issues in none, shown last with scope open or all
-/// and no filter text.
+/// The milestones shown, by position in `milestones`. Its length stands
+/// for the issues in none, shown last with scope open or all and no filter
+/// text.
 pub fn rows(
     arena: Allocator,
-    snap: *const Snapshot,
+    milestones: []const Milestone,
     q: Query,
     data: Data,
 ) Allocator.Error![]const u32 {
     var terms_buf: [max_terms]Term = undefined;
     const terms = parseTerms(q.text, &terms_buf);
     var out: std.ArrayList(u32) = .empty;
-    next: for (snap.milestones, 0..) |m, idx| {
+    next: for (milestones, 0..) |m, idx| {
         const n: u32 = @intCast(idx);
         if (!inScope(m.status, q.scope)) continue;
-        for (terms) |t| if (termMatches(snap, data, n, t) == t.negate) continue :next;
+        for (terms) |t| if (termMatches(m, data, n, t) == t.negate) continue :next;
         try out.append(arena, n);
     }
-    const ctx: Order = .{ .snap = snap, .data = data, .key = q.key, .reverse = q.reverse };
+    const ctx: Order = .{
+        .milestones = milestones,
+        .data = data,
+        .key = q.key,
+        .reverse = q.reverse,
+    };
     stableSort(u32, out.items, ctx, Order.lessThan);
     if (terms.len == 0 and (q.scope == .open or q.scope == .all)) {
-        try out.append(arena, @intCast(snap.milestones.len));
+        try out.append(arena, @intCast(milestones.len));
     }
     return out.items;
 }
 
 const Order = struct {
-    snap: *const Snapshot,
+    milestones: []const Milestone,
     data: Data,
     key: SortKey,
     reverse: bool,
 
     fn compare(o: Order, a: u32, b: u32) std.math.Order {
-        const x = o.snap.milestones[a];
-        const y = o.snap.milestones[b];
+        const x = o.milestones[a];
+        const y = o.milestones[b];
         const sx = o.data.summaries[a];
         const sy = o.data.summaries[b];
         return switch (o.key) {
@@ -298,12 +304,12 @@ const Order = struct {
         if (o.reverse) ord = ord.invert();
         if (ord == .eq) {
             // Then the catalog's order (due, name), then the ID: stable.
-            ord = dueOrder(o.snap.milestones[a].due, o.snap.milestones[b].due);
-            if (ord == .eq) ord = nameOrder(o.snap.milestones[a].name, o.snap.milestones[b].name);
+            ord = dueOrder(o.milestones[a].due, o.milestones[b].due);
+            if (ord == .eq) ord = nameOrder(o.milestones[a].name, o.milestones[b].name);
             if (ord == .eq) ord = std.mem.order(
                 u8,
-                o.snap.milestones[a].id,
-                o.snap.milestones[b].id,
+                o.milestones[a].id,
+                o.milestones[b].id,
             );
         }
         return ord == .lt;
@@ -346,10 +352,9 @@ const testing = std.testing;
 
 /// Four milestones and the summaries the tests need.
 const Fixture = struct {
-    milestones: [4]issuez.milestone.Milestone,
+    milestones: [4]Milestone,
     summaries: [5]schedule.Summary,
     health: [4]Health,
-    snap: Snapshot,
 
     fn init(fx: *Fixture) void {
         const ms = struct {
@@ -357,8 +362,8 @@ const Fixture = struct {
                 id: []const u8,
                 name: []const u8,
                 due: ?[]const u8,
-                status: issuez.format.fields.MilestoneStatus,
-            ) issuez.milestone.Milestone {
+                status: fields_fmt.MilestoneStatus,
+            ) Milestone {
                 return .{
                     .id = id,
                     .tip = undefined,
@@ -385,7 +390,6 @@ const Fixture = struct {
             .{},
         };
         fx.health = .{ .on_track, .overdue, .no_date, .done };
-        fx.snap = .{ .proj = undefined, .milestones = &fx.milestones };
     }
 
     fn data(fx: *const Fixture) Data {
@@ -401,7 +405,7 @@ const Fixture = struct {
         const a = testing.allocator;
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
-        const out = try rows(arena.allocator(), &fx.snap, q, fx.data());
+        const out = try rows(arena.allocator(), &fx.milestones, q, fx.data());
         var text: std.ArrayList(u8) = .empty;
         errdefer text.deinit(a);
         for (out) |n| {

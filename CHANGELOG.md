@@ -56,9 +56,30 @@ a dry run previews every phase.
   .gitissuez` in the dialog of `X`, which only deletes now; that share wrote
   through `git config`, this one as the rest of `F` does. A view of yours
   deleted, the repository's of that name shows at once.
+- The library runs a view (d5a5649): the TUI's filter text, scopes and
+  sorts are `issuez.filter` and `issuez.milestone_filter` now, over a
+  projection (`Sync.heldBack` for `is:unpushed` and `is:quarantined`), and
+  the TUI uses them from there. C API: `issuez_view_issues`, in pages, and
+  `issuez_view_milestones`, for a view of `.gitissuez` or one of your own;
+  `ISSUEZ_SORT_TITLE`, `_START_DATE` and `_ID`, in queries too. Go:
+  `Repo.ViewIssues`, `Repo.ViewMilestones`, `SortTitle`, `SortStartDate`,
+  `SortID` (docs/embedding.md).
 
 ### Changed
 
+- **Breaking for the library, the C API and Go:** a view of `.gitissuez`
+  is typed, not strings (0384039). Library: `repo_config.View.shows`, a
+  union of `list`, `board`, `timeline` and `milestones` with enums for
+  scope and sorts, in place of `view`, `scope`, `sort`, …; `viewDefaults`
+  takes and gives these, and `view_names` is gone. C API:
+  `issuez_config_view` has `kind`, `scope`, `milestone_scope`, `sort`,
+  `milestone_sort` and `then` as numbers of `issuez_view_kind`,
+  `issuez_view_scope`, `issuez_milestone_scope`, `issuez_sort` and
+  `issuez_milestone_sort`. Go: `ConfigView.Kind` in place of `View`, and
+  `ViewKind`, `ViewScope`, `MilestoneScope`, `Sort`, `MilestoneSort`.
+- Writing a view with a scope or sort there isn't, or a milestones one on
+  another view, is refused with `INVALID_VALUE` by C and Go; before, it
+  went into `.gitissuez` (e55717b).
 - Forgejo won't close an issue whose dependencies are open (412; on
   Forgejo a parent depends on each child): the close waits there until
   they are closed, the rest of the edit goes, and the run exits 3; before,
@@ -165,6 +186,11 @@ a dry run previews every phase.
   can't clear one (checked): Forgejo keeps its date, the mirror's state
   says so, and neither the pull nor the push takes it for a change; a date
   set there later comes in (93f421c).
+- A view's bad value in `.gitissuez` (`scope = opne`, `reverse = maybe`,
+  `key = 3`) is reported with its line and the view's default used; a view
+  of an unknown kind, or with a name none can have, is reported and left
+  out. Before, nothing was said, though the docs said so, and the TUI left
+  out a view with a `key` of 1 to 4 (9a90b80).
 - In the TUI, a view of `.gitissuez` stays shown, with its filter and sort
   as you changed them, when the terminal gets the focus back, on a reload
   (`ctrl+r`) or when another view leaves the file; before, each went back

@@ -789,7 +789,7 @@ pub fn parseQuery(a: Allocator, ops: []const api.Op, problems: *rt.Problems) !Qu
                 q.ascending = op.num2 != 0;
                 switch (q.order) {
                     .created, .updated, .number, .priority, .due_date, .comments, .state => {},
-                    .rank => {},
+                    .rank, .title, .start_date, .id => {},
                     else => try check.add(.bad_format, "unknown sort"),
                 }
             },
@@ -810,7 +810,7 @@ pub fn parseQuery(a: Allocator, ops: []const api.Op, problems: *rt.Problems) !Qu
 
 /// Cursors are positions in the sorted result: stable while nothing
 /// changes, like most offset paging.
-fn parseCursor(s: []const u8) ?usize {
+pub fn parseCursor(s: []const u8) ?usize {
     if (!std.mem.startsWith(u8, s, "o:")) return null;
     return std.fmt.parseInt(usize, s[2..], 10) catch null;
 }
@@ -881,15 +881,19 @@ fn priorityRank(issue: Issue) i64 {
     return @as(i64, p.rank()) + 1;
 }
 
+/// Without a date last.
+fn dateKey(date: ?issuez.format.fields.Date) i64 {
+    const d = date orelse return std.math.maxInt(i64);
+    return @as(i64, d.year) * 10000 + @as(i64, d.month) * 100 + d.day;
+}
+
 fn sortKey(issue: Issue, order: api.Sort, ctx: Context) i64 {
     return switch (order) {
         .updated => issue.updated,
         .number => @intCast(numberOf(issue, ctx) orelse 0),
         .priority => priorityRank(issue),
-        .due_date => if (issue.due_date) |d|
-            @as(i64, d.year) * 10000 + @as(i64, d.month) * 100 + d.day
-        else
-            std.math.maxInt(i64),
+        .due_date => dateKey(issue.due_date),
+        .start_date => dateKey(issue.start_date orelse issue.due_date),
         .comments => @intCast(issue.comments.len),
         .state => if (issue.state.isDone(ctx.done_states)) 1 else 0,
         else => issue.created,
@@ -903,11 +907,18 @@ fn lessThan(s: SortCtx, x: Issue, y: Issue) bool {
         const o = issuez.order.compare(.of(x), .of(y));
         return if (s.ascending) o == .gt else o == .lt;
     }
+    if (s.order == .title or s.order == .id) {
+        const by_id = std.mem.order(u8, x.id, y.id);
+        const by_title = std.ascii.orderIgnoreCase(x.title, y.title);
+        const o = if (s.order == .title) by_title.differ() orelse by_id else by_id;
+        return if (s.ascending) o == .gt else o == .lt;
+    }
     const kx = sortKey(x, s.order, s.ctx);
     const ky = sortKey(y, s.order, s.ctx);
     // Newest, highest, most first unless ascending; due dates soonest
     // first, and state open first, unless ascending says the opposite.
-    const natural_ascending = s.order == .due_date or s.order == .state;
+    const natural_ascending = s.order == .due_date or s.order == .start_date or
+        s.order == .state;
     const asc = if (natural_ascending) !s.ascending else s.ascending;
     if (kx != ky) return if (asc) kx < ky else kx > ky;
     return std.mem.lessThan(u8, x.id, y.id);
@@ -915,7 +926,7 @@ fn lessThan(s: SortCtx, x: Issue, y: Issue) bool {
 
 fn runQuery(c: *Call, ops: []const api.Op, err: ?*?*api.Error) !union(enum) {
     failed: Code,
-    list: struct { matched: []Issue, skipped: []const []const u8, next: ?usize },
+    list: struct { matched: []const Issue, skipped: []const []const u8, next: ?usize },
 } {
     const a = c.arena();
     var problems: rt.Problems = .empty;
@@ -946,13 +957,44 @@ fn runQuery(c: *Call, ops: []const api.Op, err: ?*?*api.Error) !union(enum) {
         SortCtx{ .order = q.order, .ascending = q.ascending, .ctx = ctx },
         lessThan,
     );
-    const start = @min(q.offset, matched.items.len);
-    const end = @min(start + q.limit, matched.items.len);
+    const page = pageOf(matched.items, q.offset, q.limit);
     return .{ .list = .{
-        .matched = matched.items[start..end],
+        .matched = page.issues,
         .skipped = skipped.items,
-        .next = if (end < matched.items.len) end else null,
+        .next = page.next,
     } };
+}
+
+/// `limit` of them from `from` on, 0 for all, and where the next page
+/// starts.
+pub fn pageOf(
+    issues: []const Issue,
+    from: usize,
+    limit: usize,
+) struct { issues: []const Issue, next: ?usize } {
+    const start = @min(from, issues.len);
+    const n = if (limit == 0) issues.len - start else @min(limit, issues.len - start);
+    const end = start + n;
+    return .{ .issues = issues[start..end], .next = if (end < issues.len) end else null };
+}
+
+/// A list of `issues`, loaded in `c`, to `out`.
+pub fn giveList(
+    c: *Call,
+    issues: []const Issue,
+    skipped: []const []const u8,
+    next: ?usize,
+    out: *?*api.IssueList,
+    err: ?*?*api.Error,
+) Code {
+    const list = rt.owned(
+        ListObj,
+        makeList,
+        .{ issues, skipped, next, c.held.items, Context.of(c.repo) },
+    ) catch |e| return rt.failError(err, e, .{});
+    for (list.held) |e| e.retain();
+    out.* = @ptrCast(list);
+    return .ok;
 }
 
 pub fn issuez_query_run(
@@ -970,17 +1012,7 @@ pub fn issuez_query_run(
         return c.fail(err, e);
     switch (result) {
         .failed => |code| return code,
-        .list => |l| {
-            const ctx: Context = .of(c.repo);
-            const list = rt.owned(
-                ListObj,
-                makeList,
-                .{ l.matched, l.skipped, l.next, c.held.items, ctx },
-            ) catch |e| return rt.failError(err, e, .{});
-            for (list.held) |e| e.retain();
-            o.* = @ptrCast(list);
-            return .ok;
-        },
+        .list => |l| return giveList(&c, l.matched, l.skipped, l.next, o, err),
     }
 }
 

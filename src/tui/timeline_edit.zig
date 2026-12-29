@@ -9,7 +9,7 @@ const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
 const store = @import("store.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const dates = issuez.format.dates;
 const draft_mod = @import("timeline_draft.zig");
 const modal_mod = @import("modal.zig");

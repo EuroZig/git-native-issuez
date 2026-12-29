@@ -47,6 +47,10 @@ pub const Repo = engine.Repo;
 pub const sync = @import("engine/sync.zig");
 pub const Sync = sync.Sync;
 pub const query = @import("engine/query.zig");
+/// The filter text, scopes and sorts of the TUI's views, and so of
+/// `.gitissuez`'s, over issues and over milestones.
+pub const filter = @import("engine/filter.zig");
+pub const milestone_filter = @import("engine/milestone_filter.zig");
 pub const projection = @import("engine/projection.zig");
 pub const milestone = @import("engine/milestone.zig");
 pub const Catalog = milestone.Catalog;
@@ -221,6 +225,8 @@ test {
     _ = handle;
     _ = push_check;
     _ = query;
+    _ = filter;
+    _ = milestone_filter;
     _ = projection;
     _ = milestone;
     _ = attachments;

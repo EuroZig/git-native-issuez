@@ -224,7 +224,15 @@ pub fn issuez_milestone_list_all(
     var c = Call.begin(repo, cancel) catch |e| return rt.failError(err, e, .{});
     defer c.end();
     const all = c.catalog().list(c.arena()) catch |e| return c.fail(err, e);
-    return rt.give(o, rt.owned(MilestoneListObj, makeMilestoneList, .{all}), err);
+    return giveMilestones(all, o, err);
+}
+
+pub fn giveMilestones(
+    all: []const Milestone,
+    out: *?*api.MilestoneList,
+    err: ?*?*api.Error,
+) Code {
+    return rt.give(out, rt.owned(MilestoneListObj, makeMilestoneList, .{all}), err);
 }
 
 fn makeMilestoneList(a: Allocator, all: []const Milestone) !MilestoneListObj {
