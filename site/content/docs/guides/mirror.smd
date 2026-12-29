@@ -238,7 +238,7 @@ name: issuez
 # every input is set in the "By hand" step, every output read in the last.
 #
 # Both versions are pinned to the latest releases: the action's tag
-# (EuroZig/issuez-sync@v1.2.0) and git-native-issuez's (version). A release
+# (EuroZig/issuez-sync@v1.3.0) and git-native-issuez's (version). A release
 # updates them (CONTRIBUTING.md, Releasing). @v1 would follow every 1.x
 # release of the action, and version: latest every release of
 # git-native-issuez.
@@ -272,6 +272,9 @@ on:
       fail-on-retry:
         type: boolean
         description: "Fail on exit 75 (try again later) instead of a warning"
+      fail-on-refused:
+        type: boolean
+        description: "Fail on exit 3 (only items a forge refused) instead of a warning"
 
 permissions:
   contents: write                  # push refs/issues/* and the mirror states
@@ -295,7 +298,7 @@ jobs:
         if: >-
           github.event_name == 'issues' ||
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           version: '0.9.1'
           mode: issue
@@ -307,7 +310,7 @@ jobs:
       - name: Another forge's issue
         id: dispatch
         if: github.event_name == 'repository_dispatch'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           version: '0.9.1'
           mode: issue
@@ -316,7 +319,7 @@ jobs:
       - name: Hourly, what changed
         id: hourly
         if: github.event.schedule == '17 * * * *'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           version: '0.9.1'
           mode: incremental
@@ -325,7 +328,7 @@ jobs:
       - name: Daily, every issue
         id: daily
         if: github.event.schedule == '41 3 * * *'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           version: '0.9.1'
           mode: full
@@ -335,7 +338,7 @@ jobs:
       - name: By hand
         id: by-hand
         if: github.event_name == 'workflow_dispatch'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
@@ -362,6 +365,7 @@ jobs:
           # end at once; the job's token starts none.
           skip-actor: ''
           fail-on-retry: ${{ inputs.fail-on-retry }}
+          fail-on-refused: ${{ inputs.fail-on-refused }}
           working-directory: .
           # Who issues are written as, when the repository has no identity.
           git-user-name: github-actions[bot]
