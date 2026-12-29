@@ -150,7 +150,15 @@ pub fn strip(text: []const u8) Stripped {
     // `withoutMarker` takes them, so both read the same text.
     rest = withoutMarker(rest[end + marker_close.len ..]);
     if (headerAfter(rest)) |h| rest = rest[h.end..];
-    if (std.mem.find(u8, rest, links_marker)) |at| rest = rest[0..at];
+    // Only where those copies had it: on its own line, the footer's one
+    // line after it, the end.
+    if (std.mem.findLast(u8, rest, links_marker)) |at| {
+        const after = std.mem.trim(u8, rest[at + links_marker.len ..], " \t\r\n");
+        const own_line = at == 0 or rest[at - 1] == '\n';
+        const footer = after.len == 0 or
+            (after[0] == '_' and std.mem.findScalar(u8, after, '\n') == null);
+        if (own_line and footer) rest = rest[0..at];
+    }
     return .{ .marker = marker, .text = std.mem.trim(u8, rest, " \t\r\n") };
 }
 
@@ -204,12 +212,15 @@ fn md(s: []const u8) Markdown {
     return .{ .s = s };
 }
 
-/// A name in `**…**`: what would end or change the emphasis is escaped.
+/// A name in `**…**`: what would end or change the emphasis is escaped,
+/// and `@` is followed by a zero-width space: `@ada` in a name pings
+/// nobody (a forge's mention needs a login character right after `@`).
 const Markdown = struct {
     s: []const u8,
     pub fn format(m: Markdown, w: *std.Io.Writer) std.Io.Writer.Error!void {
         for (m.s) |c| switch (c) {
             '*', '_', '`', '[', ']', '<', '>', '\\', '#' => try w.print("\\{c}", .{c}),
+            '@' => try w.writeAll("@\u{200B}"),
             '\r', '\n' => try w.writeByte(' '),
             else => try w.writeByte(c),
         };
@@ -304,6 +315,29 @@ test "withoutMarker: every leading marker goes" {
     const two = strip("<!-- git-issue:issue=decoy -->\n<!-- git-issue:comment=c -->\nMine.");
     try testing.expectEqualStrings("decoy", two.marker.?.issue);
     try testing.expectEqualStrings("Mine.", two.text);
+}
+
+test "issue body: a links marker of the author's own stays" {
+    const t = "<!-- git-issue:issue=u -->\n_Opened by **Ada**_\n\n" ++
+        "Write <!-- git-issue:links --> to see it.\n\nAnd more.\n";
+    try testing.expectEqualStrings(
+        "Write <!-- git-issue:links --> to see it.\n\nAnd more.",
+        strip(t).text,
+    );
+    const own_line = "<!-- git-issue:issue=u -->\n\nA\n<!-- git-issue:links -->\nB\n\nC";
+    try testing.expectEqualStrings("A\n<!-- git-issue:links -->\nB\n\nC", strip(own_line).text);
+}
+
+test "attribution: @ in a name mentions nobody" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try commentBody(a, .{ .oid = "0123abcd", .author = "@ada", .text = "Hi" });
+    try testing.expectEqualStrings(
+        "<!-- git-issue:comment=0123abcd -->\n_**@\u{200B}ada** wrote:_\n\nHi\n",
+        c,
+    );
+    try testing.expectEqualStrings("Hi", strip(c).text);
 }
 
 test "comment body: render and strip; plain text stays" {
