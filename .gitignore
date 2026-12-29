@@ -1,3 +1,5 @@
+# Clones to work against: issuez-test for tui-test.sh, and others
+/reference/
 # ---> Zig
 .zig-cache/
 zig-out/
