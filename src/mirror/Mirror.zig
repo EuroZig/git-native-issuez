@@ -2349,7 +2349,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const at = ri.updated;
             if (!std.mem.eql(u8, &base.title, &seen.title))
                 try add.change(.title, ri.author, at, .{ .title = ri.title });
-            if (!exporter.sameContent(base.body, ri.body)) {
+            // Edited there, the copy cut for GitHub's limit would cut it
+            // here too: the hub's whole text stays, and goes back.
+            const cut = std.mem.find(u8, ri.body, exporter.cut_note) != null;
+            if (!exporter.sameContent(base.body, ri.body) and !cut) {
                 const hub_body = try refIn(ctx, i, body);
                 const editor = try editorOf(ctx, i, ri.number, null);
                 try add.change(.body, editor orelse ri.author, at, .{ .body = hub_body });
@@ -2520,6 +2523,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const hex = oid.hex();
                     const known = s.comment(hex.slice()) orelse continue;
                     if (exporter.sameContent(known.body, stripped.text)) continue;
+                    if (std.mem.find(u8, rc.body, exporter.cut_note) != null) continue;
                     const editor = try editorOf(ctx, i, ri.number, rc.id);
                     try ctx.changes.append(arena, .{
                         .uuid = h.id,
@@ -4381,6 +4385,34 @@ test "mirror: GitHub's label names ignore case: its `bug` is our `Bug`, nothing 
     copy.updated += 5;
     _ = try w.run(.{});
     try testing.expectEqual(@as(usize, 0), (try w.repo.find(w.arena, mine.id)).?.labels.len);
+    try w.quiet();
+}
+
+test "mirror: text over GitHub's limits is cut there, with a note; the whole stays here" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(236);
+    const long = try w.arena.alloc(u8, 70_000);
+    @memset(long, 'x');
+    const longer = try w.arena.alloc(u8, 270_000);
+    @memset(longer, 'y');
+    const made = try w.repo.create(w.arena, .{ .title = "Logs", .body = long }, .{});
+    _ = try w.repo.comment(w.arena, made.id, .{ .text = longer }, .{});
+    const r = try w.run(.{});
+    for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
+    const on_gh = try w.copy(&w.gh, made.id);
+    try testing.expect(on_gh.body.len <= 65_536);
+    try testing.expect(std.mem.find(u8, on_gh.body, exporter.cut_note) != null);
+    try testing.expect(on_gh.comments.items[0].body.len <= 262_144);
+    try testing.expect((try w.copy(&w.cb, made.id)).body.len > 70_000);
+    try w.quiet();
+    // Edited on GitHub, the cut copy doesn't cut the text here: it goes back.
+    on_gh.body = try std.mem.concat(w.arena, u8, &.{ "Edited. ", on_gh.body });
+    on_gh.updated += 5;
+    _ = try w.run(.{});
+    const here = (try w.repo.find(w.arena, made.id)).?;
+    try testing.expectEqual(@as(usize, 70_000), here.description.len);
+    try testing.expect(!std.mem.startsWith(u8, on_gh.body, "Edited. "));
     try w.quiet();
 }
 

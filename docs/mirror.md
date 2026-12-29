@@ -295,6 +295,7 @@ URL.
 | Priority, workflow state | as prefixed labels (`priority:high`, `status:review`; `mirrors.priorityLabel`, `workflowLabel`) |
 | Milestones | as objects: name, description, due date, open or closed; renames follow |
 | Comments | new, edited, deleted |
+| Long text | GitHub takes 65536 characters in a description and 262144 bytes in a comment: longer, the copy there is cut, with a note that says so and how to read the whole (`git issue show`). The other forges get the whole. An edit of the cut copy on GitHub isn't taken in: the whole text stays here and goes back |
 | Reactions | each person's own; the mirror's account shows an emoji where someone not on that forge reacted |
 | Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child. Forgejo's dependencies come in as blockers, as there is no telling them apart; a parent set here later for one of them reuses that dependency, and the hub keeps both (another mirror gets the blocker and the sub-issue) |
 | Blockers | GitHub's and Forgejo's dependencies. Forgejo won't close an issue whose dependencies (its blockers, and on Forgejo its children) are open: the close waits there until they are closed, the rest of the issue goes, and the run exits 3 |

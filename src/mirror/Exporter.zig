@@ -421,6 +421,36 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// `own`: the copy there is its author's post (sent as them),
             /// which stays without a header.
             fn desiredBody(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
+                return ctx.fit(issue, try ctx.bodyText(issue, own), github_body_chars, .chars);
+            }
+
+            fn desiredComment(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
+                return ctx.fit(issue, try ctx.commentText(issue, c), github_comment_bytes, .bytes);
+            }
+
+            /// Text over GitHub's limit, cut there with a note; the whole
+            /// is here. Others take the hub's 1 MiB.
+            fn fit(
+                ctx: *Run,
+                issue: HubIssue,
+                t: []const u8,
+                max: usize,
+                unit: enum { chars, bytes },
+            ) Allocator.Error![]const u8 {
+                if (ctx.r.forge != .github) return t;
+                const total = if (unit == .bytes) t.len else codepoints(t);
+                if (total <= max) return t;
+                const note = try std.fmt.allocPrint(
+                    ctx.arena,
+                    "\n\n{s} at {d} of {d} {s}; the whole text: `git issue show {s}`._\n",
+                    .{ cut_note, max - 512, total, @tagName(unit), shortId(issue.id) },
+                );
+                const keep = max - 512;
+                const end = if (unit == .bytes) boundary(t, keep) else byteOf(t, keep);
+                return std.mem.concat(ctx.arena, u8, &.{ t[0..end], note });
+            }
+
+            fn bodyText(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
                 if (ctx.isFromHere(issue)) return ownRefs(ctx.arena, ctx.r, try ctx.refsOut(
                     issue.description,
                 ));
@@ -496,7 +526,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return commentNumber(ctx.r, cid);
             }
 
-            fn desiredComment(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
+            fn commentText(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
                 const t = try ctx.refsOut(try c.currentText(ctx.arena));
                 if (ctx.commentFromHere(c) != null) return ownRefs(ctx.arena, ctx.r, t);
                 const hex = c.oid.hex();
@@ -1262,6 +1292,47 @@ fn without(
 fn contains(set: []const []const u8, x: []const u8) bool {
     for (set) |y| if (std.mem.eql(u8, x, y)) return true;
     return false;
+}
+
+/// GitHub's limits (checked on github.com): an issue's body 65536
+/// characters, a comment 262144 bytes.
+const github_body_chars = 65536;
+const github_comment_bytes = 262144;
+/// Starts the note on a text cut for GitHub: a text with it there is the
+/// cut copy, not someone's edit to take in.
+pub const cut_note = "_Cut for GitHub's limit";
+
+fn codepoints(t: []const u8) usize {
+    var n: usize = 0;
+    for (t) |b| n += @intFromBool(b & 0xC0 != 0x80);
+    return n;
+}
+
+/// The byte where code point `k` starts (or the end).
+fn byteOf(t: []const u8, k: usize) usize {
+    var n: usize = 0;
+    for (t, 0..) |b, at| if (b & 0xC0 != 0x80) {
+        if (n == k) return at;
+        n += 1;
+    };
+    return t.len;
+}
+
+/// `at` or before it, where no UTF-8 sequence is cut.
+fn boundary(t: []const u8, at: usize) usize {
+    var e = @min(at, t.len);
+    while (e > 0 and e < t.len and t[e] & 0xC0 == 0x80) e -= 1;
+    return e;
+}
+
+fn shortId(id: []const u8) []const u8 {
+    return id[0..@min(7, id.len)];
+}
+
+test "fit: cut at a code point, with room for the note" {
+    try testing.expectEqual(@as(usize, 3), codepoints("aé€"));
+    try testing.expectEqual(@as(usize, 3), byteOf("aé€", 2));
+    try testing.expectEqual(@as(usize, 1), boundary("aé", 2));
 }
 
 fn sameLabels(forge: ic.Forge, a: []const []const u8, b: []const []const u8) bool {

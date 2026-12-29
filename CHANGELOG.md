@@ -101,6 +101,11 @@ versions may change the library API; the on-disk format only ever grows (see
   on the other forges, and neither spelling is a change; before, the
   mirror made `Bug` there, GitHub answered 422 `already_exists`, and the
   issue failed every run (bb53cbf).
+- A description over GitHub's 65536 characters, or a comment over its
+  262144 bytes, is cut there with a note (how much, and `git issue show`
+  for the whole); before, GitHub answered 422 and the issue failed every
+  run. The other forges get the whole text, and an edit of the cut copy
+  on GitHub isn't taken in (001c98f).
 
 ## [0.9.1] - 2026-12-21
 

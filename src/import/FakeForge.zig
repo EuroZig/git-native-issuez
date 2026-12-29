@@ -158,6 +158,17 @@ fn find(f: *FakeForge, number: u64) ?*Issue {
     return null;
 }
 
+/// GitHub's limits: an issue's body 65536 characters, a comment 262144
+/// bytes (422).
+fn fits(f: *FakeForge, body: []const u8, comment: bool) Error!void {
+    if (f.repo.forge != .github) return;
+    var chars: usize = 0;
+    for (body) |b| chars += @intFromBool(b & 0xC0 != 0x80);
+    if (if (comment) body.len <= 262144 else chars <= 65536) return;
+    f.last_problem = "body is too long";
+    return error.Rejected;
+}
+
 fn mayWrite(f: *FakeForge, number: u64) Error!void {
     if (f.forbidden != number) return;
     f.last_problem = "blocked by the issue's author";
@@ -679,6 +690,7 @@ pub fn me(self: *FakeForge, arena: Allocator) Error!contract.User {
 
 pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Error!contract.Made {
     const call = try self.before();
+    try self.fits(n.body, false);
     try self.checkAssignees(n.assignees);
     const now = self.tick();
     const number = self.next_number;
@@ -716,6 +728,7 @@ pub fn editIssue(
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
     try self.mayWrite(number);
+    if (p.body) |b| try self.fits(b, false);
     // Forgejo won't close an issue with open dependencies: 412.
     if (p.state == .closed and self.repo.forge != .github) for (i.blockers.items) |b| {
         const dep = self.find(b) orelse continue;
@@ -785,6 +798,7 @@ pub fn createComment(
         self.last_problem = "body is too long";
         return error.Rejected;
     };
+    try self.fits(body, true);
     const now = self.tick();
     self.next_id += 1;
     try i.comments.append(self.gpa, .{
@@ -815,6 +829,7 @@ pub fn editComment(
 ) Error!contract.MadeComment {
     _ = arena;
     const call = try self.before();
+    try self.fits(body, true);
     const c = try self.findComment(number, id);
     const now = self.tick();
     c.body = try self.gpa.dupe(u8, body);
