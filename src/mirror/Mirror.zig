@@ -4993,6 +4993,9 @@ test "mirror: lost state: a `v2 (2)` closed there pairs again; a new `Sprint` is
     const Status = fields_fmt.MilestoneStatus;
     try testing.expectEqual(Status.retired, (try cat.find(w.arena, sprint.id)).?.status);
     _ = try w.gh.createMilestone(w.arena, .{ .title = "Sprint", .description = "" });
+    // A dry run plans no close of it either.
+    const dry = try w.dryRun(.{ .full = true });
+    for (dry.planned) |p| try testing.expect(!std.mem.eql(u8, p.what, "edit milestone Sprint"));
     _ = try w.run(.{ .full = true });
     try testing.expectEqual(ic.State.open, w.gh.milestoneBy("Sprint").?.state);
 }

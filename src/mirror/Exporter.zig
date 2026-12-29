@@ -1276,7 +1276,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // won't go: the note alone, and the close waits for the
                     // next run (its snapshot stays).
                     const forgejo = ctx.r.forge != .github;
-                    if (forgejo and try ctx.holdsClose(issue)) try ctx.dropDependencies(number);
+                    const predicted = forgejo and try ctx.holdsClose(issue);
+                    if (predicted) try ctx.dropDependencies(number);
                     var note: ic.IssuePatch = .{
                         .state = .closed,
                         .state_reason = .not_planned,
@@ -1288,7 +1289,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     };
                     try ctx.write();
                     var closed = ctx.self.forge.editIssue(ctx.arena, number, note);
-                    if (refusedClose(closed) and forgejo) {
+                    if (refusedClose(closed) and forgejo and !predicted) {
                         try ctx.dropDependencies(number);
                         try ctx.write();
                         closed = ctx.self.forge.editIssue(ctx.arena, number, note);
@@ -1298,7 +1299,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         note.state_reason = null;
                         try ctx.write();
                         _ = ctx.self.forge.editIssue(ctx.arena, number, note) catch |err| {
-                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            if (err == error.OutOfMemory or stops(err)) return err;
                         };
                         ctx.note = "deleted here; its close there waits for its dependencies";
                         return error.Rejected;

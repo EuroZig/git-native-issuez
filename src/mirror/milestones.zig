@@ -394,11 +394,13 @@ pub fn Sync(comptime B: type, comptime F: type) type {
             // Its name there, else a title that is it (`v2 (2)`).
             if (st.milestoneOf(m.id) == null) pair: for ([_]bool{ true, false }) |exact| {
                 for (there) |r| {
-                    const named = if (exact)
+                    const titled = if (exact)
                         std.mem.eql(u8, r.title, m.name)
                     else
-                        fits(m.name, r.title) and
-                            (r.state == stateOf(m.status) or m.status != .retired);
+                        fits(m.name, r.title);
+                    // A retired one only as closed there, as in the pull.
+                    const named = titled and
+                        (r.state == stateOf(m.status) or m.status != .retired);
                     if (!named or byId(st, r.id) != null) continue;
                     try st.milestones.append(arena, snapOf(m.id, r));
                     out.changed[i] = true;
