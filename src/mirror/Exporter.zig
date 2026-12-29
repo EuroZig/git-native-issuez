@@ -27,6 +27,7 @@ const milestone_mod = @import("../engine/milestone.zig");
 const images_mod = @import("images.zig");
 const text = @import("text.zig");
 const refs = @import("refs.zig");
+const labels_fmt = @import("../format/labels.zig");
 const labels_mod = @import("labels.zig");
 const object = @import("../backend/object.zig");
 
@@ -189,6 +190,9 @@ pub const Failure = struct {
     /// with open dependencies; a 403 of that issue's): the rest landed,
     /// and the next run sends it again.
     refused: bool = false,
+    /// A close Forgejo refused (412) for a dependency that was open: once
+    /// that is closed or gone there, it goes.
+    waits: bool = false,
 };
 
 pub const Result = struct {
@@ -243,6 +247,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// An issue's failure the run words itself (a close it holds),
             /// in place of the forge's last words.
             note: ?[]const u8 = null,
+            /// The issue's failure is `Failure.waits`.
+            waits: bool = false,
             /// The last `desiredBody` or `desiredComment` was cut (`fit`).
             cut: bool = false,
             /// The issue's Forbidden is `heldCreate`'s, not the forge's.
@@ -431,6 +437,36 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return labels_mod.join(a, issue.labels, issue.priority, issue.workflow, map);
             }
 
+            /// Labels there the hub can't take (a comma), or had no room for
+            /// (`left_labels`, kept up to date): an edit of the labels, which
+            /// sets them all, leaves them there.
+            fn leftThere(
+                ctx: *Run,
+                snap: *state_mod.Issue,
+                hub: []const []const u8,
+            ) Allocator.Error![]const []const u8 {
+                const a = ctx.arena;
+                const there = if (ctx.options.labels) |map|
+                    (try labels_mod.split(a, snap.labels, map)).plain
+                else
+                    snap.labels;
+                var out: std.ArrayList([]const u8) = .empty;
+                var no_room: std.ArrayList([]const u8) = .empty;
+                for (there) |l| {
+                    const is_here = if (ctx.r.forge == .github)
+                        within(&.{l}, hub)
+                    else
+                        contains(hub, l);
+                    if (is_here) continue;
+                    if (contains(snap.left_labels, l)) {
+                        try no_room.append(a, l);
+                    } else if (labels_fmt.validate(l)) |_| continue else |_| {}
+                    try out.append(a, l);
+                }
+                snap.left_labels = no_room.items;
+                return out.items;
+            }
+
             /// `own`: the copy there is its author's post (sent as them),
             /// which stays without a header.
             /// Sets `cut`: whether the text was cut for GitHub's limit.
@@ -474,6 +510,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{ st, reason };
             }
 
+            /// What of an issue failed, while its other parts go on.
+            const Failed = struct {
+                err: ?Error = null,
+                /// The forge's words for `err`.
+                words: []const u8 = "",
+                waits: bool = false,
+            };
+
             const Again = struct {
                 number: u64,
                 patch: *ic.IssuePatch,
@@ -483,7 +527,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 missing: []const []const u8,
                 assignees: []const []const u8,
                 d: *Done,
-                failed: *?Error,
+                failed: *Failed,
                 reason: *?ic.StateReason,
             };
 
@@ -511,7 +555,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             a.reason.* = .not_planned;
                             return m;
                         } else |e| if (e != error.Rejected) {
-                            try keepGoing(e, a.failed);
+                            try ctx.keepGoing(e, a.failed);
                             return null;
                         }
                         // Refused for something else: the others.
@@ -523,7 +567,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         var again = a.patch.*;
                         again.state = null;
                         again.state_reason = null;
-                        a.failed.* = a.failed.* orelse err;
+                        try ctx.keepGoing(err, a.failed);
+                        a.failed.waits = true;
                         a.patch.* = again;
                         if (again.isEmpty()) return null;
                         try ctx.write();
@@ -545,14 +590,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             const both_refused = e == error.Rejected and tried_duplicate and
                                 again.state_reason == .duplicate;
                             if (!both_refused) {
-                                try keepGoing(e, a.failed);
+                                try ctx.keepGoing(e, a.failed);
                                 return null;
                             }
                             again.state_reason = .not_planned;
                             try ctx.write();
                             const retried = ctx.self.forge.editIssue(ctx.arena, a.number, again);
                             const m = retried catch |e2| {
-                                try keepGoing(e2, a.failed);
+                                try ctx.keepGoing(e2, a.failed);
                                 return null;
                             };
                             ctx.state.no_duplicate = true;
@@ -563,7 +608,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     }
                     break;
                 }
-                try keepGoing(err, a.failed);
+                try ctx.keepGoing(err, a.failed);
                 return null;
             }
 
@@ -613,10 +658,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
 
             /// A close held there (`holdsClose`): the issue's failure,
             /// refused, after the rest went.
-            fn heldClose(ctx: *Run, held: bool, failed: *?Error) void {
-                if (!held or failed.* != null) return;
-                ctx.note = "closed here, held there until its dependencies are closed";
-                failed.* = error.Rejected;
+            fn heldClose(held: bool, failed: *Failed) void {
+                if (!held or failed.err != null) return;
+                failed.err = error.Rejected;
+                failed.words = "closed here, held there until its dependencies are closed";
             }
 
             /// A create whose answer was lost, by an account this run can't
@@ -817,7 +862,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 snap.cut = body_cut;
                 try ctx.checkpoint(snap);
                 // Each part fails alone: the issue's next run sends it again.
-                var failed: ?Error = null;
+                var failed: Failed = .{};
                 const st, var reason = ctx.stateOf(issue);
                 const held = st == .closed and (try ctx.holdsClose(issue));
                 if (st == .closed and !held) close: {
@@ -828,7 +873,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     });
                     const e = sent catch |err| retry: {
                         if (!ctx.dupRefused(err, reason)) {
-                            try keepGoing(err, &failed);
+                            try ctx.keepGoing(err, &failed);
+                            // Forgejo's 412: a dependency made there.
+                            failed.waits = err == error.Rejected and ctx.r.forge != .github;
                             break :close;
                         }
                         try ctx.write();
@@ -837,7 +884,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             .state_reason = .not_planned,
                         }) catch |again| {
                             // Refused for something else: the first answer.
-                            try keepGoing(if (again == error.Rejected) err else again, &failed);
+                            const e = if (again == error.Rejected) err else again;
+                            try ctx.keepGoing(e, &failed);
                             break :close;
                         };
                         // A GitHub without `duplicate`: not planned, from now on.
@@ -854,14 +902,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try ctx.write();
                     if (ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason)) {
                         snap.locked = true;
-                    } else |err| try keepGoing(err, &failed);
+                    } else |err| try ctx.keepGoing(err, &failed);
                 }
                 try ctx.checkpoint(snap);
-                ctx.syncComments(issue, made.number, &d, false) catch |err| {
-                    try keepGoing(err, &failed);
+                ctx.syncComments(issue, made.number, &d, false, &failed) catch |err| {
+                    try ctx.keepGoing(err, &failed);
                 };
-                ctx.heldClose(held, &failed);
-                if (failed) |err| return err;
+                heldClose(held, &failed);
+                try ctx.report(failed);
                 return d;
             }
 
@@ -956,7 +1004,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     patch.state_reason = reason;
                     try fields.append(ctx.arena, "state");
                 }
-                const all_labels = try ctx.desiredLabels(issue);
+                const hub_labels = try ctx.desiredLabels(issue);
+                const left = try ctx.leftThere(&snap, hub_labels);
+                const parts = [_][]const []const u8{ hub_labels, left };
+                const all_labels = try std.mem.concat(ctx.arena, []const u8, &parts);
                 const want_labels = try oneCase(ctx.arena, ctx.r.forge, all_labels);
                 // GitHub's label names ignore case: its `bug` is our `Bug`.
                 if (!sameLabels(ctx.r.forge, snap.labels, want_labels)) {
@@ -980,7 +1031,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // others go, and the refused aren't tried again.
                 const kept = try common(ctx.arena, snap.assignees, assignees);
                 // Each part fails alone: the issue's next run sends it again.
-                var failed: ?Error = null;
+                var failed: Failed = .{};
                 if (!patch.isEmpty() and !ctx.options.dry_run) edit: {
                     try ctx.write();
                     const forge = ctx.self.forge;
@@ -1042,13 +1093,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         const forge = ctx.self.forge;
                         if (forge.lock(ctx.arena, number, issue.locked, issue.lock_reason)) {
                             snap.locked = issue.locked;
-                        } else |err| try keepGoing(err, &failed);
+                        } else |err| try ctx.keepGoing(err, &failed);
                     }
                 }
                 try ctx.state.put(ctx.arena, snap);
-                ctx.syncComments(issue, number, &d, true) catch |err| try keepGoing(err, &failed);
-                ctx.heldClose(held, &failed);
-                if (failed) |err| return err;
+                ctx.syncComments(issue, number, &d, true, &failed) catch |err|
+                    try ctx.keepGoing(err, &failed);
+                heldClose(held, &failed);
+                try ctx.report(failed);
                 if (d.fields.len == 0 and d.comments_posted == 0 and d.comments_edited == 0 and
                     d.comments_deleted == 0 and d.repaired == 0) d.action = .unchanged;
                 return d;
@@ -1061,6 +1113,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 number: u64,
                 d: *Done,
                 known: bool,
+                failed: *Failed,
             ) Error!void {
                 const forge = ctx.self.forge;
                 var links = try ctx.commentLinks(issue);
@@ -1076,7 +1129,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // An edit or delete fails alone; a new comment refused for
                 // good (too long) too, but any other failure stops the
                 // new ones: they go in order.
-                var failed: ?Error = null;
                 for (issue.comments) |c| {
                     if (!isText(c)) continue;
                     const hex = c.oid.hex();
@@ -1095,7 +1147,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         forge.deleteComment(ctx.arena, number, id) catch |err| switch (err) {
                             error.NotFound => {},
                             else => {
-                                try keepGoing(err, &failed);
+                                try ctx.keepGoing(err, failed);
                                 continue;
                             },
                         };
@@ -1154,7 +1206,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                                     continue;
                                 },
                                 else => {
-                                    try keepGoing(err, &failed);
+                                    try ctx.keepGoing(err, failed);
                                     continue;
                                 },
                             };
@@ -1189,7 +1241,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             try ctx.write();
                             const sent = forge.editComment(ctx.arena, number, rc.id, want);
                             const edited = sent catch |err| {
-                                try keepGoing(err, &failed);
+                                try ctx.keepGoing(err, failed);
                                 continue;
                             };
                             setKept(&kept, oid, rc.id, edited.body orelse want);
@@ -1204,7 +1256,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     const made = ctx.self.forge.createComment(ctx.arena, number, want) catch |err| {
                         if (err != error.Rejected) return err;
                         d.comments_posted -= 1;
-                        try keepGoing(err, &failed);
+                        try ctx.keepGoing(err, failed);
                         continue;
                     };
                     ctx.saw(made.updated);
@@ -1219,14 +1271,27 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 snap.comments = kept.items;
                 snap.cut_comments = cuts.items;
                 try ctx.state.put(ctx.arena, snap);
-                if (failed) |err| return err;
             }
 
             /// A part of an issue failed: the first failure is the issue's,
-            /// unless it ends the run.
-            fn keepGoing(err: Error, failed: *?Error) Error!void {
+            /// unless it ends the run. One the forge refused yields to one
+            /// it didn't: refused alone says that the rest landed.
+            fn keepGoing(ctx: *Run, err: Error, failed: *Failed) Error!void {
                 if (err == error.OutOfMemory or stops(err)) return err;
-                if (failed.* == null) failed.* = err;
+                // Gone there: the next run lists all, whatever else failed.
+                if (err == error.NotFound) ctx.state.full = 0;
+                if (failed.err) |was|
+                    if (was != error.Rejected or err == error.Rejected) return;
+                failed.err = err;
+                failed.words = try ctx.arena.dupe(u8, ctx.self.forge.problem());
+            }
+
+            /// The issue's failure, if a part of it failed.
+            fn report(ctx: *Run, failed: Failed) Error!void {
+                const err = failed.err orelse return;
+                ctx.note = failed.words;
+                ctx.waits = failed.waits;
+                return err;
             }
 
             fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(ic.Comment) {
@@ -1388,6 +1453,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (err == error.NotFound) ctx.state.full = 0;
                     const problem = try arena.dupe(u8, ctx.note orelse self.forge.problem());
                     ctx.note = null;
+                    const waits = ctx.waits;
+                    ctx.waits = false;
                     const held = ctx.held_create;
                     ctx.held_create = false;
                     // A 403 the account gets everywhere stops the run: a
@@ -1408,6 +1475,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         .err = err,
                         .problem = problem,
                         .refused = err == error.Rejected or alone,
+                        .waits = waits,
                     });
                     if (stops(err) and !alone) {
                         result.stopped = err;

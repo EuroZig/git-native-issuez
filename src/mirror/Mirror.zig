@@ -827,7 +827,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             @memset(pushed, null);
             var pass: u8 = 0;
             while (result.stopped == null) : (pass += 1) {
-                const created = try self.push(arena, &ctx, options, pushed);
+                const created = try self.push(arena, &ctx, options, pushed, null);
                 if (options.dry_run) {
                     _ = try imagesOut(&ctx);
                     break;
@@ -845,6 +845,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             };
             // With dry_run: the relation writes it would send, nothing sent.
             if (result.stopped == null) try syncRelations(&ctx);
+            if (result.stopped == null and !options.dry_run)
+                try self.closeWaiting(arena, &ctx, options, pushed);
             const reports = try arena.alloc(exporter.Result, n);
             var len: usize = 0;
             for (pushed, ctx.budgets) |report, budget| {
@@ -1807,12 +1809,15 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ctx: *Ctx,
             options: Options,
             pushed: []?exporter.Result,
+            /// Per target, the only issues to push; null: all of the run's.
+            only: ?[]const std.StringHashMapUnmanaged(void),
         ) Error!usize {
             var created: usize = 0;
             const repositories = try arena.alloc(ic.Repository, self.targets.len);
             for (self.targets, repositories) |t, *r| r.* = t.forge.repository();
             for (self.targets, pushed, 0..) |t, *report, idx| {
                 if (ctx.export_stopped[idx]) continue;
+                if (only) |o| if (o[idx].count() == 0) continue;
                 var e = exporter.Exporter(B, F).init(self.repo, t.forge, t.name);
                 const default_mirror = defaultRepository(self);
                 const mo = try arena.create(MentionOut);
@@ -1829,7 +1834,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .budget = &ctx.budgets[idx],
                     .deletions = options.deletions and !ctx.hub_deletes_held[idx],
                     .cancel = options.cancel,
-                    .only = if (ctx.scope) |*sc| sc else null,
+                    .only = if (only) |o| &o[idx] else if (ctx.scope) |*sc| sc else null,
                     .hold = &ctx.held_ids[idx],
                     .would_link = if (options.dry_run) &ctx.would_link[idx] else null,
                     .preview = if (options.dry_run) &ctx.states[idx] else null,
@@ -1854,9 +1859,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 created += r.count(.created);
                 if (report.*) |*old| {
                     old.done = try std.mem.concat(arena, exporter.Done, &.{ old.done, r.done });
-                    old.failures = try std.mem.concat(arena, exporter.Failure, &.{
-                        old.failures, r.failures,
-                    });
+                    // What this pass took up again counts as it went now.
+                    var failures: std.ArrayList(exporter.Failure) = .empty;
+                    if (only != null or r.stopped != null) for (old.failures) |f| {
+                        if (!tookUp(r, f.id)) try failures.append(arena, f);
+                    };
+                    try failures.appendSlice(arena, r.failures);
+                    old.failures = failures.items;
                     old.stopped = r.stopped;
                     old.problem = r.problem;
                     old.not_reached = r.not_reached;
@@ -1866,6 +1875,53 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 }
             }
             return created;
+        }
+
+        fn tookUp(r: exporter.Result, id: []const u8) bool {
+            for (r.done) |d| if (std.mem.eql(u8, d.id, id)) return true;
+            for (r.failures) |f| if (std.mem.eql(u8, f.id, id)) return true;
+            return false;
+        }
+
+        /// The closes Forgejo refused for a dependency still open there
+        /// (`exporter.Failure.waits`), again: the push has closed it since
+        /// (an epic goes before its children, the older first), or the
+        /// relations have taken it off. Until a round closes none.
+        fn closeWaiting(
+            self: *Self,
+            arena: Allocator,
+            ctx: *Ctx,
+            options: Options,
+            pushed: []?exporter.Result,
+        ) Error!void {
+            var before: usize = std.math.maxInt(usize);
+            while (true) {
+                const only = try arena.alloc(std.StringHashMapUnmanaged(void), pushed.len);
+                var count: usize = 0;
+                for (only, pushed, self.targets) |*ids, report, t| {
+                    ids.* = .empty;
+                    const r = report orelse continue;
+                    if (!freed(ctx, r, t.name)) continue;
+                    for (r.failures) |f| if (f.waits) try ids.put(arena, f.id, {});
+                    count += ids.count();
+                }
+                if (count == 0 or count >= before) return;
+                before = count;
+                _ = try self.push(arena, ctx, options, pushed, only);
+            }
+        }
+
+        /// Whether this run closed or deleted an issue on `target`, or took
+        /// a dependency off: a close that waited there may go.
+        fn freed(ctx: *const Ctx, r: exporter.Result, target: []const u8) bool {
+            for (ctx.links.items) |l| {
+                if (!l.add and std.mem.eql(u8, l.target, target)) return true;
+            }
+            for (r.done) |d| {
+                if (d.action == .deleted) return true;
+                for (d.fields) |f| if (std.mem.eql(u8, f, "state")) return true;
+            }
+            return false;
         }
 
         const LoginCtx = struct {
@@ -2939,8 +2995,20 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         .remove_labels = remove.items,
                         .author = author,
                     }, .{}) catch |err| switch (err) {
-                        // More than the hub takes: as they are here.
-                        error.TooManyLabels, error.InvalidLabel => return,
+                        // No room here for the new ones: left there, and the
+                        // push leaves them too. What went there goes here.
+                        error.TooManyLabels, error.InvalidLabel => {
+                            if (ctx.observed[c.target].getPtr(c.uuid)) |seen| {
+                                seen.left_labels = try std.mem.concat(arena, []const u8, &.{
+                                    seen.left_labels, add.items,
+                                });
+                            }
+                            if (remove.items.len == 0) return;
+                            _ = try repo.edit(arena, c.uuid, .{
+                                .remove_labels = remove.items,
+                                .author = author,
+                            }, .{});
+                        },
                         else => |x| return x,
                     };
                 },
@@ -4482,6 +4550,134 @@ test "mirror: a label the hub can't take, from a forge, is left there; the issue
     const labels = (try w.repo.find(w.arena, hub.id)).?.labels;
     try testing.expectEqual(@as(usize, 1), labels.len);
     try testing.expectEqualStrings("ok", labels[0]);
+    // Left there, also when the hub's labels change; and by an import.
+    const there = w.gh.get(n).?;
+    try testing.expectEqual(@as(usize, 2), there.labels.len);
+    _ = try w.repo.edit(w.arena, hub.id, .{
+        .add_labels = &.{"new"},
+        .remove_labels = &.{"ok"},
+    }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 2), there.labels.len);
+    try testing.expect(contains(there.labels, "a,b") and contains(there.labels, "new"));
+    const m = try w.gh.openBy("ada", "Imported", "");
+    w.gh.get(m).?.labels = &.{ "c,d", "ok" };
+    _ = try w.run(.{});
+    try w.quiet();
+    try testing.expect(contains(w.gh.get(m).?.labels, "c,d"));
+    // Taken off there: gone, nothing sends it back.
+    there.labels = &.{"new"};
+    there.updated += 5;
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), there.labels.len);
+    try w.quiet();
+}
+
+test "mirror: labels from a forge the hub has no room for are left there" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(248);
+    w.repo.limits.max_labels = 2;
+    const n = try w.gh.openBy("ada", "Labelled", "");
+    w.gh.get(n).?.labels = &.{ "a", "b" };
+    _ = try w.run(.{});
+    const hub = (try w.repo.loadAll(w.arena))[0];
+    const there = w.gh.get(n).?;
+    // c and d don't fit; b, taken off there, goes here all the same.
+    there.labels = &.{ "a", "c", "d" };
+    there.updated += 5;
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 3), there.labels.len);
+    const here = (try w.repo.find(w.arena, hub.id)).?.labels;
+    try testing.expectEqual(@as(usize, 1), here.len);
+    try testing.expectEqualStrings("a", here[0]);
+    try w.quiet();
+    // A label here goes there beside them. One of them added here is the
+    // hub's from then on, so it goes there when it is taken off here.
+    _ = try w.repo.edit(w.arena, hub.id, .{ .add_labels = &.{"c"} }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 3), there.labels.len);
+    _ = try w.repo.edit(w.arena, hub.id, .{ .remove_labels = &.{ "a", "c" } }, .{});
+    _ = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), there.labels.len);
+    try testing.expectEqualStrings("d", there.labels[0]);
+    try w.quiet();
+}
+
+test "mirror: an epic closed with its children, or freed of its blocker, closes in one run" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(249);
+    // The older go first: each is closed while what it waits for is open there.
+    const epic = try w.repo.create(w.arena, .{ .title = "Epic" }, .{});
+    const part = try w.repo.create(w.arena, .{ .title = "Part", .parent = epic.id }, .{});
+    const step = try w.repo.create(w.arena, .{ .title = "Step", .parent = part.id }, .{});
+    const other = try w.repo.create(w.arena, .{ .title = "Other" }, .{});
+    const freed = try w.repo.create(w.arena, .{
+        .title = "Freed",
+        .blocked_by = &.{other.id},
+    }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    _ = try w.repo.edit(w.arena, freed.id, .{ .remove_blocked_by = &.{other.id} }, .{});
+    for ([_][]const u8{ step.id, part.id, epic.id, freed.id }) |id| {
+        _ = try w.repo.setState(w.arena, id, .{ .state = .closed, .reason = "completed" }, .{});
+    }
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
+    for ([_][]const u8{ step.id, part.id, epic.id, freed.id }) |id| {
+        try testing.expectEqual(ic.State.closed, (try w.copy(&w.cb, id)).state);
+    }
+    try w.quiet();
+}
+
+test "mirror: a failure behind a refusal is the issue's, with its words" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(250);
+    const a = try w.repo.create(w.arena, .{ .title = "Waits" }, .{});
+    _ = try w.run(.{});
+    // A dependency the hub doesn't know, so the close is refused; then a
+    // comment meets an outage.
+    const there = try w.copy(&w.cb, a.id);
+    const other = try w.cb.openBy("ada", "Elsewhere", "");
+    _ = try w.run(.{});
+    try there.blockers.append(w.cb.gpa, other);
+    _ = try w.repo.setState(w.arena, a.id, .{ .state = .closed, .reason = "completed" }, .{});
+    _ = try w.repo.comment(w.arena, a.id, .{ .text = "boom" }, .{});
+    w.cb.fail_comment = "boom";
+    const r = try w.run(.{});
+    const failures = r.pushed[1].failures;
+    try testing.expectEqual(@as(usize, 1), failures.len);
+    try testing.expectEqual(error.BadResponse, failures[0].err);
+    try testing.expect(!failures[0].refused);
+    try testing.expectEqualStrings("answered 502", failures[0].problem);
+    // The outage over, the refusal is left, in the forge's words.
+    w.cb.fail_comment = null;
+    const refused = (try w.run(.{})).pushed[1].failures;
+    try testing.expectEqual(@as(usize, 1), refused.len);
+    try testing.expect(refused[0].refused);
+    try testing.expect(std.mem.startsWith(u8, refused[0].problem, "cannot close this issue"));
+}
+
+test "mirror: a refused issue is said once, however many passes the push takes" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(251);
+    const step = try w.repo.create(w.arena, .{ .title = "Step" }, .{});
+    const epic = try w.repo.create(w.arena, .{
+        .title = "Epic",
+        .blocked_by = &.{step.id},
+    }, .{});
+    _ = try w.run(.{});
+    _ = try w.repo.setState(w.arena, epic.id, .{ .state = .closed, .reason = "completed" }, .{});
+    // A new issue: its copies link each other in a second pass.
+    _ = try w.repo.create(w.arena, .{ .title = "New" }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.pushed[0].failures.len);
+    try testing.expectEqual(@as(usize, 1), r.pushed[1].failures.len);
 }
 
 test "mirror: a milestone a forge refuses is a refusal, named; the others go" {

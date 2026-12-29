@@ -116,6 +116,9 @@ pub const Issue = struct {
     state: ic.State = .open,
     reason: ?ic.StateReason = null,
     labels: []const []const u8 = &.{},
+    /// Of `labels`, those the hub had no room for (its limit): the push
+    /// leaves them there.
+    left_labels: []const []const u8 = &.{},
     assignees: []const []const u8 = &.{},
     milestone: ?[]const u8 = null,
     /// Assignees the forge refused: not tried again until the hub's change.
@@ -469,6 +472,7 @@ pub const State = struct {
         const issues = try sortedCopy(Issue, arena, s.issues.items, Order.issue);
         for (issues) |*i| {
             i.labels = try sortedCopy([]const u8, arena, i.labels, Order.text);
+            i.left_labels = try sortedCopy([]const u8, arena, i.left_labels, Order.text);
             i.assignees = try sortedCopy([]const u8, arena, i.assignees, Order.text);
             i.refused = try sortedCopy([]const u8, arena, i.refused, Order.text);
             i.reactions = try sortedCopy(SeenReaction, arena, i.reactions, Order.reaction);
@@ -533,6 +537,7 @@ pub const State = struct {
             if (i.locked) try w.writeAll(" locked\n");
             if (i.cut) try w.writeAll(" cut\n");
             for (i.cut_comments) |c| try w.print(" cutcomment {s}\n", .{c});
+            for (i.left_labels) |l| try w.print(" leftlabel {f}\n", .{enc(l)});
             for (i.reactions) |r| try w.print(" react {d} {f} {f}\n", .{
                 r.comment, enc(r.content), enc(r.login),
             });
@@ -641,6 +646,12 @@ pub const State = struct {
                     try list.appendSlice(arena, i.cut_comments);
                     try list.append(arena, try arena.dupe(u8, oid));
                     i.cut_comments = list.items;
+                } else if (std.mem.eql(u8, key, "leftlabel")) {
+                    const label = words.next() orelse return error.InvalidState;
+                    var list: std.ArrayList([]const u8) = .empty;
+                    try list.appendSlice(arena, i.left_labels);
+                    try list.append(arena, try dec(arena, label));
+                    i.left_labels = list.items;
                 } else if (std.mem.eql(u8, key, "hubreact")) {
                     i.hub_reactions = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "seen")) {
@@ -1094,6 +1105,7 @@ test "state: round trip" {
         .state = .closed,
         .reason = .not_planned,
         .labels = &.{ "help wanted", "a%b", "" },
+        .left_labels = &.{"help wanted"},
         .assignees = &.{"ada"},
         .milestone = "v 1",
         .refused = &.{"eve"},
@@ -1134,6 +1146,7 @@ test "state: round trip" {
     try testing.expectEqualStrings("", i.labels[0]);
     try testing.expectEqualStrings("a%b", i.labels[1]);
     try testing.expectEqualStrings("help wanted", i.labels[2]);
+    try testing.expectEqualStrings("help wanted", i.left_labels[0]);
     try testing.expectEqualStrings("v 1", i.milestone.?);
     try testing.expectEqual(ic.StateReason.not_planned, i.reason.?);
     try testing.expectEqual(@as(u64, 990001), i.comment("0123abcd").?.id);
