@@ -253,6 +253,22 @@ typed.
   as you changed them, when the terminal gets the focus back, on a reload
   (`ctrl+r`) or when another view leaves the file; before, each went back
   to the default tab.
+- A forge user can no longer take over a hub issue or comment by putting
+  its marker behind a decoy one: text with a marker is a copy only when the
+  mirror's account wrote it, and every leading marker goes from anyone
+  else's (with a copy's header line after the last).
+- Mirror: one stray backtick no longer stops `#n` from being rewritten in
+  the rest of the text: a code span needs a closing run of the same length
+  and ends at a blank line, and ```` ``` ```` and `~~~` fences no longer
+  close each other.
+- Mirror: an edit on GitHub of an issue with an "image not mirrored" note
+  no longer puts the note in place of the hub's `attachment:` image: the
+  note keeps which attachment it stands for (an image without alt text is
+  noted `_(image not mirrored)_`). Such copies are written once more.
+- `git issue mirror people` quotes names as `.gitissuez` reads them back:
+  `C# Dev` and `Robert "Bob" Smith` stay whole.
+- Mirror: `<!-- git-issue:links -->` written in a text no longer cuts it,
+  and an `@` in an author's name pings nobody on the forge.
 - Bash completion runs nothing a cloned repository wrote: a `[mirror]` in
   `.gitissuez` or a git remote named `x$(touch pwned)` ran that command on
   `TAB`. A `[mirror]` whose name isn't a letter, then letters, digits and
