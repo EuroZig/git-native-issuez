@@ -1159,7 +1159,12 @@ pub fn Sender(comptime B: type, comptime F: type) type {
             ) Error!void {
                 const rec = &loaded.record;
                 const arena = ctx.arena;
+                // Locked there, the forge refuses them (403): they wait,
+                // as comments do.
+                if (issue.locked or (hub != null and hub.?.locked)) return;
                 const ids = try ctx.forgeIds(issue, rec);
+                // A reaction refused for good is recorded and said once.
+                var failed: ?Error = null;
                 var want: std.ArrayList(sent_mod.Reaction) = .empty;
                 try ctx.yours(&want, issue.reactions);
                 var have: std.ArrayList(sent_mod.Reaction) = .empty;
@@ -1177,10 +1182,18 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                         const cid: ?u64 = if (x.target) |t| ids.get(t) orelse continue else null;
                         if (!ctx.options.dry_run) {
                             try ctx.write();
-                            if (on)
-                                try ctx.self.forge.react(arena, number, cid, x.emoji)
+                            const sent = if (on)
+                                ctx.self.forge.react(arena, number, cid, x.emoji)
                             else
-                                try ctx.self.forge.unreact(arena, number, cid, x.emoji);
+                                ctx.self.forge.unreact(arena, number, cid, x.emoji);
+                            sent catch |err| switch (err) {
+                                // Its comment deleted there: nothing to do.
+                                error.NotFound => {},
+                                // One the instance doesn't take (Forgejo: 403
+                                // too, on an issue not locked).
+                                error.Rejected, error.Forbidden => failed = failed orelse err,
+                                else => return err,
+                            };
                             try rec.setReaction(arena, x, on);
                             try ctx.checkpoint(issue, loaded);
                         }
@@ -1190,6 +1203,7 @@ pub fn Sender(comptime B: type, comptime F: type) type {
                         });
                     }
                 }
+                if (failed) |err| return err;
             }
 
             /// Your reactions in `list`, as the forge names them.
@@ -1736,4 +1750,24 @@ test "target: no mirror, one, several with and without a default" {
         targetOf(GitSim, b, a, "origin", &chosen).?.host,
     );
     try testing.expectEqualStrings("codeberg.org", targetOf(GitSim, b, a, "other", &chosen).?.host);
+}
+
+test "send: a reaction on a comment deleted there is done; one refused is said once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(72);
+    const a = try t.repo.create(t.arena, .{ .title = "Idea" }, .{});
+    const said = try t.repo.comment(t.arena, a.id, .{ .text = "Me too" }, .{});
+    _ = try t.run(.{ .remote = "" });
+    // The comment deleted there; a reaction to it here, and a refused one.
+    t.forge.get(1).?.comments.items[0].deleted = true;
+    t.forge.refused_reaction = "heart";
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "+1", .target = said.tip }, .{});
+    _ = try t.repo.react(t.arena, a.id, .{ .emoji = "heart" }, .{});
+    const r = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expectEqual(error.Forbidden, r.failures[0].err);
+    const again = try t.run(.{ .remote = "" });
+    try testing.expectEqual(@as(usize, 0), again.failures.len);
+    try testing.expectEqual(@as(u32, 0), again.writes);
 }

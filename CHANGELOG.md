@@ -86,6 +86,10 @@ versions may change the library API; the on-disk format only ever grows (see
 - A milestone a forge refuses (on GitHub, a second catalog milestone with
   a title it has) no longer keeps every later milestone off that forge
   (9d00fd5). The duplicate itself still fails each run (b738c29).
+- `git issue send`: a reaction on a comment deleted there is done, one
+  the forge refuses (not allowed there) is recorded and said once, and
+  the reactions of a locked issue wait until it is unlocked, as its
+  comments do; before, each failed every send (d24659a).
 
 ## [0.9.1] - 2026-12-21
 
