@@ -4282,6 +4282,22 @@ test "mirror: a label the hub can't take, from a forge, is left there; the issue
     try testing.expectEqualStrings("ok", labels[0]);
 }
 
+test "mirror: a milestone a forge refuses doesn't keep the later ones off" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(233);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(w.repo);
+    // Two clones each made a v2: GitHub refuses the second title.
+    _ = try cat.create(w.arena, .{ .name = "v2" }, .{});
+    _ = try cat.create(w.arena, .{ .name = "v2" }, .{});
+    _ = try cat.create(w.arena, .{ .name = "v3" }, .{});
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expectEqual(error.Rejected, r.failures[0].err);
+    try testing.expect(w.gh.milestoneBy("v3") != null);
+    try testing.expect(w.cb.milestoneBy("v3") != null);
+}
+
 test "mirror: milestones as objects; renames, due dates, retire" {
     var w: World = .{};
     defer w.fx.deinit();

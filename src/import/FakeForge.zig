@@ -540,6 +540,11 @@ pub fn createMilestone(
 ) Error!contract.Milestone {
     _ = arena;
     const call = try self.before();
+    // GitHub: a title it has is 422 `already_exists`.
+    if (self.repo.forge == .github and self.milestoneBy(p.title.?) != null) {
+        self.last_problem = "already_exists";
+        return error.Rejected;
+    }
     const t = try self.useMilestone(p.title.?);
     const m = self.milestoneBy(t).?;
     try self.patchMilestone(m, p);

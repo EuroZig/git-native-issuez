@@ -75,7 +75,13 @@ pub fn Sync(comptime B: type, comptime F: type) type {
                     pushOne(arena, targets, i, m, there, &out) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         try failures.append(arena, .{ .target = i, .err = err });
-                        break;
+                        // One the forge refuses is its own; the budget, a
+                        // rate limit, the network end that forge's.
+                        switch (err) {
+                            error.WriteBudget, error.RateLimited, error.Network => break,
+                            error.Canceled, error.NotSignedIn => break,
+                            else => continue,
+                        }
                     };
                 }
             }

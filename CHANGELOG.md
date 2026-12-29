@@ -83,6 +83,9 @@ versions may change the library API; the on-disk format only ever grows (see
   issue was held and the change failed every run. A comment edited there
   to text the hub can't take stays as it is here, as a new one does
   (e77e89a).
+- A milestone a forge refuses (on GitHub, a second catalog milestone with
+  a title it has) no longer keeps every later milestone off that forge
+  (9d00fd5). The duplicate itself still fails each run (b738c29).
 
 ## [0.9.1] - 2026-12-21
 
