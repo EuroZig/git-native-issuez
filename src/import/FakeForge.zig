@@ -172,6 +172,8 @@ fn fits(f: *FakeForge, body: []const u8, comment: bool) Error!void {
 }
 
 fn mayWrite(f: *FakeForge, number: u64) Error!void {
+    // Transferred: GitHub's redirect, which `rest.zig` takes as NotFound.
+    if (f.find(number)) |i| if (i.moved_to != null) return f.notFound();
     if (f.forbidden != number) return;
     f.last_problem = "blocked by the issue's author";
     return error.Forbidden;
@@ -452,6 +454,7 @@ pub fn react(
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
     if (!hasComment(i, comment)) return self.notFound();
+    try self.mayWrite(number);
     if (self.refused_reaction) |x| if (std.mem.eql(u8, x, content)) {
         self.last_problem = "reaction not allowed";
         return error.Forbidden;
@@ -641,14 +644,23 @@ pub fn link(self: *FakeForge, arena: Allocator, l: contract.Link, add: bool) Err
         .child => if (self.sub_issues) &i.kids else &i.blockers,
     };
     const at = std.mem.findScalar(u64, list.items, l.other);
-    // As the real ones: Forgejo answers 500 with no message to a
-    // dependency it has, GitHub 422 to a link it has, both 404 to
-    // removing one they don't.
+    // As the real ones (checked): Forgejo answers 500 with no message to
+    // adding a dependency it has and to removing one it hasn't; GitHub 422
+    // to a link it has, 200 to removing a blocker it hasn't, 404 to
+    // removing a sub-issue it hasn't.
     if (add and at != null) {
         self.last_problem = "";
         return if (self.sub_issues) error.Rejected else error.BadResponse;
     }
-    if (!add and at == null) return self.notFound();
+    if (!add and at == null) {
+        if (!self.sub_issues) {
+            self.last_problem = "";
+            return error.BadResponse;
+        }
+        if (l.kind == .child) return self.notFound();
+        i.updated = self.tick();
+        return;
+    }
     if (add and l.kind == .child and self.sub_issues) if (self.max_kids) |m| {
         if (i.kids.items.len >= m) {
             self.last_problem = "too many sub-issues";
