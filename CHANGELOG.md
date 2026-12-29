@@ -45,6 +45,10 @@ versions may change the library API; the on-disk format only ever grows (see
   whose issue edit answers such an assignee with 500, the edit is sent
   again without it, as after GitHub's 422; before, the issue failed every
   run (f675902).
+- An issue deleted here that is gone on the forge already (deleted by a
+  GitHub admin, say), where the API can't delete it: the mirror's close
+  answers 404, and it is dropped instead of failing the push every run
+  (5e8fa8c).
 
 ## [0.9.1] - 2026-12-21
 

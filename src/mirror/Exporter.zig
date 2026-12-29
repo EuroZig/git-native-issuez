@@ -953,7 +953,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (!gone) {
                     // The API can't: closed, with a note in place of the body.
                     try ctx.write();
-                    _ = try ctx.self.forge.editIssue(ctx.arena, number, .{
+                    const closed = ctx.self.forge.editIssue(ctx.arena, number, .{
                         .state = .closed,
                         .state_reason = .not_planned,
                         .body = try std.fmt.allocPrint(
@@ -962,7 +962,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             .{issue.id},
                         ),
                     });
-                    d.fields = &.{"deleted"};
+                    // Deleted there already (GitHub's admins can): gone.
+                    if (closed) |_| {
+                        d.fields = &.{"deleted"};
+                    } else |err| if (err != error.NotFound) return err;
                 }
                 ctx.state.remove(issue.id);
                 try ctx.save();
@@ -1703,5 +1706,20 @@ test "export: an assignee replaced by one the forge refuses: the old one goes, o
     try testing.expectEqual(@as(usize, 0), r.failures.len);
     try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
     try testing.expectEqual(@as(usize, 0), (try t.remoteOf(a.id)).assignees.len);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: deleted here and there already, where the API can't delete: dropped once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(48);
+    t.forge.can_delete = false;
+    const a = try t.repo.create(t.arena, .{ .title = "Spam" }, .{});
+    _ = try t.run(.{});
+    (try t.remoteOf(a.id)).deleted = true;
+    _ = try t.repo.setDeleted(t.arena, a.id, .{}, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 1), r.count(.deleted));
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }
