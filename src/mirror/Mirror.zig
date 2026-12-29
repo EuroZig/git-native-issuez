@@ -4820,7 +4820,7 @@ test "mirror: a due date cleared here: Forgejo keeps its own, and it doesn't com
     try w.quiet();
 }
 
-test "mirror: deleted here with an open dependency, Forgejo keeps it open with the note, once" {
+test "mirror: deleted here with an open dependency, closed on Forgejo; what it blocked closes" {
     var w: World = .{};
     defer w.fx.deinit();
     try w.setUp(239);
@@ -4830,14 +4830,24 @@ test "mirror: deleted here with an open dependency, Forgejo keeps it open with t
         .title = "Doomed",
         .blocked_by = &.{step.id},
     }, .{});
+    const after = try w.repo.create(w.arena, .{
+        .title = "After",
+        .blocked_by = &.{doomed.id},
+    }, .{});
     _ = try w.run(.{});
     try w.quiet();
     const on_cb = try w.copy(&w.cb, doomed.id);
     _ = try w.repo.setDeleted(w.arena, doomed.id, .{}, .{});
+    _ = try w.run(.{});
+    // Its own dependency off there, as it is gone here: closed, with the note.
+    try testing.expectEqual(ic.State.closed, on_cb.state);
+    try testing.expectEqual(@as(usize, 0), on_cb.blockers.items.len);
+    try testing.expect(std.mem.find(u8, on_cb.body, "_Deleted._") != null);
+    // What it blocked closes there.
+    _ = try w.repo.setState(w.arena, after.id, .{ .state = .closed, .reason = "completed" }, .{});
     const r = try w.run(.{});
     for (r.pushed) |p| try testing.expectEqual(@as(usize, 0), p.failures.len);
-    try testing.expectEqual(ic.State.open, on_cb.state);
-    try testing.expect(std.mem.find(u8, on_cb.body, "_Deleted._") != null);
+    try testing.expectEqual(ic.State.closed, (try w.copy(&w.cb, after.id)).state);
     try w.quiet();
 }
 

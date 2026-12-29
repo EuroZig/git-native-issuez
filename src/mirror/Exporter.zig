@@ -539,10 +539,27 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         const left = try without(ctx.arena, a.assignees, a.kept);
                         a.d.unassigned = try both(ctx.arena, a.missing, left);
                         try ctx.write();
-                        return ctx.self.forge.editIssue(ctx.arena, a.number, again) catch |e| {
-                            try keepGoing(e, a.failed);
-                            return null;
-                        };
+                        const sent = ctx.self.forge.editIssue(ctx.arena, a.number, again);
+                        if (sent) |m| return m else |e| {
+                            // Both refused, the reason and an assignee: both off.
+                            const both_refused = e == error.Rejected and tried_duplicate and
+                                again.state_reason == .duplicate;
+                            if (!both_refused) {
+                                try keepGoing(e, a.failed);
+                                return null;
+                            }
+                            again.state_reason = .not_planned;
+                            try ctx.write();
+                            const retried = ctx.self.forge.editIssue(ctx.arena, a.number, again);
+                            const m = retried catch |e2| {
+                                try keepGoing(e2, a.failed);
+                                return null;
+                            };
+                            ctx.state.no_duplicate = true;
+                            a.patch.state_reason = .not_planned;
+                            a.reason.* = .not_planned;
+                            return m;
+                        }
                     }
                     break;
                 }
@@ -572,6 +589,24 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     ctx.held_closes = held;
                 }
                 return ctx.held_closes.?.contains(issue.id);
+            }
+
+            /// The dependencies issue `number` has there, taken off: it is
+            /// deleted here. One that won't go stays, and the close waits.
+            fn dropDependencies(ctx: *Run, number: u64) Error!void {
+                const forge = ctx.self.forge;
+                const deps = forge.blockedBy(ctx.arena, number) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return,
+                };
+                for (deps) |other| {
+                    try ctx.write();
+                    forge.link(ctx.arena, .{
+                        .kind = .blocked_by,
+                        .number = number,
+                        .other = other,
+                    }, false) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                }
             }
 
             /// A close held there (`holdsClose`): the issue's failure,
@@ -1234,11 +1269,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (!gone) {
                     // The API can't: closed, with a note in place of the body.
                     // Forgejo won't close one with open dependencies (412):
-                    // then the note alone, open there.
-                    const hold = (try ctx.holdsClose(issue));
+                    // its own go first, as it is gone here; with one that
+                    // won't, the note alone, open there.
+                    if (try ctx.holdsClose(issue)) try ctx.dropDependencies(number);
                     var note: ic.IssuePatch = .{
-                        .state = if (hold) null else .closed,
-                        .state_reason = if (hold) null else .not_planned,
+                        .state = .closed,
+                        .state_reason = .not_planned,
                         .body = try std.fmt.allocPrint(
                             ctx.arena,
                             "<!-- git-issue:issue={s} -->\n_Deleted._\n",
@@ -2309,4 +2345,24 @@ test tokenRefused {
     // A URL's words aren't the forge's.
     const url = "github.com refused repos/telescope/scope-lab/issues/1: blocked";
     try testing.expect(!tokenRefused(url));
+}
+
+test "export: no `duplicate` there and a refused assignee in one edit: both off, once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(57);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    t.forge.no_duplicate_reason = true;
+    const a = try t.repo.create(t.arena, .{ .title = "Same as the other" }, .{});
+    _ = try t.run(.{});
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .set_assignees = &.{.byEmail("eve@users.noreply.github.com")},
+    }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const there = try t.remoteOf(a.id);
+    try testing.expectEqual(ic.State.closed, there.state);
+    try testing.expectEqual(ic.StateReason.not_planned, there.state_reason.?);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }
