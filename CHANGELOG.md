@@ -21,7 +21,9 @@ a dry run previews every phase.
   milestone are refused when an open or completed milestone has that name
   (byte for byte, case included; a retired one's name is free). Two that
   clones made each and a merge brought together stay valid; `git issue
-  fsck` notes them. Library: `error.MilestoneNameTaken`,
+  fsck` notes them. A host of the C API brings in no second milestone
+  with a name in use (only the mirror can, from a forge that has two).
+  Library: `error.MilestoneNameTaken`,
   `milestone.nameTaken`, `Catalog.CreateSpec.allow_taken_name`, fsck event
   `milestone_name`; C API `ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN` and
   `ISSUEZ_FSCK_MILESTONE_NAME`, Go `ProblemMilestoneNameTaken` and
@@ -29,7 +31,11 @@ a dry run previews every phase.
 - `git issue sync` exits with 3 when only items a forge refused failed
   (blockers, sub-issues, reactions, images, a close Forgejo holds, an
   issue it refuses with 422): everything else landed and the next run
-  sends them again, so a pre-push hook can let 3 pass. `--json`:
+  sends them again, so a pre-push hook can let 3 pass. A forge down (a
+  5xx with no answer to the read back) or a token without the scope (a
+  403 on every issue, or its words) isn't a refusal: exit 1, as before.
+  issuez-sync before 1.3.0 fails the step on 3, as on 1; 1.3.0 takes it
+  for a warning (`fail-on-refused`). `--json`:
   `refused` on each of `failures` and `pushed[].failures`, and `links`,
   the relation writes sent. Library: `mirror.run.Failure.refused`,
   `exporter.Failure.refused`, `Result.links`, `LinkWrite`.
@@ -38,8 +44,10 @@ a dry run previews every phase.
   makes on another forge too, and the reactions, images and milestones it
   would write (`planned` in `--json`); an issue transferred away shows as
   a new copy there. Before, it skipped those phases and could end with 0
-  where the run then failed. Changes to fields and comments taken in from
-  one forge still show as taken in, not as the writes to the other
+  where the run then failed. A dry run writes nothing, the mirror states
+  included. Changes to fields and comments taken in from one forge still
+  show as taken in, not as the writes to the other; a relation from a
+  forge that the hub would refuse (a loop) is previewed as taken in
   (f6ae157).
 
 ### Changed
@@ -47,17 +55,20 @@ a dry run previews every phase.
 - Forgejo won't close an issue whose dependencies are open (412; on
   Forgejo a parent depends on each child): the close waits there until
   they are closed, the rest of the edit goes, and the run exits 3; before,
-  the whole edit failed every run (94ea643).
+  the whole edit failed every run (94ea643). An issue deleted here that
+  Forgejo can't delete or close for its dependencies gets the note, open.
 - On GitHub, labels that differ only in case are one, as GitHub has them:
   a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
   on the other forges, and neither spelling is a change; before, the
   mirror made `Bug` there, GitHub answered 422 `already_exists`, and the
-  issue failed every run (bb53cbf).
+  issue failed every run (bb53cbf). `Bug` and `bug` both here are one
+  label there; taken off there, both go here.
 - A description over GitHub's 65536 characters, or a comment over its
   262144 bytes, is cut there with a note (how much, and `git issue show`
   for the whole); before, GitHub answered 422 and the issue failed every
   run. The other forges get the whole text, and an edit of the cut copy
-  on GitHub isn't taken in (001c98f).
+  on GitHub isn't taken in, note or no note: the mirror's state says
+  which copies it cut (001c98f).
 
 ### Fixed
 
@@ -70,8 +81,8 @@ a dry run previews every phase.
   on Forgejo, that dependency goes here as both the blocker and the
   parent; before, the blocker stayed and was sent back.
 - A relation write a forge refuses is read back there: one already there
-  (Forgejo's 500, GitHub's 422) or already gone (404) counts as done
-  instead of failing every run.
+  (Forgejo's 500, GitHub's 422) or already gone (Forgejo's 500, GitHub's
+  404) counts as done instead of failing every run (4748a2c).
 - Forgejo's 409 to locking a locked issue, or unlocking an unlocked one,
   counts as done instead of failing the push until a listing reads it
   (f7486c4).
@@ -125,9 +136,10 @@ a dry run previews every phase.
   a title it has) no longer keeps every later milestone off that forge
   (9d00fd5).
 - `git issue send`: a reaction on a comment deleted there is done, one
-  the forge refuses (not allowed there) is recorded and said once, and
-  the reactions of a locked issue wait until it is unlocked, as its
-  comments do; before, each failed every send (d24659a).
+  the instance doesn't allow is recorded and said once (another 403, a
+  token's or a block, waits and goes once it's gone), and the reactions
+  of a locked issue wait until it is unlocked, as its comments do;
+  before, each failed every send (d24659a).
 - A GitHub that refuses `duplicate` as a close's reason (GitHub
   Enterprise Server before it had one) gets the close as not planned,
   from then on, instead of failing the issue every run (fe6d690).
@@ -140,7 +152,8 @@ a dry run previews every phase.
   same way (b738c29). Such a milestone now goes as `v2 (2)`, `v2 (3)`, …,
   the first title free there, on every forge; its issues name that title
   there, the next run sends nothing, and the milestone keeps its name
-  here. A forge's two milestones with one title come in as two.
+  here. A forge's two milestones with one title come in as two. With the
+  mirror state lost they pair again, nothing doubled.
 - A due date cleared here no longer comes back from Forgejo, whose API
   can't clear one (checked): Forgejo keeps its date, the mirror's state
   says so, and neither the pull nor the push takes it for a change; a date

@@ -293,7 +293,7 @@ URL.
 | Title, description, state and reason | latest wins |
 | Labels, assignees | adds and removes. GitHub's label names ignore case: its `bug` is the hub's `Bug`, which keeps its spelling here and on the other forges |
 | Priority, workflow state | as prefixed labels (`priority:high`, `status:review`; `mirrors.priorityLabel`, `workflowLabel`) |
-| Milestones | as objects: name, description, due date, open or closed; renames follow. Forgejo's API can't clear a due date: one cleared here stays there, and doesn't come back |
+| Milestones | as objects: name, description, due date, open or closed; renames follow. Forgejo's API can't clear a due date: one cleared here stays there, and doesn't come back. Two with one name here go as `v2` and `v2 (2)` there; a title that is a name so (`v2 (3)`), a rename there included, is that name here |
 | Comments | new, edited, deleted |
 | Long text | GitHub takes 65536 characters in a description and 262144 bytes in a comment: longer, the copy there is cut, with a note that says so and how to read the whole (`git issue show`). The other forges get the whole. An edit of the cut copy on GitHub isn't taken in, note or no note (the mirror's state says which copies it cut): the whole text stays here and goes back |
 | Reactions | each person's own; the mirror's account shows an emoji where someone not on that forge reacted |
@@ -483,13 +483,16 @@ fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 in (`pulled`) and what went out (`pushed`, with each issue that failed,
 `refused` when the forge refused it for good),
 issues linked to the catalog milestone their milestone names
-(`milestones_linked`), issues an `--event` showed the mirror had seen (`current`), deletes held (`held`), forges that failed or couldn't run (`failures`:
+(`milestones_linked`), issues an `--event` showed the mirror had seen
+(`current`), deletes held (`held`), forges that failed or couldn't run
+(`failures`:
 `target`, `number`, `error` such as `NotTrusted` or `Network`, `problem`,
 and `refused`, true for one item a forge refused), the relations
 written, or with `--dry-run` to write (`links`: `target`, `number`,
 `other`, `kind` `blocked_by` or `child`, `add`), with `--dry-run` the
-other writes the run would make after the push (`planned`: `target`,
-`number`, `what`: reactions, images in and out, milestones), why the
+run's other writes in words (`planned`: `target`, `number`, `what`:
+milestones, before the push; images in and out and reactions, after
+it), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
 `push`, `mirror` or `as_you`; else null), and the git remote's part
