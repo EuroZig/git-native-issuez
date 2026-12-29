@@ -25,6 +25,7 @@ const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const copy_mod = @import("copy.zig");
+const filter_completion = @import("filter_completion.zig");
 const user_state = @import("user_state.zig");
 
 const State = @This();
@@ -189,6 +190,13 @@ search: TextArea = .init(false),
 search_focused: bool = false,
 /// The filter was typed, or a view opened: a hint about it is due.
 filter_hint_due: bool = false,
+/// What may come at the filter's cursor, from the last frame (its arena):
+/// what the dropdown's keys and clicks act on (`filter_completion.zig`).
+completion: filter.Completion = .{},
+/// The dropdown's highlighted item; null: none, Tab takes the first.
+completion_sel: ?u8 = null,
+/// Escape closed the dropdown; typing opens it again.
+completion_closed: bool = false,
 list: list_view.State = .{},
 board: board_view.State = .{},
 detail: detail_view.State = .{},
@@ -797,6 +805,8 @@ pub fn filterChanged(s: *State) void {
 pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     _ = s.frame_arena.reset(.retain_capacity);
     s.hits.reset();
+    // It was in the frame arena.
+    s.completion = .{};
     const f: ui.Frame = .{
         .gpa = s.gpa,
         .arena = s.frame_arena.allocator(),
@@ -825,6 +835,8 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     s.sayFilterProblem();
     try s.drawTopBar(f, win.child(.{ .height = 1 }));
     try s.drawStatusBar(f, win.child(.{ .y_off = @intCast(win.height - 1), .height = 1 }));
+    try filter_completion.update(s, f);
+    try filter_completion.draw(s, f, win);
     if (s.modal) |*m| {
         s.hits.modal();
         try m.draw(s, f, win);
@@ -1298,6 +1310,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     if (s.view != .detail) {
         if (k.matches('/', .{})) {
             s.search_focused = true;
+            filter_completion.reset(s);
             return .none;
         }
         if (k.matches(K.escape, .{}) and s.searchBox().text().len > 0) {
@@ -1382,12 +1395,16 @@ fn searchKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     const box = s.searchBox();
     if (s.pasting) {
         try box.pasteKey(s.gpa, k);
+        filter_completion.reset(s);
         s.filterChanged();
         return .none;
     }
+    if (try filter_completion.key(s, k)) return .none;
     if (k.matches(K.escape, .{})) {
         if (box.text().len > 0) {
             box.clear();
+            // Not the keys for the empty filter: the next Escape leaves.
+            s.completion_closed = true;
             s.filterChanged();
         } else s.search_focused = false;
         return .none;
@@ -1397,6 +1414,7 @@ fn searchKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         return .none;
     }
     _ = try box.key(s.gpa, s.input_arena.allocator(), k);
+    filter_completion.reset(s);
     s.filterChanged();
     return .none;
 }
@@ -1479,7 +1497,8 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
     s.last_click = if (double) null else .{ .target = h.target, .ms = now_ms };
 
     if (s.modal) |*md| return md.click(s, h);
-    if (s.search_focused and h.target != .search) s.search_focused = false;
+    const filtering = h.target == .search or h.target == .completion;
+    if (s.search_focused and !filtering) s.search_focused = false;
 
     const q = s.issueQuery();
     switch (h.target) {
@@ -1507,7 +1526,9 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .search => {
             s.search_focused = true;
             s.searchBox().clickLine(h.x);
+            filter_completion.reset(s);
         },
+        .completion => |n| try filter_completion.insert(s, n),
         .row => |r| return list_view.click(s, r, double),
         .card => |c| return board_view.click(s, c, double),
         .column => |c| board_view.clickColumn(s, c),

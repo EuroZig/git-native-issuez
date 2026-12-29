@@ -5755,3 +5755,168 @@ test "filter: a likely typo is hinted at once the filter is typed, not a value y
     try h.press(K.enter, .{});
     try testing.expect(h.shows("filter: no milestone has si:empty, did you mean is:empty?"));
 }
+
+/// The filter's completions shown, their texts space-separated.
+fn completions(h: *Harness) ![]const u8 {
+    const a = h.arena_state.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (h.app.state.completion.items, 0..) |it, n| {
+        if (n > 0) try out.append(a, ' ');
+        try out.appendSlice(a, it.text);
+    }
+    return out.items;
+}
+
+test "filter completion: the dropdown, Tab puts the item in, Enter filters" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Login", .labels = &.{ "bug", "ui" } });
+    _ = try h.app.store.create(.{ .title = "Crash", .labels = &.{"bug"} });
+    _ = try h.app.store.create(.{ .title = "Docs", .labels = &.{"rebuild"} });
+    try h.draw();
+    const s = &h.app.state;
+
+    // The keys at once, for an empty filter.
+    try h.press('/', .{});
+    try testing.expectEqualStrings("label:", s.completion.items[0].text);
+    try testing.expect(h.shows("milestone:"));
+    try h.typeText("l:bu");
+    try testing.expectEqualStrings("label:bug label:rebuild", try completions(h));
+    // The best first, its typed characters highlighted, kind and detail on the right.
+    const at = h.posOf(" bug").?;
+    try testing.expectEqual(@as(u16, 2), at.y);
+    const b = h.screen.readCell(at.x + 1, at.y).?;
+    try testing.expect(b.style.bold);
+    try testing.expect(h.shows("label  2 issues"));
+    // A narrow terminal: the rows clipped to it, not wrapped.
+    var narrow = h.win();
+    narrow.width = 30;
+    h.screen.clear();
+    try h.app.draw(narrow, @divFloor(h.now_ms, 1000));
+    var rows: usize = 0;
+    for (s.hits.items.items) |x| if (x.target == .completion) {
+        rows += 1;
+        try testing.expect(x.x + x.w <= 30 and x.h == 1);
+    };
+    try testing.expectEqual(@as(usize, 2), rows);
+    try h.draw();
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("label:bug ", s.search.text());
+    try testing.expectEqual(@as(u32, 10), s.search.cursor);
+    // What comes next: the keys again.
+    try testing.expectEqualStrings("label:", s.completion.items[0].text);
+    try h.press(K.enter, .{});
+    try testing.expect(!s.search_focused);
+    try testing.expectEqual(@as(usize, 2), s.list.rows.len);
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+}
+
+test "filter completion: arrows, negation, a key, a click" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Login", .labels = &.{ "bug", "ui" } });
+    _ = try h.app.store.create(.{ .title = "Docs", .labels = &.{"rebuild"} });
+    try h.draw();
+    const s = &h.app.state;
+    try h.press('/', .{});
+    try h.typeText("-bu");
+    try testing.expectEqualStrings("-label:bug -label:rebuild", try completions(h));
+    try h.press(K.down, .{});
+    try h.press('n', .{ .ctrl = true });
+    try h.press(K.down, .{});
+    try testing.expectEqual(@as(?u8, 1), s.completion_sel);
+    try h.press('p', .{ .ctrl = true });
+    try h.press(K.up, .{});
+    try testing.expectEqual(@as(?u8, null), s.completion_sel);
+    try h.press(K.up, .{});
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("-label:rebuild ", s.search.text());
+    try testing.expectEqual(@as(usize, 1), s.list.rows.len);
+    // A key goes in without a blank: its value comes next.
+    try h.typeText("mi");
+    try testing.expectEqualStrings("milestone:", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("-label:rebuild milestone:", s.search.text());
+    // In the middle: the term at the cursor, the rest kept.
+    try s.search.set(testing.allocator, "-label:u milestone:");
+    s.search.cursor = 8;
+    try h.draw();
+    try testing.expectEqualStrings("-label:ui", s.completion.items[0].text);
+    try h.click(.{ .completion = 0 });
+    try testing.expect(s.search_focused);
+    try testing.expectEqualStrings("-label:ui milestone:", s.search.text());
+    try testing.expectEqual(@as(u32, 10), s.search.cursor);
+}
+
+test "filter completion: Escape closes the dropdown, then clears, then leaves" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Login", .labels = &.{"bug"} });
+    try h.draw();
+    const s = &h.app.state;
+    try h.press('/', .{});
+    try h.typeText("bu");
+    try testing.expect(h.shows("label  1 issue"));
+    try h.press(K.escape, .{});
+    try testing.expect(!h.shows("label  1 issue"));
+    try testing.expect(s.search_focused);
+    try testing.expectEqualStrings("bu", s.search.text());
+    // Closed, ↓ leaves the box as before.
+    try h.press(K.down, .{});
+    try testing.expect(!s.search_focused);
+    try h.press('/', .{});
+    try testing.expect(h.shows("label  1 issue"));
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    try testing.expectEqualStrings("", s.search.text());
+    try testing.expect(s.search_focused);
+    try h.press(K.escape, .{});
+    try testing.expect(!s.search_focused);
+    // Nothing to offer, no dropdown: Escape clears at once.
+    try h.press('/', .{});
+    try h.typeText("zzz");
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+    try h.press(K.escape, .{});
+    try testing.expectEqualStrings("", s.search.text());
+}
+
+test "filter completion: the board, an issue's milestone view, the milestones view" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const v1 = try st.createMilestone(.{ .name = "v1.0", .due = .parse("2023-11-02") });
+    _ = try st.createMilestone(.{ .name = "2026 Q4" });
+    const id = try st.create(.{ .title = "Login", .labels = &.{"bug"} });
+    try st.edit(id.slice(), .{ .milestone = .linked(v1.slice()) });
+    try h.draw();
+    const s = &h.app.state;
+
+    try h.press('2', .{});
+    try h.press('/', .{});
+    try h.typeText("m:v");
+    try testing.expectEqualStrings("milestone:v1.0", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("milestone:v1.0 ", s.bd_search.text());
+    try h.press(K.enter, .{});
+
+    try h.press('3', .{});
+    try h.press('/', .{});
+    try h.typeText("is:ov");
+    try testing.expectEqualStrings("is:overdue", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("is:overdue ", s.ms_search.text());
+    try h.typeText("q4");
+    try testing.expectEqualStrings("2026", s.completion.items[0].text);
+    try testing.expect(h.shows("2026 Q4"));
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+
+    s.openMilestone(.{ .id = v1 });
+    try h.draw();
+    try h.press('/', .{});
+    try h.typeText("l:");
+    try testing.expectEqualStrings("label:bug", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("label:bug ", s.mv_search.text());
+}

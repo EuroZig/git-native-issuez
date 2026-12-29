@@ -2637,6 +2637,8 @@ const help_lines = [_]HelpLine{
     helpBinding("is:", "blocked child root parent unassigned"),
     helpBinding("", "conflict problem unpushed quarantined"),
     helpBinding("-", "negates: -label:wontfix"),
+    helpBinding("↓↑  ctrl+n p", "while typing: pick what the list offers"),
+    helpBinding("tab  click", "put it in; esc closes the list"),
     .gap,
     helpSection("Filter, milestones"),
     helpBinding("words", "match the name"),

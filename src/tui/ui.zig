@@ -31,6 +31,8 @@ pub const Target = union(enum) {
     sort_reverse,
     then_reverse,
     search,
+    /// An item of the filter's completions, by position.
+    completion: u8,
     /// A list row, by position in the rows.
     row: u32,
     card: Card,
