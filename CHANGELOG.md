@@ -106,6 +106,9 @@ versions may change the library API; the on-disk format only ever grows (see
   for the whole); before, GitHub answered 422 and the issue failed every
   run. The other forges get the whole text, and an edit of the cut copy
   on GitHub isn't taken in (001c98f).
+- A GitHub that refuses `duplicate` as a close's reason (GitHub
+  Enterprise Server before it had one) gets the close as not planned,
+  from then on, instead of failing the issue every run (fe6d690).
 
 ## [0.9.1] - 2026-12-21
 

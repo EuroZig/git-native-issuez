@@ -52,6 +52,8 @@ private: bool = false,
 sub_issues: bool = true,
 /// Sub-issues a parent takes (GitHub: 100); null: any.
 max_kids: ?usize = null,
+/// GitHub Enterprise Server before `duplicate` was a close's reason.
+no_duplicate_reason: bool = false,
 /// Comment bodies it takes (GitHub: 65536 characters); null: any.
 max_body: ?usize = null,
 /// Uploads it takes, in bytes; null: any.
@@ -729,6 +731,10 @@ pub fn editIssue(
     const i = self.find(number) orelse return self.notFound();
     try self.mayWrite(number);
     if (p.body) |b| try self.fits(b, false);
+    if (self.no_duplicate_reason and p.state_reason == .duplicate) {
+        self.last_problem = "state_reason: duplicate is not a valid value";
+        return error.Rejected;
+    }
     // Forgejo won't close an issue with open dependencies: 412.
     if (p.state == .closed and self.repo.forge != .github) for (i.blockers.items) |b| {
         const dep = self.find(b) orelse continue;

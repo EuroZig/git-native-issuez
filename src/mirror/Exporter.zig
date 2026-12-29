@@ -450,6 +450,23 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return std.mem.concat(ctx.arena, u8, &.{ t[0..end], note });
             }
 
+            /// The state and reason to send: `duplicate` is not planned
+            /// where the forge refused it.
+            fn stateOf(ctx: *const Run, issue: HubIssue) struct { ic.State, ?ic.StateReason } {
+                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
+                if (reason == .duplicate and ctx.state.no_duplicate) return .{ st, .not_planned };
+                return .{ st, reason };
+            }
+
+            /// GitHub refused `duplicate` (an older Enterprise Server): not
+            /// planned there, from now on.
+            fn noDuplicate(ctx: *Run, err: anyerror, reason: ?ic.StateReason) bool {
+                if (err != error.Rejected or reason != .duplicate) return false;
+                if (ctx.r.forge != .github) return false;
+                ctx.state.no_duplicate = true;
+                return true;
+            }
+
             fn bodyText(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
                 if (ctx.isFromHere(issue)) return ownRefs(ctx.arena, ctx.r, try ctx.refsOut(
                     issue.description,
@@ -633,15 +650,27 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 try ctx.checkpoint(snap);
                 // Each part fails alone: the issue's next run sends it again.
                 var failed: ?Error = null;
-                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
+                const st, var reason = ctx.stateOf(issue);
                 if (st == .closed) close: {
                     try ctx.write();
-                    const e = ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                    const sent = ctx.self.forge.editIssue(ctx.arena, made.number, .{
                         .state = .closed,
                         .state_reason = reason,
-                    }) catch |err| {
-                        try keepGoing(err, &failed);
-                        break :close;
+                    });
+                    const e = sent catch |err| retry: {
+                        if (!ctx.noDuplicate(err, reason)) {
+                            try keepGoing(err, &failed);
+                            break :close;
+                        }
+                        reason = .not_planned;
+                        try ctx.write();
+                        break :retry ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                            .state = .closed,
+                            .state_reason = reason,
+                        }) catch |again| {
+                            try keepGoing(again, &failed);
+                            break :close;
+                        };
                     };
                     ctx.saw(e.updated);
                     snap.state = if (e.observed) |observed| observed.state else .closed;
@@ -721,7 +750,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 // Seen without a header: posted by its author, not copied.
                 const own = if (snap.header) |h| std.mem.eql(u8, &h, &fingerprint("")) else false;
                 const body = try ctx.desiredBody(issue, own);
-                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
+                const st, var reason = ctx.stateOf(issue);
                 var patch: ic.IssuePatch = .{};
                 var fields: std.ArrayList([]const u8) = .empty;
                 if (!std.mem.eql(u8, &snap.title, &fingerprint(issue.title))) {
@@ -778,12 +807,21 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     const forge = ctx.self.forge;
                     const answer = forge.editIssue(ctx.arena, number, patch);
                     const edited = answer catch |err| switch (err) {
-                        // Forgejo won't close an issue with open dependencies
-                        // (412; its parent depends on each child): the close
-                        // waits, the rest goes.
-                        error.Rejected => if (patch.state == .closed and
+                        error.Rejected => if (ctx.noDuplicate(err, patch.state_reason)) blk: {
+                            reason = .not_planned;
+                            patch.state_reason = reason;
+                            try ctx.write();
+                            const retried = ctx.self.forge.editIssue(ctx.arena, number, patch);
+                            break :blk retried catch |e| {
+                                try keepGoing(e, &failed);
+                                break :edit;
+                            };
+                        } else if (patch.state == .closed and
                             ctx.r.forge != .github)
                         blk: {
+                            // Forgejo won't close an issue with open
+                            // dependencies (412; a parent depends on each
+                            // child): the close waits, the rest goes.
                             var again = patch;
                             again.state = null;
                             again.state_reason = null;
@@ -1956,4 +1994,20 @@ test "export: a comment the forge refuses fails alone; the ones after it go" {
         try testing.expectEqual(error.Rejected, r.failures[0].err);
         try testing.expectEqual(@as(usize, 1), (try t.remoteOf(a.id)).comments.items.len);
     }
+}
+
+test "export: a GitHub without `duplicate` as a close's reason gets not planned, once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(51);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    t.forge.no_duplicate_reason = true;
+    const a = try t.repo.create(t.arena, .{ .title = "Same as #1" }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const there = try t.remoteOf(a.id);
+    try testing.expectEqual(ic.State.closed, there.state);
+    try testing.expectEqual(ic.StateReason.not_planned, there.state_reason.?);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }

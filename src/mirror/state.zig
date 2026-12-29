@@ -44,7 +44,9 @@
 //! `ms`: a catalog milestone and its milestone there (ID, title,
 //! description fingerprint, due date or `-`, state). `img`: an attachment
 //! here and its URL there, uploaded or downloaded; `noimg`: an image
-//! there that can't be one here (too large, not an image). `person`: a
+//! there that can't be one here (too large, not an image). `noduplicate`:
+//! the forge refused `duplicate` as a close's reason (an older GitHub
+//! Enterprise Server): closes there say not planned. `person`: a
 //! login there and the email its profile gave an import, which the hub
 //! knows the person by: an assignee goes back to that login.
 //!
@@ -292,6 +294,9 @@ pub const State = struct {
     milestones: std.ArrayList(Milestone) = .empty,
     images: std.ArrayList(Image) = .empty,
     refused_images: std.ArrayList([]const u8) = .empty,
+    /// The forge refused `duplicate` as a close's reason (GitHub
+    /// Enterprise Server before it had one): not planned there instead.
+    no_duplicate: bool = false,
     /// Logins there whose profile gave an import the email the hub knows
     /// them by (not that forge's noreply address).
     people: std.ArrayList(Person) = .empty,
@@ -536,6 +541,7 @@ pub const State = struct {
         }
         for (s.images.items) |m| try w.print("img {s} {f}\n", .{ m.uuid, enc(m.url) });
         for (s.refused_images.items) |u| try w.print("noimg {f}\n", .{enc(u)});
+        if (s.no_duplicate) try w.writeAll("noduplicate\n");
         for (s.people.items) |p| try w.print("person {f} {f}\n", .{ enc(p.login), enc(p.email) });
         for (s.relations.items) |r| {
             try w.print("rel {d} {d} ", .{ r.number, r.updated });
@@ -686,6 +692,8 @@ pub const State = struct {
                 const uuid = try arena.dupe(u8, words.next() orelse return error.InvalidState);
                 const url = try dec(arena, words.next() orelse return error.InvalidState);
                 try s.images.append(arena, .{ .uuid = uuid, .url = url });
+            } else if (std.mem.eql(u8, key, "noduplicate")) {
+                s.no_duplicate = true;
             } else if (std.mem.eql(u8, key, "noimg")) {
                 const url = try dec(arena, words.next() orelse return error.InvalidState);
                 try s.refused_images.append(arena, url);
