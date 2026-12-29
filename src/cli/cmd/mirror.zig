@@ -1332,4 +1332,11 @@ test "exitOf: refused items alone exit 3; the write budget 75; any other failure
         .pushed = &.{},
         .failures = &.{ refused, other },
     }));
+    // Held deletes (2) before what was refused (3).
+    try std.testing.expectEqual(exit_setup, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{refused},
+        .held = &.{.{ .target = "codeberg", .number = 9, .what = "delete" }},
+    }));
 }

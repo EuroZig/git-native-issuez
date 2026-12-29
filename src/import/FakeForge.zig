@@ -56,6 +56,8 @@ links_down: bool = false,
 max_kids: ?usize = null,
 /// GitHub Enterprise Server before `duplicate` was a close's reason.
 no_duplicate_reason: bool = false,
+/// A comment whose body has this answers 502 (a forge's hiccup).
+fail_comment: ?[]const u8 = null,
 /// Comment bodies it takes (GitHub: 65536 characters); null: any.
 max_body: ?usize = null,
 /// Uploads it takes, in bytes; null: any.
@@ -862,6 +864,10 @@ pub fn createComment(
         return error.Rejected;
     };
     try self.fits(body, true);
+    if (self.fail_comment) |x| if (std.mem.find(u8, body, x) != null) {
+        self.last_problem = "answered 502";
+        return error.BadResponse;
+    };
     const now = self.tick();
     self.next_id += 1;
     try i.comments.append(self.gpa, .{

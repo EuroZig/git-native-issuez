@@ -359,3 +359,38 @@ test "milestone blockers: ADD and REMOVE, blocked, and completing waits for them
     try testing.expect(!c.issuez_milestone_info_of(m).*.blocked);
     try testing.expectEqual(@as(usize, 0), c.issuez_milestone_blocker_count(m));
 }
+
+// covers: ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN
+test "milestone names: a create, a rename and an un-retire onto a name in use are refused" {
+    var r = try fixture.Repo.init(.{});
+    defer r.deinit();
+    const h = r.handle;
+    _ = try fixture.milestone(h, "v2");
+    const other = try fixture.milestone(h, "v3");
+    const taken = struct {
+        fn check(rc: c.issuez_code, err: ?*c.issuez_error) !void {
+            defer c.issuez_error_free(err);
+            try testing.expectEqual(@as(c.issuez_code, c.ISSUEZ_E_GUARD), rc);
+            try testing.expectEqual(
+                @as(u32, c.ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN),
+                c.issuez_problems_at(c.issuez_error_problems(err), 0).*.kind,
+            );
+        }
+    }.check;
+    var w: ?*c.issuez_write = null;
+    var err: ?*c.issuez_error = null;
+    const again = [_]c.issuez_op{c.issuez_set_name(fixture.str("v2"))};
+    try taken(c.issuez_milestone_create(h, &again, 1, &fixture.ada, null, &w, &err), err);
+    err = null;
+    const ada = &fixture.ada;
+    try taken(c.issuez_milestone_update(h, other.idStr(), &again, 1, ada, null, &w, &err), err);
+    // Retired, its name is free; back, it isn't.
+    try testing.expectEqual(
+        @as(c.issuez_code, c.ISSUEZ_OK),
+        update(h, other.idStr(), &.{c.issuez_set_milestone_status(c.ISSUEZ_MILESTONE_RETIRED)}),
+    );
+    _ = try create(h, &.{c.issuez_set_name(fixture.str("v3"))});
+    err = null;
+    const back = [_]c.issuez_op{c.issuez_set_milestone_status(c.ISSUEZ_MILESTONE_OPEN)};
+    try taken(c.issuez_milestone_update(h, other.idStr(), &back, 1, ada, null, &w, &err), err);
+}

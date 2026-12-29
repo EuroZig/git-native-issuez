@@ -2223,3 +2223,58 @@ test "export: a 403 on every issue stops the push: three in a row, or a token's 
     try testing.expectEqual(error.Forbidden, scoped.stopped.?);
     try testing.expectEqual(@as(usize, 1), scoped.failures.len);
 }
+
+test "export: a comment that fails for good lets the next go; one that fails otherwise holds them" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(54);
+    t.forge.fail_comment = "boom";
+    const a = try t.repo.create(t.arena, .{ .title = "Order" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "boom" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "after" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expect(!r.failures[0].refused);
+    // In order: the one after waits for it.
+    try testing.expectEqual(@as(usize, 0), (try t.remoteOf(a.id)).comments.items.len);
+    t.forge.fail_comment = null;
+    _ = try t.run(.{});
+    const there = (try t.remoteOf(a.id)).comments.items;
+    try testing.expectEqual(@as(usize, 2), there.len);
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, there[1].body, "\n"), "after"));
+}
+
+test "export: a close Forgejo refuses for a dependency here unseen waits; the rest goes" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(55);
+    const a = try t.repo.create(t.arena, .{ .title = "Waits" }, .{});
+    _ = try t.run(.{});
+    // A dependency made there on an issue the hub doesn't have.
+    const other = try t.forge.openBy("ada", "Elsewhere", "");
+    try (try t.remoteOf(a.id)).blockers.append(t.forge.gpa, other);
+    _ = try t.repo.edit(t.arena, a.id, .{ .title = "Waits, done" }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "completed" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expect(r.failures[0].refused);
+    try testing.expectEqualStrings("Waits, done", (try t.remoteOf(a.id)).title);
+    try testing.expectEqual(ic.State.open, (try t.remoteOf(a.id)).state);
+}
+
+test "export: a comment over GitHub's bytes is cut on a UTF-8 boundary" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(56);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    const a = try t.repo.create(t.arena, .{ .title = "Long" }, .{});
+    var long: std.ArrayList(u8) = .empty;
+    for (0..90_001) |_| try long.appendSlice(t.arena, "€");
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = long.items }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const body = (try t.remoteOf(a.id)).comments.items[0].body;
+    try testing.expect(body.len <= 262_144);
+    try testing.expect(std.unicode.utf8ValidateSlice(body));
+    try testing.expect(std.mem.find(u8, body, cut_note) != null);
+}
