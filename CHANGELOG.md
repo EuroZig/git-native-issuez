@@ -114,7 +114,8 @@ typed.
   copy: it goes, so a `key` set in `.gitissuez` takes effect for the one
   who shared it too. Views the file pins take their tabs before those it
   leaves unpinned; before, an earlier unpinned one could take a later
-  one's tab and leave it out.
+  one's tab and leave it out. A shared view's tab has its `⌂` after the
+  name (`9 bugs ⌂`), the tab's digit first as on every other.
 - TUI: `12 open · 30 done` counts what the view's filter holds, open and
   done whichever the scope shows, at the right of the filter's bar (in a
   milestone, the focused pane's); before, it counted every issue, in the

@@ -950,7 +950,7 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             const shown = custom_view.shown(s, slot);
             // ⌂: the repository's, from `.gitissuez`.
             const label = if (v.shared)
-                f.fmt("{c} ⌂ {s}", .{ custom_view.keys[slot], v.name })
+                f.fmt("{c} {s} ⌂", .{ custom_view.keys[slot], v.name })
             else
                 f.fmt("{c} {s}", .{ custom_view.keys[slot], v.name });
             const w = bar.gwidth(label) + 3 + if (shown) bar.gwidth("×") + 2 else 0;

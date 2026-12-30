@@ -5556,7 +5556,7 @@ test "views: the repository's from .gitissuez, beside your own, read-only" {
     _ = try custom_view.load(&h.app.state, &.{.{ .name = "own", .key = 8 }});
     h.app.loadTeamViews();
     try h.draw();
-    try testing.expect(h.shows("7 ⌂ bugs"));
+    try testing.expect(h.shows("7 bugs ⌂"));
     try testing.expect(h.shows("8 own"));
     try testing.expect(!h.shows("mine"));
     // Not written to the state file.
@@ -5652,7 +5652,7 @@ test "views: sharing again keeps the tab .gitissuez pins; yours moves there, sti
     try testing.expectEqual(@as(usize, 0), saved.len);
     try h.press(K.escape, .{});
     try h.draw();
-    try testing.expect(h.shows("9 ⌂ bugs"));
+    try testing.expect(h.shows("9 bugs ⌂"));
 }
 
 test "views: yours, as .gitissuez has it but for the key, is a copy: the file's key wins" {
@@ -5671,7 +5671,7 @@ test "views: yours, as .gitissuez has it but for the key, is a copy: the file's 
     h.app.loadTeamViews();
     try h.draw();
     try testing.expect(s.views[0] == null);
-    try testing.expect(h.shows("8 ⌂ a"));
+    try testing.expect(h.shows("8 a ⌂"));
     // b differs: yours wins, and F says so.
     try testing.expect(h.shows("6 b"));
     try testing.expect(s.views[custom_view.slotOf('9').?] == null);
@@ -5691,8 +5691,8 @@ test "views: one .gitissuez leaves unpinned takes no tab a later one pins" {
     defer h.destroy();
     h.app.loadTeamViews();
     try h.draw();
-    try testing.expect(h.shows("5 ⌂ pinned"));
-    try testing.expect(h.shows("6 ⌂ loose"));
+    try testing.expect(h.shows("5 pinned ⌂"));
+    try testing.expect(h.shows("6 loose ⌂"));
 }
 
 test "views: a shared one stays shown when .gitissuez is read again, while it is there" {
