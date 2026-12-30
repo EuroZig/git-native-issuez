@@ -223,6 +223,8 @@ pub const ProblemKind = enum(u32) {
     not_derived,
     /// completing a milestone that an open milestone blocks
     milestone_blocked,
+    /// an open or completed milestone has the name already
+    milestone_name_taken,
     _,
 
     pub const c_name = "issuez_problem_kind";
@@ -544,6 +546,13 @@ pub const Sort = enum(u32) {
     /// your order (X-Rank): issues with a key by key, then the rest oldest
     /// first; ascending reverses it, as for due dates and state
     rank,
+    /// A to Z, ignoring ASCII case; ascending reverses it
+    title,
+    /// earliest first, the due date where there is no start date;
+    /// ascending reverses it
+    start_date,
+    /// ascending reverses it
+    id,
     _,
 
     pub const c_name = "issuez_sort";
@@ -584,6 +593,64 @@ pub const IssueSetting = enum(u32) {
 
     pub const c_name = "issuez_issue_setting";
     pub const c_prefix = "ISSUEZ_ISSUE_SETTING_";
+};
+
+/// What a `[view]` shows.
+pub const ViewKind = enum(u32) {
+    unknown = 0,
+    list,
+    board,
+    milestones,
+    timeline,
+    _,
+
+    pub const c_name = "issuez_view_kind";
+    pub const c_prefix = "ISSUEZ_VIEW_";
+};
+
+/// Which issues a view starts from.
+pub const ViewScope = enum(u32) {
+    unknown = 0,
+    open,
+    done,
+    all,
+    _,
+
+    pub const c_name = "issuez_view_scope";
+    pub const c_prefix = "ISSUEZ_VIEW_SCOPE_";
+};
+
+/// Which milestones a milestones view starts from.
+pub const MilestoneScope = enum(u32) {
+    unknown = 0,
+    open,
+    completed,
+    retired,
+    all,
+    _,
+
+    pub const c_name = "issuez_milestone_scope";
+    pub const c_prefix = "ISSUEZ_MILESTONE_SCOPE_";
+};
+
+pub const MilestoneSort = enum(u32) {
+    unknown = 0,
+    /// earliest first
+    due,
+    /// A to Z
+    name,
+    /// least done first
+    progress,
+    /// most open work first
+    open,
+    /// worst first
+    health,
+    /// newest first
+    created,
+    _,
+
+    pub const c_name = "issuez_milestone_sort";
+    pub const c_prefix = "ISSUEZ_MILESTONE_SORT_";
 };
 
 /// A `[person]`'s identity key.
@@ -634,6 +701,8 @@ pub const FsckKind = enum(u32) {
     projection,
     /// note: a milestone blocked by one that isn't there, itself, or a loop
     milestone_blocker,
+    /// note: two milestones that aren't retired have one name
+    milestone_name,
     _,
 
     pub const c_name = "issuez_fsck_kind";
@@ -686,6 +755,28 @@ pub const PushAction = enum(u32) {
     pub const c_prefix = "ISSUEZ_PUSH_";
 };
 
+pub const CompletionKind = enum(u32) {
+    unknown = 0,
+    /// "label:": a key, its value to follow
+    key,
+    label,
+    milestone,
+    assignee,
+    priority,
+    state,
+    workflow,
+    is,
+    parent,
+    /// the milestones filter's has: and no:
+    field,
+    /// the milestones filter's due:
+    due,
+    _,
+
+    pub const c_name = "issuez_completion_kind";
+    pub const c_prefix = "ISSUEZ_COMPLETION_";
+};
+
 // ─── Handles ───────────────────────────────────────────────────────────
 
 fn Handle(comptime name: []const u8) type {
@@ -709,6 +800,7 @@ pub const FsckReport = Handle("issuez_fsck_report");
 pub const PushVerdicts = Handle("issuez_push_verdicts");
 pub const PurgeResult = Handle("issuez_purge_result");
 pub const RepoConfig = Handle("issuez_repo_config");
+pub const Completion = Handle("issuez_completion");
 
 // ─── Records ───────────────────────────────────────────────────────────
 
@@ -892,16 +984,24 @@ pub const ConfigView = extern struct {
     name: Str,
     /// the tab's digit, '5' to '9' or '0'; 0: none
     key: u8,
-    /// list, board, milestones or timeline
-    view: Str,
+    /// issuez_view_kind
+    kind: u32,
+    /// words and key:value terms, as in the terminal UI's filter
     filter: Str,
-    scope: Str,
-    /// {NULL,0}: the view's own
-    sort: Str,
+    /// issuez_view_scope; 0 for milestones
+    scope: u32,
+    /// issuez_milestone_scope; 0 unless milestones
+    milestone_scope: u32,
+    /// issuez_sort, but not NUMBER or COMMENTS; 0 for milestones
+    sort: u32,
+    /// issuez_milestone_sort; 0 unless milestones
+    milestone_sort: u32,
+    /// the sort's natural order the other way round
     reverse: bool,
-    /// {NULL,0}: none
-    then: Str,
+    /// issuez_sort: orders the issues equal in sort; 0: none
+    then: u32,
     then_reverse: bool,
+    /// sub-issues under their parents
     tree: bool,
 
     pub const c_name = "issuez_config_view";
@@ -940,6 +1040,24 @@ pub const MilestoneInfo = extern struct {
     blocked: bool,
 
     pub const c_name = "issuez_milestone_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const CompletionItem = extern struct {
+    /// in place of the term: a whole term ("label:bug", "-@ada"), or a key ("label:")
+    text: Str,
+    /// what a list shows: the value ("bug"), the key; a parent's ID and title
+    display: Str,
+    /// issuez_completion_kind
+    kind: u32,
+    /// how many issues have it, a milestone's status; {"",0} for none
+    detail: Str,
+    /// higher is better; the items come best first
+    score: i32,
+    /// the typed characters' offsets into display: issuez_completion_position_at
+    position_count: usize,
+
+    pub const c_name = "issuez_completion_item";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -2070,13 +2188,37 @@ pub const items = [_]Item{
         &.{ "c", "person", "k" },
         "The person's k-th login (issuez_config_person.login_count). NULL out of range.",
     ),
+    .{ .type = ViewKind },
+    .{ .type = ViewScope },
+    .{ .type = MilestoneScope },
+    .{ .type = MilestoneSort },
     .{ .type = ConfigView },
     f("issuez_repo_config_view_count", fn (?*const RepoConfig) callconv(.c) usize, &.{"c"}, ""),
     f(
         "issuez_repo_config_view_at",
         fn (?*const RepoConfig, usize) callconv(.c) ?*const ConfigView,
         &.{ "c", "k" },
-        "Borrowed from c. NULL out of range.",
+        "Borrowed from c, what the file leaves out as the view's default. A view of a " ++
+            "kind this version doesn't know is a problem, not here. NULL out of range.",
+    ),
+    f(
+        "issuez_view_issues",
+        fn (?*Repo, ?*const ConfigView, usize, Str, Can, ?*?*IssueList, Err) callconv(.c) Code,
+        &.{ "repo", "view", "limit", "after", "cancel", "out", "err" },
+        "The issues of a list, board or timeline view, in its order: what the terminal UI " ++
+            "shows for it. The view is one of issuez_repo_config_view_at or your own (its " ++
+            "name and key don't matter; a scope or sort of 0 is the kind's default). Only the " ++
+            "matches, flat: with tree, put them under their parents; on a board, in the " ++
+            "columns of their workflow states. limit 0: all of them; after: {NULL,0}, or " ++
+            "issuez_issue_list_next_cursor of the page before. Days are those of the repo's " ++
+            "environment (TZ). INVALID_VALUE for a milestones view, a value outside the enums, " ++
+            "or a filter term with a value there isn't (is:overdue).",
+    ),
+    f(
+        "issuez_view_milestones",
+        fn (?*Repo, ?*const ConfigView, Can, ?*?*MilestoneList, Err) callconv(.c) Code,
+        &.{ "repo", "view", "cancel", "out", "err" },
+        "The milestones of a milestones view, in its order. As issuez_view_issues.",
     ),
     .{ .type = ConfigProblem },
     f(
@@ -2163,14 +2305,83 @@ pub const items = [_]Item{
         fn (?*Repo, ?*const ConfigView, ?*?*RepoConfig, Err) callconv(.c) Code,
         &.{ "repo", "view", "out", "err" },
         "In place of the view of that name: only what differs from the view's " ++
-            "defaults is written. INVALID_VALUE for an unknown view, a key other " ++
-            "than 5 to 9 or 0, or a bad name.",
+            "defaults is written. A scope or sort of 0 is the kind's default. " ++
+            "INVALID_VALUE for a value outside the enums, a milestones scope or sort on " ++
+            "another view or the other way round, a filter term with a value there isn't, a " ++
+            "key other than 5 to 9 or 0, or a bad name.",
     ),
     f(
         "issuez_repo_config_remove_view",
         fn (?*Repo, Str, ?*?*RepoConfig, Err) callconv(.c) Code,
         &.{ "repo", "name", "out", "err" },
         "",
+    ),
+
+    .{ .section = .{
+        "Filter completion",
+        "What may come in place of the filter term at the cursor, as the terminal UI's " ++
+            "filter offers it: keys, and the values the issues and milestones have, ranked by " ++
+            "a fuzzy match of what is typed. A value with a blank goes in double quotes " ++
+            "(milestone:\"v1.0 Launch\"), as the filter reads it.",
+    } },
+    .{ .type = CompletionKind },
+    .{ .type = CompletionItem },
+    .{ .handles = &.{Completion} },
+    f(
+        "issuez_complete_filter",
+        fn (?*Repo, Str, usize, usize, Can, ?*?*Completion, Err) callconv(.c) Code,
+        &.{ "repo", "text", "cursor", "limit", "cancel", "out", "err" },
+        "For an issue filter (a list, board or timeline view's): the term at cursor, a byte " ++
+            "offset into text (past the end: the end), with its leading -. limit 0: up to " ++
+            "ISSUEZ_FUZZY_MAX_CANDIDATES. is:unpushed and is:quarantined count no issues " ++
+            "here.",
+    ),
+    f(
+        "issuez_complete_milestone_filter",
+        fn (?*Repo, Str, usize, usize, Can, ?*?*Completion, Err) callconv(.c) Code,
+        &.{ "repo", "text", "cursor", "limit", "cancel", "out", "err" },
+        "For a milestones view's filter (is:, has:, no:, due:, names). As " ++
+            "issuez_complete_filter.",
+    ),
+    f(
+        "issuez_completion_start",
+        fn (?*const Completion) callconv(.c) usize,
+        &.{"c"},
+        "The term's first byte in the text: what an item's text replaces, up to " ++
+            "issuez_completion_end. Equal to it for an empty term.",
+    ),
+    f("issuez_completion_end", fn (?*const Completion) callconv(.c) usize, &.{"c"}, ""),
+    f("issuez_completion_len", fn (?*const Completion) callconv(.c) usize, &.{"c"}, ""),
+    f(
+        "issuez_completion_at",
+        fn (?*const Completion, usize) callconv(.c) ?*const CompletionItem,
+        &.{ "c", "i" },
+        "Best first. NULL out of range.",
+    ),
+    f(
+        "issuez_completion_position_at",
+        fn (?*const Completion, usize, usize) callconv(.c) u32,
+        &.{ "c", "i", "k" },
+        "Item i's k-th typed character: a byte offset into its display. UINT32_MAX out of " ++
+            "range.",
+    ),
+    f("issuez_completion_free", fn (?*Completion) callconv(.c) void, &.{"c"}, ""),
+    .{ .raw =
+    \\/* issuez_fuzzy_match: longer queries and candidates match nothing; the
+    \\   completions look at this many candidates at most. */
+    \\#define ISSUEZ_FUZZY_MAX_QUERY 32
+    \\#define ISSUEZ_FUZZY_MAX_CANDIDATE 256
+    \\#define ISSUEZ_FUZZY_MAX_CANDIDATES 1024
+    },
+    f(
+        "issuez_fuzzy_match",
+        fn (Str, Str, ?*i32, ?[*]u32, ?*usize) callconv(.c) bool,
+        &.{ "query", "candidate", "score", "positions", "position_count" },
+        "Whether query's characters are in candidate in order, ASCII letters in any case, " ++
+            "other bytes as they are; the best match's score (higher is better: at the start, " ++
+            "at word starts, in runs) and the byte offsets in candidate of the query's " ++
+            "characters. positions: NULL or room for ISSUEZ_FUZZY_MAX_QUERY. An empty query " ++
+            "matches, with score 0.",
     ),
 
     .{ .section = .{

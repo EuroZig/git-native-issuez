@@ -59,6 +59,9 @@ $ git issue milestone show v1.0          # its issues and progress
   --blocked-by v1.0` (`--unblock` takes it back). `milestone ls` lists it
   after v1.0, and it can't be completed while v1.0 is open. Its issues
   aren't blocked by it.
+- Names stay apart: a milestone can't take the name of one that is open
+  or completed (a retired one's is free). Two that clones made each come
+  together in a merge, and `git issue fsck` notes them.
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
 

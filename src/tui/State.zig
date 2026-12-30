@@ -9,7 +9,7 @@ const vaxis = @import("vaxis");
 const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const store = @import("store.zig");
 const text_mod = @import("text.zig");
 const list_view = @import("list_view.zig");
@@ -18,13 +18,14 @@ const detail_view = @import("detail_view.zig");
 const context_menu = @import("context_menu.zig");
 const milestones_view = @import("milestones_view.zig");
 const milestone_view = @import("milestone_view.zig");
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const timeline_view = @import("timeline_view.zig");
 const sync_job = @import("sync_job.zig");
 const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const copy_mod = @import("copy.zig");
+const filter_completion = @import("filter_completion.zig");
 const user_state = @import("user_state.zig");
 
 const State = @This();
@@ -95,7 +96,7 @@ pub const Action = union(enum) {
     send_through_forge: struct { yes: bool, remote: []const u8, kind: sync_job.Kind },
     /// Run the mirrors of `.gitissuez` (`git issue sync`).
     mirror_run,
-    /// The forges' setup (F): open it, or change `.gitissuez`.
+    /// The repository's setup (F): open it, or change `.gitissuez`.
     mirror_setup: @import("mirror_setup.zig").Op,
     open_sync_panel,
     /// A quarantined issue or milestone, by full ID.
@@ -108,8 +109,6 @@ pub const Action = union(enum) {
     /// is in the modal arena.
     save_view: struct { slot: u8, name: []const u8 },
     delete_view: u8,
-    /// Into the work tree's `.gitissuez`, for everyone who clones it.
-    share_view: u8,
     /// The templates of views, in a menu: `App` reads them.
     templates_menu,
     /// The views of this repository as the template `name` (in the modal
@@ -189,6 +188,20 @@ nav_len: u8 = 0,
 query: filter.Query = .{},
 search: TextArea = .init(false),
 search_focused: bool = false,
+/// The filter was typed, or a view opened: a hint about it is due.
+filter_hint_due: bool = false,
+/// What may come at the filter's cursor, from the last frame (its arena):
+/// what the dropdown's keys and clicks act on (`filter_completion.zig`).
+completion: filter.Completion = .{},
+/// The dropdown's highlighted item; null: none, Tab takes the first.
+completion_sel: ?u8 = null,
+/// Escape closed the dropdown; typing opens it again.
+completion_closed: bool = false,
+/// ctrl+n opened it for an empty term, which shows none by itself: Tab,
+/// ↓ and Escape there do what they did before the dropdown.
+completion_open: bool = false,
+/// The last frame drew it: its keys act only then.
+completion_drawn: bool = false,
 list: list_view.State = .{},
 board: board_view.State = .{},
 detail: detail_view.State = .{},
@@ -210,6 +223,8 @@ tl_query: filter.Query = default_tl_query,
 tl_search: TextArea = .init(false),
 /// The user's views, by key: 5 first, 0 last.
 views: [custom_view.max]?custom_view.View = @splat(null),
+/// Copies of the repository's views, hidden while those show; the gpa's.
+view_copies: std.ArrayList(custom_view.Copy) = .empty,
 /// The one shown, by slot: its filter and sort are in its default view's
 /// query, whose own wait in `stash`.
 custom: ?u8 = null,
@@ -653,7 +668,7 @@ pub fn back(s: *State) void {
     s.view = s.pop() orelse fallback: {
         const tab: ui.View = if (s.view == .milestone) .milestones else .list;
         // Your own view is only shown on its base.
-        if (s.custom) |c| if (s.views[c].?.base.view() != tab) custom_view.leave(s);
+        if (s.custom) |c| if (custom_view.tabOf(s.views[c].?.base) != tab) custom_view.leave(s);
         break :fallback tab;
     };
     s.search_focused = false;
@@ -797,6 +812,8 @@ pub fn filterChanged(s: *State) void {
 pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     _ = s.frame_arena.reset(.retain_capacity);
     s.hits.reset();
+    // It was in the frame arena.
+    s.completion = .{};
     const f: ui.Frame = .{
         .gpa = s.gpa,
         .arena = s.frame_arena.allocator(),
@@ -822,12 +839,46 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     // The view first: the top bar shows what it found, like the
     // timeline's pending changes.
     try s.drawView(f, win.child(.{ .y_off = 1, .height = win.height - 2 }));
+    s.sayFilterProblem();
     try s.drawTopBar(f, win.child(.{ .height = 1 }));
     try s.drawStatusBar(f, win.child(.{ .y_off = @intCast(win.height - 1), .height = 1 }));
+    try filter_completion.update(s, f);
+    try filter_completion.draw(s, f, win);
     if (s.modal) |*m| {
         s.hits.modal();
         try m.draw(s, f, win);
     }
+}
+
+/// A filter term that can match nothing, in the status line while nothing
+/// else is there; a likely typo once, when the filter is done.
+fn sayFilterProblem(s: *State) void {
+    // Not while typing: `label:b` is on its way to `label:bug`.
+    const done = s.filter_hint_due and !s.search_focused;
+    s.filter_hint_due = s.search_focused;
+    if (s.status_len > 0 or s.modal != null) return;
+    var buf: [filter.problem_max]u8 = undefined;
+    const why = switch (s.view) {
+        .list, .board, .timeline, .milestone => filter.problem(&buf, s.currentQuery().text),
+        .milestones => milestone_filter.problem(&buf, s.currentMilestoneQuery().text),
+        .detail => null,
+    };
+    if (why) |msg| return s.fail("filter: {s}", .{msg});
+    if (!done) return;
+    const hint = switch (s.view) {
+        .list, .board, .timeline, .milestone => filter.hint(
+            &buf,
+            s.snap.source(),
+            s.currentQuery().text,
+        ),
+        .milestones => milestone_filter.hint(
+            &buf,
+            s.snap.milestones,
+            s.currentMilestoneQuery().text,
+        ),
+        .detail => null,
+    };
+    if (hint) |msg| s.info("filter: {s}", .{msg});
 }
 
 /// The body of the current view.
@@ -865,14 +916,6 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         try l.button(f.fmt("{d} {s}", .{ n, t[1] }), .{ .tab = t[0] }, ui.buttonStyle(active));
         l.x += 1;
     }
-    // Counts.
-    var open: u32 = 0;
-    var done: u32 = 0;
-    for (s.snap.issues, 0..) |issue, i| {
-        if (issue.deleted) continue;
-        if (s.snap.isDone(@intCast(i))) done += 1 else open += 1;
-    }
-    const counts = f.fmt("{d} open · {d} done", .{ open, done });
     const badge = s.syncBadge(f);
     // Right side buttons.
     const buttons = [_]struct { []const u8, ui.Command }{
@@ -909,7 +952,7 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             const shown = custom_view.shown(s, slot);
             // ⌂: the repository's, from `.gitissuez`.
             const label = if (v.shared)
-                f.fmt("{c} ⌂ {s}", .{ custom_view.keys[slot], v.name })
+                f.fmt("{c} {s} ⌂", .{ custom_view.keys[slot], v.name })
             else
                 f.fmt("{c} {s}", .{ custom_view.keys[slot], v.name });
             const w = bar.gwidth(label) + 3 + if (shown) bar.gwidth("×") + 2 else 0;
@@ -924,7 +967,7 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             l.x += 1;
         };
         // Where `V` saves one.
-        if (custom_view.Base.of(s.view) != null and fits(&l, bar.gwidth("+ View") + 3, keep)) {
+        if (custom_view.baseOf(s.view) != null and fits(&l, bar.gwidth("+ View") + 3, keep)) {
             try l.button("+ View", .{ .command = .save_view }, ui.buttonStyle(false));
             l.x += 1;
             // Templates: a menu of them, in a column.
@@ -937,14 +980,6 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
     if (back_label) |t| try l.button(t, .{ .command = .back }, ui.buttonStyle(true));
     if (bar.width > right + l.x + 2) {
         var x = bar.width - right;
-        const cw = bar.gwidth(counts);
-        if (x > l.x + cw + 2) _ = ui.text(
-            bar,
-            x - cw - 2,
-            0,
-            counts,
-            .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg },
-        );
         x += try ui.button(f, bar, x, 0, badge.text, .{ .command = .sync_panel }, badge.style);
         x += 1;
         for (buttons) |b| {
@@ -1266,6 +1301,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     if (s.view != .detail) {
         if (k.matches('/', .{})) {
             s.search_focused = true;
+            filter_completion.reset(s);
             return .none;
         }
         if (k.matches(K.escape, .{}) and s.searchBox().text().len > 0) {
@@ -1323,7 +1359,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
             return .none;
         }
     }
-    if (custom_view.Base.of(s.view) != null and !(s.view == .timeline and s.timeline.editing)) {
+    if (custom_view.baseOf(s.view) != null and !(s.view == .timeline and s.timeline.editing)) {
         if (k.matches('V', .{})) {
             modal_mod.openSaveView(s);
             return .none;
@@ -1350,9 +1386,11 @@ fn searchKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     const box = s.searchBox();
     if (s.pasting) {
         try box.pasteKey(s.gpa, k);
+        filter_completion.reset(s);
         s.filterChanged();
         return .none;
     }
+    if (try filter_completion.key(s, k)) return .none;
     if (k.matches(K.escape, .{})) {
         if (box.text().len > 0) {
             box.clear();
@@ -1365,6 +1403,7 @@ fn searchKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         return .none;
     }
     _ = try box.key(s.gpa, s.input_arena.allocator(), k);
+    filter_completion.reset(s);
     s.filterChanged();
     return .none;
 }
@@ -1447,7 +1486,8 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
     s.last_click = if (double) null else .{ .target = h.target, .ms = now_ms };
 
     if (s.modal) |*md| return md.click(s, h);
-    if (s.search_focused and h.target != .search) s.search_focused = false;
+    const filtering = h.target == .search or h.target == .completion;
+    if (s.search_focused and !filtering) s.search_focused = false;
 
     const q = s.issueQuery();
     switch (h.target) {
@@ -1475,7 +1515,10 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .search => {
             s.search_focused = true;
             s.searchBox().clickLine(h.x);
+            filter_completion.reset(s);
         },
+        // A double click's second is on the next frame's items: once.
+        .completion => |n| if (!double) try filter_completion.insert(s, n),
         .row => |r| return list_view.click(s, r, double),
         .card => |c| return board_view.click(s, c, double),
         .column => |c| board_view.clickColumn(s, c),
@@ -1563,8 +1606,8 @@ pub fn command(s: *State, c: ui.Command) Action {
         .pick_pane => milestone_view.openPaneMenu(s),
         .ms_add => milestone_view.openAddPicker(s),
         .ms_move => milestone_view.openMoveMenu(s),
-        .save_view => if (custom_view.Base.of(s.view) != null) modal_mod.openSaveView(s),
-        .templates => return if (custom_view.Base.of(s.view) != null) .templates_menu else .none,
+        .save_view => if (custom_view.baseOf(s.view) != null) modal_mod.openSaveView(s),
+        .templates => return if (custom_view.baseOf(s.view) != null) .templates_menu else .none,
         .delete_view => if (s.custom) |slot| modal_mod.confirmDeleteView(s, slot),
     }
     return .none;

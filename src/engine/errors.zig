@@ -112,6 +112,8 @@ pub fn describe(err: anyerror) ?[]const u8 {
             "first",
         error.BlockedMilestone => "a milestone it is blocked by is still open; complete that " ++
             "one first",
+        error.MilestoneNameTaken => "an open or completed milestone has that name already; " ++
+            "pick another name, or rename or retire that one",
         // Attachments.
         error.AttachmentsUnsupported => "this backend has no attachment store",
         error.LfsUnavailable => "attachments need git-lfs, which isn't installed " ++

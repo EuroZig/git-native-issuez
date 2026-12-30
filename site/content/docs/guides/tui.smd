@@ -14,11 +14,50 @@ the keys, and the mouse works everywhere.
 [The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/list.png').size(1600, 397).alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
 
 The list (`1`) is sortable and filterable, optionally as a tree of
-sub-issues. The filter takes words and `key:value` terms:
+sub-issues. An issue with sub-issues shows how many of them are done, of
+all, at the right of its title and at the top right of its card on the
+board: a short bar and `2/5`, green once all are done. At the right of
+the filter's bar, `12 open · 30 done` counts what the filter holds, open
+and done, whichever of them are shown (on the board and in the timeline
+their own filter's; in a milestone, the focused pane's). The filter takes
+words and `key:value` terms:
 
 ```
-label:ui @ada p:high is:blocked -label:wontfix
+label:ui @ada p:high is:blocked -label:wontfix milestone:"v1.0 Launch"
 ```
+
+A value with a space goes in double quotes, and the list below puts it in
+that way; in quotes, `\"` is a quote and `\\` a backslash. A quote
+starts a quoted value only at the value's start (after `key:`, `-` or
+`@`); anywhere else it is just a character, so `label:5"` is the label
+`5"`. Text right after the closing quote (`m:"a b"c`) is no part of the
+value, and the status line says so. `milestone:` matches part of a name,
+`milestone:=` the whole name: `milestone:="2026 Q3"` leaves out `2026 Q3
+hotfix`. `M` picks an open milestone and filters by it that way.
+
+While you type it, a list under the filter offers what may come in place
+of the term at the cursor, best first: the keys, and the labels,
+milestones, assignees, priorities, states and parents the issues have,
+with how many issues have each. What you typed only has to appear in
+order (`bu` finds `bug` and `rebuild`, `v1` the milestone `v1.0`), and
+the letters it matched are highlighted. It opens once you type a letter;
+`ctrl+n` opens it on an empty term. `↓` and `↑` (or `ctrl+n` and
+`ctrl+p`) pick one, `Tab`, `⏎` on the picked one or a click puts it in,
+with a space after a whole term and none after a key like `label:`. A
+leading `-` stays. `⏎` with nothing picked applies the filter; `Esc`
+closes the list first, then clears the filter as before. While no list
+shows, `⏎`, `↓` and `Tab` leave the filter as before. The milestones
+view's filter offers its own keys (`is:`, `has:`, `no:`, `due:`) and the
+milestones' names.
+
+`milestone:` matches part of a name, so the list says when a term matches
+other milestones too (`milestone:v1` also `v1.0`: `+1 more`); after
+`milestone:=` it offers whole names.
+
+A term that can match nothing (`is:overdue`), or a likely typo
+(`label:bgu`, `labl:bug`), is named in the status line after `⏎`, with
+the value it likely meant, quoted when it has a space
+(`label:"needs info"`).
 
 `b` sorts then by a second key, within the groups the first one has in
 common: by priority then by rank, say, with each group named on a line of
@@ -126,7 +165,9 @@ comments to the forge as you where that's on, runs the
 (`issue.mirrorOnSync`, CI) and pushes. `Y` opens the sync panel; there
 `f` only fetches and merges, `p` only pushes, `m` runs the mirrors and
 `←` `→` pick another remote. `F` sets up the forges the issues are
-mirrored to, and this clone's Send as you: auto, on or off.
+mirrored to, the people, settings and
+[views]($link.ref('views-of-your-own')) everyone shares, and this clone's
+Send as you: auto, on or off.
 
 An issue's IDs on those forges show in the list (the Forge column), on
 its card and in the issue: `gh#40`, with the forge's alias (set in `F`,
@@ -155,6 +196,11 @@ under a name and a key of `5` to `0`. Each repository has its own views,
 kept in `git-issue/tui.zon` in your configuration folder (`~/.config`,
 `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows).
 `ctrl+t` saves them as a template for other repositories.
+
+Views for everyone who works on the repository are in `.gitissuez`, the
+config file committed with the code, and show beside yours, marked `⌂`.
+To share one of yours, press `F` in it, then `⏎`, and commit the file.
+`d` on a view in `F` takes it out of `.gitissuez` again; yours stays.
 
 >[]($block.attrs('note'))
 >Two TUIs on one repository, its worktrees included, each write the views

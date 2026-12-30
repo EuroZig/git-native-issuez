@@ -55,6 +55,10 @@ pub fn Fsck(comptime B: type) type {
                 blocker: []const u8,
                 why: BlockerProblem,
             },
+            /// A note: a milestone that isn't retired has the name of an
+            /// earlier one that isn't (`milestone.nameTaken`): clones that
+            /// each made one, merged. Names find neither alone.
+            milestone_name: struct { id: []const u8, other: []const u8, name: []const u8 },
             /// A note: an attachment trailer the fold ignored.
             attachment_trailer: struct { id: []const u8, problem: issue_model.AttachmentProblem },
             /// A note: the bytes aren't in this repository.
@@ -102,6 +106,10 @@ pub fn Fsck(comptime B: type) type {
                             .loop => "which is blocked by this one in turn",
                         },
                     }),
+                    .milestone_name => |m| try w.print(
+                        "milestone {s} has the name '{s}' too; rename or retire one",
+                        .{ uuid_fmt.shortId(m.other), m.name },
+                    ),
                     .attachment_trailer => |a| try w.print(
                         "commit {s}: {s} attachment trailer ignored: {s}",
                         .{ a.problem.oid.hex().short(), a.problem.kind.text(), a.problem.value },
@@ -174,6 +182,22 @@ pub fn Fsck(comptime B: type) type {
             };
         }
 
+        fn milestoneNames(
+            arena: Allocator,
+            all: []const milestone_mod.Milestone,
+            out: *std.ArrayList(Event),
+        ) Allocator.Error!void {
+            for (all, 0..) |m, n| {
+                if (m.status == .retired) continue;
+                const other = milestone_mod.nameTaken(all[0..n], null, m.name) orelse continue;
+                try out.append(arena, .{ .milestone_name = .{
+                    .id = m.id,
+                    .other = other.id,
+                    .name = m.name,
+                } });
+            }
+        }
+
         pub fn run(
             arena: Allocator,
             repo: Repo,
@@ -211,7 +235,9 @@ pub fn Fsck(comptime B: type) type {
                         .{ .milestone_status = .{ .id = ref.id(), .value = status } },
                     );
             }
-            try milestoneBlockers(arena, try Catalog.fromRepo(repo).list(arena), &out);
+            const catalog = try Catalog.fromRepo(repo).list(arena);
+            try milestoneBlockers(arena, catalog, &out);
+            try milestoneNames(arena, catalog, &out);
             try checkAttachments(arena, repo, att, refs, options, &out);
             try quarantine(arena, repo, &out);
             const issues = repo.loadAll(arena) catch null;
@@ -363,6 +389,37 @@ test "Fsck: milestone blockers that are missing, itself or loop" {
             if (std.mem.eql(u8, n, want)) break;
         } else return error.TestExpectedNote;
     }
+    try testing.expectEqual(@as(usize, 0), report.errors());
+}
+
+test "Fsck: two milestones that aren't retired with one name, a note" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const GitSim = @import("../backend/GitSim.zig");
+    var world: GitSim.World = .{ .seed = 81, .clones = &.{.{ .name = "a" }} };
+    var sim = try GitSim.init(arena, &world, 0);
+    const repo: repo_mod.Repo(GitSim) = .init(&sim);
+    const cat = milestone_mod.Catalog(GitSim).fromRepo(repo);
+    // As two clones that each made one bring them; a retired one is free.
+    const first = try cat.create(arena, .{ .name = "v2" }, .{});
+    const second = try cat.create(arena, .{ .name = "v2", .allow_taken_name = true }, .{});
+    _ = try cat.create(arena, .{ .name = "v2", .status = .retired }, .{});
+    _ = try cat.create(arena, .{ .name = "v3" }, .{});
+    const report = try Fsck(GitSim).run(arena, repo, .{});
+    var notes: usize = 0;
+    for (report.events) |e| if (e == .milestone_name) {
+        notes += 1;
+        const m = e.milestone_name;
+        try testing.expectEqualStrings("v2", m.name);
+        try testing.expect(!std.mem.eql(u8, m.id, m.other));
+        for ([_][]const u8{ m.id, m.other }) |x| {
+            try testing.expect(std.mem.eql(u8, x, first.id) or std.mem.eql(u8, x, second.id));
+        }
+        const text = try std.fmt.allocPrint(arena, "{f}", .{e});
+        try testing.expect(std.mem.find(u8, text, "'v2'") != null);
+    };
+    try testing.expectEqual(@as(usize, 1), notes);
     try testing.expectEqual(@as(usize, 0), report.errors());
 }
 

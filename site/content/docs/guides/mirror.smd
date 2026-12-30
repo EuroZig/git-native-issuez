@@ -78,7 +78,9 @@ $ git issue sync --json
 A run lists only what changed on each forge since the last run, and every
 issue once a day: deletes, transfers and reactions there move no issue's
 update time. Exit status: 0 done, 1 something failed (what landed stays),
-2 the setup or held deletes, 75 try again later (a rate limit, the write
+2 the setup or held deletes, 3 only items a forge refused (a blocker,
+sub-issue, reaction, image, milestone, or a close Forgejo holds; sent again
+next run), 75 try again later (a rate limit, the write
 budget, another run). `--json` prints one object, also when it fails, with
 the forges that failed or couldn't run in `failures`. Mirrors not trusted
 here are skipped with one note. `git issue mirror status` shows each
@@ -236,7 +238,7 @@ name: issuez
 # every input is set in the "By hand" step, every output read in the last.
 #
 # Both versions are pinned to the latest releases: the action's tag
-# (EuroZig/issuez-sync@v1.2.0) and git-native-issuez's (version). A release
+# (EuroZig/issuez-sync@v1.3.0) and git-native-issuez's (version). A release
 # updates them (CONTRIBUTING.md, Releasing). @v1 would follow every 1.x
 # release of the action, and version: latest every release of
 # git-native-issuez.
@@ -270,6 +272,9 @@ on:
       fail-on-retry:
         type: boolean
         description: "Fail on exit 75 (try again later) instead of a warning"
+      fail-on-refused:
+        type: boolean
+        description: "Fail on exit 3 (only items a forge refused) instead of a warning"
 
 permissions:
   contents: write                  # push refs/issues/* and the mirror states
@@ -293,9 +298,9 @@ jobs:
         if: >-
           github.event_name == 'issues' ||
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -305,27 +310,27 @@ jobs:
       - name: Another forge's issue
         id: dispatch
         if: github.event_name == 'repository_dispatch'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
       - name: Hourly, what changed
         id: hourly
         if: github.event.schedule == '17 * * * *'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
       - name: Daily, every issue
         id: daily
         if: github.event.schedule == '41 3 * * *'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -333,11 +338,11 @@ jobs:
       - name: By hand
         id: by-hand
         if: github.event_name == 'workflow_dispatch'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.9.1'
+          version: '0.10.0'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -360,6 +365,7 @@ jobs:
           # end at once; the job's token starts none.
           skip-actor: ''
           fail-on-retry: ${{ inputs.fail-on-retry }}
+          fail-on-refused: ${{ inputs.fail-on-refused }}
           working-directory: .
           # Who issues are written as, when the repository has no identity.
           git-user-name: github-actions[bot]
@@ -388,7 +394,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.9.1`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.10.0`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |
@@ -400,6 +406,7 @@ covers the forge the workflow runs on.
 | `args` | | more options for `git issue sync` (`--max-writes 100`) |
 | `skip-actor` | | a dedicated mirror account's login: runs its writes start end at once |
 | `fail-on-retry` | `false` | fail on exit 75 (try again later) instead of a warning |
+| `fail-on-refused` | `false` | fail on exit 3 (only items a forge refused) instead of a warning (issuez-sync 1.3.0 and later) |
 | `working-directory` | `.` | the checked-out repository |
 | `git-user-name`, `git-user-email` | github-actions[bot] | who issues are written as, when the repository has no identity |
 
@@ -407,7 +414,7 @@ covers the forge the workflow runs on.
 | --- | --- |
 | `version` | the installed `git-issue` version |
 | `mode` | what the run did: `incremental`, `full`, `issue` or `none` |
-| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 75 try again later |
+| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 3 items refused, 75 try again later |
 | `changed` | `true` when the run changed something here or on a forge |
 | `result` | `git issue sync --json`'s result |
 

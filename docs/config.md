@@ -31,8 +31,8 @@ keys in git config, so each clone can still set its own.
 Write only what differs from the defaults below: a default left out can
 still improve in a later version, and every line is one more to keep
 right in a file everyone shares. Nothing writes the file on its own;
-the terminal UI does when you ask it to (sharing a view, and its forges'
-setup, `F`), and so do `git issue mirror add` and `remove`, all writing
+the terminal UI does when you ask it to (`F`: the forges, people,
+settings and views), and so do `git issue mirror add` and `remove`, all writing
 only what differs from the defaults and keeping the file's comments and
 order.
 
@@ -84,8 +84,14 @@ changed in the terminal UI, settings that name the mirror by it
 (`default = gh`, `commitNumbers`) follow it, and name the mirror by its
 name when the alias goes. Changed by hand, change those too.
 
-Names and aliases are compared ignoring case: a `[mirror]` whose name
-differs from an earlier one's only in case is ignored and reported.
+A name is like an alias: a letter, then letters, digits and `-`, at most
+64 (it is a key of every `[person]`); `mirror add` and the terminal UI
+give it so. Written by hand, it may also have `_` and `.` (`my_forge`,
+`codeberg.org`), though such a mirror has no `[person]` key. A `[mirror]`
+with another name (a blank, a `$`, first `-` or `.`) is ignored and
+reported. Names and aliases are compared ignoring case: a
+`[mirror]` whose name differs from an earlier one's only in case is
+ignored and reported.
 
 The name is for good: it names the mirror's state
 (`refs/issuez-mirror/<name>`), its trust in each clone and its key in
@@ -106,11 +112,39 @@ under two people is reported.
 
 ### `[view "<name>"]`
 
-A view of the terminal UI everyone gets beside their own (⌂): `view`
-(`list`, `board`, `milestones`, `timeline`), and only where it differs
-from that view's defaults `filter`, `scope`, `sort`, `reverse`, `then`,
-`thenReverse`, `tree`. `key` (a digit, `5` to `9` or `0`) pins its tab;
-without one it takes a free tab.
+A view of the terminal UI everyone gets beside their own (⌂): `view`, and
+only where it differs from that view's defaults the rest.
+
+| Key | `list`, `board`, `timeline` | `milestones` |
+| --- | --- | --- |
+| `filter` | what you type after `/`: `label:bug -is:blocked` | the same there: `is:at-risk` |
+| `scope` | `open` (default), `done`, `all` | `open` (default), `completed`, `retired`, `all` |
+| `sort` | `updated` (the list's default), `created`, `priority`, `title`, `state`, `due`, `start` (the timeline's), `id`, `rank` (the board's) | `due` (default), `name`, `progress`, `open`, `health`, `created` |
+| `reverse` | `true` or `false` | `true` or `false` |
+| `then`, `thenReverse` | a second sort, for issues equal in the first, and its reverse | not there |
+| `tree` | sub-issues under their parents (the timeline's default) | not there |
+
+`key` (a digit, `5` to `9` or `0`) pins its tab;
+without one it takes a free tab, after the pinned ones have theirs (two
+pinned to one key: the later takes a free one). A view of your own by
+the same name hides the file's, and one on a key the file pins keeps it,
+unless it is the file's view but for its key: such a copy (left by
+sharing it with an older version) waits, kept with your views, while the
+file's shows, on its key or else in the copy's place. It waits while the
+file has a view by its name, changed since or not; without one (another
+branch, the share undone), yours is back, on its key or else a free one.
+A value that isn't one of these is reported, and the default used; a view whose `view` is another one is
+left out. A `filter` with a term that can match nothing (`is:late`,
+`p:hgih`) is reported and kept. By hand, a filter with double quotes goes
+in quotes itself, each of its own escaped, as in any git config file:
+`filter = "milestone:\"v1.0 Launch\""`; else git's syntax takes them off,
+and `Launch` is a word of its own. A backslash the filter has doubles the
+same way: the filter `m:="Say \"hi\""` is
+`filter = "m:=\"Say \\\"hi\\\"\""`. In the terminal UI, `F` lists the
+views: `⏎` on one of yours moves it here, escaped so: the file's view
+takes the place of yours, on the `key` the file has, else on your tab,
+written as its `key` unless another view of the file has that one. `d`
+removes one from the file.
 
 Anything else is reported and ignored. The file is repository content:
 it can't run anything, can't hold tokens, and can't name programs.
@@ -125,6 +159,14 @@ The library reads it with `repo_config.load` and edits it with
 edit, and the Go binding `Repo.Config` and a method for each; both check
 what they write as `git issue` does. A program writes the work tree's
 file; committing it is up to you.
+
+A view comes typed: `View.shows` is a union of `list`, `board`,
+`timeline` and `milestones` with enums for the scope and the sorts,
+`issuez_config_view` has a `kind` and `issuez_*` enums, and Go's
+`ConfigView` the same. To show what the terminal UI shows for one, run it:
+`filter.rows` and `milestone_filter.rows` in Zig, `issuez_view_issues` and
+`issuez_view_milestones` in C, `Repo.ViewIssues` and `Repo.ViewMilestones`
+in Go ([embedding.md](embedding.md#views)).
 
 ## Trust
 

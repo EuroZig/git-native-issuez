@@ -789,12 +789,17 @@ test "issue and milestone writes: one whose commit landed returns OK, out of mem
     const x = try fixture.titled(h, "Written");
     const m = try fixture.milestone(h, "v1");
     const title = [_]c.issuez_op{c.issuez_set_title(fixture.str("Retitled"))};
-    const name = [_]c.issuez_op{c.issuez_set_name(fixture.str("v2"))};
+    const rename = [_]c.issuez_op{c.issuez_set_name(fixture.str("v1.1"))};
     for (0..4) |call| {
         // Each run fails one allocation later, until one doesn't fail.
         var n: i64 = 0;
         while (true) : (n += 1) {
             errdefer std.debug.print("call {d}, allocation {d}\n", .{ call, n });
+            // A name of its own: a create that landed with E_GIT made one,
+            // and the catalog keeps names apart.
+            var buf: [32]u8 = undefined;
+            const fresh = try std.fmt.bufPrint(&buf, "v2-{d}", .{n});
+            const name = [_]c.issuez_op{c.issuez_set_name(fixture.str(fresh))};
             const before = try r.git(&.{ "for-each-ref", "--format=%(refname) %(objectname)" });
             var w: ?*c.issuez_write = null;
             var err: ?*c.issuez_error = null;
@@ -804,7 +809,7 @@ test "issue and milestone writes: one whose commit landed returns OK, out of mem
                 0 => c.issuez_issue_create(h, &title, 1, ada, null, &w, &err),
                 1 => c.issuez_issue_update(h, x.idStr(), &title, 1, ada, null, &w, &err),
                 2 => c.issuez_milestone_create(h, &name, 1, ada, null, &w, &err),
-                else => c.issuez_milestone_update(h, m.idStr(), &name, 1, ada, null, &w, &err),
+                else => c.issuez_milestone_update(h, m.idStr(), &rename, 1, ada, null, &w, &err),
             };
             fixture.failAllocation(-1);
             if (rc == c.ISSUEZ_OK) {

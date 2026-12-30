@@ -42,9 +42,12 @@
 //! `rel`: an issue's blockers and sub-issues there, by number (`-` for
 //! none), with its `updated` and the forge's count of them when seen.
 //! `ms`: a catalog milestone and its milestone there (ID, title,
-//! description fingerprint, due date or `-`, state). `img`: an attachment
+//! description fingerprint, due date or `-`, state, and `kept` when the
+//! forge keeps a date the catalog cleared). `img`: an attachment
 //! here and its URL there, uploaded or downloaded; `noimg`: an image
-//! there that can't be one here (too large, not an image). `person`: a
+//! there that can't be one here (too large, not an image). `noduplicate`:
+//! the forge refused `duplicate` as a close's reason (an older GitHub
+//! Enterprise Server): closes there say not planned. `person`: a
 //! login there and the email its profile gave an import, which the hub
 //! knows the person by: an assignee goes back to that login.
 //!
@@ -113,6 +116,9 @@ pub const Issue = struct {
     state: ic.State = .open,
     reason: ?ic.StateReason = null,
     labels: []const []const u8 = &.{},
+    /// Of `labels`, those the hub had no room for (its limit): the push
+    /// leaves them there.
+    left_labels: []const []const u8 = &.{},
     assignees: []const []const u8 = &.{},
     milestone: ?[]const u8 = null,
     /// Assignees the forge refused: not tried again until the hub's change.
@@ -134,6 +140,16 @@ pub const Issue = struct {
     /// unchanged, and the issue not listed, they aren't read again.
     hub_reactions: ?Fingerprint = null,
     comments: []const Comment = &.{},
+    /// The copy's body was cut for GitHub's limit (`exporter.fit`): an
+    /// edit of it there would cut the text here, and isn't taken in.
+    cut: bool = false,
+    /// The same for comments, by their hub commit (hex).
+    cut_comments: []const []const u8 = &.{},
+
+    pub fn cutComment(i: Issue, oid: []const u8) bool {
+        for (i.cut_comments) |c| if (std.mem.eql(u8, c, oid)) return true;
+        return false;
+    }
 
     pub fn comment(i: Issue, oid: []const u8) ?Comment {
         for (i.comments) |c| if (std.mem.eql(u8, c.oid, oid)) return c;
@@ -192,6 +208,9 @@ pub const Milestone = struct {
     description: Fingerprint,
     due: ?[]const u8 = null,
     state: ic.State = .open,
+    /// `due` is the forge's, which it keeps though the catalog's has none:
+    /// Forgejo can't clear a due date.
+    kept_due: bool = false,
 };
 
 /// An attachment here and the same image there.
@@ -292,6 +311,9 @@ pub const State = struct {
     milestones: std.ArrayList(Milestone) = .empty,
     images: std.ArrayList(Image) = .empty,
     refused_images: std.ArrayList([]const u8) = .empty,
+    /// The forge refused `duplicate` as a close's reason (GitHub
+    /// Enterprise Server before it had one): not planned there instead.
+    no_duplicate: bool = false,
     /// Logins there whose profile gave an import the email the hub knows
     /// them by (not that forge's noreply address).
     people: std.ArrayList(Person) = .empty,
@@ -450,9 +472,11 @@ pub const State = struct {
         const issues = try sortedCopy(Issue, arena, s.issues.items, Order.issue);
         for (issues) |*i| {
             i.labels = try sortedCopy([]const u8, arena, i.labels, Order.text);
+            i.left_labels = try sortedCopy([]const u8, arena, i.left_labels, Order.text);
             i.assignees = try sortedCopy([]const u8, arena, i.assignees, Order.text);
             i.refused = try sortedCopy([]const u8, arena, i.refused, Order.text);
             i.reactions = try sortedCopy(SeenReaction, arena, i.reactions, Order.reaction);
+            i.cut_comments = try sortedCopy([]const u8, arena, i.cut_comments, Order.text);
         }
         c.issues = .fromOwnedSlice(issues);
         const relations = try sortedCopy(Relations, arena, s.relations.items, Order.relations);
@@ -511,6 +535,9 @@ pub const State = struct {
             if (i.milestone) |m| try w.print(" milestone {f}\n", .{enc(m)});
             if (i.header) |f| try w.print(" header {s}\n", .{f});
             if (i.locked) try w.writeAll(" locked\n");
+            if (i.cut) try w.writeAll(" cut\n");
+            for (i.cut_comments) |c| try w.print(" cutcomment {s}\n", .{c});
+            for (i.left_labels) |l| try w.print(" leftlabel {f}\n", .{enc(l)});
             for (i.reactions) |r| try w.print(" react {d} {f} {f}\n", .{
                 r.comment, enc(r.content), enc(r.login),
             });
@@ -530,12 +557,14 @@ pub const State = struct {
             }
         }
         for (s.milestones.items) |m| {
-            try w.print("ms {s} {d} {f} {s} {s} {t}\n", .{
-                m.uuid, m.id, enc(m.title), m.description, m.due orelse "-", m.state,
+            try w.print("ms {s} {d} {f} {s} {s} {t}{s}\n", .{
+                m.uuid,           m.id,    enc(m.title),                    m.description,
+                m.due orelse "-", m.state, if (m.kept_due) " kept" else "",
             });
         }
         for (s.images.items) |m| try w.print("img {s} {f}\n", .{ m.uuid, enc(m.url) });
         for (s.refused_images.items) |u| try w.print("noimg {f}\n", .{enc(u)});
+        if (s.no_duplicate) try w.writeAll("noduplicate\n");
         for (s.people.items) |p| try w.print("person {f} {f}\n", .{ enc(p.login), enc(p.email) });
         for (s.relations.items) |r| {
             try w.print("rel {d} {d} ", .{ r.number, r.updated });
@@ -609,6 +638,20 @@ pub const State = struct {
                     _ = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "locked")) {
                     i.locked = true;
+                } else if (std.mem.eql(u8, key, "cut")) {
+                    i.cut = true;
+                } else if (std.mem.eql(u8, key, "cutcomment")) {
+                    const oid = words.next() orelse return error.InvalidState;
+                    var list: std.ArrayList([]const u8) = .empty;
+                    try list.appendSlice(arena, i.cut_comments);
+                    try list.append(arena, try arena.dupe(u8, oid));
+                    i.cut_comments = list.items;
+                } else if (std.mem.eql(u8, key, "leftlabel")) {
+                    const label = words.next() orelse return error.InvalidState;
+                    var list: std.ArrayList([]const u8) = .empty;
+                    try list.appendSlice(arena, i.left_labels);
+                    try list.append(arena, try dec(arena, label));
+                    i.left_labels = list.items;
                 } else if (std.mem.eql(u8, key, "hubreact")) {
                     i.hub_reactions = try fp(words.next());
                 } else if (std.mem.eql(u8, key, "seen")) {
@@ -674,6 +717,7 @@ pub const State = struct {
                 const due = words.next() orelse return error.InvalidState;
                 const st = std.meta.stringToEnum(ic.State, words.next() orelse "") orelse
                     return error.InvalidState;
+                const kept = std.mem.eql(u8, words.next() orelse "", "kept");
                 try s.milestones.append(arena, .{
                     .uuid = uuid,
                     .id = id,
@@ -681,11 +725,14 @@ pub const State = struct {
                     .description = description,
                     .due = if (std.mem.eql(u8, due, "-")) null else try arena.dupe(u8, due),
                     .state = st,
+                    .kept_due = kept,
                 });
             } else if (std.mem.eql(u8, key, "img")) {
                 const uuid = try arena.dupe(u8, words.next() orelse return error.InvalidState);
                 const url = try dec(arena, words.next() orelse return error.InvalidState);
                 try s.images.append(arena, .{ .uuid = uuid, .url = url });
+            } else if (std.mem.eql(u8, key, "noduplicate")) {
+                s.no_duplicate = true;
             } else if (std.mem.eql(u8, key, "noimg")) {
                 const url = try dec(arena, words.next() orelse return error.InvalidState);
                 try s.refused_images.append(arena, url);
@@ -844,33 +891,14 @@ pub fn Store(comptime B: type) type {
         pub fn load(self: *Self, arena: Allocator, damaged: ?*bool) Error!?State {
             const tip = (try self.backend.resolveRef(try self.refName(arena))) orelse return null;
             self.tip = tip;
-            const bad = struct {
-                fn f(d: ?*bool) ?State {
-                    if (d) |p| p.* = true;
-                    return null;
-                }
-            }.f;
-            const commit_obj = (try self.backend.readObject(arena, tip)) orelse return bad(damaged);
-            if (commit_obj.kind != .commit) return bad(damaged);
-            const c = object.Commit.parse(arena, self.backend.objectFormat(), commit_obj.data) catch
-                return bad(damaged);
-            const tree_obj = (try self.backend.readObject(arena, c.tree)) orelse
-                return bad(damaged);
-            const format = self.backend.objectFormat();
-            const entries = object.Tree.parse(arena, format, tree_obj.data) catch
-                return bad(damaged);
-            for (entries) |e| if (std.mem.eql(u8, e.name, "state")) {
-                const blob = (try self.backend.readObject(arena, e.oid)) orelse return bad(damaged);
-                const st = State.parse(arena, blob.data) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidState => return bad(damaged),
-                };
-                self.base = try st.serialize(arena);
-                self.base_run = st.last_run;
-                self.base_listed = st.listed;
-                return st;
+            const st = (try stateAt(B, arena, self.backend, tip)) orelse {
+                if (damaged) |d| d.* = true;
+                return null;
             };
-            return bad(damaged);
+            self.base = try st.serialize(arena);
+            self.base_run = st.last_run;
+            self.base_listed = st.listed;
+            return st;
         }
 
         /// A commit on the loaded one; RefConflict when another run moved
@@ -891,20 +919,8 @@ pub fn Store(comptime B: type) type {
                 if (std.mem.eql(u8, base, try probe.serialize(arena))) return;
             }
             const text = try s.serialize(arena);
-            const blob = try self.backend.writeObject(.blob, text);
-            const tree_data = try object.Tree.serializeAlloc(arena, &.{
-                .{ .name = "state", .oid = blob },
-            });
-            const tree = try self.backend.writeObject(.tree, tree_data);
             const parents: []const Oid = if (self.tip) |t| &.{t} else &.{};
-            const c: object.Commit = .{
-                .tree = tree,
-                .parents = parents,
-                .author = who.author,
-                .committer = who.committer,
-                .message = message,
-            };
-            const oid = try self.backend.writeObject(.commit, try c.serializeAlloc(arena));
+            const oid = try commitState(B, arena, self.backend, text, parents, who, message);
             const name = try self.refName(arena);
             try self.backend.updateRefs(&.{.{
                 .name = name,
@@ -985,32 +1001,152 @@ pub fn Store(comptime B: type) type {
     };
 }
 
-/// The remote's mirror states, before a run: fetched aside, and taken
-/// where they are ahead of ours (fast-forward only; diverged ones stay
-/// ours, and `pushStates` reports them rejected).
-pub fn fetchStates(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) !usize {
+/// The state a commit holds; null when it doesn't parse.
+fn stateAt(comptime B: type, arena: Allocator, backend: *B, tip: Oid) !?State {
+    const commit_obj = (try backend.readObject(arena, tip)) orelse return null;
+    if (commit_obj.kind != .commit) return null;
+    const format = backend.objectFormat();
+    const c = object.Commit.parse(arena, format, commit_obj.data) catch return null;
+    const tree_obj = (try backend.readObject(arena, c.tree)) orelse return null;
+    const entries = object.Tree.parse(arena, format, tree_obj.data) catch return null;
+    for (entries) |e| if (std.mem.eql(u8, e.name, "state")) {
+        const blob = (try backend.readObject(arena, e.oid)) orelse return null;
+        return State.parse(arena, blob.data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidState => return null,
+        };
+    };
+    return null;
+}
+
+fn commitState(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    text: []const u8,
+    parents: []const Oid,
+    who: contract_b.Identity,
+    message: []const u8,
+) !Oid {
+    const blob = try backend.writeObject(.blob, text);
+    const tree_data = try object.Tree.serializeAlloc(arena, &.{.{ .name = "state", .oid = blob }});
+    const c: object.Commit = .{
+        .tree = try backend.writeObject(.tree, tree_data),
+        .parents = parents,
+        .author = who.author,
+        .committer = who.committer,
+        .message = message,
+    };
+    return backend.writeObject(.commit, try c.serializeAlloc(arena));
+}
+
+/// The state after two hosts ran at once: theirs, and of ours what the
+/// forge's issues don't show again: images, creates begun, accounts,
+/// people, and what was hidden, moved away or kept apart. The next run
+/// lists every issue for the rest.
+fn combined(arena: Allocator, ours: State, theirs: State) Allocator.Error!State {
+    var s = theirs;
+    s.cursor = @min(ours.cursor, theirs.cursor);
+    s.listed = 0;
+    s.full = 0;
+    s.no_duplicate = ours.no_duplicate or theirs.no_duplicate;
+    if (s.account == null) s.account = ours.account;
+    if (ours.account) |a| if (!s.trusts(a)) try s.trusted.append(arena, a);
+    for (ours.trusted.items) |a| if (!s.trusts(a)) try s.trusted.append(arena, a);
+    for (ours.gone.items) |n| if (!s.isGone(n)) try s.gone.append(arena, n);
+    for (ours.hidden.items) |id| if (!s.isHidden(id)) try s.hidden.append(arena, id);
+    for (ours.apart.items) |p| {
+        if (!s.isApart(p.number, p.uuid)) try s.apart.append(arena, p);
+    }
+    var proposals: std.ArrayList(Pair) = .empty;
+    for (theirs.proposals.items) |p| {
+        if (!s.isApart(p.number, p.uuid)) try proposals.append(arena, p);
+    }
+    s.proposals = proposals;
+    for (ours.pending.items) |p| {
+        if (s.find(p.uuid) == null and s.pendingFor(p.uuid) == null) try s.pending.append(arena, p);
+    }
+    for (ours.images.items) |m| {
+        for (s.images.items) |x| {
+            if (std.mem.eql(u8, x.uuid, m.uuid) and std.mem.eql(u8, x.url, m.url)) break;
+        } else try s.images.append(arena, m);
+    }
+    for (ours.refused_images.items) |u| {
+        if (!s.refusedImage(u)) try s.refused_images.append(arena, u);
+    }
+    for (ours.people.items) |p| {
+        for (s.people.items) |x| {
+            if (std.mem.eql(u8, x.login, p.login)) break;
+        } else try s.people.append(arena, p);
+    }
+    return s;
+}
+
+/// The commit that has both ours and theirs: the one that is ahead, or a
+/// new one on top of both. Null when they are of different repositories.
+fn together(comptime B: type, arena: Allocator, backend: *B, ours: Oid, theirs: Oid) !?Oid {
+    if (ours.eql(theirs) or try backend.isAncestor(theirs, ours)) return ours;
+    if (try backend.isAncestor(ours, theirs)) return theirs;
+    // One that doesn't parse is no state: the other.
+    const a = (try stateAt(B, arena, backend, ours)) orelse return theirs;
+    const b = (try stateAt(B, arena, backend, theirs)) orelse a;
+    const same = std.ascii.eqlIgnoreCase(a.url, b.url) and std.ascii.eqlIgnoreCase(a.host, b.host);
+    if (!same) return null;
+    const text = try (try combined(arena, a, b)).serialize(arena);
+    const who = try backend.identity(arena);
+    const message = "Mirror states of two hosts\n";
+    return try commitState(B, arena, backend, text, &.{ theirs, ours }, who, message);
+}
+
+fn setRef(comptime B: type, backend: *B, name: []const u8, old: ?Oid, new: Oid) !void {
+    const op: contract_b.RefUpdate.Op = if (old) |o|
+        .{ .update = .{ .new = new, .old = o } }
+    else
+        .{ .create = new };
+    try backend.updateRefs(&.{.{ .name = name, .op = op }});
+}
+
+/// Where `fetchAside` puts the remote's states.
+fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
     const sync = @import("../engine/sync.zig");
     const named = contract_b.isValidRemoteName(remote);
     const key = if (named) remote else try sync.remoteKey(arena, remote);
-    const aside = try std.fmt.allocPrint(arena, "refs/issuez-sync/{s}/mirror/", .{key});
+    return std.fmt.allocPrint(arena, "refs/issuez-sync/{s}/mirror/", .{key});
+}
+
+fn fetchAside(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) ![]const u8 {
+    const aside = try asidePrefix(arena, remote);
     const spec = try std.fmt.allocPrint(arena, "+{s}*:{s}*", .{ ref_prefix, aside });
     try backend.fetch(arena, remote, &.{spec}, .{ .prune = true });
+    return aside;
+}
+
+/// The remote's mirror states, before a run and after its issues are
+/// merged: fetched aside, and taken where they are ahead of ours. Where
+/// another host ran meanwhile, both are brought `together`.
+pub fn fetchStates(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) !usize {
+    const aside = try fetchAside(B, arena, backend, remote);
     var taken: usize = 0;
     for (try backend.listRefs(arena, aside)) |e| {
         const local = try std.fmt.allocPrint(arena, "{s}{s}", .{ ref_prefix, e.name[aside.len..] });
         const ours = try backend.resolveRef(local);
-        if (ours) |o| {
-            if (o.eql(e.oid) or !try backend.isAncestor(o, e.oid)) continue;
-            const op: contract_b.RefUpdate.Op = .{ .update = .{ .new = e.oid, .old = o } };
-            try backend.updateRefs(&.{.{ .name = local, .op = op }});
-        } else try backend.updateRefs(&.{.{ .name = local, .op = .{ .create = e.oid } }});
+        const new = if (ours) |o|
+            (try together(B, arena, backend, o, e.oid)) orelse continue
+        else
+            e.oid;
+        if (ours) |o| if (o.eql(new)) continue;
+        try setRef(B, backend, local, ours, new);
         taken += 1;
     }
     return taken;
 }
 
-/// Ours to the remote after a run, fast-forward only: the names of the
-/// ones it refused (another host ran meanwhile).
+const push_tries = 3;
+
+/// Ours to the remote after a run, fast-forward only. Where another host
+/// ran meanwhile, both `together` go there; ours stays here until the next
+/// run has merged that host's issues too (`fetchStates`). The names of
+/// those still refused, after `push_tries`.
 pub fn pushStates(
     comptime B: type,
     arena: Allocator,
@@ -1025,11 +1161,28 @@ pub fn pushStates(
         if (try backend.resolveRef(ref) == null) continue;
         try specs.append(arena, try std.fmt.allocPrint(arena, "{s}:{s}", .{ ref, ref }));
     }
-    if (specs.items.len == 0) return &.{};
-    const r = try backend.push(arena, remote, specs.items, .{});
-    var refused: std.ArrayList([]const u8) = .empty;
-    for (r.refs) |p| if (p.status == .rejected) try refused.append(arena, p.name);
-    return refused.items;
+    var tries: usize = 1;
+    while (specs.items.len > 0) : (tries += 1) {
+        const r = try backend.push(arena, remote, specs.items, .{});
+        var refused: std.ArrayList([]const u8) = .empty;
+        for (r.refs) |p| if (p.status == .rejected) try refused.append(arena, p.name);
+        if (refused.items.len == 0) break;
+        if (tries == push_tries) return refused.items;
+        const aside = try fetchAside(B, arena, backend, remote);
+        specs.clearRetainingCapacity();
+        for (refused.items) |ref| {
+            const at = try std.fmt.allocPrint(arena, "{s}{s}", .{ aside, ref[ref_prefix.len..] });
+            const ours = (try backend.resolveRef(ref)) orelse continue;
+            const theirs = try backend.resolveRef(at);
+            const new = if (theirs) |t|
+                (try together(B, arena, backend, ours, t)) orelse return refused.items
+            else
+                ours;
+            try setRef(B, backend, at, theirs, new);
+            try specs.append(arena, try std.fmt.allocPrint(arena, "{s}:{s}", .{ at, ref }));
+        }
+    }
+    return &.{};
 }
 
 const testing = std.testing;
@@ -1058,6 +1211,7 @@ test "state: round trip" {
         .state = .closed,
         .reason = .not_planned,
         .labels = &.{ "help wanted", "a%b", "" },
+        .left_labels = &.{"help wanted"},
         .assignees = &.{"ada"},
         .milestone = "v 1",
         .refused = &.{"eve"},
@@ -1098,6 +1252,7 @@ test "state: round trip" {
     try testing.expectEqualStrings("", i.labels[0]);
     try testing.expectEqualStrings("a%b", i.labels[1]);
     try testing.expectEqualStrings("help wanted", i.labels[2]);
+    try testing.expectEqualStrings("help wanted", i.left_labels[0]);
     try testing.expectEqualStrings("v 1", i.milestone.?);
     try testing.expectEqual(ic.StateReason.not_planned, i.reason.?);
     try testing.expectEqual(@as(u64, 990001), i.comment("0123abcd").?.id);
@@ -1183,6 +1338,54 @@ test "state: built in any order, the same bytes" {
     try testing.expectEqualStrings(try x.serialize(a), try y.serialize(a));
     // The state itself is left as it was.
     try testing.expectEqual(@as(u64, 12), x.issues.items[0].number);
+}
+
+test "combined: theirs, and of ours what no listing shows again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const done = "8a1c0000-0000-4000-8000-000000000001";
+    const begun = "8a1c0000-0000-4000-8000-000000000002";
+    const bot: ic.User = .{ .login = "bot", .id = 1 };
+    const me: ic.User = .{ .login = "me", .id = 2 };
+    const old: ic.User = .{ .login = "old", .id = 3 };
+    var ours: State = .{ .cursor = 5, .listed = 9, .full = 8, .account = me, .no_duplicate = true };
+    try ours.trusted.append(a, old);
+    for ([_][]const u8{ done, begun }) |id| try ours.addPending(a, .{ .uuid = id, .since = 4 });
+    try ours.images.append(a, .{ .uuid = "x", .url = "https://f/x" });
+    try ours.images.append(a, .{ .uuid = "y", .url = "https://f/y" });
+    try ours.refused_images.append(a, "https://f/z");
+    try ours.gone.append(a, 7);
+    try ours.hidden.append(a, 70);
+    try ours.apart.append(a, .{ .number = 3, .uuid = done });
+    try ours.people.append(a, .{ .login = "ada", .email = "ada@acme.org" });
+    var theirs: State = .{ .cursor = 6, .listed = 12, .full = 11, .account = bot };
+    try theirs.put(a, .{
+        .uuid = done,
+        .number = 12,
+        .title = fingerprint("Theirs"),
+        .body = fingerprint(""),
+    });
+    try theirs.images.append(a, .{ .uuid = "x", .url = "https://f/x" });
+    try theirs.proposals.append(a, .{ .number = 3, .uuid = done });
+    try theirs.proposals.append(a, .{ .number = 4, .uuid = begun });
+
+    const s = try combined(a, ours, theirs);
+    try testing.expect(s.account.?.sameAccount(bot));
+    try testing.expect(s.trusts(bot) and s.trusts(me) and s.trusts(old));
+    try testing.expectEqual(@as(u64, 12), s.find(done).?.number);
+    // Theirs made the one; the other is still looked for.
+    try testing.expect(s.pendingFor(done) == null and s.pendingFor(begun) != null);
+    try testing.expectEqual(@as(usize, 2), s.images.items.len);
+    try testing.expectEqualStrings("https://f/y", s.imageUrl("y").?);
+    try testing.expect(s.refusedImage("https://f/z") and s.isGone(7) and s.isHidden(70));
+    try testing.expectEqualStrings("ada", s.loginOf("ada@acme.org").?);
+    try testing.expect(s.no_duplicate);
+    // Kept apart here: not proposed again.
+    try testing.expect(s.isApart(3, done) and !s.proposed(done) and s.proposed(begun));
+    // The next run lists every issue.
+    try testing.expectEqual(@as(i64, 5), s.cursor);
+    try testing.expectEqual(@as(i64, 0), s.listed + s.full);
 }
 
 test "store: save, load, compare-and-swap" {

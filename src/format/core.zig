@@ -79,10 +79,18 @@ pub fn isState(s: []const u8) bool {
     return true;
 }
 
-/// Why upstream's `validate_email` refuses an address, checked in its order.
-pub const EmailProblem = enum { not_an_email, missing_local_part, missing_domain, missing_tld };
+/// Why upstream's `validate_email` refuses an address, checked in its order;
+/// then `comma`, which upstream lets pass.
+pub const EmailProblem = enum {
+    not_an_email,
+    missing_local_part,
+    missing_domain,
+    missing_tld,
+    comma,
+};
 
-/// Null when `email` passes upstream's `validate_email`.
+/// Null when `email` passes upstream's `validate_email` and has no comma:
+/// `X-Assignees` and the import's user cache separate emails by one.
 pub fn checkEmail(email: []const u8) ?EmailProblem {
     const at = std.mem.findScalar(u8, email, '@') orelse return .not_an_email;
     const after_at = email[at + 1 ..];
@@ -90,6 +98,7 @@ pub fn checkEmail(email: []const u8) ?EmailProblem {
     if (at == 0) return .missing_local_part;
     if (after_at[0] == '.') return .missing_domain;
     if (email[email.len - 1] == '.') return .missing_tld;
+    if (std.mem.findScalar(u8, email, ',') != null) return .comma;
     return null;
 }
 
@@ -102,6 +111,8 @@ test checkEmail {
     try t.expectEqual(EmailProblem.missing_local_part, checkEmail("@example.com"));
     try t.expectEqual(EmailProblem.missing_domain, checkEmail("ada@.com"));
     try t.expectEqual(EmailProblem.missing_tld, checkEmail("ada@example."));
+    try t.expectEqual(EmailProblem.comma, checkEmail("ada,bob@example.com"));
+    try t.expectEqual(EmailProblem.comma, checkEmail("Lovelace, Ada <ada@example.com>"));
 }
 
 test Priority {

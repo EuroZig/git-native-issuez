@@ -490,6 +490,11 @@ const (
 	// then the rest oldest first. Ascending reverses it, as for
 	// SortDueDate and SortState.
 	SortRank Sort = C.ISSUEZ_SORT_RANK
+	// SortTitle is A to Z, SortStartDate earliest first (the due date where
+	// there is no start date). Ascending reverses them and SortID.
+	SortTitle     Sort = C.ISSUEZ_SORT_TITLE
+	SortStartDate Sort = C.ISSUEZ_SORT_START_DATE
+	SortID        Sort = C.ISSUEZ_SORT_ID
 )
 
 // Query is a filter as a plain struct. The zero value: open work, not

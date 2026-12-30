@@ -230,6 +230,13 @@ pub const Counts = struct {
     quarantined: usize,
 };
 
+/// What of this clone a remote doesn't have, by issue or milestone ID.
+pub const HeldBack = struct {
+    /// Not pushed yet; true when never pushed.
+    unpushed: std.StringHashMapUnmanaged(bool) = .empty,
+    quarantined: std.StringHashMapUnmanaged(void) = .empty,
+};
+
 pub const Resolution = enum {
     /// The local tip is kept in
     /// `refs/issuez-sync/<remote>/replaced/<ns>/<id>/<tip>`, one ref per
@@ -1231,6 +1238,22 @@ pub fn Sync(comptime B: type) type {
             const view = try self.readView(arena, remote);
             var skipped: std.ArrayList([]const u8) = .empty;
             return unpushedIn(arena, try self.pendingIn(arena, &skipped, &view, &no_waiting));
+        }
+
+        /// What of this clone `remote` doesn't have, by ID: for a filter's
+        /// `is:unpushed` and `is:quarantined`. Local refs only.
+        pub fn heldBack(self: Self, arena: Allocator, remote: []const u8) Error!HeldBack {
+            var out: HeldBack = .{};
+            for (try self.unpushed(arena, remote)) |u| try out.unpushed.put(arena, u.id, u.new);
+            for (namespaces) |ns| {
+                const prefix = try recordRef(arena, remote, .quarantined, ns, "");
+                for (try self.b().listRefs(arena, prefix)) |m| try out.quarantined.put(
+                    arena,
+                    m.name[prefix.len..],
+                    {},
+                );
+            }
+            return out;
         }
 
         fn unpushedIn(arena: Allocator, pending: []const Pending) Error![]const Unpushed {

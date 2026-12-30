@@ -17,6 +17,7 @@ const repo_mod = @import("../engine/repo.zig");
 const mirror_mod = @import("Mirror.zig");
 const text = @import("text.zig");
 const ic = @import("../import/contract.zig");
+const HubIssue = @import("../model/issue.zig").Issue;
 
 const M = mirror_mod.Mirror(GitSim, FakeForge);
 const people = [_][]const u8{ "ada", "bob", "carol" };
@@ -249,14 +250,17 @@ const World = struct {
                 comment_oid = try w.arena.dupe(u8, hex.slice());
             };
         }
+        // Sometimes behind a decoy: the claim is the second marker.
+        const decoy = if (w.rand.boolean()) "<!-- git-issue:issue=decoy -->\n" else "";
         if (w.rand.boolean()) {
-            const marker = "<!-- git-issue:issue={s} -->\nClaimed.";
-            const body = try std.fmt.allocPrint(w.arena, marker, .{target});
+            const marker = "{s}<!-- git-issue:issue={s} -->\nClaimed.";
+            const body = try std.fmt.allocPrint(w.arena, marker, .{ decoy, target });
             _ = try f.openBy("eve", try w.name("Eve's"), body);
         } else {
             const i = liveIssue(f, w.rand) orelse return;
-            const body = try std.fmt.allocPrint(w.arena, "<!-- git-issue:comment={s} -->\n{s}", .{
-                comment_oid, try w.name("Eve says"),
+            const marker = "{s}<!-- git-issue:comment={s} -->\n{s}";
+            const body = try std.fmt.allocPrint(w.arena, marker, .{
+                decoy, comment_oid, try w.name("Eve says"),
             });
             _ = try f.commentBy(i.number, "eve", body);
         }
@@ -282,6 +286,12 @@ const World = struct {
                     x.target, x.err, x.problem,
                 });
             }
+            // A close Forgejo holds is refused, by design; nothing else.
+            for (r.pushed) |p| for (p.failures) |x| if (!x.refused) {
+                return broke(error.NotConverged, "a clean push failed: {s} {t} {s}", .{
+                    p.target, x.err, x.problem,
+                });
+            };
             if (w.writes() == before and applied == 0 and tip == try hubTips(w)) {
                 // The run after a quiet one writes no state either (but for
                 // the time of a full listing, once a day: none due here).
@@ -305,12 +315,39 @@ const World = struct {
         return error.NotQuiet;
     }
 
+    /// An open blocker or child of `h` on forge `f`: Forgejo holds its close.
+    fn openDependency(w: *World, f: *FakeForge, hub: []const HubIssue, h: HubIssue) bool {
+        for (hub) |o| {
+            if (o.deleted or w.repo.isDone(o)) continue;
+            const there = for (o.provider_ids) |pid| {
+                if (f.repo.numberOf(pid) != null) break true;
+            } else false;
+            if (!there) continue;
+            const child = if (o.parent) |p| std.mem.eql(u8, p, h.id) else false;
+            const blocks = for (h.blocked_by) |b| {
+                if (std.mem.eql(u8, b, o.id)) break true;
+            } else false;
+            if (child or blocks) return true;
+        }
+        return false;
+    }
+
     /// A fingerprint of every mirror state ref's tip.
     fn stateTips(w: *World) !u64 {
         var h = std.hash.Wyhash.init(0);
         for (try w.repo.backend.listRefs(w.arena, "refs/issuez-mirror/")) |e| {
             h.update(e.name);
             h.update(&e.oid.bytes);
+        }
+        return h.final();
+    }
+
+    /// Every ref: issues, milestones, attachments, the mirror states.
+    fn allRefs(w: *World) !u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (try w.repo.backend.listRefs(w.arena, "refs/")) |r| {
+            h.update(r.name);
+            h.update(&r.oid.bytes);
         }
         return h.final();
     }
@@ -354,7 +391,11 @@ const World = struct {
                         host, n, copy.locked, h.locked,
                     });
                 const closed = w.repo.isDone(h);
-                if (closed != (copy.state == .closed))
+                // Forgejo holds the close of an issue whose dependencies
+                // (its blockers, its children) are open.
+                const held = closed and copy.state == .open and !f.sub_issues and
+                    openDependency(w, f, hub, h);
+                if (closed != (copy.state == .closed) and !held)
                     return broke(error.NotConverged, "{s} #{d}: {t}, here closed {}", .{
                         host, n, copy.state, closed,
                     });
@@ -497,6 +538,15 @@ pub fn simulate(seed: u64, rounds: u32) !Report {
             _ = try w.runOnly(&.{o});
             report.runs += 1;
         };
+        // A dry run writes nothing: no forge, no issue, no mirror state.
+        {
+            const writes = w.writes();
+            const refs = try World.allRefs(&w);
+            _ = try w.runWith(.{ .dry_run = true });
+            report.runs += 1;
+            if (w.writes() != writes or refs != try World.allRefs(&w))
+                return broke(error.NotQuiet, "a dry run wrote", .{});
+        }
         // A failure at some call of one forge, before or after its effect.
         const crash = w.rand.uintLessThan(u8, 2) == 0;
         if (crash) {

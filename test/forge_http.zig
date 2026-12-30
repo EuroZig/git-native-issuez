@@ -704,6 +704,47 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     for (server.seen.items) |s| posts += @intFromBool(s.method == .POST and
         std.mem.endsWith(u8, s.target, "/issues"));
     try testing.expectEqual(@as(usize, 2), posts);
+
+    // Another host's state there, of another repository: 75, but not over a
+    // mirror's own failure (no route is left for a third issue).
+    try Sandbox.expectSuccess(try sb.run(&.{
+        "git", "config", "issue.mirror.github.allowPublic", "true",
+    }));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = hook, .data = "#!/bin/sh\n" });
+    const mirror_it = [_][]const u8{ exe, "sync", "--mirror", "github", "--json", "origin" };
+    try Sandbox.expectSuccess(try sb.run(&mirror_it));
+    const other_host = "ref=refs/issuez-mirror/github; " ++
+        "blob=$(git cat-file blob $ref:state | sed \"$1\" | git hash-object -w --stdin); " ++
+        "tree=$(printf '100644 blob %s\\tstate\\n' $blob | git mktree); " ++
+        "git update-ref $ref $(git commit-tree $tree -m 'Another host')";
+    try Sandbox.expectSuccess(try sb.runIn(hub, &.{
+        "sh", "-c", other_host, "sh", "s,octo/demo,octo/else,",
+    }));
+    out = try sb.run(&mirror_it);
+    try testing.expectEqual(@as(u8, 75), out.code);
+    try testing.expect(std.mem.find(u8, out.stderr, "moved meanwhile") != null);
+    const moved = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("publish-state", moved.object.get("failed_phase").?.string);
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Third" }));
+    out = try sb.run(&mirror_it);
+    try testing.expect(std.mem.find(u8, out.stderr, "moved meanwhile") != null);
+    try testing.expectEqual(@as(u8, 1), out.code);
+    const both = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
+    try testing.expectEqualStrings("mirror", both.object.get("failed_phase").?.string);
+
+    // Of this repository: both together, there too. (The listing of every
+    // issue that follows meets a server without them.)
+    try Sandbox.expectSuccess(try sb.runIn(hub, &.{
+        "sh", "-c", other_host, "sh", "s,octo/else,octo/demo,",
+    }));
+    const theirs = try sb.runIn(hub, &.{ "git", "rev-parse", "refs/issuez-mirror/github" });
+    out = try sb.run(&mirror_it);
+    try testing.expect(std.mem.find(u8, out.stderr, "moved meanwhile") == null);
+    const joined = try sb.runIn(hub, &.{
+        "git", "log", "--format=%P %s", "--min-parents=2", "refs/issuez-mirror/github",
+    });
+    try testing.expect(std.mem.startsWith(u8, joined.stdout, theirs.stdout[0..40]));
+    try testing.expect(std.mem.endsWith(u8, joined.stdout, "Mirror states of two hosts\n"));
 }
 
 test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {

@@ -26,6 +26,8 @@ pub fn Rest(comptime T: type) type {
         problem_len: usize = 0,
         /// The transport's problem is the one to report.
         problem_from_transport: bool = false,
+        /// The last answer's HTTP status.
+        status: u16 = 0,
         /// Name → the forge's ID, for labels and milestones: read once,
         /// in the arena of the first write that needs them. Pass the same
         /// arena for a run.
@@ -68,6 +70,7 @@ pub fn Rest(comptime T: type) type {
         }
 
         fn get(self: *Self, arena: Allocator, target: []const u8) Error!contract.Response {
+            self.status = 0;
             // A transport's errors are SourceError's (assertTransport).
             const r = self.transport.get(arena, target) catch |err| {
                 self.problem_from_transport = true;
@@ -99,6 +102,7 @@ pub fn Rest(comptime T: type) type {
             target: []const u8,
             json: ?[]const u8,
         ) Error!contract.Response {
+            self.status = 0;
             const r = self.transport.send(arena, method, target, json) catch |err| {
                 self.problem_from_transport = true;
                 return err;
@@ -112,6 +116,7 @@ pub fn Rest(comptime T: type) type {
             target: []const u8,
             r: contract.Response,
         ) Error!contract.Response {
+            self.status = r.status;
             if (r.status >= 200 and r.status < 300) return r;
             const message = errorMessage(arena, r.body);
             return switch (r.status) {
@@ -131,7 +136,8 @@ pub fn Rest(comptime T: type) type {
                 404, 410 => self.fail(error.NotFound, "{s}: not found on {s} ({s})", .{
                     target, self.repo.host, message,
                 }),
-                422 => self.fail(error.Rejected, "{s} refused {s}: {s}", .{
+                // 412: Forgejo's no to closing an issue with open dependencies.
+                412, 422 => self.fail(error.Rejected, "{s} refused {s}: {s}", .{
                     self.repo.host, target, validationText(arena, r.body, message),
                 }),
                 else => self.fail(error.BadResponse, "{s} answered {d} to {s}: {s}", .{
@@ -358,7 +364,7 @@ pub fn Rest(comptime T: type) type {
             }
             const ids = try arena.alloc(u64, names.len);
             for (names, ids) |name, *id| {
-                if (self.labels.?.get(name)) |known| {
+                if (self.labelId(name)) |known| {
                     id.* = known;
                     continue;
                 }
@@ -375,6 +381,18 @@ pub fn Rest(comptime T: type) type {
                 try self.labels.?.put(arena, try arena.dupe(u8, name), id.*);
             }
             return ids;
+        }
+
+        /// GitHub's label names ignore case (`bug` is `Bug`): it has one,
+        /// and refuses to make another (422 `already_exists`).
+        fn labelId(self: *const Self, name: []const u8) ?u64 {
+            if (self.labels.?.get(name)) |id| return id;
+            if (self.dialect != .github) return null;
+            var it = self.labels.?.iterator();
+            while (it.next()) |e| if (std.ascii.eqlIgnoreCase(e.key_ptr.*, name)) {
+                return e.value_ptr.*;
+            };
+            return null;
         }
 
         /// GitHub's GraphQL `editor` of the body and the comments; Gitea
@@ -422,7 +440,10 @@ pub fn Rest(comptime T: type) type {
                 var obj: std.json.ObjectMap = .empty;
                 try obj.put(arena, "query", .{ .string = hidden_query });
                 try obj.put(arena, "variables", .{ .object = vars });
-                const r = try self.send(arena, .POST, "graphql", .{ .object = obj });
+                // A read: not from the write budget.
+                const query: Value = .{ .object = obj };
+                const payload = try std.json.Stringify.valueAlloc(arena, query, .{});
+                const r = try self.sendRequest(arena, .POST, "graphql", payload);
                 const v = try self.parse(arena, "graphql", r.body);
                 const page = field(field(field(v, "data"), "repository"), "issues") orelse
                     return self.fail(error.BadResponse, "graphql: no issues", .{});
@@ -1053,10 +1074,7 @@ pub fn Rest(comptime T: type) type {
             reason: ?[]const u8,
         ) Error!void {
             const t = try self.path(arena, "/issues/{d}/lock", .{number});
-            if (!on) {
-                _ = try self.send(arena, .DELETE, t, null);
-                return;
-            }
+            if (!on) return self.lockSent(self.send(arena, .DELETE, t, null));
             var obj: std.json.ObjectMap = .empty;
             if (reason) |r| switch (self.dialect) {
                 .github => for (github_lock_reasons) |ok| {
@@ -1067,7 +1085,16 @@ pub fn Rest(comptime T: type) type {
                 },
                 .gitea => try obj.put(arena, "reason", .{ .string = r }),
             };
-            _ = try self.send(arena, .PUT, t, .{ .object = obj });
+            return self.lockSent(self.send(arena, .PUT, t, .{ .object = obj }));
+        }
+
+        /// Forgejo answers 409 to locking a locked issue, or unlocking an
+        /// unlocked one: it is that way already.
+        fn lockSent(self: *const Self, sent: Error!contract.Response) Error!void {
+            _ = sent catch |err| {
+                if (err == error.BadResponse and self.status == 409) return;
+                return err;
+            };
         }
 
         fn decodeUser(self: *Self, target: []const u8, v: ?Value) Error!contract.User {
@@ -1844,6 +1871,56 @@ test "locks and hidden comments: GitHub's reasons, Forgejo's own, minimized by G
     const last = t.bodies.items[t.bodies.items.len - 1];
     try testing.expect(std.mem.find(u8, last, "\"reason\":\"spam\"") != null);
     try testing.expectEqual(@as(usize, 0), (try fj.hidden(arena)).len);
+}
+
+test "lock: Forgejo's 409 is done; hidden comments take no write" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: FixtureTransport = .{ .answers = &.{
+        .{ .target = "PUT repos/o/r/issues/5/lock", .response = .{ .status = 409, .body = "" } },
+        .{ .target = "DELETE repos/o/r/issues/6/lock", .response = .{ .status = 409, .body = "" } },
+        .{ .target = "PUT repos/o/r/issues/7/lock", .response = .{ .status = 500, .body = "" } },
+        .{ .target = "POST graphql", .response = .{
+            .status = 200,
+            .body = "{\"data\": {\"repository\": {\"issues\": {" ++
+                "\"pageInfo\": {\"hasNextPage\": false, \"endCursor\": null}," ++
+                " \"nodes\": []}}}}",
+        } },
+    } };
+    var fj = Rest(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
+    try fj.lock(arena, 5, true, null);
+    try fj.lock(arena, 6, false, null);
+    try testing.expectError(error.BadResponse, fj.lock(arena, 7, true, null));
+    var gh = Rest(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
+    var budget: contract.WriteBudget = .{ .limit = 0 };
+    gh.setWriteBudget(&budget);
+    try testing.expectEqual(@as(usize, 0), (try gh.hidden(arena)).len);
+}
+
+test "labels: GitHub's names ignore case, so `Bug` is its `bug`; Gitea's don't" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: FixtureTransport = .{ .answers = &.{
+        .{ .target = "repos/o/r/labels?per_page=100", .response = .{
+            .status = 200,
+            .body = "[{\"name\": \"bug\", \"id\": 5}]",
+        } },
+        .{ .target = "PATCH repos/o/r/issues/9", .response = .{
+            .status = 200,
+            .body = "{\"number\": 9, \"id\": 90, \"title\": \"x\"}",
+        } },
+    } };
+    var gh = Rest(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
+    _ = try gh.editIssue(arena, 9, .{ .labels = &.{"Bug"} });
+    for (t.requests.items) |r| try testing.expect(!std.mem.startsWith(u8, r, "POST"));
+    try testing.expectEqual(@as(?u64, null), blk: {
+        var fj = Rest(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
+        fj.labels = .empty;
+        try fj.labels.?.put(arena, "bug", 5);
+        break :blk fj.labelId("Bug");
+    });
 }
 
 test "images: Gitea's issue assets, none on GitHub" {

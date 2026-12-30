@@ -10,14 +10,14 @@ const store_mod = @import("store.zig");
 const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
 const modal = @import("modal.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const timeline_view = @import("timeline_view.zig");
 const timeline_edit = @import("timeline_edit.zig");
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const mirror_setup = @import("mirror_setup.zig");
 const user_state = @import("user_state.zig");
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const App = @import("app.zig").App;
 
 const core = issuez.format.core;
@@ -1167,7 +1167,7 @@ test "milestones: M picks one to filter by; y syncs or says why not" {
     try testing.expect(std.mem.startsWith(u8, menu.options[0].label, "v1.0  0/1 done"));
     try h.press(K.enter, .{});
     try testing.expect(h.app.state.modal == null);
-    try testing.expectEqualStrings("m:v1.0", h.app.state.search.text());
+    try testing.expectEqualStrings("m:=v1.0", h.app.state.search.text());
     try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
 
     // "No milestone" filters by none.
@@ -1176,6 +1176,37 @@ test "milestones: M picks one to filter by; y syncs or says why not" {
     try h.press(K.enter, .{});
     try testing.expectEqualStrings("m:", h.app.state.search.text());
     try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+
+    // A name with a blank goes in whole, not by its first word, and only
+    // that one: not "2026 Q4 hotfix", which has it too.
+    const q3 = try h.app.store.createMilestone(.{ .name = "2026 Q3" });
+    const q4 = try h.app.store.createMilestone(.{ .name = "2026 Q4" });
+    const hotfix = try h.app.store.createMilestone(.{ .name = "2026 Q4 hotfix" });
+    // A quote in it: escaped.
+    const quoted = try h.app.store.createMilestone(.{ .name = "Say \"hi\" \\o/" });
+    _ = try h.app.store.create(.{ .title = "Third", .milestone_id = q3.slice() });
+    _ = try h.app.store.create(.{ .title = "Fourth", .milestone_id = q4.slice() });
+    _ = try h.app.store.create(.{ .title = "Hotfix", .milestone_id = hotfix.slice() });
+    _ = try h.app.store.create(.{ .title = "Greeting", .milestone_id = quoted.slice() });
+    try h.draw();
+    const pick = struct {
+        fn pick(hh: *Harness, label: []const u8) !void {
+            try hh.press('M', .{});
+            for (hh.app.state.modal.?.menu.options) |o| {
+                if (std.mem.startsWith(u8, o.label, label)) break;
+                try hh.press(K.down, .{});
+            }
+            try hh.press(K.enter, .{});
+        }
+    }.pick;
+    try pick(h, "2026 Q4  ");
+    try testing.expectEqualStrings("m:=\"2026 Q4\"", h.app.state.search.text());
+    try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+    try testing.expect(h.shows("Fourth"));
+    try pick(h, "Say");
+    try testing.expectEqualStrings("m:=\"Say \\\"hi\\\" \\\\o/\"", h.app.state.search.text());
+    try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+    try testing.expect(h.shows("Greeting"));
 
     try h.press('y', .{});
     try testing.expect(std.mem.startsWith(u8, h.app.state.status(), "no remote: add one"));
@@ -1617,9 +1648,9 @@ test "sort then by a second key: by day, each key in its own order" {
     try expectRows(h, &.{ "New high", "New none", "Old high", "New low", "Old low" });
     const rows = h.app.state.list.rows;
     const cq = h.app.state.currentQuery();
-    try testing.expect(filter.sameGroup(h.snap(), cq, rows[0].issue, rows[1].issue));
-    try testing.expect(!filter.sameGroup(h.snap(), cq, rows[1].issue, rows[2].issue));
-    try testing.expect(filter.sameGroup(h.snap(), cq, rows[2].issue, rows[4].issue));
+    try testing.expect(filter.sameGroup(h.snap().source(), cq, rows[0].issue, rows[1].issue));
+    try testing.expect(!filter.sameGroup(h.snap().source(), cq, rows[1].issue, rows[2].issue));
+    try testing.expect(filter.sameGroup(h.snap().source(), cq, rows[2].issue, rows[4].issue));
     h.app.state.utc_offset_s = 0;
 
     // A key without equal issues leaves nothing to `then`.
@@ -2102,10 +2133,17 @@ test "detail: the milestone menu links by ID, inherits and clears" {
     const h = try Harness.create();
     defer h.destroy();
     const st = &h.app.store;
-    // Two milestones named alike: the completed one isn't offered.
+    // Two milestones named alike (as two clones merged bring them): the
+    // completed one isn't offered.
     const old = try st.createMilestone(.{ .name = "v1" });
     try st.editMilestone(old.slice(), .{ .status = .completed });
-    const v1 = try st.createMilestone(.{ .name = "v1", .due = .parse("2026-12-01") });
+    const cat = issuez.Catalog(GitSim).fromRepo(issuez.Repo(GitSim).init(&h.sim));
+    const v1: store_mod.Id = .of((try cat.create(h.arena_state.allocator(), .{
+        .name = "v1",
+        .due = .parse("2026-12-01"),
+        .allow_taken_name = true,
+    }, .{})).id);
+    try st.reload();
     const parent = try st.create(.{ .title = "Parent", .milestone_id = v1.slice() });
     _ = try st.create(.{ .title = "Child", .parent = parent.slice() });
     try h.draw();
@@ -2277,6 +2315,20 @@ test "milestones view: rename, due date, retire, reopen" {
     try h.press('s', .{ .ctrl = true });
     try testing.expect(h.snap().milestones[0].due == null);
     try testing.expectEqualStrings("For the release.", h.snap().milestones[0].description);
+}
+
+test "milestones view: a name another milestone has is refused, and says so" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.createMilestone(.{ .name = "v1" });
+    _ = try h.app.store.createMilestone(.{ .name = "v2" });
+    try h.press('3', .{});
+    try h.press('n', .{});
+    try h.typeText("v1");
+    try h.press(K.enter, .{});
+    try h.draw();
+    try testing.expect(h.shows("has that name already"));
+    try testing.expectEqual(@as(usize, 2), h.snap().milestones.len);
 }
 
 test "milestones view: b and B make a milestone wait for another and stop" {
@@ -4703,6 +4755,7 @@ test "custom views: saved from a default view, on their key, kept apart from it"
     try testing.expect(h.shows("5  free"));
     try h.press(K.enter, .{});
     try testing.expect(s.modal == null);
+    try testing.expect(h.shows("view UI work saved: 5 shows it, F shares it"));
     try testing.expectEqual(@as(u32, 1), Fake.saves);
     try testing.expectEqualStrings("UI work", Fake.last[0].?.name);
     try testing.expectEqualStrings("label:ui", Fake.last[0].?.filter);
@@ -5503,7 +5556,7 @@ test "views: the repository's from .gitissuez, beside your own, read-only" {
     _ = try custom_view.load(&h.app.state, &.{.{ .name = "own", .key = 8 }});
     h.app.loadTeamViews();
     try h.draw();
-    try testing.expect(h.shows("7 ⌂ bugs"));
+    try testing.expect(h.shows("7 bugs ⌂"));
     try testing.expect(h.shows("8 own"));
     try testing.expect(!h.shows("mine"));
     // Not written to the state file.
@@ -5512,6 +5565,705 @@ test "views: the repository's from .gitissuez, beside your own, read-only" {
     try h.press('7', .{});
     try testing.expect(h.app.state.custom.? == custom_view.slotOf('7').?);
     try h.click(.{ .command = .delete_view });
-    try testing.expect(h.shows("bugs is the repository's view: change it in .gitissuez"));
+    try testing.expect(h.shows("bugs is the repository's view: F removes it from .gitissuez"));
     try testing.expect(h.app.state.views[custom_view.slotOf('7').?] != null);
+}
+
+test "views: F shares yours in .gitissuez, updates it and takes it out again" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "# ours\n[view \"team\"]\n\tkey = 7\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    // Two by one name: each its own row.
+    _ = try custom_view.load(s, &.{
+        .{ .name = "mine", .key = 5, .view = "board", .filter = "label:ui", .sort = "rank" },
+        .{ .name = "mine", .key = 6, .filter = "label:docs", .sort = "updated" },
+    });
+    h.app.loadTeamViews();
+    try h.draw();
+    // On a view of yours, F has it selected: ⏎ shares it.
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try testing.expect(h.shows("⌂ team  shared"));
+    try testing.expect(h.shows("5 mine  yours only"));
+    try h.press('d', .{});
+    try testing.expect(h.shows("mine isn't in .gitissuez"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view mine is in .gitissuez: commit it to share it"));
+    // Moved: the file has it, on its tab here; yours on 5 is gone, and your
+    // other one by that name hides the file's.
+    try testing.expect(s.views[0] == null);
+    try testing.expect(!h.shows("5 mine"));
+    try testing.expect(h.shows("6 mine  shared, but yours differs"));
+    const team = "# ours\n[view \"team\"]\n\tkey = 7\n\tfilter = label:bug\n";
+    const shared = team ++ "\n[view \"mine\"]\n\tview = board\n\tkey = 5\n" ++
+        "\tfilter = label:ui\n";
+    try testing.expectEqualStrings(shared, h.sim.readFile(".gitissuez").?);
+    // d takes it out, asked; yours stays.
+    s.modal.?.mirror_setup.select(.{ .view = .{ .name = "mine", .slot = 1 } });
+    try h.press('d', .{});
+    try testing.expect(h.shows("Remove the view mine from .gitissuez?"));
+    try testing.expect(h.shows("Yours stays, on 6."));
+    s.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("removed the view mine from .gitissuez"));
+    try testing.expect(std.mem.find(u8, h.sim.readFile(".gitissuez").?, "mine") == null);
+    try h.press(K.escape, .{});
+
+    // One shared, not yours: ⏎ writes nothing, d takes it from here too.
+    try h.press('7', .{});
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("team is shared already"));
+    try h.press('d', .{});
+    try testing.expect(h.shows("It goes here now."));
+    s.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expect(s.custom == null);
+    try testing.expect(s.views[custom_view.slotOf('7').?] == null);
+}
+
+test "views: sharing again keeps the tab .gitissuez pins; yours moves there, still shown" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"bugs\"]\n\tkey = 9\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try custom_view.load(s, &.{.{ .name = "bugs", .key = 5, .filter = "label:crash" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try testing.expect(h.shows("5 bugs  shared, but yours differs"));
+    try h.press(K.enter, .{});
+    const text = h.sim.readFile(".gitissuez").?;
+    try testing.expect(std.mem.find(u8, text, "key = 9") != null);
+    try testing.expect(std.mem.find(u8, text, "filter = label:crash") != null);
+    try testing.expect(std.mem.find(u8, text, "label:bug") == null);
+    // Yours is gone, the file's on 9 and shown; the state file has none.
+    try testing.expect(h.shows("⌂ bugs  shared"));
+    try testing.expect(s.views[0] == null);
+    try testing.expectEqual(custom_view.slotOf('9'), s.custom);
+    try testing.expectEqualStrings("label:crash", s.search.text());
+    const saved = try custom_view.toSaved(s, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 0), saved.len);
+    try h.press(K.escape, .{});
+    try h.draw();
+    try testing.expect(h.shows("9 bugs ⌂"));
+}
+
+test "views: yours, as .gitissuez has it but for the key, is a copy: hidden, kept, back later" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n" ++
+            "[view \"b\"]\n\tkey = 9\n\tfilter = label:b\n",
+    }} });
+    defer h.destroy();
+    var mem: MemoryStore = .{ .arena = .init(testing.allocator) };
+    defer mem.arena.deinit();
+    h.app.views_store = mem.store();
+    const s = &h.app.state;
+    // a: a copy on 5, left by sharing it before; b: yours, another filter.
+    _ = try custom_view.load(s, &.{
+        .{ .name = "a", .key = 5, .filter = "label:a" },
+        .{ .name = "b", .key = 6, .filter = "label:mine" },
+    });
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(s.views[0] == null);
+    try testing.expect(h.shows("8 a ⌂"));
+    // b differs: yours wins, and F says so.
+    try testing.expect(h.shows("6 b"));
+    try testing.expect(s.views[custom_view.slotOf('9').?] == null);
+    // The copy is kept: written with yours, on its key, and reading the
+    // file wrote nothing.
+    const saved = try custom_view.toSaved(s, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqualStrings("a", saved[1].name);
+    try testing.expectEqual(@as(?u8, 5), saved[1].key);
+    try testing.expectEqual(0, user_state.viewsOf(mem.state, "/repo/.git").len);
+    try h.press('F', .{});
+    try testing.expect(h.shows("6 b  shared, but yours differs"));
+    try h.press(K.escape, .{});
+    // The file without a (another branch, the share undone): yours is back.
+    const without_a = "[view \"b\"]\n\tkey = 9\n";
+    _ = try h.sim.writeRepoFile(h.arena_state.allocator(), ".gitissuez", without_a);
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expectEqualStrings("a", s.views[0].?.name);
+    try testing.expect(!s.views[0].?.shared);
+    try testing.expect(h.shows("5 a"));
+}
+
+test "views: a copy whose key the file pins is taken: the file's takes the copy's place" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"bugs\"]\n\tkey = 5\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try custom_view.load(s, &.{
+        .{ .name = "other", .key = 5, .filter = "label:x" },
+        .{ .name = "bugs", .key = 6, .filter = "label:bug" },
+    });
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(h.shows("5 other"));
+    try testing.expect(h.shows("6 bugs ⌂"));
+    const saved = try custom_view.toSaved(s, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 2), saved.len);
+}
+
+test "views: sharing writes no key another view of .gitissuez pins; both show" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"x\"]\n\tkey = 5\n\tfilter = label:x\n",
+    }} });
+    defer h.destroy();
+    var mem: MemoryStore = .{ .arena = .init(testing.allocator) };
+    defer mem.arena.deinit();
+    h.app.views_store = mem.store();
+    const s = &h.app.state;
+    // Yours on 5: x, pinned there, waits.
+    _ = try custom_view.load(s, &.{.{ .name = "mine", .key = 5, .filter = "label:mine" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(!h.shows("x ⌂"));
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view mine is in .gitissuez: commit it to share it"));
+    const text = h.sim.readFile(".gitissuez").?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "key = 5"));
+    try h.press(K.escape, .{});
+    try h.draw();
+    // x on its key, mine on a free one, shown still; yours gone, written so.
+    try testing.expect(h.shows("5 x ⌂"));
+    try testing.expect(h.shows("6 mine ⌂"));
+    try testing.expectEqual(custom_view.slotOf('6'), s.custom);
+    try testing.expectEqual(0, user_state.viewsOf(mem.state, "/repo/.git").len);
+}
+
+test "views: a copy waits while .gitissuez has the view, changed or not; pinned ones get theirs" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"x\"]\n\tkey = 5\n\tfilter = label:x\n" ++
+            "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    const arena = h.arena_state.allocator();
+    // A copy of a on 5, where x is pinned: x gets 5 all the same, each time.
+    _ = try custom_view.load(s, &.{.{ .name = "a", .key = 5, .filter = "label:a" }});
+    for (0..2) |_| {
+        h.app.loadTeamViews();
+        try h.draw();
+        try testing.expect(h.shows("5 x ⌂"));
+        try testing.expect(h.shows("8 a ⌂"));
+    }
+    // A teammate changes a: the file's, changed, shows; the copy waits.
+    const changed = "[view \"x\"]\n\tkey = 5\n\tfilter = label:x\n" ++
+        "[view \"a\"]\n\tkey = 8\n\tfilter = label:aa\n";
+    _ = try h.sim.writeRepoFile(arena, ".gitissuez", changed);
+    h.app.loadTeamViews();
+    try testing.expectEqualStrings("label:aa", s.views[custom_view.slotOf('8').?].?.filter);
+    try testing.expectEqual(@as(usize, 1), s.view_copies.items.len);
+}
+
+test "views: a copy is written on a key of its own, and back on a free one" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    const arena = h.arena_state.allocator();
+    _ = try custom_view.load(s, &.{.{ .name = "a", .key = 5, .filter = "label:a" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    // z saved on 5, the copy's key, while it waits.
+    try custom_view.save(s, 0, "z");
+    const saved = try custom_view.toSaved(s, arena);
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqual(@as(?u8, 5), saved[0].key);
+    try testing.expectEqual(@as(?u8, 6), saved[1].key);
+    // Read back, without a in the file: both there. The strings are the
+    // views', which load frees.
+    const back = try arena.dupe(custom_view.Saved, saved);
+    for (back) |*b| {
+        b.name = try arena.dupe(u8, b.name);
+        b.filter = try arena.dupe(u8, b.filter);
+    }
+    _ = try custom_view.load(s, back);
+    _ = try h.sim.writeRepoFile(arena, ".gitissuez", "");
+    h.app.loadTeamViews();
+    try testing.expectEqualStrings("z", s.views[0].?.name);
+    try testing.expectEqualStrings("a", s.views[1].?.name);
+}
+
+test "views: an edited shared view shared again: the copy by its name goes with it" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try custom_view.load(s, &.{.{ .name = "a", .key = 5, .filter = "label:a" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    // a on 8, its filter changed, saved there as yours, then shared.
+    try h.press('8', .{});
+    try h.press('/', .{});
+    try h.typeText("a");
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("label:aa", s.search.text());
+    try custom_view.save(s, custom_view.slotOf('8').?, "a");
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view a is in .gitissuez: commit it to share it"));
+    try testing.expectEqual(@as(usize, 0), s.view_copies.items.len);
+    try testing.expect(s.views[0] == null);
+    try testing.expectEqual(custom_view.slotOf('8'), s.custom);
+    try testing.expectEqualStrings("label:aa", s.views[custom_view.slotOf('8').?].?.filter);
+    try testing.expect(std.mem.find(u8, h.sim.readFile(".gitissuez").?, "label:aa") != null);
+}
+
+test "views: one .gitissuez leaves unpinned takes no tab a later one pins" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"loose\"]\n\tfilter = label:a\n" ++
+            "[view \"pinned\"]\n\tkey = 5\n\tfilter = label:b\n",
+    }} });
+    defer h.destroy();
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(h.shows("5 pinned ⌂"));
+    try testing.expect(h.shows("6 loose ⌂"));
+}
+
+test "views: a shared one stays shown when .gitissuez is read again, while it is there" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tfilter = label:a\n[view \"bugs\"]\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try h.app.store.create(.{ .title = "Alpha", .labels = &.{"bug"} });
+    h.app.loadTeamViews();
+    try h.draw();
+    try h.press('/', .{});
+    try h.typeText("own");
+    try h.press(K.enter, .{});
+    // The focus back: the same view, its sort as changed here, the issue open.
+    try h.press('6', .{});
+    try h.press('S', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.detail, s.view);
+    h.app.changedElsewhere(true);
+    try testing.expectEqual(ui.View.detail, s.view);
+    try h.press(K.escape, .{});
+    try testing.expectEqual(@as(?u8, 1), s.custom);
+    try testing.expectEqualStrings("label:bug", s.search.text());
+    try testing.expect(s.query.reverse);
+    // `a` out of the file, by F: bugs moves to 5, still shown.
+    try h.press('F', .{});
+    s.modal.?.mirror_setup.select(.{ .view = .{ .name = "a", .slot = null } });
+    try h.press('d', .{});
+    s.modal.?.confirm.selected = 1;
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(?u8, 0), s.custom);
+    try testing.expectEqualStrings("bugs", s.views[0].?.name);
+    try testing.expectEqualStrings("label:bug", s.search.text());
+    try testing.expect(s.query.reverse);
+    try h.press(K.escape, .{});
+    // On another of the four views now: that isn't the one shown.
+    const rc = issuez.repo_config;
+    const a = h.arena_state.allocator();
+    const board = try rc.viewEdits(a, .{ .name = "bugs", .shows = rc.viewDefaults(.board) });
+    try rc.editFile(@TypeOf(h.app.store.backend.*), a, h.app.store.backend, board);
+    h.app.changedElsewhere(true);
+    try testing.expect(s.custom == null);
+    try testing.expectEqual(ui.View.list, s.view);
+    // The list has its own filter and sort back.
+    try testing.expectEqualStrings("own", s.search.text());
+    try testing.expect(!s.query.reverse);
+}
+
+test "filter: a value no term has is said, in each view of issues; such a view isn't shared" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "sync: Alpha", .labels = &.{"bug"} });
+    for ("124") |tab| {
+        try h.press(tab, .{});
+        try h.press('/', .{});
+        try h.typeText("is:overdue");
+        try h.press(K.enter, .{});
+        try testing.expect(h.shows("filter: unknown is:overdue, try blocked"));
+        try h.press('/', .{});
+        // Cleared, then out of the box.
+        try h.press(K.escape, .{});
+        try h.press(K.escape, .{});
+        try testing.expect(!h.shows("filter: unknown"));
+    }
+    // A word with a colon is a word.
+    try h.press('1', .{});
+    try h.press('/', .{});
+    try h.typeText("sync: label:bug");
+    try h.press(K.enter, .{});
+    try testing.expect(!h.shows("filter: unknown"));
+    try testing.expectEqual(@as(usize, 1), h.app.state.list.rows.len);
+    _ = try custom_view.load(&h.app.state, &.{.{ .name = "late", .key = 5, .filter = "p:hgih" }});
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view late isn't shared, its filter: unknown priority:hgih"));
+    try testing.expect(h.sim.readFile(".gitissuez") == null);
+}
+
+test "filter: a likely typo is hinted at once the filter is typed, not a value yet unused" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    _ = try st.create(.{ .title = "sync: Alpha", .labels = &.{ "bug", "needs info" } });
+    const gone = try st.create(.{ .title = "Gone", .labels = &.{"wontfix"} });
+    _ = try st.repo().setDeleted(h.arena_state.allocator(), gone.slice(), .{}, .{});
+    try st.reload();
+    _ = try st.createMilestone(.{ .name = "v1" });
+    try h.draw();
+    var buf: [filter.problem_max]u8 = undefined;
+    const src = h.snap().source();
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "label:bgu", "no issue has label:bgu, did you mean label:bug?" },
+        .{ "sync: -l:BUGS", "no issue has label:BUGS, did you mean label:bug?" },
+        .{ "labl:bug", "no issue has labl:bug, did you mean label:bug?" },
+        .{ "isa:blocked", "no issue has isa:blocked, did you mean is:blocked?" },
+        .{ "@ada", "no issue has assignee:ada" },
+        .{ "m:v2", "no issue has milestone:v2, did you mean milestone:v1?" },
+        .{ "w:reviw", "no issue has workflow:reviw, did you mean workflow:review?" },
+        .{ "s:opne", "no issue has state:opne, did you mean state:open?" },
+        // Only on a deleted issue; a label with a space, quoted.
+        .{ "label:wontfix", "no issue has label:wontfix" },
+        .{
+            "label:needs-info",
+            "no issue has label:needs-info, did you mean label:\"needs info\"?",
+        },
+        .{
+            "l:\"neds info\"",
+            "no issue has label:\"neds info\", did you mean label:\"needs info\"?",
+        },
+        .{ "m:=v2", "no issue has milestone:=v2, did you mean milestone:=v1?" },
+        // There, though no issue has it; what is none now; words.
+        .{ "m:v1 w:review s:closed is:conflict p:high label: @", null },
+        .{ "sync: label:BUG in:progress https://x zeta", null },
+    };
+    for (cases) |case| {
+        const got = filter.hint(&buf, src, case[0]);
+        if (case[1]) |want| {
+            try testing.expectEqualStrings(want, got orelse "none");
+        } else try testing.expectEqualStrings("none", got orelse "none");
+    }
+
+    // After ⏎, once; not while it is typed.
+    try h.press('/', .{});
+    try h.typeText("label:bgu");
+    try testing.expect(!h.shows("did you mean"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("filter: no issue has label:bgu, did you mean label:bug?"));
+    try h.press('j', .{});
+    try testing.expect(!h.shows("did you mean"));
+    // A saved view says so when it opens.
+    _ = try custom_view.load(&h.app.state, &.{.{ .name = "x", .key = 5, .filter = "labl:bug" }});
+    try h.press('5', .{});
+    try testing.expect(h.shows("filter: no issue has labl:bug, did you mean label:bug?"));
+    // The milestones view's keys.
+    try h.press('3', .{});
+    try h.press('/', .{});
+    try h.typeText("si:empty");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("filter: no milestone has si:empty, did you mean is:empty?"));
+}
+
+/// The filter's completions shown, their texts space-separated.
+fn completions(h: *Harness) ![]const u8 {
+    const a = h.arena_state.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (h.app.state.completion.items, 0..) |it, n| {
+        if (n > 0) try out.append(a, ' ');
+        try out.appendSlice(a, it.text);
+    }
+    return out.items;
+}
+
+test "filter completion: the dropdown, Tab puts the item in, Enter filters" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Login", .labels = &.{ "bug", "ui" } });
+    _ = try h.app.store.create(.{ .title = "Crash", .labels = &.{"bug"} });
+    _ = try h.app.store.create(.{ .title = "Docs", .labels = &.{"rebuild"} });
+    try h.draw();
+    const s = &h.app.state;
+
+    // None for an empty filter: Escape and Tab do what they did.
+    try h.press('/', .{});
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+    try h.press(K.escape, .{});
+    try testing.expect(!s.search_focused);
+    // ctrl+n opens it there: the keys.
+    try h.press('/', .{});
+    try h.press('n', .{ .ctrl = true });
+    try testing.expectEqualStrings("label:", s.completion.items[0].text);
+    try testing.expect(h.shows("milestone:"));
+    try h.typeText("l:bu");
+    try testing.expectEqualStrings("label:bug label:rebuild", try completions(h));
+    // The best first, its typed characters highlighted, kind and detail on the right.
+    const at = h.posOf(" bug").?;
+    try testing.expectEqual(@as(u16, 2), at.y);
+    const b = h.screen.readCell(at.x + 1, at.y).?;
+    try testing.expect(b.style.bold);
+    try testing.expect(h.shows("label  2 issues"));
+    // A narrow terminal: the rows clipped to it, not wrapped.
+    var narrow = h.win();
+    narrow.width = 30;
+    h.screen.clear();
+    try h.app.draw(narrow, @divFloor(h.now_ms, 1000));
+    var rows: usize = 0;
+    for (s.hits.items.items) |x| if (x.target == .completion) {
+        rows += 1;
+        try testing.expect(x.x + x.w <= 30 and x.h == 1);
+    };
+    try testing.expectEqual(@as(usize, 2), rows);
+    try h.draw();
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("label:bug ", s.search.text());
+    try testing.expectEqual(@as(u32, 10), s.search.cursor);
+    // After a whole term: nothing until the next is typed, and Tab leaves.
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+    try h.press(K.tab, .{});
+    try testing.expect(!s.search_focused);
+    try testing.expectEqualStrings("label:bug ", s.search.text());
+    try h.press('/', .{});
+    // Enter on a highlighted item takes it; then Enter filters.
+    try h.typeText("ui");
+    try h.press(K.down, .{});
+    try h.press(K.enter, .{});
+    try testing.expect(s.search_focused);
+    try testing.expectEqualStrings("label:bug label:ui ", s.search.text());
+    try h.press(K.enter, .{});
+    try testing.expect(!s.search_focused);
+    try testing.expectEqual(@as(usize, 1), s.list.rows.len);
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+}
+
+test "filter completion: arrows, negation, a key, a click" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Login", .labels = &.{ "bug", "ui" } });
+    _ = try h.app.store.create(.{ .title = "Docs", .labels = &.{"rebuild"} });
+    try h.draw();
+    const s = &h.app.state;
+    try h.press('/', .{});
+    try h.typeText("-bu");
+    try testing.expectEqualStrings("-label:bug -label:rebuild", try completions(h));
+    try h.press(K.down, .{});
+    try h.press('n', .{ .ctrl = true });
+    try h.press(K.down, .{});
+    try testing.expectEqual(@as(?u8, 1), s.completion_sel);
+    try h.press('p', .{ .ctrl = true });
+    try h.press(K.up, .{});
+    try testing.expectEqual(@as(?u8, null), s.completion_sel);
+    try h.press(K.up, .{});
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("-label:rebuild ", s.search.text());
+    try testing.expectEqual(@as(usize, 1), s.list.rows.len);
+    // A key goes in without a blank: its value comes next.
+    try h.typeText("mi");
+    try testing.expectEqualStrings("milestone:", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("-label:rebuild milestone:", s.search.text());
+    // In the middle: the term at the cursor, the rest kept.
+    try s.search.set(testing.allocator, "-label:u milestone:");
+    s.search.cursor = 8;
+    try h.draw();
+    try testing.expectEqualStrings("-label:ui", s.completion.items[0].text);
+    try h.click(.{ .completion = 0 });
+    try testing.expect(s.search_focused);
+    try testing.expectEqualStrings("-label:ui milestone:", s.search.text());
+    try testing.expectEqual(@as(u32, 10), s.search.cursor);
+}
+
+test "filter completion: Escape closes the dropdown, then clears, then leaves" {
+    const h = try Harness.create();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Login", .labels = &.{"bug"} });
+    try h.draw();
+    const s = &h.app.state;
+    try h.press('/', .{});
+    try h.typeText("bu");
+    try testing.expect(h.shows("label  1 issue"));
+    try h.press(K.escape, .{});
+    try testing.expect(!h.shows("label  1 issue"));
+    try testing.expect(s.search_focused);
+    try testing.expectEqualStrings("bu", s.search.text());
+    // Closed, ↓ leaves the box as before.
+    try h.press(K.down, .{});
+    try testing.expect(!s.search_focused);
+    try h.press('/', .{});
+    try testing.expect(h.shows("label  1 issue"));
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    try testing.expectEqualStrings("", s.search.text());
+    try testing.expect(s.search_focused);
+    try h.press(K.escape, .{});
+    try testing.expect(!s.search_focused);
+    // Nothing to offer, no dropdown: Escape clears at once.
+    try h.press('/', .{});
+    try h.typeText("zzz");
+    try testing.expectEqual(@as(usize, 0), s.completion.items.len);
+    try h.press(K.escape, .{});
+    try testing.expectEqualStrings("", s.search.text());
+}
+
+test "filter completion: the board, an issue's milestone view, the milestones view" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const v1 = try st.createMilestone(.{ .name = "v1.0", .due = .parse("2023-11-02") });
+    _ = try st.createMilestone(.{ .name = "2026 Q4" });
+    const id = try st.create(.{ .title = "Login", .labels = &.{"bug"} });
+    try st.edit(id.slice(), .{ .milestone = .linked(v1.slice()) });
+    try h.draw();
+    const s = &h.app.state;
+
+    try h.press('2', .{});
+    try h.press('/', .{});
+    try h.typeText("m:v");
+    try testing.expectEqualStrings("milestone:v1.0", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("milestone:v1.0 ", s.bd_search.text());
+    try h.press(K.enter, .{});
+
+    try h.press('3', .{});
+    try h.press('/', .{});
+    try h.typeText("is:ov");
+    try testing.expectEqualStrings("is:overdue", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("is:overdue ", s.ms_search.text());
+    try h.typeText("q4");
+    try testing.expectEqualStrings("\"2026 Q4\"", s.completion.items[0].text);
+    try testing.expect(h.shows("2026 Q4"));
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+
+    s.openMilestone(.{ .id = v1 });
+    try h.draw();
+    try h.press('/', .{});
+    try h.typeText("l:");
+    try testing.expectEqualStrings("label:bug", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("label:bug ", s.mv_search.text());
+}
+
+test "filter completion: a milestone with a blank goes in whole, quoted, and filters" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const launch = try st.createMilestone(.{ .name = "v1.0 Launch" });
+    _ = try st.createMilestone(.{ .name = "v1.1 Sharing" });
+    _ = try st.create(.{ .title = "Work", .milestone_id = launch.slice() });
+    _ = try st.create(.{ .title = "Other" });
+    try h.draw();
+    const s = &h.app.state;
+    try h.press('/', .{});
+    try h.typeText("m:v1");
+    try testing.expectEqualStrings("milestone:\"v1.0 Launch\"", s.completion.items[0].text);
+    try h.press(K.tab, .{});
+    try testing.expectEqualStrings("milestone:\"v1.0 Launch\" ", s.search.text());
+    try h.press(K.enter, .{});
+    try testing.expectEqual(@as(usize, 1), s.list.rows.len);
+    try testing.expect(h.shows("Work"));
+}
+
+test "sub-issues done of all: at the right of the list's title, the board card's top right" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const epic = try st.create(.{ .title = "Epic" });
+    const a = try st.create(.{ .title = "Part a", .parent = epic.slice() });
+    const b = try st.create(.{ .title = "Part b", .parent = epic.slice() });
+    _ = try st.create(.{ .title = "Part c", .parent = epic.slice() });
+    try st.setState(a.slice(), .closed, null);
+    try h.draw();
+
+    // The list: bold, in the accent's color while some are open, right of
+    // the title.
+    const in_list = h.posOf("1/3").?;
+    try testing.expectEqual(h.posOf("Epic").?.y, in_list.y);
+    try testing.expect(in_list.x > h.posOf("Epic").?.x + "Epic".len + 1);
+    const cell = h.cellOf("1/3").?;
+    try testing.expect(cell.style.bold);
+    try testing.expectEqual(ui.palette.accent, cell.style.fg);
+
+    // The board: on the card's first line, after its ID.
+    try h.press('2', .{});
+    try h.draw();
+    const short = issuez.format.uuid.shortId(epic.slice());
+    const on_card = h.posOf("1/3").?;
+    try testing.expectEqual(h.posOf(short).?.y, on_card.y);
+    try testing.expect(on_card.x > h.posOf(short).?.x + short.len);
+    try testing.expect(h.cellOf("1/3").?.style.bold);
+
+    // All done: in `ok`'s color.
+    try st.setState(b.slice(), .closed, null);
+    try st.setState(h.snap().issues[h.byTitle("Part c").?].id, .closed, null);
+    try h.draw();
+    try testing.expectEqual(ui.palette.ok, h.cellOf("3/3").?.style.fg);
+}
+
+test "open and done counts: in the filter bar, of what the filter holds" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    _ = try st.create(.{ .title = "Alpha", .labels = &.{"ui"} });
+    _ = try st.create(.{ .title = "Beta" });
+    const gamma = try st.create(.{ .title = "Gamma", .labels = &.{"ui"} });
+    try st.setState(gamma.slice(), .closed, null);
+    try h.draw();
+    // On the filter bar's row, not the top bar's; done ones counted though
+    // the scope shows open ones.
+    try testing.expectEqual(h.posOf("Sort").?.y, h.posOf("2 open · 1 done").?.y);
+    try h.press('/', .{});
+    try h.typeText("label:ui");
+    try h.draw();
+    try testing.expect(h.shows("1 open · 1 done"));
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    // The board's filter is its own.
+    try h.press('2', .{});
+    try h.draw();
+    try testing.expect(h.shows("2 open · 1 done"));
+}
+
+test "sub-issue counts line up, right-aligned, with the bars before them" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const small = try st.create(.{ .title = "Small" });
+    const big = try st.create(.{ .title = "Big" });
+    for (0..2) |_| _ = try st.create(.{ .title = "s", .parent = small.slice() });
+    for (0..12) |_| _ = try st.create(.{ .title = "b", .parent = big.slice() });
+    try h.draw();
+    for ([_]u21{ '1', '2' }) |view| {
+        try h.press(view, .{});
+        try h.draw();
+        // "0/2" padded to the width of "0/12": their last digits in one
+        // column, and so their bars.
+        const a = h.posOf("0/2").?;
+        const b = h.posOf("0/12").?;
+        try testing.expect(a.y != b.y);
+        try testing.expectEqual(a.x + 3, b.x + 4);
+    }
 }

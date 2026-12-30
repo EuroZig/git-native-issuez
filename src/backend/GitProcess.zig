@@ -1487,7 +1487,10 @@ fn collect(
             else => return error.GitFailed,
         };
         if (mr.reader(0).buffered().len > max_stdout_bytes) return error.OutputTooLong;
-        if (mr.reader(1).buffered().len > max_stderr_bytes) return error.OutputTooLong;
+        // A hook's output goes there too (a pre-push one running a build):
+        // the last of it is kept, git's own words come last.
+        const err_out = mr.reader(1);
+        err_out.toss(err_out.bufferedLen() -| max_stderr_bytes);
     }
     mr.checkAnyError() catch return error.GitFailed;
 
@@ -1517,9 +1520,14 @@ fn runOk(
     return result.stdout;
 }
 
+/// Its end: after a hook's output, git's words. Cut, from a line's start.
 fn keepStderr(gp: *GitProcess, stderr: []const u8) void {
-    const n: u16 = @intCast(@min(stderr.len, max_stderr_kept));
-    @memcpy(gp.last_stderr[0..n], stderr[0..n]);
+    var tail = stderr[stderr.len - @min(stderr.len, max_stderr_kept) ..];
+    if (tail.len < stderr.len) if (std.mem.findScalar(u8, tail, '\n')) |nl| {
+        if (nl + 1 < tail.len) tail = tail[nl + 1 ..];
+    };
+    const n: u16 = @intCast(tail.len);
+    @memcpy(gp.last_stderr[0..n], tail);
     gp.last_stderr_len = n;
 }
 

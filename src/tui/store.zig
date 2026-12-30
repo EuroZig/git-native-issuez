@@ -16,27 +16,8 @@ const Projection = issuez.projection.Projection;
 const Milestone = issuez.milestone.Milestone;
 const core = issuez.format.core;
 
-/// An issue ID kept across reloads. IDs are UUIDs; longer ones (another
-/// tool's refs) are cut, and then simply aren't found again.
-pub const Id = struct {
-    buf: [64]u8 = undefined,
-    len: u8 = 0,
-
-    pub fn of(id: []const u8) Id {
-        var out: Id = .{};
-        out.len = @intCast(@min(id.len, out.buf.len));
-        @memcpy(out.buf[0..out.len], id[0..out.len]);
-        return out;
-    }
-
-    pub fn slice(i: *const Id) []const u8 {
-        return i.buf[0..i.len];
-    }
-
-    pub fn eql(a: *const Id, b: []const u8) bool {
-        return std.mem.eql(u8, a.slice(), b);
-    }
-};
+/// An issue ID kept across reloads.
+pub const Id = issuez.store.Id;
 
 pub const Snapshot = struct {
     /// Not deleted ones too; views leave those out.
@@ -58,6 +39,15 @@ pub const Snapshot = struct {
 
     pub fn isDone(s: *const Snapshot, i: u32) bool {
         return s.proj.isDone(i);
+    }
+
+    /// For the filters.
+    pub fn source(s: *const Snapshot) issuez.filter.Source {
+        return .{
+            .proj = &s.proj,
+            .unpushed = &s.remote.unpushed,
+            .quarantined = &s.remote.quarantined,
+        };
     }
 
     /// The issue whose ID starts with `prefix`. Deleted ones count only
@@ -340,7 +330,9 @@ pub fn Store(comptime B: type) type {
 
         fn readCounts(self: *Self, a: Allocator, name: []const u8, out: *RemoteState) !void {
             const s = issuez.Sync(B).init(self.backend);
-            for (try s.unpushed(a, name)) |u| try out.unpushed.put(a, u.id, u.new);
+            const held = try s.heldBack(a, name);
+            out.unpushed = held.unpushed;
+            out.quarantined = held.quarantined;
             const sender = issuez.mirror.sender;
             if (sender.configured(B, self.backend, a, name) == true) {
                 const cfg = issuez.repo_config.load(B, a, self.backend) catch null;
@@ -352,14 +344,6 @@ pub fn Store(comptime B: type) type {
                 const writes = self.live.repo();
                 const key = try sender.remoteKeyOf(a, name);
                 for (try sender.waiting(B, writes, a, key)) |w| try out.waiting.put(a, w.id, {});
-            }
-            for (issuez.sync.namespaces) |ns| {
-                const prefix = try issuez.sync.recordRef(a, name, .quarantined, ns, "");
-                for (try self.backend.listRefs(a, prefix)) |m| try out.quarantined.put(
-                    a,
-                    m.name[prefix.len..],
-                    {},
-                );
             }
         }
 

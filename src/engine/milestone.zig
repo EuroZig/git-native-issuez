@@ -314,6 +314,10 @@ pub fn Catalog(comptime B: type) type {
             status: fields_fmt.MilestoneStatus = .open,
             /// `X-Blocked-By`: milestones that exist, full UUIDs.
             blocked_by: []const []const u8 = &.{},
+            /// Skips the names rule (`nameTaken`): for a mirror bringing in
+            /// a forge's milestone, where a second one with a name exists
+            /// anyway (`git issue fsck` notes it).
+            allow_taken_name: bool = false,
         };
 
         /// `id` is the full UUID.
@@ -328,6 +332,10 @@ pub fn Catalog(comptime B: type) type {
         ) Error!Created {
             const self = self_in.withOptions(options);
             try checkName(spec.name);
+            if (spec.status != .retired and !spec.allow_taken_name) {
+                if (nameTaken(try self.list(arena), null, spec.name) != null)
+                    return error.MilestoneNameTaken;
+            }
             var tl: std.ArrayList(trailers.Trailer) = .empty;
             try tl.append(arena, .{ .key = "Name", .value = spec.name });
             if (spec.due) |d| {
@@ -407,10 +415,12 @@ pub fn Catalog(comptime B: type) type {
             var tl: std.ArrayList(trailers.Trailer) = .empty;
             var what: std.ArrayList([]const u8) = .empty;
             var expect = spec.expect;
+            var listed: ?[]Milestone = null;
             if (spec.add_blocked_by.len > 0 or spec.remove_blocked_by.len > 0) {
                 // The new set from the milestone as read now; the write
                 // expects that tip, so an edit in between isn't lost.
                 const all = try self.list(arena);
+                listed = all;
                 const current = findIn(all, id) orelse return error.ReferenceNotFound;
                 if (expect) |want| if (!want.eql(current.tip)) return error.VersionMismatch;
                 expect = current.tip;
@@ -454,6 +464,19 @@ pub fn Catalog(comptime B: type) type {
             if (tl.items.len == 0) return error.NothingToEdit;
             for (tl.items) |x| if (x.value.len > limits.max_trailer_value_bytes)
                 return error.TooLong;
+            // A rename, or a retired one back: the name must be free. One
+            // that can't be read is left to the write to refuse.
+            if (spec.name != null or spec.status != null) {
+                const all = listed orelse try self.list(arena);
+                if (findIn(all, id)) |current| {
+                    const name = spec.name orelse current.name;
+                    const status = spec.status orelse current.status;
+                    const joins = status != .retired and
+                        (current.status == .retired or !std.mem.eql(u8, name, current.name));
+                    if (joins and nameTaken(all, id, name) != null)
+                        return error.MilestoneNameTaken;
+                }
+            }
             const given = repo_mod.givenMessage(spec.message);
             const subject = given orelse if (spec.status) |s| switch (s) {
                 .completed => "Complete milestone",
@@ -864,6 +887,21 @@ pub fn blockedIn(all: []const Milestone, m: Milestone) bool {
         if (blocker.status == .open) return true;
     }
     return false;
+}
+
+/// The names rule: no two milestones that aren't retired (open or
+/// completed) have one name, compared byte for byte as `resolve` and
+/// `choose` compare it. A retired one answers to its ID only, so its name
+/// is free. Returns the one other than `self_id` that has `name`. Clones
+/// that each made one, merged, can still bring two (`git issue fsck`
+/// notes them).
+pub fn nameTaken(all: []const Milestone, self_id: ?[]const u8, name: []const u8) ?Milestone {
+    for (all) |m| {
+        if (m.status == .retired or !std.mem.eql(u8, m.name, name)) continue;
+        if (self_id) |me| if (std.mem.eql(u8, m.id, me)) continue;
+        return m;
+    }
+    return null;
 }
 
 pub fn findIn(all: []const Milestone, id: []const u8) ?Milestone {
@@ -1433,6 +1471,43 @@ test "Catalog.choose" {
     _ = try cat.edit(arena, v1_id, .{ .status = .retired }, .{});
     try testing.expect((try cat.choose(arena, .{ .name = "v1" })).refused == .not_open);
     try testing.expect((try cat.choose(arena, .{ .id = "v1" })).refused == .retired_name);
+}
+
+test "names: a second milestone with a name an open or completed one has is refused" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(54);
+    const cat = Catalog(GitSim).fromRepo(repo);
+    const taken = error.MilestoneNameTaken;
+
+    const a = try cat.create(arena, .{ .name = "v1" }, .{});
+    try testing.expectError(taken, cat.create(arena, .{ .name = "v1" }, .{}));
+    try testing.expectError(taken, cat.create(arena, .{ .name = "v1", .status = .completed }, .{}));
+    // Byte for byte, as names are looked up.
+    _ = try cat.create(arena, .{ .name = "V1" }, .{});
+    const b = try cat.create(arena, .{ .name = "v2" }, .{});
+    try testing.expectError(taken, cat.edit(arena, b.id, .{ .name = "v1" }, .{}));
+    // Its own name, and edits that leave the name, are fine.
+    _ = try cat.edit(arena, a.id, .{ .name = "v1", .description = "First." }, .{});
+    // Completed still answers to its name.
+    _ = try complete(cat, arena, a.id);
+    try testing.expectError(taken, cat.create(arena, .{ .name = "v1" }, .{}));
+    // Retired doesn't: the name is free, and a retired one may share it.
+    _ = try cat.edit(arena, a.id, .{ .status = .retired }, .{});
+    const again = try cat.create(arena, .{ .name = "v1" }, .{});
+    _ = try cat.create(arena, .{ .name = "v1", .status = .retired }, .{});
+    // Bringing the old one back would make two.
+    try testing.expectError(taken, cat.edit(arena, a.id, .{ .status = .open }, .{}));
+    try testing.expectError(taken, complete(cat, arena, a.id));
+    _ = try cat.edit(arena, a.id, .{ .status = .open, .name = "v1 (old)" }, .{});
+    // One that exists anyway (a mirror's, or two clones merged) can be
+    // edited, completed and reopened; only a new name is checked.
+    const dup = try cat.create(arena, .{ .name = "v1", .allow_taken_name = true }, .{});
+    _ = try cat.edit(arena, dup.id, .{ .due = .{ .set = day("2027-01-01") } }, .{});
+    _ = try complete(cat, arena, dup.id);
+    _ = try cat.edit(arena, dup.id, .{ .status = .open }, .{});
+    _ = try cat.edit(arena, again.id, .{ .name = "v1.0" }, .{});
+    try testing.expectError(taken, cat.edit(arena, again.id, .{ .name = "v1" }, .{}));
 }
 
 test "Milestone: updated, author and when its status changed" {

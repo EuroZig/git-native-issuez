@@ -125,11 +125,11 @@ Format-Version: 1
 | `State` | scalar | `open`, `closed`, or another state |
 | `Title` | scalar | overrides the root subject |
 | `Labels` | set | `a, b, c` (comma-separated) |
-| `Assignee` | scalar | `<email>` or `<uuid> <email>` |
+| `Assignee` | scalar | `<email>` or `<uuid> <email>`; written without a comma in the email, which `X-Assignees` separates by |
 | `X-Number` | scalar | legacy, no longer written: the number clients before 0.8.0 gave (decimal from 1, no leading zeros, at most 2^53); an issue's numbers are its forge IDs (`Provider-ID`, §9) |
 | `X-Locked` | scalar | `true` or `false` |
 | `X-Lock-Reason` | scalar | text, why it is locked; cleared when unlocking |
-| `X-Ref` | scalar | the branch or tag the issue is about (`main`, `refs/tags/v1`): a ref name `git check-ref-format --allow-onelevel` accepts, not starting with `-` |
+| `X-Ref` | scalar | the branch or tag the issue is about (`main`, `refs/tags/v1`): a ref name `git check-ref-format --allow-onelevel` accepts, not starting with `-`; written without a comma, which `X-Refs` separates by: one with a comma reads as two |
 | `X-Refs` | set | every branch and tag it is about, each as `X-Ref` and without a comma, comma-separated |
 | `X-Assignees` | set | several assignees, each as `Assignee`, comma-separated |
 | `Priority` | scalar | `low`, `medium`, `high`, `critical` |
@@ -369,6 +369,14 @@ Format-Version: 1
   same commit as other changes.
 - `Name` is the display name and may change; the UUID never does. Names are
   not blank and at most 256 bytes.
+- Names are kept apart: no two milestones that aren't retired (open or
+  completed, the ones a name finds) have one name, compared byte for byte,
+  case included, as names are looked up. Writers refuse to create one with
+  a name such a milestone has, to rename one to it, and to bring a retired
+  one back (reopen or complete it) while another has its name; a retired
+  one is named by its ID only, so its name is free. Clones that each made
+  one can still bring two after a merge: both stay valid, names find
+  neither alone (name them by ID), and `fsck` notes them.
 - `X-Due-Date` is a date as for issues. An empty value clears it.
 - `X-Milestone-Status` is `open`, `completed` or `retired`. A missing or
   unknown value reads as `open`, and `fsck` notes an unknown one.

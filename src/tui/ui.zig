@@ -6,9 +6,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const vaxis = @import("vaxis");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const TextArea = @import("text.zig").TextArea;
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const timeline_view = @import("timeline_view.zig");
 const issuez = @import("issuez");
 
@@ -31,6 +31,8 @@ pub const Target = union(enum) {
     sort_reverse,
     then_reverse,
     search,
+    /// An item of the filter's completions, by position.
+    completion: u8,
     /// A list row, by position in the rows.
     row: u32,
     card: Card,
@@ -517,6 +519,48 @@ pub fn healthGlyph(h: issuez.schedule.Health) []const u8 {
         .no_date => "○",
         .retired => "–",
     };
+}
+
+/// `12 open · 30 done`: what the view's filter holds, at the right of its
+/// bar, ending before `end`; nothing when it doesn't fit after `from`.
+pub fn drawCounts(f: Frame, bar: Window, from: u16, end: u16, c: filter.Counts) void {
+    const t = f.fmt("{d} open · {d} done", .{ c.open, c.done });
+    const w = bar.gwidth(t);
+    if (@as(u32, from) + 2 + w > end) return;
+    _ = text(bar, end - w, 0, t, .{ .fg = palette.muted, .bg = palette.panel_bg });
+}
+
+/// The widest `done/total` for totals up to `max_total`: the room every
+/// badge of a list or board takes for its count, so that they line up.
+pub fn progressTextWidth(max_total: u32) u16 {
+    const digits: u16 = std.math.log10_int(@max(max_total, 1)) + 1;
+    return 2 * digits + 1;
+}
+
+/// How wide `progressBadge` draws, with a bar of `bar` cells and `tw` for
+/// the count.
+pub fn progressWidth(tw: u16, bar: u16) u16 {
+    return if (bar == 0) tw else bar + 1 + tw;
+}
+
+/// Sub-issues at a glance: a bar of `bar` cells (none for 0), then
+/// `done/total` right-aligned in `tw` cells, in bold: the accent's color
+/// while some are open, `ok`'s once all are done.
+pub fn progressBadge(
+    f: Frame,
+    win: Window,
+    col: u16,
+    row: u16,
+    bar: u16,
+    tw: u16,
+    p: issuez.projection.Progress,
+    bg: vaxis.Color,
+) void {
+    if (bar > 0) progressBar(win, col, row, bar, p.closed, 0, p.total, bg);
+    const t = f.fmt("{d}/{d}", .{ p.closed, p.total });
+    const x = (if (bar == 0) col else col + bar + 1) + (tw -| @as(u16, @intCast(t.len)));
+    const fg = if (p.closed >= p.total) palette.ok else palette.accent;
+    _ = text(win, x, row, t, .{ .fg = fg, .bg = bg, .bold = true });
 }
 
 const eighths = [_][]const u8{ "", "▏", "▎", "▍", "▌", "▋", "▊", "▉" };

@@ -12,6 +12,10 @@ const uuid_fmt = @import("../format/uuid.zig");
 
 const scheme = "attachment:";
 const uuid_len = 36;
+/// `_(image not mirrored: alt)_<!-- git-issue:image=<uuid> -->`.
+const note_open = "_(image not mirrored";
+const note_marker = "<!-- git-issue:image=";
+const note_close = " -->";
 
 pub const Out = struct {
     context: ?*const anyopaque = null,
@@ -71,13 +75,14 @@ pub fn rewriteOut(arena: Allocator, t: []const u8, out: Out) Allocator.Error![]c
             i = end;
             continue;
         }
-        // `![alt](attachment:…)` with nothing to show there: a note.
+        // `![alt](attachment:…)` with nothing to show there: a note, and
+        // what it was, hidden, for `rewriteIn` to put back.
         if (imageStart(t, k, end)) |s| if (s >= i) {
             const alt = t[s + 2 .. k - 2];
             try b.appendSlice(arena, t[i..s]);
-            try b.print(arena, "_(image not mirrored: {s})_", .{
-                if (alt.len > 0) alt else "image",
-            });
+            try b.appendSlice(arena, note_open);
+            if (alt.len > 0) try b.print(arena, ": {s}", .{alt});
+            try b.print(arena, ")_" ++ note_marker ++ "{s}" ++ note_close, .{id});
             i = end + 1;
             continue;
         };
@@ -134,10 +139,13 @@ pub fn urls(arena: Allocator, t: []const u8) Allocator.Error![]const []const u8 
     return out.items;
 }
 
-pub fn rewriteIn(arena: Allocator, t: []const u8, in: In) Allocator.Error![]const u8 {
+/// A forge's URLs as attachment links, and `rewriteOut`'s notes as the
+/// links they were: an edit there brings back the hub's text, not notes.
+pub fn rewriteIn(arena: Allocator, text: []const u8, in: In) Allocator.Error![]const u8 {
+    const t = try restoreNotes(arena, text);
     var b: std.ArrayList(u8) = .empty;
     var i: usize = 0;
-    var changed = false;
+    var changed = t.ptr != text.ptr;
     while (nextUrl(t, i)) |sp| {
         try b.appendSlice(arena, t[i..sp.start]);
         const url = t[sp.start..sp.end];
@@ -148,6 +156,43 @@ pub fn rewriteIn(arena: Allocator, t: []const u8, in: In) Allocator.Error![]cons
         i = sp.end;
     }
     if (!changed) return t;
+    try b.appendSlice(arena, t[i..]);
+    return b.items;
+}
+
+/// Each note `rewriteOut` wrote as `![alt](attachment:<uuid>)` again. A
+/// marker whose note was edited away goes with it.
+fn restoreNotes(arena: Allocator, t: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.find(u8, t, note_marker) == null) return t;
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, t, i, note_marker)) |k| {
+        const at = k + note_marker.len;
+        const id = uuidAt(t, at) orelse {
+            try b.appendSlice(arena, t[i..at]);
+            i = at;
+            continue;
+        };
+        const end = at + uuid_len;
+        if (!std.mem.startsWith(u8, t[end..], note_close)) {
+            try b.appendSlice(arena, t[i..end]);
+            i = end;
+            continue;
+        }
+        const before = t[i..k];
+        var keep = before;
+        var alt: ?[]const u8 = null;
+        if (std.mem.endsWith(u8, before, ")_")) if (std.mem.findLast(u8, before, note_open)) |s| {
+            const inner = before[s + note_open.len .. before.len - 2];
+            if (inner.len == 0) {
+                alt = "";
+            } else if (std.mem.startsWith(u8, inner, ": ")) alt = inner[2..];
+            if (alt != null) keep = before[0..s];
+        };
+        try b.appendSlice(arena, keep);
+        if (alt) |x| try b.print(arena, "![{s}](" ++ scheme ++ "{s})", .{ x, id });
+        i = end + note_close.len;
+    }
     try b.appendSlice(arena, t[i..]);
     return b.items;
 }
@@ -271,10 +316,21 @@ test "out and back" {
     try testing.expectEqual(@as(usize, 2), got.len);
     const there = try rewriteOut(a, here, .{ .call = testOut });
     try testing.expectEqualStrings(
-        "See ![shot](https://x.org/a.png) and _(image not mirrored: image)_, " ++
-            "[file](attachment:" ++ id_b ++ ")",
+        "See ![shot](https://x.org/a.png) and _(image not mirrored)_" ++
+            "<!-- git-issue:image=" ++ id_b ++ " -->, [file](attachment:" ++ id_b ++ ")",
         there,
     );
+    // Back in, the note is the link it was, with or without its alt.
+    try testing.expectEqualStrings(here, try rewriteIn(a, there, .{ .call = testIn }));
+    const noted = "![a_)_b](attachment:" ++ id_b ++ ")";
+    const out = try rewriteOut(a, noted, .{ .call = testOut });
+    try testing.expectEqualStrings(noted, try rewriteIn(a, out, .{ .call = testIn }));
+    // Its note edited away there: the marker goes too.
+    try testing.expectEqualStrings("Gone.", try rewriteIn(
+        a,
+        "Gone.<!-- git-issue:image=" ++ id_b ++ " -->",
+        .{ .call = testIn },
+    ));
     const t = "![shot](https://x.org/a.png) <img src=\"https://x.org/a.png\">";
     const back = try rewriteIn(a, t, .{ .call = testIn });
     try testing.expectEqualStrings(

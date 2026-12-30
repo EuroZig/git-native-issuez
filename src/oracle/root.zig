@@ -511,6 +511,11 @@ pub fn checkTransition(
     const a = after.clones[target];
 
     if (exit_code != 0) {
+        // format.md §6: a retired one's name, or a new one, is free.
+        if (cmd == .milestone and cmd.milestone.sub == .create) {
+            const cb = try commands.Clone.init(arena, before.format, b);
+            try checkNameRefused(cb, cmd.milestone, report);
+        }
         // A failed command may leave unreferenced objects, nothing else.
         return expectCloneUnchanged(arena, before.format, b, a, report, false);
     }
@@ -1233,6 +1238,15 @@ fn checkCreate(
         try report.fail("create wrote message\n{s}\nexpected\n{s}", .{ c.message, expected });
     for (x.fields) |f| if (!commands.hostFieldOk(f))
         try report.fail("create succeeded with field '{s}'", .{f});
+    for (x.more_assignees) |e| if (hasComma(e))
+        try report.fail("create succeeded with assignee '{s}'", .{e});
+    if (x.assignee) |e| if (hasComma(e))
+        try report.fail("create succeeded with assignee '{s}'", .{e});
+}
+
+/// A set's separator (format.md §3): an assignee or a ref can't have one.
+fn hasComma(v: []const u8) bool {
+    return std.mem.findScalar(u8, v, ',') != null;
 }
 
 /// The one commit `cmd` must have added on top of issue `id`: a single
@@ -1380,9 +1394,14 @@ fn checkEdit(
     for (x.fields) |f| if (!commands.hostFieldOk(f))
         return report.fail("edit succeeded with field '{s}'", .{f});
     for (x.add_refs) |r| {
-        const bad = !issuez.format.fields.isRefName(r) or std.mem.findScalar(u8, r, ',') != null;
+        const bad = !issuez.format.fields.isRefName(r) or hasComma(r);
         if (bad) return report.fail("edit succeeded with --add-ref '{s}'", .{r});
     }
+    if (x.ref) |r| if (hasComma(r)) return report.fail("edit succeeded with --ref '{s}'", .{r});
+    for (x.add_assignees) |e| if (hasComma(e))
+        return report.fail("edit succeeded with assignee '{s}'", .{e});
+    if (x.assignee) |e| if (hasComma(e))
+        return report.fail("edit succeeded with assignee '{s}'", .{e});
     if (x.comment.len == 0 and (try refChanges(arena, b, a)).len == 0) {
         const name = (try targetRef(b, x.id, report, "edit")) orelse return;
         const previous = try b.naive(b.ref(name).?);
@@ -1477,6 +1496,7 @@ fn checkMilestone(
     try checkIdentity(world, c, report);
     if (!c.tree.eql(object.emptyTree(world.format)))
         try report.fail("milestone: non-empty tree", .{});
+    try checkNameFree(b, x, ch.name["refs/milestones/".len..], report);
     if (x.sub == .create) {
         if (ch.old != null) return report.fail("milestone create moved an existing ref", .{});
         if (!isV4Uuid(ch.name["refs/milestones/".len..]))
@@ -1508,6 +1528,59 @@ fn checkMilestone(
         try expectBlock(report, "milestone", block, &want);
         if (c.parents.len != 1 or !std.mem.eql(u8, c.parents[0].hex().slice(), ch.old.?))
             try report.fail("milestone {s}: not one commit on the old tip", .{sub});
+    }
+}
+
+/// format.md §6, the other way: a create refused while no milestone that
+/// isn't retired has its name was refused for nothing.
+fn checkNameRefused(
+    b: commands.Clone,
+    x: command.Milestone,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    // Refused for its own reasons: a name or a date that isn't one.
+    if (x.due != null or x.message != null) return;
+    const name = std.mem.trim(u8, x.name, " \t");
+    if (name.len == 0 or name.len != x.name.len) return;
+    for (name) |ch| if (ch < 0x20 or ch == 0x7f) return;
+    for (try b.milestones()) |m| {
+        if (!std.mem.eql(u8, m.status, "retired") and std.mem.eql(u8, m.name, name)) return;
+    }
+    return report.fail("milestone create refused the free name '{s}'", .{name});
+}
+
+/// format.md §6: a milestone that isn't retired takes no name another one
+/// that isn't retired has, byte for byte, when it is made, renamed, or
+/// brought back from retired. One that has it already (clones merged) may
+/// keep it.
+fn checkNameFree(
+    b: commands.Clone,
+    x: command.Milestone,
+    id: []const u8,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    const eql = std.mem.eql;
+    const all = try b.milestones();
+    const was: ?commands.NaiveMilestone = for (all) |m| {
+        if (eql(u8, m.id, id)) break m;
+    } else null;
+    const name = if (x.sub == .create) x.name else x.new_name orelse
+        (if (was) |w| w.name else return);
+    const status = switch (x.sub) {
+        .create, .reopen => "open",
+        .complete => "completed",
+        .retire => "retired",
+        .edit => if (was) |w| w.status else return,
+    };
+    if (eql(u8, status, "retired")) return;
+    if (was) |w| if (!eql(u8, w.status, "retired") and eql(u8, w.name, name)) return;
+    for (all) |m| {
+        if (eql(u8, m.id, id) or eql(u8, m.status, "retired") or !eql(u8, m.name, name)) continue;
+        return report.fail("milestone {t} succeeded with the name '{s}' of milestone {s}", .{
+            x.sub,
+            name,
+            m.id,
+        });
     }
 }
 

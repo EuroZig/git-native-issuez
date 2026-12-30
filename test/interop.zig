@@ -892,8 +892,10 @@ test "email validation" {
             return error.EmailValidationDiffers;
         }
     }
-    // Every kind of refusal was seen, and reached the comparison above.
+    // Every kind of refusal was seen, and reached the comparison above. A
+    // comma is ours alone (docs/compatibility.md): upstream takes it.
     for (std.enums.values(EmailProblem)) |p| {
+        if (p == .comma) continue;
         const message = messages.get(p) orelse return error.EmailValidationDiffers;
         try testing.expect(message.len > 0);
     }
@@ -1472,9 +1474,7 @@ fn forgeIssueCount(sb: *Sandbox, bin: []const u8) !usize {
 fn forgeCommentCount(sb: *Sandbox, bin: []const u8) !usize {
     const arena = sb.allocator();
     const out = try shared.exec(arena, sb.root, &.{
-        "sh",
-        "-c",
-        try std.fmt.allocPrint(arena, "cat {s}/db/comments/*.json | jq -s 'add | length'", .{bin}),
+        "sh", "-c", "cat \"$1\"/db/comments/*.json | jq -s 'add | length'", "sh", bin,
     }, &sb.env);
     return std.fmt.parseInt(usize, std.mem.trim(u8, out.stdout, " \n"), 10);
 }

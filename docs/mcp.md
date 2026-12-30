@@ -46,7 +46,8 @@ The client must be installed and on PATH for automatic registration;
 
 User registrations use this binary's stable absolute path, since a client
 started from a desktop often has a shorter PATH than a terminal. `--name`
-changes the server's name (default `git-issue`).
+changes the server's name (default `git-issue`); for registration it
+can't start with `-`, which the client's CLI would take for an option.
 
 | Client | Automatic scopes | Shared project configuration |
 | --- | --- | --- |

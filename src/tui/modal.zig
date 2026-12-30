@@ -10,10 +10,10 @@ const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
 const store = @import("store.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const text_mod = @import("text.zig");
 const dates = issuez.format.dates;
-const milestone_filter = @import("milestone_filter.zig");
+const milestone_filter = @import("issuez").milestone_filter;
 const draft_mod = @import("timeline_draft.zig");
 const star = @import("star.zig");
 const AppState = @import("State.zig");
@@ -403,8 +403,8 @@ pub const Modal = union(enum) {
             else
                 "y sync  f fetch & merge  p push  F forges  ←→ remote  ↑↓ choose  ⏎ open  " ++
                     "a accept remote  l keep local  esc close",
-            .mirror_setup => "a add a forge  ⏎ edit  p default  v IDs  t trust  d remove  " ++
-                "↑↓ j k choose  esc close",
+            .mirror_setup => "a add a forge  ⏎ edit, share a view  p default  v IDs  t trust  " ++
+                "d remove  ↑↓ j k choose  esc close",
             .picker => |*p| if (p.multi) "type to filter  ↑↓ choose  tab mark several  ⏎ add  " ++
                 "esc cancel" else "type to filter  ↑↓ choose  ⏎ select  esc cancel",
             .help => "↑↓ j k scroll  space pgup pgdn a page  g G ends  esc q ? or click to close",
@@ -900,7 +900,7 @@ pub fn toggleThen(q: *filter.Query, then: ?filter.SortKey) void {
 }
 
 /// The open milestones with their progress; choosing one filters the
-/// list and the board by it (`m:`), "No milestone" by none.
+/// list and the board by its whole name (`m:=`), "No milestone" by none.
 pub fn openMilestones(s: *AppState) void {
     s.closeModal();
     const a = s.modalArena();
@@ -909,13 +909,14 @@ pub fn openMilestones(s: *AppState) void {
         if (m.status != .open) continue;
         const p = s.snap.proj.milestoneProgress(a, m.id) catch return s.fail("out of memory", .{});
         const due = if (m.due) |d| print(s, "  due {f}", .{d}) else "";
+        const typed = filter.writable(a, "m:=", m.name, false, &.{}) catch
+            return s.fail("out of memory", .{});
         options.append(a, .{
             .label = print(s, "{s}  {d}/{d} done{s}", .{ m.name, p.closed, p.total, due }),
-            // A filter term is one word; a longer name matches by its first.
-            .value = m.name[0 .. std.mem.findScalar(u8, m.name, ' ') orelse m.name.len],
+            .value = typed.text,
         }) catch return s.fail("out of memory", .{});
     }
-    options.append(a, .{ .label = "No milestone", .value = "" }) catch
+    options.append(a, .{ .label = "No milestone", .value = "m:" }) catch
         return s.fail("out of memory", .{});
     s.openModal(.{ .menu = .{
         .title = "Milestones",
@@ -1286,9 +1287,7 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             v.panes[1] = .{};
         },
         .milestones => {
-            var buf: [256]u8 = undefined;
-            const term = std.fmt.bufPrint(&buf, "m:{s}", .{o.value}) catch "m:";
-            s.searchBox().set(s.gpa, term) catch return s.failed("out of memory", .{});
+            s.searchBox().set(s.gpa, o.value) catch return s.failed("out of memory", .{});
             s.closeModal();
             s.filterChanged();
             return .none;
@@ -2180,16 +2179,14 @@ pub fn openTemplates(s: *AppState, templates: []const user_state.Template) void 
 pub fn confirmDeleteView(s: *AppState, slot: u8) void {
     const v = s.views[slot].?;
     if (v.shared) {
-        _ = s.noted("{s} is the repository's view: change it in .gitissuez", .{v.name});
+        _ = s.noted("{s} is the repository's view: F removes it from .gitissuez", .{v.name});
         return;
     }
     openConfirm(s, "Delete this view", &.{
         s.fmtInput("{c} {s} goes, for good.", .{ custom_view.keys[slot], v.name }),
-        "Its issues stay as they are. Or share it: .gitissuez gets it, for everyone",
-        "who clones the repository once you commit it.",
+        "Its issues stay as they are.",
     }, &.{
         .{ .label = "Keep it", .action = .none },
-        .{ .label = "Share in .gitissuez", .action = .{ .share_view = slot } },
         .{ .label = "Delete", .action = .{ .delete_view = slot } },
     });
 }
@@ -2469,6 +2466,7 @@ const help_lines = [_]HelpLine{
     helpBinding("5 … 9 0", "your views: a saved filter and sort of one of the four"),
     helpBinding("V", "save the filter and sort shown as a view"),
     helpBinding("X", "delete one of your views"),
+    helpBinding("F", "share one in .gitissuez, for everyone (below)"),
     helpBinding("ctrl+t", "templates: save your views under a name, load them in"),
     helpBinding("", "another repository"),
     .gap,
@@ -2479,7 +2477,7 @@ const help_lines = [_]HelpLine{
     helpBinding("b  B", "then by…: order within the sort's groups / reverse"),
     helpBinding("f", "open, done, all"),
     helpBinding("M", "milestones"),
-    helpBinding("F", "forges (below)"),
+    helpBinding("F", "forges, people, settings, shared views (below)"),
     helpBinding("P", "colors (not in an issue)"),
     helpBinding("C", "copy from the selected issue"),
     helpBinding("ctrl+r", "reload"),
@@ -2527,15 +2525,16 @@ const help_lines = [_]HelpLine{
     helpBinding("", "ID, title, branch…; or select text from that line"),
     helpNote("Editor integration: flow in a Flow Control terminal."),
     .gap,
-    helpSection("Forges (F)"),
-    helpNote("Mirrors, people, settings (.gitissuez) and this clone's Send as you."),
-    helpBinding("↑↓  j k  tab", "select a forge, person or setting"),
-    helpBinding("⏎", "its actions: default, trust, URL, alias, IDs, remove"),
+    helpSection("Repository (F)"),
+    helpNote("Forges, people, settings, views (.gitissuez), this clone's Send as you."),
+    helpBinding("↑↓  j k  tab", "select a forge, person, setting or view"),
+    helpBinding("⏎", "its actions: default, trust, URL, alias, IDs, remove;"),
+    helpBinding("", "a view of yours: share it (commit .gitissuez after)"),
     helpBinding("a", "add a forge"),
     helpBinding("p", "make the forge the default"),
     helpBinding("t", "trust it in this clone, or stop"),
     helpBinding("v", "show or hide its issue IDs (gh#40) for you"),
-    helpBinding("d", "remove it"),
+    helpBinding("d", "remove it (a view: from .gitissuez, yours stays)"),
     helpBinding("esc  q  F", "close"),
     .gap,
     helpSection("Sync"),
@@ -2637,6 +2636,10 @@ const help_lines = [_]HelpLine{
     helpBinding("is:", "blocked child root parent unassigned"),
     helpBinding("", "conflict problem unpushed quarantined"),
     helpBinding("-", "negates: -label:wontfix"),
+    helpBinding("\"…\"", "a value with spaces: m:\"v1.0 Launch\""),
+    helpBinding("↓↑  ctrl+n p", "while typing: pick what the list offers"),
+    helpBinding("tab  ⏎  click", "put it in; esc closes the list"),
+    helpBinding("ctrl+n", "the list for an empty term"),
     .gap,
     helpSection("Filter, milestones"),
     helpBinding("words", "match the name"),

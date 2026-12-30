@@ -8,6 +8,310 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
+A sync no longer fails every run because of one thing a forge refuses
+(4748a2c, and a review of the GitHub and Forgejo code after it, 81c5e0e,
+checked against github.com and Forgejo 17.0): what a forge refuses for
+good fails alone, and only that exits 3. Milestone names stay apart,
+a dry run previews every phase, and the TUI's filter completes what is
+typed.
+
+### Added
+
+- Milestone names stay apart (b738c29): `git issue milestone create`, a
+  rename with `edit --name`, and `reopen` or `complete` of a retired
+  milestone are refused when an open or completed milestone has that name
+  (byte for byte, case included; a retired one's name is free). Two that
+  clones made each and a merge brought together stay valid; `git issue
+  fsck` notes them. A host of the C API brings in no second milestone
+  with a name in use (only the mirror can, from a forge that has two).
+  Library: `error.MilestoneNameTaken`,
+  `milestone.nameTaken`, `Catalog.CreateSpec.allow_taken_name`, fsck event
+  `milestone_name`; C API `ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN` and
+  `ISSUEZ_FSCK_MILESTONE_NAME`, Go `ProblemMilestoneNameTaken` and
+  `FsckMilestoneName`.
+- `git issue sync` exits with 3 when only items a forge refused failed
+  (blockers, sub-issues, reactions, images, milestones, a close Forgejo
+  holds, an issue it refuses with 422): everything else landed and the next
+  run sends them again, so a pre-push hook can let 3 pass. A forge down (a
+  5xx with no answer to the read back) or a token without the scope (a 403 in
+  the words a forge says so) isn't a refusal: exit 1, as before. A link to an
+  issue gone there fails alone, and the next run lists everything.
+  issuez-sync before 1.3.0 fails the step on 3, as on 1; 1.3.0 takes it for a
+  warning (`fail-on-refused`). `--json`: `refused` on each of `failures` and
+  `pushed[].failures`, and `links`, the relation writes sent. Library:
+  `mirror.run.Failure.refused`, `exporter.Failure.refused`, `Result.links`,
+  `LinkWrite`.
+- A likely typo in a filter is hinted at in the TUI's status line, after
+  `⏎` or when a saved view opens (a6c549b): a label, assignee, milestone,
+  state, workflow state or parent no issue has, negated or not, with the
+  nearest there is (`no issue has label:bgu, did you mean label:bug?`),
+  and a misspelled key (`labl:bug`) where no issue has that word. Library:
+  `filter.hint`, `milestone_filter.hint`.
+- The TUI's filter completes what is typed: in the list, the board, the
+  timeline, an issue's milestone view and the milestones view, a dropdown
+  under it offers what may come in place of the term at the cursor, best
+  first by a fuzzy match (`bu` finds `bug` and `rebuild`), the matched
+  letters highlighted: the keys, and the labels, milestones (open ones
+  first), assignees, priorities, states, workflow states, `is:` values and
+  parents the issues have, with how many issues have each; the milestones
+  view's own keys and the milestones' names. It opens once something is
+  typed (`ctrl+n` opens it on an empty term); `↓↑` (`ctrl+n`/`ctrl+p`)
+  pick, `Tab`, `⏎` on a picked one or a click puts it in, `Esc` closes it
+  before it clears the filter. With no list, `⏎`, `↓` and `Tab` leave the
+  filter as before. Filters take a value with a space in double quotes
+  (`milestone:"v1.0 Launch"`, `label:"needs review"`); a quote opens one
+  only where a value starts, `\"` and `\\` in it are a quote and a
+  backslash, and text after the closing quote is reported. The list puts
+  such values in that way, an assignee's whole email too, and a typo hint
+  suggests them quoted; a term that also matches others says so
+  (`+1 more`). `milestone:=` (`m:=`) matches a milestone's whole name,
+  case aside, and `M` filters that way (`m:="Q3 2027"`), so "Q3 2027
+  hotfix" isn't in it. Library: `fuzzy.match`, `fuzzy.rank`, `filter.complete`,
+  `filter.Completion`, `milestone_filter.complete`; C API `issuez_complete_filter`,
+  `issuez_complete_milestone_filter`, `issuez_completion_start`, `_end`,
+  `_len`, `_at`, `_position_at`, `_free`, `issuez_completion_item`,
+  `issuez_completion_kind`, `issuez_fuzzy_match`; Go
+  `Repo.CompleteFilter`, `Repo.CompleteMilestoneFilter`, `Completion`,
+  `CompletionItem`, `CompletionKind`, `FuzzyMatch`.
+- `git issue sync --dry-run` previews every phase: the relation writes
+  it would send (`codeberg: #12 parent of #14`), those a forge's change
+  makes on another forge too, and the reactions, images and milestones it
+  would write (`planned` in `--json`); an issue transferred away shows as
+  a new copy there. Before, it skipped those phases and could end with 0
+  where the run then failed. A dry run writes nothing, the mirror states
+  included. Changes to fields and comments taken in from one forge still
+  show as taken in, not as the writes to the other; a relation from a
+  forge that the hub would refuse (a loop) is previewed as taken in
+  (f6ae157).
+- In the TUI, `F` lists the views too, the repository's (`.gitissuez`) and
+  yours: `⏎` shares one of yours, or writes yours over a shared one that
+  differs; `d` takes one out of `.gitissuez`, and yours stays. In a view of
+  yours `F` has it selected, and saving one says so. It replaces `Share in
+  .gitissuez` in the dialog of `X`, which only deletes now; that share wrote
+  through `git config`, this one as the rest of `F` does. A view of yours
+  deleted, the repository's of that name shows at once.
+- The library runs a view (d5a5649): the TUI's filter text, scopes and
+  sorts are `issuez.filter` and `issuez.milestone_filter` now, over a
+  projection (`Sync.heldBack` for `is:unpushed` and `is:quarantined`), and
+  the TUI uses them from there. C API: `issuez_view_issues`, in pages, and
+  `issuez_view_milestones`, for a view of `.gitissuez` or one of your own;
+  `ISSUEZ_SORT_TITLE`, `_START_DATE` and `_ID`, in queries too. Go:
+  `Repo.ViewIssues`, `Repo.ViewMilestones`, `SortTitle`, `SortStartDate`,
+  `SortID` (docs/embedding.md).
+
+### Changed
+
+- TUI: an issue with sub-issues shows how many are done, of all, at a
+  glance: at the right of its title in the list, in line from row to row,
+  and at the top right of its card on the board, a short bar and `2/5` in
+  bold, green once all are done. Before, `2/5` followed the title or the
+  priority in grey.
+- TUI: sharing a view (`F`, `⏎`) moves it into `.gitissuez`: yours goes,
+  and the file's shows on the `key` the file pins, else on your tab, now
+  written as its `key` unless another view of the file has it. Yours, as
+  the file has it but for its key, is a copy: it waits, kept, while the
+  file's shows on the file's key (else in its place), so a `key` set in
+  `.gitissuez` takes effect for the one who shared it too; without a
+  view by its name in the file, yours is back, on a free tab if its own
+  is taken. Views the file pins take their tabs
+  before those it leaves unpinned, and of two pinned to one key the later
+  takes a free one; before, an earlier unpinned one could take a later
+  one's tab and leave it out. A shared view's tab has its `⌂` after the
+  name (`9 bugs ⌂`), the tab's digit first as on every other.
+- TUI: `12 open · 30 done` counts what the view's filter holds, open and
+  done whichever the scope shows, at the right of the filter's bar (in a
+  milestone, the focused pane's); before, it counted every issue, in the
+  top bar. Library: `filter.counts`.
+- **Breaking for the library, the C API and Go:** a view of `.gitissuez`
+  is typed, not strings (0384039). Library: `repo_config.View.shows`, a
+  union of `list`, `board`, `timeline` and `milestones` with enums for
+  scope and sorts, in place of `view`, `scope`, `sort`, …; `viewDefaults`
+  takes and gives these, and `view_names` is gone. C API:
+  `issuez_config_view` has `kind`, `scope`, `milestone_scope`, `sort`,
+  `milestone_sort` and `then` as numbers of `issuez_view_kind`,
+  `issuez_view_scope`, `issuez_milestone_scope`, `issuez_sort` and
+  `issuez_milestone_sort`. Go: `ConfigView.Kind` in place of `View`, and
+  `ViewKind`, `ViewScope`, `MilestoneScope`, `Sort`, `MilestoneSort`.
+- Writing a view with a scope or sort there isn't, or a milestones one on
+  another view, is refused with `INVALID_VALUE` by C and Go; before, it
+  went into `.gitissuez` (e55717b).
+- Forgejo won't close an issue whose dependencies are open (412; on Forgejo a
+  parent depends on each child): the close waits there until they are closed,
+  the rest of the edit goes, and the run exits 3; before, the whole edit
+  failed every run (94ea643). An issue closed together with its dependencies,
+  or freed of them, closes in the same run. An issue deleted here that
+  Forgejo can't delete has its dependencies there taken off, and closes with
+  the note; what it blocked there can close. One that won't go leaves the
+  note, and the close waits for a later run (exit 3).
+- On GitHub, labels that differ only in case are one, as GitHub has them:
+  a hub label `Bug` uses GitHub's `bug` there, keeps its spelling here and
+  on the other forges, and neither spelling is a change; before, the
+  mirror made `Bug` there, GitHub answered 422 `already_exists`, and the
+  issue failed every run (bb53cbf). `Bug` and `bug` both here are one
+  label there; taken off there, both go here.
+- A description over GitHub's 65536 characters, or a comment over its
+  262144 bytes, is cut there with a note (how much, and `git issue show`
+  for the whole); before, GitHub answered 422 and the issue failed every
+  run. The other forges get the whole text, and an edit of the cut copy
+  on GitHub isn't taken in, note or no note: the mirror's state says
+  which copies are cut, also after it is lost or a 0.9 run saved it
+  (001c98f).
+
+### Fixed
+
+- A push whose pre-push hook says a lot (one running a build, its lints
+  and tests) no longer fails with "git produced more output than allowed"
+  when the push itself went: git's error output is kept to its last
+  64 KiB instead, and an error message quotes its end, git's own words.
+  `git issue sync` failed so pushing the mirror states.
+- On Forgejo, an issue whose dependencies came in as blockers and that
+  got children here among them (`git issue edit A --parent E`) made every
+  sync fail with `answered 500 to …/issues/E/dependencies`: the mirror
+  sent each dependency Forgejo already had again, every run. The one
+  dependency is now both the blocker and the child, and nothing is sent;
+  removing the parent while the blocker stays keeps it (4748a2c). Deleted
+  on Forgejo, that dependency goes here as both the blocker and the
+  parent; before, the blocker stayed and was sent back.
+- A relation write a forge refuses is read back there: one already there
+  (Forgejo's 500, GitHub's 422) or already gone (Forgejo's 500, GitHub's
+  404) counts as done instead of failing every run (4748a2c).
+- Forgejo's 409 to locking a locked issue, or unlocking an unlocked one,
+  counts as done instead of failing the push until a listing reads it
+  (f7486c4).
+- GitHub's read of hidden comments no longer takes writes from the write
+  budget: a large repository's full listing no longer used it up before
+  the push (0f49778).
+- An assignee replaced here by one the forge refuses: the old one is
+  taken off there, and the refused one isn't sent again; before, every
+  run sent two edits and the old assignee stayed (95c5292). On Forgejo,
+  whose issue edit answers such an assignee with 500, the edit is sent
+  again without it, as after GitHub's 422; before, the issue failed every
+  run (f675902).
+- A login a forge writes in another case (`janbeelte` for `JanBeelte`) is
+  the same assignee: before, each run sent it again, and a login whose
+  case changed there was unassigned here and on the other forges.
+- An issue deleted here that is gone on the forge already (deleted by a
+  GitHub admin, say), where the API can't delete it: the mirror's close
+  answers 404, and it is dropped instead of failing the push every run
+  (5e8fa8c).
+- A 403 on one issue (on Forgejo, its author blocked the mirror's
+  account) fails that issue alone when the forge knows the account and
+  lets it push; before, it stopped the push to that forge at that issue,
+  every run (e2e1f5b).
+- The push sends each part of an issue on its own: a close, lock, edit or
+  comment edit the forge refuses no longer keeps the issue's other parts
+  off, and a new comment it refuses for good (too long) no longer keeps
+  the comments after it off, every run (073ee1f). An issue with a part
+  refused and one that failed otherwise (an outage) counts as failed: exit
+  1.
+- A write to an issue deleted on the forge since the last full listing
+  (404) makes the next run list everything, which takes the delete in;
+  before, the push failed every run until the daily full listing
+  (f0c417d). A transferred one still waits for the full listing: GitHub's
+  redirect for it looks like a renamed repository's.
+- Reactions on a comment deleted or hidden there are no longer read: the
+  forge's 404 stopped the reactions of that whole forge, every run
+  (ea321fc). A reaction the forge refuses (one the instance doesn't
+  allow, an author who blocked the account) fails alone, exit 3, and the
+  rest of the issue's and the other issues' reactions go; before, it
+  ended that forge's reactions and lost what the run had recorded
+  (a6a34e7).
+- The write budget or a rate limit running out after the push (among
+  relations or reactions) exits 75, as at any other point; before, 1.
+  Any run where something else failed too exits 1 (1f52cd8), also when
+  another host moved the mirror states meanwhile.
+- Two hosts that ran the mirrors at once (CI and a clone, say) bring their
+  mirror states together, in the same sync; before, the second warned and
+  exited 75, and so did every later sync of that clone (3cf7c1e).
+- Images go to Forgejo with an extension from their type: one that came
+  in from GitHub or Forgejo is named after its URL (`<uuid>`), and
+  Forgejo, which allows attachment types by their extension, refused it
+  every run. An image the forge refuses (too large) fails alone, exit 3,
+  and the next one goes; before, it ended that forge's uploads (d50d6e7).
+- A label added on a forge that the hub can't take (with a comma, or more
+  than it allows) is left there, and stays when the push sends the issue's
+  other labels, as one an import left does now; before, the
+  issue was held and the change failed every run. A comment edited there
+  to text the hub can't take stays as it is here, as a new one does
+  (e77e89a).
+- A milestone a forge refuses (on GitHub, a second catalog milestone with
+  a title it has) no longer keeps every later milestone off that forge; the
+  error names it, and it alone exits 3 (9d00fd5).
+- `git issue send`: a reaction on a comment deleted there is done, one
+  the instance doesn't allow is recorded and said once (another 403, a
+  token's or a block, waits and goes once it's gone), and the reactions
+  of a locked issue wait until it is unlocked, as its comments do;
+  before, each failed every send (d24659a).
+- A GitHub that refuses `duplicate` as a close's reason (GitHub
+  Enterprise Server before it had one) gets the close as not planned,
+  from then on, instead of failing the issue every run, also when the
+  edit sets an assignee it refuses (fe6d690).
+- `git issue send`: a reaction Forgejo has already (a send that stopped
+  after Forgejo took it) is read back there and done; Forgejo answers it
+  with 500, which failed every send (a3f1fb8).
+- Two catalog milestones with one name, or one named like a retired
+  milestone closed on the forge, made GitHub refuse the second every sync
+  (422 `already_exists`), and a rename onto a title GitHub has failed the
+  same way (b738c29). Such a milestone now goes as `v2 (2)`, `v2 (3)`, …,
+  the first title free there, on every forge; its issues name that title
+  there, the next run sends nothing, and the milestone keeps its name
+  here. A forge's two milestones with one title come in as two. With the
+  mirror state lost they pair again, nothing doubled, whatever order the
+  forge lists them in.
+- A due date cleared here no longer comes back from Forgejo, whose API
+  can't clear one (checked): Forgejo keeps its date, the mirror's state
+  says so, and neither the pull nor the push takes it for a change; a date
+  set there later comes in (93f421c).
+- A view's bad value in `.gitissuez` (`scope = opne`, `reverse = maybe`,
+  `key = 3`) is reported with its line and the view's default used; a view
+  of an unknown kind, or with a name none can have, is reported and left
+  out. Before, nothing was said, though the docs said so, and the TUI left
+  out a view with a `key` of 1 to 4 (9a90b80).
+- An issue filter with a value there isn't (`is:overdue`, `p:hgih`) says so
+  in the TUI's status line, as the milestones view's did, instead of
+  showing nothing without a word (3773666). In a view of `.gitissuez`, of
+  issues or milestones, it is reported with its line; sharing, writing or
+  running such a view is refused with the reason (`INVALID_VALUE` in C and
+  Go). Library: `filter.problem`, `View.Shows.filterProblem`.
+- In the TUI, a view of `.gitissuez` stays shown, with its filter and sort
+  as you changed them, when the terminal gets the focus back, on a reload
+  (`ctrl+r`) or when another view leaves the file; before, each went back
+  to the default tab.
+- A forge user can no longer take over a hub issue or comment by putting
+  its marker behind a decoy one: text with a marker is a copy only when the
+  mirror's account wrote it, and every leading marker goes from anyone
+  else's (with a copy's header line after the last).
+- Mirror: one stray backtick no longer stops `#n` from being rewritten in
+  the rest of the text: a code span needs a closing run of the same length
+  and ends at a blank line, and ```` ``` ```` and `~~~` fences no longer
+  close each other.
+- Mirror: an edit on GitHub of an issue with an "image not mirrored" note
+  no longer puts the note in place of the hub's `attachment:` image: the
+  note keeps which attachment it stands for (an image without alt text is
+  noted `_(image not mirrored)_`). Such copies are written once more.
+- `git issue mirror people` quotes names as `.gitissuez` reads them back:
+  `C# Dev` and `Robert "Bob" Smith` stay whole.
+- Mirror: `<!-- git-issue:links -->` written in a text no longer cuts it,
+  and an `@` in an author's name pings nobody on the forge.
+- Bash completion runs nothing a cloned repository wrote: a `[mirror]` in
+  `.gitissuez` or a git remote named `x$(touch pwned)` ran that command on
+  `TAB`. A `[mirror]` whose name has other than letters, digits, `-`, `_`
+  and `.` (or starts with `-` or `.`) is ignored and reported, and the
+  bash script matches the words itself instead of
+  `compgen -W`. zsh and fish were not affected.
+- `import` and `mirror` over `gh` or `gt`: a next page (`Link`) that isn't
+  on the forge's host stops paging with an error, instead of going to the
+  CLI as an argument.
+- A ref name with a comma (`create`/`edit --ref`, `--add-ref`, the C API)
+  and an assignee's email with a comma are refused: the ref read back as
+  two, and `X-Assignees` and the import's user cache split the email.
+- `install.sh` refuses a `--prefix` or `--from` that starts with `-`, and
+  `git issue mcp install` an empty `--name` or one that starts with `-`.
+- `zig build test-go`, `fuzz-go` and `test-go-e2e` work when the cache
+  directory's path has a space.
+
 ## [0.9.1] - 2026-12-21
 
 Event runs that bring nothing new end without asking any forge, and

@@ -71,13 +71,64 @@ type ConfigPerson struct {
 type ConfigView struct {
 	Name string
 	// Key pins its tab: '5' to '9' or '0'; 0 for none.
-	Key                 byte
-	View                string // list, board, milestones or timeline
-	Filter, Scope, Sort string // Sort "": the view's own
-	Reverse             bool
-	Then                string
-	ThenReverse, Tree   bool
+	Key  byte
+	Kind ViewKind
+	// Filter is words and key:value terms, as in the terminal UI's filter.
+	Filter string
+	// Scope, Sort, Then, ThenReverse and Tree are for every kind but
+	// ViewMilestones; a zero Scope or Sort is the kind's default. Sort and
+	// Then are not SortNumber or SortComments. Then orders the issues equal
+	// in Sort; zero for none.
+	Scope ViewScope
+	Sort  Sort
+	// MilestoneScope and MilestoneSort are for ViewMilestones only.
+	MilestoneScope    MilestoneScope
+	MilestoneSort     MilestoneSort
+	Reverse           bool
+	Then              Sort
+	ThenReverse, Tree bool
 }
+
+// ViewKind is what a ConfigView shows.
+type ViewKind uint32
+
+const (
+	ViewList       ViewKind = C.ISSUEZ_VIEW_LIST
+	ViewBoard      ViewKind = C.ISSUEZ_VIEW_BOARD
+	ViewMilestones ViewKind = C.ISSUEZ_VIEW_MILESTONES
+	ViewTimeline   ViewKind = C.ISSUEZ_VIEW_TIMELINE
+)
+
+// ViewScope is which issues a ConfigView starts from.
+type ViewScope uint32
+
+const (
+	ViewScopeOpen ViewScope = C.ISSUEZ_VIEW_SCOPE_OPEN
+	ViewScopeDone ViewScope = C.ISSUEZ_VIEW_SCOPE_DONE
+	ViewScopeAll  ViewScope = C.ISSUEZ_VIEW_SCOPE_ALL
+)
+
+// MilestoneScope is which milestones a ViewMilestones view starts from.
+type MilestoneScope uint32
+
+const (
+	MilestoneScopeOpen      MilestoneScope = C.ISSUEZ_MILESTONE_SCOPE_OPEN
+	MilestoneScopeCompleted MilestoneScope = C.ISSUEZ_MILESTONE_SCOPE_COMPLETED
+	MilestoneScopeRetired   MilestoneScope = C.ISSUEZ_MILESTONE_SCOPE_RETIRED
+	MilestoneScopeAll       MilestoneScope = C.ISSUEZ_MILESTONE_SCOPE_ALL
+)
+
+// MilestoneSort is the order of a ViewMilestones view.
+type MilestoneSort uint32
+
+const (
+	MilestoneSortDue      MilestoneSort = C.ISSUEZ_MILESTONE_SORT_DUE
+	MilestoneSortName     MilestoneSort = C.ISSUEZ_MILESTONE_SORT_NAME
+	MilestoneSortProgress MilestoneSort = C.ISSUEZ_MILESTONE_SORT_PROGRESS
+	MilestoneSortOpen     MilestoneSort = C.ISSUEZ_MILESTONE_SORT_OPEN
+	MilestoneSortHealth   MilestoneSort = C.ISSUEZ_MILESTONE_SORT_HEALTH
+	MilestoneSortCreated  MilestoneSort = C.ISSUEZ_MILESTONE_SORT_CREATED
+)
 
 // ConfigProblem is what .gitissuez has that was skipped.
 type ConfigProblem struct {
@@ -134,9 +185,10 @@ func takeConfig(c *C.issuez_repo_config) *RepoConfig {
 	out.Views = goList(C.issuez_repo_config_view_count(c), func(i C.size_t) ConfigView {
 		v := C.issuez_repo_config_view_at(c, i)
 		return ConfigView{
-			Name: goStr(v.name), Key: byte(v.key), View: goStr(v.view), Filter: goStr(v.filter),
-			Scope: goStr(v.scope), Sort: goStr(v.sort), Reverse: bool(v.reverse), Then: goStr(v.then),
-			ThenReverse: bool(v.then_reverse), Tree: bool(v.tree),
+			Name: goStr(v.name), Key: byte(v.key), Kind: ViewKind(v.kind), Filter: goStr(v.filter),
+			Scope: ViewScope(v.scope), Sort: Sort(v.sort),
+			MilestoneScope: MilestoneScope(v.milestone_scope), MilestoneSort: MilestoneSort(v.milestone_sort),
+			Reverse: bool(v.reverse), Then: Sort(v.then), ThenReverse: bool(v.then_reverse), Tree: bool(v.tree),
 		}
 	})
 	out.Problems = goList(C.issuez_repo_config_problem_count(c), func(i C.size_t) ConfigProblem {
@@ -240,18 +292,55 @@ func (r *Repo) RemovePerson(ctx context.Context, key string) (*RepoConfig, error
 	})
 }
 
-// SetView writes a view in place of the one of that name: only what
-// differs from the view's defaults.
-func (r *Repo) SetView(ctx context.Context, v ConfigView) (*RepoConfig, error) {
-	var pin runtime.Pinner
-	defer pin.Unpin()
+// cView is v for a call; it lives as long as pin.
+func cView(pin *runtime.Pinner, v ConfigView) *C.issuez_config_view {
 	cv := &C.issuez_config_view{
-		name: pinStr(&pin, v.Name), key: C.uint8_t(v.Key), view: pinStr(&pin, v.View),
-		filter: pinStr(&pin, v.Filter), scope: pinStr(&pin, v.Scope), sort: pinStr(&pin, v.Sort),
-		reverse: C.bool(v.Reverse), then: pinStr(&pin, v.Then), then_reverse: C.bool(v.ThenReverse),
+		name: pinStr(pin, v.Name), key: C.uint8_t(v.Key), kind: C.uint32_t(v.Kind),
+		filter: pinStr(pin, v.Filter), scope: C.uint32_t(v.Scope), sort: C.uint32_t(v.Sort),
+		milestone_scope: C.uint32_t(v.MilestoneScope), milestone_sort: C.uint32_t(v.MilestoneSort),
+		reverse: C.bool(v.Reverse), then: C.uint32_t(v.Then), then_reverse: C.bool(v.ThenReverse),
 		tree: C.bool(v.Tree),
 	}
 	pin.Pin(cv)
+	return cv
+}
+
+// ViewIssues gives the issues of a list, board or timeline view, in its
+// order: what the terminal UI shows for it. v is one of RepoConfig.Views or
+// your own (its Name and Key don't matter). Only the matches, flat: with
+// Tree, put them under their parents; on a board, in the columns of their
+// workflow states. limit 0 is all of them; after is Page.Next of the page
+// before, or "". ErrInvalidValue for a ViewMilestones view, or a Filter term
+// with a value there isn't (is:overdue).
+func (r *Repo) ViewIssues(ctx context.Context, v ConfigView, limit int, after string) (Page, error) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	cv, from := cView(&pin, v), pinStr(&pin, after)
+	n := C.size_t(max(limit, 0))
+	return fetch(ctx, r, func(a cArgs, l **C.issuez_issue_list) C.issuez_code {
+		return C.issuez_view_issues(a.repo, cv, n, from, a.tok, l, a.cerr)
+	}, takePage)
+}
+
+// ViewMilestones gives the milestones of a ViewMilestones view, in its
+// order. ErrInvalidValue for another kind, or as ViewIssues.
+func (r *Repo) ViewMilestones(ctx context.Context, v ConfigView) ([]*Milestone, error) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	cv := cView(&pin, v)
+	return fetch(ctx, r, func(a cArgs, l **C.issuez_milestone_list) C.issuez_code {
+		return C.issuez_view_milestones(a.repo, cv, a.tok, l, a.cerr)
+	}, takeMilestones)
+}
+
+// SetView writes a view in place of the one of that name: only what
+// differs from the view's defaults. ErrInvalidValue for a value outside the
+// enums, one of milestones on another kind and the other way round, or a
+// Filter term with a value there isn't.
+func (r *Repo) SetView(ctx context.Context, v ConfigView) (*RepoConfig, error) {
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	cv := cView(&pin, v)
 	return r.configWrite(ctx, func(a cArgs, c **C.issuez_repo_config) C.issuez_code {
 		return C.issuez_repo_config_set_view(a.repo, cv, c, a.cerr)
 	})

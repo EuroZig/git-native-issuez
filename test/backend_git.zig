@@ -725,6 +725,55 @@ test "pre-push hook" {
     try testing.expect(std.mem.find(u8, log, name) != null);
 }
 
+test "a pre-push hook that says a lot: the push goes, the end of it is kept" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var hub = try Repo.init(gpa, &.{"--bare"});
+    defer hub.deinit(gpa);
+    var a = try Repo.init(gpa, &.{});
+    defer a.deinit(gpa);
+    try a.addOrigin(gpa, &hub);
+    // Some 200 KB on stderr, as a hook running a build and its tests does,
+    // then a refusal while `refuse` exists.
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const refuse = try std.fmt.allocPrint(arena, "{s}/{s}/refuse", .{ cwd, a.path });
+    const hook = try std.fmt.allocPrint(
+        arena,
+        "#!/bin/sh\ncat >/dev/null\ni=0\nwhile [ $i -lt 4000 ]; do\n" ++
+            "  echo 'lint: checking a file of the build, all fine so far' >&2\n" ++
+            "  i=$((i+1))\ndone\n" ++
+            "if [ -e '{s}' ]; then echo 'the last word' >&2; exit 1; fi\n",
+        .{refuse},
+    );
+    const hook_path = try std.fmt.allocPrint(arena, "{s}/.git/hooks/pre-push", .{a.path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hook_path, .data = hook });
+    try runGit(gpa, &a.env, ".", &.{ "chmod", "+x", hook_path });
+
+    var ga = try a.open(gpa);
+    defer ga.close();
+    const name = "refs/issuez-mirror/forgejo";
+    const root = try ga.writeObject(.commit, try commitBytes(arena, .sha1, &.{}, "root\n"));
+    try ga.updateRefs(&.{.{ .name = name, .op = .{ .create = root } }});
+    const pushed = try ga.push(arena, "origin", &.{name ++ ":" ++ name}, .{});
+    try testing.expect(!pushed.rejected());
+    var gh = try hub.open(gpa);
+    defer gh.close();
+    try testing.expect(try gh.resolveRef(name) != null);
+
+    // Refused: what's kept for the message is the hook's last word.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = refuse, .data = "" });
+    defer std.Io.Dir.cwd().deleteFile(io, refuse) catch {};
+    const next = try ga.writeObject(.commit, try commitBytes(arena, .sha1, &.{root}, "next\n"));
+    try ga.updateRefs(&.{.{ .name = name, .op = .{ .update = .{ .old = root, .new = next } } }});
+    if (ga.push(arena, "origin", &.{name ++ ":" ++ name}, .{})) |r| {
+        try testing.expect(r.rejected());
+    } else |err| try testing.expectEqual(error.PushFailed, err);
+    try testing.expect(std.mem.find(u8, ga.lastStderr(), "the last word") != null);
+}
+
 test "a hung git times out" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

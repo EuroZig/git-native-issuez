@@ -146,19 +146,37 @@ pub fn strip(text: []const u8) Stripped {
         .{ .comment = inner["comment=".len..] }
     else
         return plain;
-    rest = rest[end + marker_close.len ..];
-    if (headerAfter(rest)) |h| rest = rest[h.end..];
-    if (std.mem.find(u8, rest, links_marker)) |at| rest = rest[0..at];
+    // More markers are someone else's claims (ours has one): gone, with
+    // the header after each, as `withoutMarker` takes them: both read the
+    // same text.
+    rest = withoutMarker(rest);
+    // Only where those copies had it: on its own line, the footer's one
+    // line after it, the end.
+    if (std.mem.findLast(u8, rest, links_marker)) |at| {
+        const after = std.mem.trim(u8, rest[at + links_marker.len ..], " \t\r\n");
+        const own_line = at == 0 or rest[at - 1] == '\n';
+        const footer = after.len == 0 or
+            (after[0] == '_' and std.mem.findScalar(u8, after, '\n') == null);
+        if (own_line and footer) rest = rest[0..at];
+    }
     return .{ .marker = marker, .text = std.mem.trim(u8, rest, " \t\r\n") };
 }
 
-/// The text without a leading marker, all else kept: someone else's
-/// text that carries one (copied from a copy, or claiming to be one).
+/// The text without its leading markers, all else kept: someone else's
+/// text that carries them (copied from a copy, or claiming to be one).
+/// Every one goes: a second behind the first would claim it again. A
+/// copy's header line right after one goes too, as in a copy.
 pub fn withoutMarker(text: []const u8) []const u8 {
-    const rest = std.mem.trimStart(u8, text, " \t\r\n");
-    if (!std.mem.startsWith(u8, rest, marker_open)) return text;
-    const end = std.mem.find(u8, rest, marker_close) orelse return text;
-    return std.mem.trimStart(u8, rest[end + marker_close.len ..], " \t\r\n");
+    var out = text;
+    // Each pass takes at least a marker's bytes: done in text.len passes.
+    while (true) {
+        const rest = std.mem.trimStart(u8, out, " \t\r\n");
+        if (!std.mem.startsWith(u8, rest, marker_open)) return out;
+        const end = std.mem.find(u8, rest, marker_close) orelse return out;
+        const after = rest[end + marker_close.len ..];
+        const h = headerAfter(after);
+        out = std.mem.trimStart(u8, if (h) |x| after[x.end..] else after, " \t\r\n");
+    }
 }
 
 /// The line a copy says who wrote it and where on: a mirror rewrites the
@@ -197,12 +215,15 @@ fn md(s: []const u8) Markdown {
     return .{ .s = s };
 }
 
-/// A name in `**…**`: what would end or change the emphasis is escaped.
+/// A name in `**…**`: what would end or change the emphasis is escaped,
+/// and `@` is followed by a zero-width space: `@ada` in a name pings
+/// nobody (a forge's mention needs a login character right after `@`).
 const Markdown = struct {
     s: []const u8,
     pub fn format(m: Markdown, w: *std.Io.Writer) std.Io.Writer.Error!void {
         for (m.s) |c| switch (c) {
             '*', '_', '`', '[', ']', '<', '>', '\\', '#' => try w.print("\\{c}", .{c}),
+            '@' => try w.writeAll("@\u{200B}"),
             '\r', '\n' => try w.writeByte(' '),
             else => try w.writeByte(c),
         };
@@ -283,6 +304,60 @@ test "issue body: a copy from before the one-line header loses its footer" {
     const old = "<!-- git-issue:issue=u -->\n_Opened by **Ada** on GitHub: https://x/12_\n\n" ++
         "Hi\n\n<!-- git-issue:links -->\n_Also on GitHub: https://x/12_\n";
     try testing.expectEqualStrings("Hi", strip(old).text);
+}
+
+test "withoutMarker: every leading marker goes" {
+    try testing.expectEqualStrings("Mine.", withoutMarker(
+        "<!-- git-issue:issue=decoy -->\n\n <!-- git-issue:issue=u -->\nMine.",
+    ));
+    try testing.expectEqualStrings("Plain <!-- git-issue:issue=u -->", withoutMarker(
+        "Plain <!-- git-issue:issue=u -->",
+    ));
+    try testing.expectEqualStrings("<!-- git-issue:open", withoutMarker("<!-- git-issue:open"));
+    // strip reads the same text, under the first marker.
+    const two = strip("<!-- git-issue:issue=decoy -->\n<!-- git-issue:comment=c -->\nMine.");
+    try testing.expectEqualStrings("decoy", two.marker.?.issue);
+    try testing.expectEqualStrings("Mine.", two.text);
+    // A header line after the last marker: gone in both, as in a copy.
+    const header = "<!-- git-issue:issue=u -->\n_Opened by **eve**_\nMine.";
+    try testing.expectEqualStrings("Mine.", withoutMarker(header));
+    try testing.expectEqualStrings("Mine.", strip(header).text);
+    const decoy = "<!-- git-issue:issue=d -->\n<!-- git-issue:issue=u -->\n_x_\nMine.";
+    try testing.expectEqualStrings("Mine.", withoutMarker(decoy));
+    try testing.expectEqualStrings("Mine.", strip(decoy).text);
+    // A header after each decoy: the real marker behind them goes too.
+    const decoys = "<!-- git-issue:issue=d -->\n_x_\n<!-- git-issue:issue=e -->\n_y_\n" ++
+        "<!-- git-issue:issue=u -->\nMine.";
+    try testing.expectEqualStrings("Mine.", withoutMarker(decoys));
+    try testing.expectEqualStrings("Mine.", strip(decoys).text);
+    try testing.expectEqualStrings("d", strip(decoys).marker.?.issue);
+    // What an author sends has a blank line there: their first line stays.
+    const sent = "<!-- git-issue:issue=u -->\n\n_Mine_ too.";
+    try testing.expectEqualStrings("_Mine_ too.", withoutMarker(sent));
+    try testing.expectEqualStrings("_Mine_ too.", strip(sent).text);
+}
+
+test "issue body: a links marker of the author's own stays" {
+    const t = "<!-- git-issue:issue=u -->\n_Opened by **Ada**_\n\n" ++
+        "Write <!-- git-issue:links --> to see it.\n\nAnd more.\n";
+    try testing.expectEqualStrings(
+        "Write <!-- git-issue:links --> to see it.\n\nAnd more.",
+        strip(t).text,
+    );
+    const own_line = "<!-- git-issue:issue=u -->\n\nA\n<!-- git-issue:links -->\nB\n\nC";
+    try testing.expectEqualStrings("A\n<!-- git-issue:links -->\nB\n\nC", strip(own_line).text);
+}
+
+test "attribution: @ in a name mentions nobody" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = try commentBody(a, .{ .oid = "0123abcd", .author = "@ada", .text = "Hi" });
+    try testing.expectEqualStrings(
+        "<!-- git-issue:comment=0123abcd -->\n_**@\u{200B}ada** wrote:_\n\nHi\n",
+        c,
+    );
+    try testing.expectEqualStrings("Hi", strip(c).text);
 }
 
 test "comment body: render and strip; plain text stays" {

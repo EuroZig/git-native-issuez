@@ -1,4 +1,4 @@
-//! Which milestones the milestones view shows, and in what order.
+//! Which milestones a milestones view shows, and in what order.
 //!
 //! The filter text is words and terms, all of which must match; a
 //! leading `-` negates one:
@@ -10,15 +10,18 @@
 //! `blocked`, `open`, `done`; `has:` and `no:` take `due` and
 //! `description`; `due:<D`, `due:>D` and `due:D` compare with a date. A
 //! term with a value it doesn't know is false, and `problem` says so.
+//! `complete` offers what may come at the cursor.
 
 const std = @import("std");
-const stableSort = @import("issuez").sort.stable;
 const Allocator = std.mem.Allocator;
-const issuez = @import("issuez");
-const Snapshot = @import("store.zig").Snapshot;
+const stableSort = @import("../sort.zig").stable;
+const schedule = @import("schedule.zig");
+const filter = @import("filter.zig");
+const fields_fmt = @import("../format/fields.zig");
+const Milestone = @import("milestone.zig").Milestone;
+const Projection = @import("projection.zig").Projection;
 
-const schedule = issuez.schedule;
-const Date = issuez.format.fields.Date;
+const Date = fields_fmt.Date;
 const Health = schedule.Health;
 
 pub const Scope = enum {
@@ -77,8 +80,8 @@ pub const Query = struct {
     reverse: bool = false,
 };
 
-/// What the view shows of each milestone, computed once a frame:
-/// `summaries` and `health` are parallel to the snapshot's milestones,
+/// What a view shows of each milestone, computed once (the TUI, once a
+/// frame): `summaries` and `health` are parallel to the milestones,
 /// `summaries` with one more for the issues in none.
 pub const Data = struct {
     summaries: []const schedule.Summary,
@@ -88,13 +91,14 @@ pub const Data = struct {
     /// `today` is the local date, `utc_offset_s` its clock's lead on UTC.
     pub fn of(
         arena: Allocator,
-        snap: *const Snapshot,
+        proj: *const Projection,
+        milestones: []const Milestone,
         today: Date,
         utc_offset_s: i32,
     ) Allocator.Error!Data {
-        const summaries = try schedule.summarize(arena, &snap.proj, snap.milestones, today);
-        const health = try arena.alloc(Health, snap.milestones.len);
-        for (snap.milestones, summaries[0..snap.milestones.len], health) |m, sum, *h| {
+        const summaries = try schedule.summarize(arena, proj, milestones, today);
+        const health = try arena.alloc(Health, milestones.len);
+        for (milestones, summaries[0..milestones.len], health) |m, sum, *h| {
             h.* = schedule.health(m, sum, today, utc_offset_s);
         }
         return .{ .summaries = summaries, .health = health, .today = today };
@@ -105,32 +109,39 @@ const max_terms = 32;
 
 const Term = struct {
     negate: bool,
-    key: enum { word, is, has, no, due },
+    key: Key,
     value: []const u8,
+
+    const Key = enum { word, is, has, no, due };
 };
 
-fn parseTerms(text: []const u8, out: *[max_terms]Term) []const Term {
+/// The terms and their values: room for `parseTerms`.
+const Parsed = struct {
+    terms: [max_terms]Term = undefined,
+    values: filter.Values = .{},
+};
+
+fn parseTerms(text: []const u8, p: *Parsed) []const Term {
     var n: usize = 0;
-    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var it: filter.Tokens = .{ .text = text };
     while (it.next()) |raw| {
         if (n == max_terms) break;
         var tok = raw;
         const negate = tok.len > 1 and tok[0] == '-';
         if (negate) tok = tok[1..];
-        var term: Term = .{ .negate = negate, .key = .word, .value = tok };
+        var key: Term.Key = .word;
+        var value = tok;
         if (std.mem.findScalar(u8, tok, ':')) |colon| {
-            const k = tok[0..colon];
-            const v = tok[colon + 1 ..];
-            const eq = std.ascii.eqlIgnoreCase;
-            if (eq(k, "is")) term = .{ .negate = negate, .key = .is, .value = v };
-            if (eq(k, "has")) term = .{ .negate = negate, .key = .has, .value = v };
-            if (eq(k, "no")) term = .{ .negate = negate, .key = .no, .value = v };
-            if (eq(k, "due")) term = .{ .negate = negate, .key = .due, .value = v };
+            for ([_]Term.Key{ .is, .has, .no, .due }) |k| {
+                if (!std.ascii.eqlIgnoreCase(tok[0..colon], @tagName(k))) continue;
+                key = k;
+                value = tok[colon + 1 ..];
+            }
         }
-        out[n] = term;
+        p.terms[n] = .{ .negate = negate, .key = key, .value = p.values.of(value) };
         n += 1;
     }
-    return out[0..n];
+    return p.terms[0..n];
 }
 
 const is_values = [_][]const u8{
@@ -163,10 +174,12 @@ fn dueTerm(v: []const u8) ?struct { op: u8, date: Date } {
 /// nothing is. Formatted into `buf`.
 pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
     var count: usize = 0;
-    var it = std.mem.tokenizeAny(u8, text, " \t");
+    var it: filter.Tokens = .{ .text = text };
     while (it.next()) |_| count += 1;
-    var terms_buf: [max_terms]Term = undefined;
-    for (parseTerms(text, &terms_buf)) |t| {
+    var p: Parsed = .{};
+    const terms = parseTerms(text, &p);
+    if (p.values.problem(buf)) |m| return m;
+    for (terms) |t| {
         const ok = switch (t.key) {
             .word => true,
             .is => known(&is_values, t.value),
@@ -194,15 +207,46 @@ pub fn problem(buf: []u8, text: []const u8) ?[]const u8 {
     return null;
 }
 
-fn termMatches(snap: *const Snapshot, data: Data, n: u32, t: Term) bool {
-    const m = snap.milestones[n];
+/// A likely typo in the filter text: a word like `si:overdue` that no
+/// milestone has. As `filter.hint`; the values are `problem`'s.
+pub fn hint(buf: []u8, milestones: []const Milestone, text: []const u8) ?[]const u8 {
+    var p: Parsed = .{};
+    for (parseTerms(text, &p)) |t| {
+        if (t.key != .word) continue;
+        const meant = filter.keyMeant(Term.Key, t.value) orelse continue;
+        const value = t.value[std.mem.findScalar(u8, t.value, ':').? + 1 ..];
+        const takes = switch (meant) {
+            .word => unreachable,
+            .is => known(&is_values, value),
+            .has, .no => known(&has_values, value),
+            .due => dueTerm(value) != null,
+        };
+        if (!takes) continue;
+        const found = for (milestones) |m| {
+            if (wordMatches(m, t.value)) break true;
+        } else false;
+        if (found) continue;
+        return std.fmt.bufPrint(
+            buf,
+            "no milestone has {s}, did you mean {t}:{s}?",
+            .{ t.value, meant, value },
+        ) catch "no milestone has a word of the filter";
+    }
+    return null;
+}
+
+fn wordMatches(m: Milestone, v: []const u8) bool {
+    return std.ascii.findIgnoreCase(m.name, v) != null or
+        std.ascii.findIgnoreCase(m.description, v) != null or
+        std.ascii.startsWithIgnoreCase(m.id, v);
+}
+
+fn termMatches(m: Milestone, data: Data, n: u32, t: Term) bool {
     const sum = data.summaries[n];
     const eq = std.ascii.eqlIgnoreCase;
     const v = t.value;
     return switch (t.key) {
-        .word => std.ascii.findIgnoreCase(m.name, v) != null or
-            std.ascii.findIgnoreCase(m.description, v) != null or
-            std.ascii.startsWithIgnoreCase(m.id, v),
+        .word => wordMatches(m, v),
         .is => if (eq(v, "overdue"))
             data.health[n] == .overdue
         else if (eq(v, "at-risk") or eq(v, "risk"))
@@ -237,7 +281,7 @@ fn termMatches(snap: *const Snapshot, data: Data, n: u32, t: Term) bool {
     };
 }
 
-fn inScope(status: issuez.format.fields.MilestoneStatus, scope: Scope) bool {
+fn inScope(status: fields_fmt.MilestoneStatus, scope: Scope) bool {
     return switch (scope) {
         .open => status == .open,
         .completed => status == .completed,
@@ -246,41 +290,46 @@ fn inScope(status: issuez.format.fields.MilestoneStatus, scope: Scope) bool {
     };
 }
 
-/// The milestones shown, by position in the snapshot's. `snap.milestones
-/// .len` stands for the issues in none, shown last with scope open or all
-/// and no filter text.
+/// The milestones shown, by position in `milestones`. Its length stands
+/// for the issues in none, shown last with scope open or all and no filter
+/// text.
 pub fn rows(
     arena: Allocator,
-    snap: *const Snapshot,
+    milestones: []const Milestone,
     q: Query,
     data: Data,
 ) Allocator.Error![]const u32 {
-    var terms_buf: [max_terms]Term = undefined;
-    const terms = parseTerms(q.text, &terms_buf);
+    var p: Parsed = .{};
+    const terms = parseTerms(q.text, &p);
     var out: std.ArrayList(u32) = .empty;
-    next: for (snap.milestones, 0..) |m, idx| {
+    next: for (milestones, 0..) |m, idx| {
         const n: u32 = @intCast(idx);
         if (!inScope(m.status, q.scope)) continue;
-        for (terms) |t| if (termMatches(snap, data, n, t) == t.negate) continue :next;
+        for (terms) |t| if (termMatches(m, data, n, t) == t.negate) continue :next;
         try out.append(arena, n);
     }
-    const ctx: Order = .{ .snap = snap, .data = data, .key = q.key, .reverse = q.reverse };
+    const ctx: Order = .{
+        .milestones = milestones,
+        .data = data,
+        .key = q.key,
+        .reverse = q.reverse,
+    };
     stableSort(u32, out.items, ctx, Order.lessThan);
     if (terms.len == 0 and (q.scope == .open or q.scope == .all)) {
-        try out.append(arena, @intCast(snap.milestones.len));
+        try out.append(arena, @intCast(milestones.len));
     }
     return out.items;
 }
 
 const Order = struct {
-    snap: *const Snapshot,
+    milestones: []const Milestone,
     data: Data,
     key: SortKey,
     reverse: bool,
 
     fn compare(o: Order, a: u32, b: u32) std.math.Order {
-        const x = o.snap.milestones[a];
-        const y = o.snap.milestones[b];
+        const x = o.milestones[a];
+        const y = o.milestones[b];
         const sx = o.data.summaries[a];
         const sy = o.data.summaries[b];
         return switch (o.key) {
@@ -298,12 +347,12 @@ const Order = struct {
         if (o.reverse) ord = ord.invert();
         if (ord == .eq) {
             // Then the catalog's order (due, name), then the ID: stable.
-            ord = dueOrder(o.snap.milestones[a].due, o.snap.milestones[b].due);
-            if (ord == .eq) ord = nameOrder(o.snap.milestones[a].name, o.snap.milestones[b].name);
+            ord = dueOrder(o.milestones[a].due, o.milestones[b].due);
+            if (ord == .eq) ord = nameOrder(o.milestones[a].name, o.milestones[b].name);
             if (ord == .eq) ord = std.mem.order(
                 u8,
-                o.snap.milestones[a].id,
-                o.snap.milestones[b].id,
+                o.milestones[a].id,
+                o.milestones[b].id,
             );
         }
         return ord == .lt;
@@ -342,14 +391,153 @@ fn fracOrder(a: schedule.Summary, b: schedule.Summary) std.math.Order {
     return std.math.order(x, y);
 }
 
+/// What may come in place of the term at `cursor` in the filter `text`,
+/// as `filter.complete`: the keys (`is:`, `has:`, `no:`, `due:`) and,
+/// once something is typed, the milestones' names as words (one with a
+/// blank quoted, `filter.writable`); after a key, its values: `due:` the
+/// dates milestones are due, keeping a `<` or `>`.
+pub fn complete(
+    arena: Allocator,
+    milestones: []const Milestone,
+    text: []const u8,
+    cursor: usize,
+    limit: usize,
+) Allocator.Error!filter.Completion {
+    const range = filter.termAt(text, cursor);
+    const term = text[range.start..range.end];
+    var tok = term;
+    const negate = tok.len > 0 and tok[0] == '-';
+    if (negate) tok = tok[1..];
+    var key: Term.Key = .word;
+    var value = tok;
+    if (std.mem.findScalar(u8, tok, ':')) |colon| {
+        for ([_]Term.Key{ .is, .has, .no, .due }) |k| {
+            if (std.ascii.eqlIgnoreCase(tok[0..colon], @tagName(k))) {
+                key = k;
+                value = tok[colon + 1 ..];
+            }
+        }
+    }
+    const unquoted = filter.unquote(value);
+    value = unquoted.resolve(try arena.alloc(u8, unquoted.inner.len));
+    const print = std.fmt.allocPrint;
+    var o: filter.Offers = .{ .arena = arena };
+    const counted = Count{ .milestones = milestones };
+    switch (key) {
+        .word => {
+            const keys = [_]struct { []const u8, []const u8 }{
+                .{ "is:", "overdue, at-risk, ..." },
+                .{ "has:", "due, description" },
+                .{ "no:", "due, description" },
+                .{ "due:", "<date, >date or date" },
+            };
+            for (keys, 0..) |k, n| try o.add(k[0], @intCast(keys.len - n), .{
+                .kind = .key,
+                .text = k[0],
+                .note = k[1],
+            });
+            if (tok.len > 0) {
+                const names = try arena.alloc([]const u8, @min(milestones.len, max_completed));
+                for (names, milestones[0..names.len]) |*n, m| n.* = m.name;
+                for (names, milestones[0..names.len]) |name, m| {
+                    const typed = try filter.writable(arena, "", name, true, names);
+                    try o.add(name, 2 - @as(u32, @min(@backingInt(m.status), 2)), .{
+                        .kind = .milestone,
+                        .text = typed.text,
+                        .note = @tagName(m.status),
+                        .also = typed.also,
+                    });
+                }
+            }
+        },
+        .is => for (is_shown) |v| {
+            const n = counted.of(v[0]);
+            try o.add(v[0], n orelse 0, .{
+                .kind = .is,
+                .text = try print(arena, "is:{s}", .{v[0]}),
+                .note = v[1],
+                .count = n,
+                .unit = "milestone",
+            });
+        },
+        .has, .no => for (has_values) |v| {
+            var n: u32 = 0;
+            for (milestones) |m| {
+                const has = if (std.mem.eql(u8, v, "due")) m.due != null else m.description.len > 0;
+                if (has == (key == .has)) n += 1;
+            }
+            try o.add(v, n, .{
+                .kind = .field,
+                .text = try print(arena, "{t}:{s}", .{ key, v }),
+                .count = n,
+                .unit = "milestone",
+            });
+        },
+        .due => {
+            const op: []const u8 = if (value.len > 0 and (value[0] == '<' or value[0] == '>'))
+                value[0..1]
+            else
+                "";
+            var tally: filter.Tally = .{};
+            for (milestones) |m| {
+                const d = m.due orelse continue;
+                _ = try tally.add(arena, try print(arena, "{s}{f}", .{ op, d }), 1);
+            }
+            for (tally.map.keys(), tally.map.values()) |date, e| try o.add(date, e.count, .{
+                .kind = .due,
+                .text = try print(arena, "due:{s}", .{date}),
+                .count = e.count,
+                .unit = "milestone",
+            });
+        },
+    }
+    const same = if (key == .word)
+        tok
+    else
+        try print(arena, "{t}:{s}", .{ key, value });
+    return o.finish(range, term, same, negate, value, limit);
+}
+
+/// The names `complete` takes of a catalog: the rest are left out.
+const max_completed = 1024;
+
+/// `is:`'s values `complete` offers, without the other spellings.
+const is_shown = [_]struct { []const u8, []const u8 }{
+    .{ "overdue", "past the due date" },
+    .{ "at-risk", "behind schedule" },
+    .{ "on-track", "on schedule" },
+    .{ "empty", "no issues" },
+    .{ "blocked", "an issue blocked" },
+    .{ "open", "" },
+    .{ "done", "completed" },
+};
+
+/// What `complete` can count without the issues: the statuses.
+const Count = struct {
+    milestones: []const Milestone,
+
+    fn of(c: Count, v: []const u8) ?u32 {
+        const status: fields_fmt.MilestoneStatus = if (std.mem.eql(u8, v, "open"))
+            .open
+        else if (std.mem.eql(u8, v, "done"))
+            .completed
+        else
+            return null;
+        var n: u32 = 0;
+        for (c.milestones) |m| if (m.status == status) {
+            n += 1;
+        };
+        return n;
+    }
+};
+
 const testing = std.testing;
 
 /// Four milestones and the summaries the tests need.
 const Fixture = struct {
-    milestones: [4]issuez.milestone.Milestone,
+    milestones: [4]Milestone,
     summaries: [5]schedule.Summary,
     health: [4]Health,
-    snap: Snapshot,
 
     fn init(fx: *Fixture) void {
         const ms = struct {
@@ -357,8 +545,8 @@ const Fixture = struct {
                 id: []const u8,
                 name: []const u8,
                 due: ?[]const u8,
-                status: issuez.format.fields.MilestoneStatus,
-            ) issuez.milestone.Milestone {
+                status: fields_fmt.MilestoneStatus,
+            ) Milestone {
                 return .{
                     .id = id,
                     .tip = undefined,
@@ -385,7 +573,6 @@ const Fixture = struct {
             .{},
         };
         fx.health = .{ .on_track, .overdue, .no_date, .done };
-        fx.snap = .{ .proj = undefined, .milestones = &fx.milestones };
     }
 
     fn data(fx: *const Fixture) Data {
@@ -401,7 +588,7 @@ const Fixture = struct {
         const a = testing.allocator;
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
-        const out = try rows(arena.allocator(), &fx.snap, q, fx.data());
+        const out = try rows(arena.allocator(), &fx.milestones, q, fx.data());
         var text: std.ArrayList(u8) = .empty;
         errdefer text.deinit(a);
         for (out) |n| {
@@ -475,6 +662,67 @@ test problem {
         "only the first 32 filter terms count",
         problem(&buf, many.items).?,
     );
-    var terms_buf: [max_terms]Term = undefined;
-    try testing.expectEqual(@as(usize, max_terms), parseTerms(many.items, &terms_buf).len);
+    var p: Parsed = .{};
+    try testing.expectEqual(@as(usize, max_terms), parseTerms(many.items, &p).len);
+}
+
+test hint {
+    var fx: Fixture = undefined;
+    fx.init();
+    fx.milestones[2].name = "du:2026-12-01 Gamma";
+    var buf: [filter.problem_max]u8 = undefined;
+    const said = hint(&buf, &fx.milestones, "alpha -si:overdue").?;
+    try testing.expectEqualStrings("no milestone has si:overdue, did you mean is:overdue?", said);
+    // A value the key doesn't take, a word one has, a plain word, a key.
+    try testing.expect(hint(&buf, &fx.milestones, "si:late du:2026-12-01 zeta is:open") == null);
+}
+
+test complete {
+    var fx: Fixture = undefined;
+    fx.init();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const texts = struct {
+        fn f(al: Allocator, ms: []const Milestone, text: []const u8, cursor: usize) ![]const u8 {
+            const c = try complete(al, ms, text, cursor, 8);
+            var out: std.ArrayList(u8) = .empty;
+            for (c.items, 0..) |it, n| {
+                if (n > 0) try out.append(al, ' ');
+                try out.appendSlice(al, it.text);
+            }
+            return out.items;
+        }
+    }.f;
+    const ms = &fx.milestones;
+    try testing.expectEqualStrings("is: has: no: due:", try texts(a, ms, "", 0));
+    // Names as words, open ones first; keys that match too.
+    try testing.expectEqualStrings("Alpha", try texts(a, ms, "alp", 3));
+    try testing.expectEqualStrings("-Delta -due:", try texts(a, ms, "-de", 3));
+    try testing.expectEqualStrings(
+        "is:open is:on-track is:overdue is:done is:blocked",
+        try texts(a, ms, "is:o", 4),
+    );
+    try testing.expectEqualStrings("no:description no:due", try texts(a, ms, "no:", 3));
+    const has = try complete(a, ms, "x has:d", 7, 8);
+    try testing.expectEqual(@as(usize, 2), has.start);
+    try testing.expectEqualStrings("has:due", has.items[0].text);
+    try testing.expectEqualStrings("3 milestones", has.items[0].detail);
+    try testing.expectEqual(filter.Completion.Kind.field, has.items[0].kind);
+    // Dates milestones are due, the operator kept.
+    try testing.expectEqualStrings(
+        "due:<2026-10-01 due:<2026-11-01 due:<2026-12-01",
+        try texts(a, ms, "due:<", 5),
+    );
+    try testing.expectEqualStrings("", try texts(a, ms, "is:overdue", 10));
+    try testing.expectEqualStrings("", try texts(a, ms, "zzz", 3));
+    // A quote typed before a name or a value, closed or not yet.
+    ms[0].name = "2026 Q3";
+    ms[1].name = "2026 Q4";
+    try testing.expectEqualStrings("\"2026 Q3\" \"2026 Q4\"", try texts(a, ms, "\"2026 Q", 7));
+    try testing.expectEqualStrings("-\"2026 Q4\"", try texts(a, ms, "-\"q4\"", 5));
+    try testing.expectEqualStrings("is:overdue", try texts(a, ms, "is:\"ov", 6));
+    try testing.expectEqualStrings("", try texts(a, ms, "\"2026 Q4\"", 9));
+    const open = try complete(a, ms, "is:op", 5, 8);
+    try testing.expectEqualStrings("3 milestones", open.items[0].detail);
 }

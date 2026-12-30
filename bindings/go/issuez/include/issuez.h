@@ -135,8 +135,8 @@ extern "C" {
 /* ---------------------------------------- Version and init --------------------------------- */
 
 #define ISSUEZ_VERSION_MAJOR 0
-#define ISSUEZ_VERSION_MINOR 9
-#define ISSUEZ_VERSION_PATCH 1
+#define ISSUEZ_VERSION_MINOR 10
+#define ISSUEZ_VERSION_PATCH 0
 /* Major in the high 16 bits, minor in the low 16. The library accepts a
  * header with the same major and a minor <= its own; before 1.0 the minor
  * must match. */
@@ -341,6 +341,8 @@ typedef enum issuez_problem_kind {
     ISSUEZ_PROBLEM_NOT_DERIVED = 36, /* an attachments commit that isn't derived (push check) */
     /* completing a milestone that an open milestone blocks */
     ISSUEZ_PROBLEM_MILESTONE_BLOCKED = 37,
+    /* an open or completed milestone has the name already */
+    ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN = 38,
 } issuez_problem_kind;
 
 typedef enum issuez_field {
@@ -1002,6 +1004,10 @@ typedef enum issuez_sort {
     ISSUEZ_SORT_STATE = 7,
     /* your order (X-Rank): issues with a key by key, then the rest oldest first; ascending reverses it, as for due dates and state */
     ISSUEZ_SORT_RANK = 8,
+    ISSUEZ_SORT_TITLE = 9, /* A to Z, ignoring ASCII case; ascending reverses it */
+    /* earliest first, the due date where there is no start date; ascending reverses it */
+    ISSUEZ_SORT_START_DATE = 10,
+    ISSUEZ_SORT_ID = 11, /* ascending reverses it */
 } issuez_sort;
 
 /*
@@ -1322,25 +1328,82 @@ typedef struct issuez_config_login {
 const issuez_config_login *issuez_repo_config_login_at(
     const issuez_repo_config *c, size_t person, size_t k);
 
+typedef enum issuez_view_kind {
+    ISSUEZ_VIEW_UNKNOWN = 0,
+    ISSUEZ_VIEW_LIST = 1,
+    ISSUEZ_VIEW_BOARD = 2,
+    ISSUEZ_VIEW_MILESTONES = 3,
+    ISSUEZ_VIEW_TIMELINE = 4,
+} issuez_view_kind;
+
+typedef enum issuez_view_scope {
+    ISSUEZ_VIEW_SCOPE_UNKNOWN = 0,
+    ISSUEZ_VIEW_SCOPE_OPEN = 1,
+    ISSUEZ_VIEW_SCOPE_DONE = 2,
+    ISSUEZ_VIEW_SCOPE_ALL = 3,
+} issuez_view_scope;
+
+typedef enum issuez_milestone_scope {
+    ISSUEZ_MILESTONE_SCOPE_UNKNOWN = 0,
+    ISSUEZ_MILESTONE_SCOPE_OPEN = 1,
+    ISSUEZ_MILESTONE_SCOPE_COMPLETED = 2,
+    ISSUEZ_MILESTONE_SCOPE_RETIRED = 3,
+    ISSUEZ_MILESTONE_SCOPE_ALL = 4,
+} issuez_milestone_scope;
+
+typedef enum issuez_milestone_sort {
+    ISSUEZ_MILESTONE_SORT_UNKNOWN = 0,
+    ISSUEZ_MILESTONE_SORT_DUE = 1, /* earliest first */
+    ISSUEZ_MILESTONE_SORT_NAME = 2, /* A to Z */
+    ISSUEZ_MILESTONE_SORT_PROGRESS = 3, /* least done first */
+    ISSUEZ_MILESTONE_SORT_OPEN = 4, /* most open work first */
+    ISSUEZ_MILESTONE_SORT_HEALTH = 5, /* worst first */
+    ISSUEZ_MILESTONE_SORT_CREATED = 6, /* newest first */
+} issuez_milestone_sort;
+
 typedef struct issuez_config_view {
     issuez_str name; /* the section's subsection: one line, at most 32 bytes */
     uint8_t key; /* the tab's digit, '5' to '9' or '0'; 0: none */
-    issuez_str view; /* list, board, milestones or timeline */
-    issuez_str filter;
-    issuez_str scope;
-    issuez_str sort; /* {NULL,0}: the view's own */
-    bool reverse;
-    issuez_str then; /* {NULL,0}: none */
+    uint32_t kind; /* issuez_view_kind */
+    issuez_str filter; /* words and key:value terms, as in the terminal UI's filter */
+    uint32_t scope; /* issuez_view_scope; 0 for milestones */
+    uint32_t milestone_scope; /* issuez_milestone_scope; 0 unless milestones */
+    uint32_t sort; /* issuez_sort, but not NUMBER or COMMENTS; 0 for milestones */
+    uint32_t milestone_sort; /* issuez_milestone_sort; 0 unless milestones */
+    bool reverse; /* the sort's natural order the other way round */
+    uint32_t then; /* issuez_sort: orders the issues equal in sort; 0: none */
     bool then_reverse;
-    bool tree;
+    bool tree; /* sub-issues under their parents */
 } issuez_config_view;
 
 size_t issuez_repo_config_view_count(const issuez_repo_config *c);
 
 /*
- * Borrowed from c. NULL out of range.
+ * Borrowed from c, what the file leaves out as the view's default. A view of a
+ * kind this version doesn't know is a problem, not here. NULL out of range.
  */
 const issuez_config_view *issuez_repo_config_view_at(const issuez_repo_config *c, size_t k);
+
+/*
+ * The issues of a list, board or timeline view, in its order: what the terminal
+ * UI shows for it. The view is one of issuez_repo_config_view_at or your own
+ * (its name and key don't matter; a scope or sort of 0 is the kind's default).
+ * Only the matches, flat: with tree, put them under their parents; on a board,
+ * in the columns of their workflow states. limit 0: all of them; after:
+ * {NULL,0}, or issuez_issue_list_next_cursor of the page before. Days are those
+ * of the repo's environment (TZ). INVALID_VALUE for a milestones view, a value
+ * outside the enums, or a filter term with a value there isn't (is:overdue).
+ */
+issuez_code issuez_view_issues(issuez_repo *repo, const issuez_config_view *view, size_t limit,
+                               issuez_str after, issuez_cancel *cancel, issuez_issue_list **out,
+                               issuez_error **err);
+
+/*
+ * The milestones of a milestones view, in its order. As issuez_view_issues.
+ */
+issuez_code issuez_view_milestones(issuez_repo *repo, const issuez_config_view *view,
+                                   issuez_cancel *cancel, issuez_milestone_list **out,
+                                   issuez_error **err);
 
 typedef struct issuez_config_problem {
     uint32_t line; /* the line of .gitissuez */
@@ -1428,8 +1491,10 @@ issuez_code issuez_repo_config_remove_person(
 
 /*
  * In place of the view of that name: only what differs from the view's defaults
- * is written. INVALID_VALUE for an unknown view, a key other than 5 to 9 or 0,
- * or a bad name.
+ * is written. A scope or sort of 0 is the kind's default. INVALID_VALUE for a
+ * value outside the enums, a milestones scope or sort on another view or the
+ * other way round, a filter term with a value there isn't, a key other than 5
+ * to 9 or 0, or a bad name.
  */
 issuez_code issuez_repo_config_set_view(
     issuez_repo *repo, const issuez_config_view *view, issuez_repo_config **out,
@@ -1437,6 +1502,100 @@ issuez_code issuez_repo_config_set_view(
 
 issuez_code issuez_repo_config_remove_view(
     issuez_repo *repo, issuez_str name, issuez_repo_config **out, issuez_error **err);
+
+
+/* ---------------------------------------- Filter completion -------------------------------- */
+/*
+ * What may come in place of the filter term at the cursor, as the terminal UI's
+ * filter offers it: keys, and the values the issues and milestones have, ranked
+ * by a fuzzy match of what is typed. A value with a blank goes in double quotes
+ * (milestone:"v1.0 Launch"), as the filter reads it.
+ */
+
+typedef enum issuez_completion_kind {
+    ISSUEZ_COMPLETION_UNKNOWN = 0,
+    ISSUEZ_COMPLETION_KEY = 1, /* "label:": a key, its value to follow */
+    ISSUEZ_COMPLETION_LABEL = 2,
+    ISSUEZ_COMPLETION_MILESTONE = 3,
+    ISSUEZ_COMPLETION_ASSIGNEE = 4,
+    ISSUEZ_COMPLETION_PRIORITY = 5,
+    ISSUEZ_COMPLETION_STATE = 6,
+    ISSUEZ_COMPLETION_WORKFLOW = 7,
+    ISSUEZ_COMPLETION_IS = 8,
+    ISSUEZ_COMPLETION_PARENT = 9,
+    ISSUEZ_COMPLETION_FIELD = 10, /* the milestones filter's has: and no: */
+    ISSUEZ_COMPLETION_DUE = 11, /* the milestones filter's due: */
+} issuez_completion_kind;
+
+typedef struct issuez_completion_item {
+    /* in place of the term: a whole term ("label:bug", "-@ada"), or a key ("label:") */
+    issuez_str text;
+    issuez_str display; /* what a list shows: the value ("bug"), the key; a parent's ID and title */
+    uint32_t kind; /* issuez_completion_kind */
+    issuez_str detail; /* how many issues have it, a milestone's status; {"",0} for none */
+    int32_t score; /* higher is better; the items come best first */
+    /* the typed characters' offsets into display: issuez_completion_position_at */
+    size_t position_count;
+} issuez_completion_item;
+
+typedef struct issuez_completion issuez_completion;
+
+/*
+ * For an issue filter (a list, board or timeline view's): the term at cursor, a
+ * byte offset into text (past the end: the end), with its leading -. limit 0:
+ * up to ISSUEZ_FUZZY_MAX_CANDIDATES. is:unpushed and is:quarantined count no
+ * issues here.
+ */
+issuez_code issuez_complete_filter(issuez_repo *repo, issuez_str text, size_t cursor, size_t limit,
+                                   issuez_cancel *cancel, issuez_completion **out,
+                                   issuez_error **err);
+
+/*
+ * For a milestones view's filter (is:, has:, no:, due:, names). As
+ * issuez_complete_filter.
+ */
+issuez_code issuez_complete_milestone_filter(
+    issuez_repo *repo, issuez_str text, size_t cursor, size_t limit, issuez_cancel *cancel,
+    issuez_completion **out, issuez_error **err);
+
+/*
+ * The term's first byte in the text: what an item's text replaces, up to
+ * issuez_completion_end. Equal to it for an empty term.
+ */
+size_t issuez_completion_start(const issuez_completion *c);
+
+size_t issuez_completion_end(const issuez_completion *c);
+
+size_t issuez_completion_len(const issuez_completion *c);
+
+/*
+ * Best first. NULL out of range.
+ */
+const issuez_completion_item *issuez_completion_at(const issuez_completion *c, size_t i);
+
+/*
+ * Item i's k-th typed character: a byte offset into its display. UINT32_MAX out
+ * of range.
+ */
+uint32_t issuez_completion_position_at(const issuez_completion *c, size_t i, size_t k);
+
+void issuez_completion_free(issuez_completion *c);
+
+/* issuez_fuzzy_match: longer queries and candidates match nothing; the
+   completions look at this many candidates at most. */
+#define ISSUEZ_FUZZY_MAX_QUERY 32
+#define ISSUEZ_FUZZY_MAX_CANDIDATE 256
+#define ISSUEZ_FUZZY_MAX_CANDIDATES 1024
+
+/*
+ * Whether query's characters are in candidate in order, ASCII letters in any
+ * case, other bytes as they are; the best match's score (higher is better: at
+ * the start, at word starts, in runs) and the byte offsets in candidate of the
+ * query's characters. positions: NULL or room for ISSUEZ_FUZZY_MAX_QUERY. An
+ * empty query matches, with score 0.
+ */
+bool issuez_fuzzy_match(issuez_str query, issuez_str candidate, int32_t *score, uint32_t *positions,
+                        size_t *position_count);
 
 
 /* ---------------------------------------- Fsck --------------------------------------------- */
@@ -1464,6 +1623,7 @@ typedef enum issuez_fsck_kind {
     ISSUEZ_FSCK_PROJECTION = 11, /* note: a hierarchy or blocker problem across issues */
     /* note: a milestone blocked by one that isn't there, itself, or a loop */
     ISSUEZ_FSCK_MILESTONE_BLOCKER = 12,
+    ISSUEZ_FSCK_MILESTONE_NAME = 13, /* note: two milestones that aren't retired have one name */
 } issuez_fsck_kind;
 
 typedef struct issuez_fsck_finding {

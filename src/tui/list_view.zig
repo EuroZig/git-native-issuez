@@ -6,7 +6,7 @@ const vaxis = @import("vaxis");
 const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const store = @import("store.zig");
 const AppState = @import("State.zig");
 
@@ -65,6 +65,8 @@ const Column = enum {
 
 const Layout = struct {
     widths: std.EnumArray(Column, u16),
+    /// The room each row's sub-issue count takes: the list's widest.
+    progress: u16 = 3,
 
     /// The title's least width: the Forge column yields to it.
     const title_min = 24;
@@ -92,9 +94,16 @@ const Layout = struct {
 };
 
 /// The filter text, scope, tree and sort controls of the view's issue
-/// query, shared with the board and the milestone view. Returns the
-/// columns used.
-pub fn drawFilterBar(s: *AppState, f: ui.Frame, bar: ui.Window, tree: bool) Allocator.Error!u16 {
+/// query, shared with the board and the milestone view, and at the right
+/// what the filter holds, where `reserve` columns after the controls
+/// leave room. Returns the columns the controls use.
+pub fn drawFilterBar(
+    s: *AppState,
+    f: ui.Frame,
+    bar: ui.Window,
+    tree: bool,
+    reserve: u16,
+) Allocator.Error!u16 {
     const q = s.issueQuery();
     const box_w: u16 = @min(@max(bar.width / 3, 20), 48);
     const hint = "filter: words, label:x, @who, p:high, is:blocked";
@@ -123,12 +132,16 @@ pub fn drawFilterBar(s: *AppState, f: ui.Frame, bar: ui.Window, tree: bool) Allo
     if (q.then != null) {
         try l.button(if (q.then_reverse) "↑" else "↓", .then_reverse, ui.buttonStyle(false));
     }
+    // What the filter holds: in the milestone view, the focused pane's.
+    var cq = s.currentQuery();
+    if (s.view == .milestone) cq.milestone = s.milestone.paneScope(s.milestone.pane);
+    ui.drawCounts(f, bar, l.x +| reserve, bar.width -| 1, filter.counts(s.snap.source(), cq));
     return l.x;
 }
 
 pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
-    _ = try drawFilterBar(s, f, win.child(.{ .height = 1 }), true);
-    const rows = try filter.rows(f.arena, s.snap, s.currentQuery());
+    _ = try drawFilterBar(s, f, win.child(.{ .height = 1 }), true, 0);
+    const rows = try filter.rows(f.arena, s.snap.source(), s.currentQuery());
     try drawTable(
         s,
         f,
@@ -196,7 +209,12 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
     }
 
     // Sized to the rows in view: after the scroll settles.
-    const lay = Layout.of(win.width, try forgeWidth(s, f.arena, l, body.height));
+    var lay = Layout.of(win.width, try forgeWidth(s, f.arena, l, body.height));
+    var most: u32 = 0;
+    for (l.rows) |r| if (snap.proj.progress(r.issue)) |p| {
+        most = @max(most, p.total);
+    };
+    lay.progress = ui.progressTextWidth(most);
     try drawHeader(f, head, lay, t.query);
 
     if (t.pane) |p| try f.hit(body, .{ .mpane = p });
@@ -229,7 +247,7 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
         if (grouped and startsGroup(snap, q, l.rows, index)) {
             ui.divider(
                 body.child(.{ .y_off = y, .width = body.width -| 1, .height = 1 }),
-                try filter.groupName(f.arena, snap, q, l.rows[index].issue),
+                try filter.groupName(f.arena, snap.source(), q, l.rows[index].issue),
             );
             y += 1;
             if (y >= body.height) break;
@@ -354,7 +372,8 @@ fn startsGroup(
     rows: []const filter.Row,
     index: usize,
 ) bool {
-    return index == 0 or !filter.sameGroup(snap, q, rows[index - 1].issue, rows[index].issue);
+    return index == 0 or
+        !filter.sameGroup(snap.source(), q, rows[index - 1].issue, rows[index].issue);
 }
 
 /// Screen lines from `from` to `to`, both rows and the dividers above them;
@@ -469,9 +488,20 @@ fn drawRow(
                 .{ .fg = palette.medium, .bg = bg, .dim = dim },
             ),
             .title => {
-                var l: ui.Line = .{ .f = f, .win = cell };
+                // Sub-issues done of all, at the cell's right, in line
+                // from row to row; the title before them.
+                var title = cell;
+                if (snap.proj.progress(i)) |p| {
+                    const bar: u16 = if (cell.width >= 40) 5 else 0;
+                    const bw = ui.progressWidth(lay.progress, bar);
+                    if (bw + 12 <= cell.width) {
+                        ui.progressBadge(f, cell, cell.width - bw, 0, bar, lay.progress, p, bg);
+                        title = cell.child(.{ .width = cell.width - bw - 1 });
+                    }
+                }
+                var l: ui.Line = .{ .f = f, .win = title };
                 if (row.depth > 0) {
-                    l.x = @intCast(@min(@as(u32, row.depth - 1) * 2, cell.width / 2));
+                    l.x = @intCast(@min(@as(u32, row.depth - 1) * 2, title.width / 2));
                     l.text("└ ", .{ .fg = palette.faint, .bg = bg });
                 }
                 l.word(issue.title, .{
@@ -480,10 +510,6 @@ fn drawRow(
                     .bold = selected and look.focused and !dim,
                     .strikethrough = (done and issue.state == .closed) or issue.deleted,
                 });
-                if (snap.proj.progress(i)) |p| l.word(
-                    f.fmt("{d}/{d}", .{ p.closed, p.total }),
-                    .{ .fg = palette.muted, .bg = bg },
-                );
                 if (row.inherited) l.text(
                     "↳ inherited",
                     .{ .fg = palette.faint, .bg = bg, .italic = true },
@@ -561,10 +587,11 @@ fn groupOf(s: *const AppState, i: u32) filter.Range {
     const rows = s.list.rows;
     const q = s.currentQuery();
     if (q.key == .rank) return .{ .start = 0, .end = rows.len };
+    const src = s.snap.source();
     var start: usize = 0;
-    while (start < rows.len and !filter.sameGroup(s.snap, q, rows[start].issue, i)) start += 1;
+    while (start < rows.len and !filter.sameGroup(src, q, rows[start].issue, i)) start += 1;
     var end = start;
-    while (end < rows.len and filter.sameGroup(s.snap, q, rows[end].issue, i)) end += 1;
+    while (end < rows.len and filter.sameGroup(src, q, rows[end].issue, i)) end += 1;
     return .{ .start = start, .end = end };
 }
 
@@ -572,7 +599,7 @@ fn groupOf(s: *const AppState, i: u32) filter.Range {
 fn outsideGroup(s: *AppState, i: u32, to: usize) Allocator.Error!?[]const u8 {
     const g = groupOf(s, i);
     if (to >= g.start and to < g.end) return null;
-    return try filter.groupName(s.input_arena.allocator(), s.snap, s.currentQuery(), i);
+    return try filter.groupName(s.input_arena.allocator(), s.snap.source(), s.currentQuery(), i);
 }
 
 /// Where the issue's row is now, if it is shown.

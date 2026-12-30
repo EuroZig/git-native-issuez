@@ -414,6 +414,12 @@ pub fn isRefName(s: []const u8) bool {
     return true;
 }
 
+/// A ref name an issue is given (`X-Ref`, `X-Refs`): `isRefName` without a
+/// comma, `X-Refs`' separator: older data's `X-Ref: a,b` reads as two.
+pub fn isWritableRef(s: []const u8) bool {
+    return isRefName(s) and std.mem.findScalar(u8, s, ',') == null;
+}
+
 /// `90`, `2h`, `90m`, `1h30m`.
 pub fn parseDuration(s: []const u8) ?u32 {
     if (parseMinutes(s)) |m| return m;
@@ -600,6 +606,8 @@ test isRefName {
         "a.",  "a.lock", "a.lock/b", "a..b", "a@{1}", "a b",  "a~1",    "a^",
         "a:b", "a?",     "a*",       "a[b",  "a\\b",  "a\tb", "a\x7fb",
     }) |r| try testing.expect(!isRefName(r));
+    try testing.expect(isRefName("a,b") and !isWritableRef("a,b"));
+    try testing.expect(isWritableRef("feature/a.b"));
 }
 
 test "minutes and durations" {

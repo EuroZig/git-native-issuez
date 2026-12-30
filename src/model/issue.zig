@@ -2564,6 +2564,14 @@ test "X-Refs: several refs; a plain X-Ref sets them to one; merges add" {
     try testing.expect(bad.ref == null and bad.refs.len == 0);
     try testing.expectEqual(@as(usize, 1), bad.invalid_fields.len);
     try testing.expectEqualStrings("X-Ref", bad.invalid_fields[0].key);
+    // One with a comma, which git allows and writers before 0.10 wrote,
+    // still reads: as the set's two members, as it always did, which is
+    // why it is no longer written.
+    const comma = try d.issue(try d.add(&.{old}, 700, "Ref\n\nX-Ref: a,b\n"));
+    try testing.expectEqualStrings("a", comma.ref.?);
+    try testing.expectEqual(@as(usize, 2), comma.refs.len);
+    try testing.expectEqualStrings("b", comma.refs[1]);
+    try testing.expectEqual(@as(usize, 0), comma.invalid_fields.len);
 }
 
 test "blocked-by merges per member" {

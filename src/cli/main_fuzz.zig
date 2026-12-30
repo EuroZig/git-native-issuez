@@ -221,6 +221,7 @@ const email_pool = [_][]const u8{
     "a@b",
     "@x.y",
     uuid_email,
+    "a,b@e.x",
 };
 /// The `<uuid> <email>` form: removing `a@e.x` removes it too.
 const uuid_email = "0c8d7a52-3f1e-4b6a-9d2c-5e4f3a2b1c0d a@e.x";
@@ -434,8 +435,19 @@ fn generateMilestoneWork(
     else
         named;
     const cmd: Command = switch (kind) {
-        0 => .{ .milestone = .{ .sub = .create, .name = name } },
-        1 => .{ .milestone = .{
+        // A second one mostly takes the other name, which the catalog
+        // allows, so renames meet a name in use.
+        0 => .{ .milestone = .{
+            .sub = .create,
+            .name = if (milestones.len > 0 and rand.boolean()) "v2" else name,
+        } },
+        // Renamed now and then, onto the other name too: names stay apart,
+        // and a retired one's is free.
+        1 => if (oneIn(rand, 5)) .{ .milestone = .{
+            .sub = .edit,
+            .name = name,
+            .new_name = pick(rand, &.{ "v1", "v2" }),
+        } } else .{ .milestone = .{
             .sub = switch (rand.uintLessThan(u8, 4)) {
                 0, 1 => .complete,
                 2 => .reopen,
@@ -704,7 +716,7 @@ fn generateEdit(
         const reasons = [_][]const u8{ "too heated", "", "spam\nmore" };
         if (rand.boolean()) x.lock_reason = pick(rand, &reasons);
     }
-    if (oneIn(rand, 6)) x.ref = pick(rand, &.{ "main", "refs/tags/v1", "a b", "" });
+    if (oneIn(rand, 6)) x.ref = pick(rand, &.{ "main", "refs/tags/v1", "a b", "", "a,b" });
     const branches = [_][]const u8{ "main", "feature/x", "refs/tags/v1", "a,b", "a b" };
     if (oneIn(rand, 5)) x.add_refs = try pickSome(arena, rand, 2, &branches);
     if (oneIn(rand, 6)) x.remove_refs = try pickSome(arena, rand, 2, &branches);

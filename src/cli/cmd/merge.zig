@@ -98,8 +98,9 @@ pub const sync_help =
     \\   -h, --help          Show this help
     \\
     \\Exit status: 0 done; 1 something failed (what landed stays); 2 the
-    \\setup (no or untrusted mirrors, visibility) or held deletes; 75 try
-    \\again later (a rate limit, the write budget, another run). Made for
+    \\setup (no or untrusted mirrors, visibility) or held deletes; 3 only
+    \\items a forge refused (sent again next run); 75 try again later
+    \\(a rate limit, the write budget, another run). Made for
     \\cron and CI too: a run that stops goes on with the next.
     \\
 ;
@@ -450,8 +451,15 @@ fn syncWith(
         if (as_me != null) cmd_send.forget(B, ctx, repo, name);
         if (mirrors.len > 0 and rep.result != null and report.skipped_quarantined == 0) {
             rep.phase = "publish-state";
-            code = cmd_mirror.publishStates(B, ctx, repo, name, mirrors);
-            if (code != common.exit_ok) return code;
+            const published = cmd_mirror.publishStates(B, ctx, repo, name, mirrors);
+            // States moved there (75) don't hide a mirror's failure (1), nor
+            // what waits for you (2).
+            const worse = published == common.exit_tempfail and
+                (mirrored == common.exit_error or mirrored == cmd_mirror.exit_setup);
+            if (published != common.exit_ok and !worse) {
+                code = published;
+                return code;
+            }
         }
     };
 

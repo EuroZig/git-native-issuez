@@ -163,6 +163,9 @@ pub fn onlyAll(
 }
 
 pub const exit_setup: u8 = 2;
+/// Only items a forge refused failed (relations, milestones): the rest
+/// landed, and they are sent again next run. A hook may let it pass.
+pub const exit_refused: u8 = 3;
 
 pub const RunFlags = struct {
     dry_run: bool = false,
@@ -642,22 +645,42 @@ fn visibilityRefuses(
 }
 
 pub fn exitOf(result: issuez.mirror.run.Result) u8 {
-    if (result.stopped) |e|
-        return if (e == error.RateLimited) common.exit_tempfail else common.exit_error;
-    for (result.pushed) |p| if (p.stopped) |e| {
-        if (e == error.RateLimited or e == error.WriteBudget) return common.exit_tempfail;
-        return common.exit_error;
-    };
-    if (result.failures.len > 0) return common.exit_error;
-    for (result.pushed) |p| if (p.failures.len > 0) return common.exit_error;
+    // The write budget or a rate limit, in whatever phase: again later, but
+    // only when nothing else failed.
+    var later = false;
+    var refused = false;
+    if (result.stopped) |e| if (stopped(e)) {
+        later = true;
+    } else return common.exit_error;
+    for (result.failures) |f| if (f.refused) {
+        refused = true;
+    } else if (stopped(f.err)) {
+        later = true;
+    } else return common.exit_error;
+    for (result.pushed) |p| {
+        if (p.stopped) |e| if (stopped(e)) {
+            later = true;
+        } else return common.exit_error;
+        for (p.failures) |f| if (f.refused) {
+            refused = true;
+        } else if (stopped(f.err)) {
+            later = true;
+        } else return common.exit_error;
+    }
+    if (later) return common.exit_tempfail;
     if (result.held.len > 0) return exit_setup;
+    if (refused) return exit_refused;
     return common.exit_ok;
+}
+
+fn stopped(err: anyerror) bool {
+    return err == error.WriteBudget or err == error.RateLimited;
 }
 
 pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFlags) void {
     const w = ctx.out;
     var changed = result.held.len > 0 or result.failures.len > 0 or result.stopped != null or
-        result.milestones_linked > 0;
+        result.milestones_linked > 0 or result.links.len > 0 or result.planned.len > 0;
     for (result.pulled) |p| {
         changed = changed or p.imported + p.applied + p.linked + p.transferred > 0;
     }
@@ -722,6 +745,20 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         w.print("{s}{f}:\n", .{ pre, p.repository }) catch {};
         cmd_export.printResult(ctx, p, flags.dry_run);
     }
+    for (result.links) |l| w.print("{s}{s}: #{d} {s} #{d}\n", .{
+        pre,
+        l.target,
+        l.number,
+        switch (l.kind) {
+            .blocked_by => if (l.add) "blocked by" else "no longer blocked by",
+            .child => if (l.add) "parent of" else "no longer parent of",
+        },
+        l.other,
+    }) catch {};
+    for (result.planned) |p| if (p.number) |n|
+        w.print("{s}{s} #{d}: {s}\n", .{ pre, p.target, n, p.what }) catch {}
+    else
+        w.print("{s}{s}: {s}\n", .{ pre, p.target, p.what }) catch {};
     for (result.held) |h| w.print(
         "held: {s} #{d}: {s} (more than mirrors.maxDeletes; --confirm lets them through)\n",
         .{ h.target, h.number, h.what },
@@ -731,8 +768,11 @@ pub fn printResult(ctx: anytype, result: issuez.mirror.run.Result, flags: RunFla
         if (result.stopped) |e| if (f.err == e and f.number == null) continue;
         // A problem is " (resets at ...)" to follow the error, or its own words.
         const sep: []const u8 = if (f.problem.len == 0 or f.problem[0] == ' ') "" else ": ";
-        ctx.err.print("error: {s}: {s}{s}{s}\n", .{
-            f.target, @errorName(f.err), sep, f.problem,
+        const refused: []const u8 = if (f.refused) "refused: " else "";
+        if (f.refused and f.number != null) ctx.err.print("error: {s}: #{d}: {s}{s}{s}{s}\n", .{
+            f.target, f.number.?, refused, @errorName(f.err), sep, f.problem,
+        }) catch {} else ctx.err.print("error: {s}: {s}{s}{s}{s}\n", .{
+            f.target, refused, @errorName(f.err), sep, f.problem,
         }) catch {};
     }
     if (result.stopped) |e| ctx.err.print("error: {s}\nRun it again to go on.\n", .{
@@ -754,7 +794,7 @@ pub fn resultFields(
     problem: ?[]const u8,
 ) json.Error!void {
     const result = run_result orelse {
-        for ([_][]const u8{ "pulled", "pushed", "held", "failures" }) |f| {
+        for ([_][]const u8{ "pulled", "pushed", "held", "failures", "links", "planned" }) |f| {
             try s.objectField(f);
             try s.beginArray();
             try s.endArray();
@@ -789,7 +829,13 @@ pub fn resultFields(
         try s.write(p.count(.deleted));
         try s.objectField("failures");
         try s.beginArray();
-        for (p.failures) |f| try failureJson(s, "id", f.id, f.number, f.err, f.problem);
+        for (p.failures) |f| {
+            try s.beginObject();
+            try failureFields(s, "id", f.id, f.number, f.err, f.problem);
+            try s.objectField("refused");
+            try s.write(f.refused);
+            try s.endObject();
+        }
         try s.endArray();
         try s.objectField("stopped");
         try s.write(if (p.stopped) |e| @errorName(e) else null);
@@ -802,8 +848,18 @@ pub fn resultFields(
     try s.write(result.held);
     try s.objectField("failures");
     try s.beginArray();
-    for (result.failures) |f| try failureJson(s, "target", f.target, f.number, f.err, f.problem);
+    for (result.failures) |f| {
+        try s.beginObject();
+        try failureFields(s, "target", f.target, f.number, f.err, f.problem);
+        try s.objectField("refused");
+        try s.write(f.refused);
+        try s.endObject();
+    }
     try s.endArray();
+    try s.objectField("links");
+    try s.write(result.links);
+    try s.objectField("planned");
+    try s.write(result.planned);
     try s.objectField("milestones_linked");
     try s.write(result.milestones_linked);
     try s.objectField("current");
@@ -825,6 +881,18 @@ pub fn failureJson(
     problem: []const u8,
 ) json.Error!void {
     try s.beginObject();
+    try failureFields(s, key, value, number, err, problem);
+    try s.endObject();
+}
+
+fn failureFields(
+    s: *json.Stringify,
+    key: []const u8,
+    value: []const u8,
+    number: ?u64,
+    err: anyerror,
+    problem: []const u8,
+) json.Error!void {
     try s.objectField(key);
     try s.write(value);
     try s.objectField("number");
@@ -833,7 +901,6 @@ pub fn failureJson(
     try s.write(@errorName(err));
     try s.objectField("problem");
     try s.write(if (problem.len > 0) problem else null);
-    try s.endObject();
 }
 
 fn status(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
@@ -1204,7 +1271,7 @@ fn people(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) 
     }
     w.writeAll("# Logins seen on the mirrors without a [person]; check, add an email,\n" ++
         "# and paste into .gitissuez:\n") catch {};
-    people_mod.write(w, found) catch {};
+    people_mod.write(arena, w, found) catch {};
     return common.exit_ok;
 }
 
@@ -1245,4 +1312,69 @@ pub fn syncProvider(comptime B: type, ctx: *context.Context(B), argv: []const []
         .transport = transport,
         .remote = false,
     });
+}
+
+test "exitOf: refused items alone exit 3; the write budget 75; any other failure 1" {
+    const Failure = issuez.mirror.run.Failure;
+    const refused: Failure = .{
+        .target = "codeberg",
+        .number = 5,
+        .err = error.Rejected,
+        .problem = "",
+        .refused = true,
+    };
+    var other = refused;
+    other.refused = false;
+    var budget = other;
+    budget.err = error.WriteBudget;
+    try std.testing.expectEqual(exit_refused, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{refused},
+    }));
+    try std.testing.expectEqual(common.exit_tempfail, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{ refused, budget },
+    }));
+    try std.testing.expectEqual(common.exit_error, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{ refused, other },
+    }));
+    // Again later only when nothing else failed, in whatever phase.
+    const down: issuez.mirror.exporter.Failure = .{
+        .id = "",
+        .number = 5,
+        .err = error.BadResponse,
+        .problem = "",
+    };
+    var spent = down;
+    spent.err = error.WriteBudget;
+    var push: issuez.mirror.exporter.Result = .{
+        .target = "codeberg",
+        .repository = try issuez.import.contract.Repository.parse("forgejo:acme/app"),
+        .done = &.{},
+        .failures = &.{spent},
+        .writes = 0,
+        .stopped = error.WriteBudget,
+    };
+    try std.testing.expectEqual(common.exit_tempfail, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{push},
+        .failures = &.{},
+    }));
+    push.failures = &.{ down, spent };
+    try std.testing.expectEqual(common.exit_error, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{push},
+        .failures = &.{budget},
+    }));
+    // Held deletes (2) before what was refused (3).
+    try std.testing.expectEqual(exit_setup, exitOf(.{
+        .pulled = &.{},
+        .pushed = &.{},
+        .failures = &.{refused},
+        .held = &.{.{ .target = "codeberg", .number = 9, .what = "delete" }},
+    }));
 }

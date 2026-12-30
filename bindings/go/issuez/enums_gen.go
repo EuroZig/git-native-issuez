@@ -30,6 +30,35 @@ func (v ChangeKind) String() string {
 	return "ChangeKind(" + strconv.Itoa(int(v)) + ")"
 }
 
+// String is the value's name, "key" for CompletionKey.
+func (v CompletionKind) String() string {
+	switch v {
+	case CompletionKey:
+		return "key"
+	case CompletionLabel:
+		return "label"
+	case CompletionMilestone:
+		return "milestone"
+	case CompletionAssignee:
+		return "assignee"
+	case CompletionPriority:
+		return "priority"
+	case CompletionState:
+		return "state"
+	case CompletionWorkflow:
+		return "workflow"
+	case CompletionIs:
+		return "is"
+	case CompletionParent:
+		return "parent"
+	case CompletionField:
+		return "field"
+	case CompletionDue:
+		return "due"
+	}
+	return "CompletionKind(" + strconv.Itoa(int(v)) + ")"
+}
+
 // String is the value's name, "default_mirror" for ConfigDefaultMirror.
 func (v ConfigSetting) String() string {
 	switch v {
@@ -103,6 +132,8 @@ func (v FsckKind) String() string {
 		return "projection"
 	case FsckMilestoneBlocker:
 		return "milestone_blocker"
+	case FsckMilestoneName:
+		return "milestone_name"
 	}
 	return "FsckKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -154,6 +185,40 @@ func (v LogLevel) String() string {
 		return "trace"
 	}
 	return "LogLevel(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "open" for MilestoneScopeOpen.
+func (v MilestoneScope) String() string {
+	switch v {
+	case MilestoneScopeOpen:
+		return "open"
+	case MilestoneScopeCompleted:
+		return "completed"
+	case MilestoneScopeRetired:
+		return "retired"
+	case MilestoneScopeAll:
+		return "all"
+	}
+	return "MilestoneScope(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "due" for MilestoneSortDue.
+func (v MilestoneSort) String() string {
+	switch v {
+	case MilestoneSortDue:
+		return "due"
+	case MilestoneSortName:
+		return "name"
+	case MilestoneSortProgress:
+		return "progress"
+	case MilestoneSortOpen:
+		return "open"
+	case MilestoneSortHealth:
+		return "health"
+	case MilestoneSortCreated:
+		return "created"
+	}
+	return "MilestoneSort(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "open" for MilestoneOpen.
@@ -274,6 +339,8 @@ func (v ProblemKind) String() string {
 		return "not_derived"
 	case ProblemMilestoneBlocked:
 		return "milestone_blocked"
+	case ProblemMilestoneNameTaken:
+		return "milestone_name_taken"
 	}
 	return "ProblemKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -329,6 +396,12 @@ func (v Sort) String() string {
 		return "state"
 	case SortRank:
 		return "rank"
+	case SortTitle:
+		return "title"
+	case SortStartDate:
+		return "start_date"
+	case SortID:
+		return "id"
 	}
 	return "Sort(" + strconv.Itoa(int(v)) + ")"
 }
@@ -363,4 +436,32 @@ func (v Verb) String() string {
 		return "inherit"
 	}
 	return "Verb(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "list" for ViewList.
+func (v ViewKind) String() string {
+	switch v {
+	case ViewList:
+		return "list"
+	case ViewBoard:
+		return "board"
+	case ViewMilestones:
+		return "milestones"
+	case ViewTimeline:
+		return "timeline"
+	}
+	return "ViewKind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "open" for ViewScopeOpen.
+func (v ViewScope) String() string {
+	switch v {
+	case ViewScopeOpen:
+		return "open"
+	case ViewScopeDone:
+		return "done"
+	case ViewScopeAll:
+		return "all"
+	}
+	return "ViewScope(" + strconv.Itoa(int(v)) + ")"
 }

@@ -50,6 +50,29 @@ can_delete: bool = true,
 private: bool = false,
 /// GitHub has sub-issues; Forgejo doesn't.
 sub_issues: bool = true,
+/// Its relation endpoints answer 502 (a proxy before a forge down).
+links_down: bool = false,
+/// Sub-issues a parent takes (GitHub: 100); null: any.
+max_kids: ?usize = null,
+/// GitHub Enterprise Server before `duplicate` was a close's reason.
+no_duplicate_reason: bool = false,
+/// A comment whose body has this answers 502 (a forge's hiccup).
+fail_comment: ?[]const u8 = null,
+/// Comment bodies it takes (GitHub: 65536 characters); null: any.
+max_body: ?usize = null,
+/// Uploads it takes, in bytes; null: any.
+max_upload: ?usize = null,
+/// A reaction the instance doesn't allow (Forgejo's `[ui] REACTIONS`):
+/// adding it answers 403.
+refused_reaction: ?[]const u8 = null,
+/// A milestone title it refuses (422).
+refused_milestone: ?[]const u8 = null,
+/// Writes to this issue answer 403: its author blocked the account
+/// (Forgejo), say.
+forbidden: ?u64 = null,
+/// Writes to every issue answer 403 with these words: a token that can't
+/// write issues, say.
+forbidden_all: ?[]const u8 = null,
 /// GitHub says who edited (GraphQL); Forgejo doesn't.
 says_editors: bool = false,
 /// Forgejo takes image uploads; GitHub's API doesn't.
@@ -146,9 +169,58 @@ fn find(f: *FakeForge, number: u64) ?*Issue {
     return null;
 }
 
+/// GitHub's limits: an issue's body 65536 characters, a comment 262144
+/// bytes (422).
+fn fits(f: *FakeForge, body: []const u8, comment: bool) Error!void {
+    if (f.repo.forge != .github) return;
+    var chars: usize = 0;
+    for (body) |b| chars += @intFromBool(b & 0xC0 != 0x80);
+    if (if (comment) body.len <= 262144 else chars <= 65536) return;
+    f.last_problem = "body is too long";
+    return error.Rejected;
+}
+
+fn linksUp(f: *FakeForge) Error!void {
+    if (!f.links_down) return;
+    f.last_problem = "answered 502";
+    return error.BadResponse;
+}
+
+fn mayWrite(f: *FakeForge, number: u64) Error!void {
+    // Transferred: GitHub's redirect, a BadResponse to a write (a renamed
+    // repository's looks the same, so it can't mean gone).
+    if (f.find(number)) |i| if (i.moved_to != null) {
+        f.last_problem = "answered 301";
+        return error.BadResponse;
+    };
+    if (f.forbidden_all) |words| {
+        f.last_problem = words;
+        return error.Forbidden;
+    }
+    if (f.forbidden != number) return;
+    f.last_problem = "blocked by the issue's author";
+    return error.Forbidden;
+}
+
 fn notFound(f: *FakeForge) Error {
     f.last_problem = "not found";
     return error.NotFound;
+}
+
+/// GitHub's label names ignore case: one it has keeps its spelling.
+fn labelsAs(f: *FakeForge, names: []const []const u8) Allocator.Error![]const []const u8 {
+    if (f.repo.forge != .github) return f.dupeList(names);
+    var out: std.ArrayList([]const u8) = .empty;
+    each: for (names) |name| {
+        // One of names alike: the first.
+        for (out.items) |o| if (std.ascii.eqlIgnoreCase(o, name)) continue :each;
+        var spelled = try f.gpa.dupe(u8, name);
+        for (f.list.items) |i| for (i.labels) |have| {
+            if (std.ascii.eqlIgnoreCase(have, name)) spelled = @constCast(have);
+        };
+        try out.append(f.gpa, spelled);
+    }
+    return out.items;
 }
 
 fn dupeList(f: *FakeForge, l: []const []const u8) Allocator.Error![]const []const u8 {
@@ -295,7 +367,8 @@ pub fn issues(self: *FakeForge, arena: Allocator, q: contract.Query) Error!contr
     self.listed += 1;
     var all: std.ArrayList(contract.Issue) = .empty;
     for (self.list.items) |i| {
-        if (i.deleted) continue;
+        // Transferred away: in the other repository's listing.
+        if (i.deleted or i.moved_to != null) continue;
         if (q.since) |t| if (i.updated < t) continue;
         const keep = switch (q.state) {
             .all => true,
@@ -369,12 +442,20 @@ pub fn reactions(
 ) Error![]const contract.Reaction {
     _ = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    if (!hasComment(i, comment)) return self.notFound();
     var out: std.ArrayList(contract.Reaction) = .empty;
     for (i.reactions.items) |r| if (r.comment == comment) try out.append(arena, .{
         .content = r.content,
         .user = named(r.login),
     });
     return out.items;
+}
+
+/// The issue's own (null), or a comment it has.
+fn hasComment(i: *const Issue, comment: ?u64) bool {
+    const id = comment orelse return true;
+    for (i.comments.items) |c| if (c.id == id and !c.deleted) return true;
+    return false;
 }
 
 /// A reaction by `login`, as the forge's UI makes one.
@@ -399,8 +480,20 @@ pub fn react(
     _ = arena;
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    if (!hasComment(i, comment)) return self.notFound();
+    try self.mayWrite(number);
+    if (self.refused_reaction) |x| if (std.mem.eql(u8, x, content)) {
+        self.last_problem = "'reaction' is not an allowed reaction";
+        return error.Forbidden;
+    };
+    // GitHub: done; Forgejo answers one it has with 500.
     for (i.reactions.items) |r| if (r.comment == comment and std.mem.eql(u8, r.content, content) and
-        std.mem.eql(u8, r.login, self.account.login)) return;
+        std.mem.eql(u8, r.login, self.account.login))
+    {
+        if (self.repo.forge == .github) return;
+        self.last_problem = "";
+        return error.BadResponse;
+    };
     try i.reactions.append(self.gpa, .{
         .comment = comment,
         .content = try self.gpa.dupe(u8, content),
@@ -461,6 +554,12 @@ pub fn uploadImage(
     const call = try self.before();
     if (!self.uploads) return null;
     _ = self.find(number) orelse return self.notFound();
+    // Forgejo allows attachment types by their extension.
+    const too_big = if (self.max_upload) |m| image.data.len > m else false;
+    if (std.fs.path.extension(image.name).len == 0 or too_big) {
+        self.last_problem = "file type or size not allowed";
+        return error.Rejected;
+    }
     const url = try self.host(image.data);
     self.uploaded += 1;
     self.writes += 1;
@@ -503,6 +602,15 @@ pub fn createMilestone(
 ) Error!contract.Milestone {
     _ = arena;
     const call = try self.before();
+    if (self.refused_milestone) |x| if (std.mem.eql(u8, x, p.title.?)) {
+        self.last_problem = "title refused";
+        return error.Rejected;
+    };
+    // GitHub: a title it has is 422 `already_exists`.
+    if (self.repo.forge == .github and self.milestoneBy(p.title.?) != null) {
+        self.last_problem = "already_exists";
+        return error.Rejected;
+    }
     const t = try self.useMilestone(p.title.?);
     const m = self.milestoneBy(t).?;
     try self.patchMilestone(m, p);
@@ -522,6 +630,14 @@ pub fn editMilestone(
     const m = for (self.ms.items) |*m| {
         if (m.id == id) break m;
     } else return self.notFound();
+    // GitHub: a title another milestone has, open or closed, is 422.
+    if (p.title) |t| if (self.repo.forge == .github) {
+        const other = self.milestoneBy(t);
+        if (other != null and other.?.id != id) {
+            self.last_problem = "already_exists";
+            return error.Rejected;
+        }
+    };
     try self.patchMilestone(m, p);
     self.writes += 1;
     try self.after(call);
@@ -537,7 +653,12 @@ fn patchMilestone(self: *FakeForge, m: *contract.Milestone, p: contract.Mileston
         m.title = new;
     };
     if (p.description) |d| m.description = try self.gpa.dupe(u8, d);
-    if (p.due) |d| m.due = if (d.len == 0) null else try self.gpa.dupe(u8, d);
+    // Forgejo can't clear a due date: it keeps it.
+    if (p.due) |d| if (d.len > 0) {
+        m.due = try self.gpa.dupe(u8, d);
+    } else if (self.repo.forge == .github) {
+        m.due = null;
+    };
     if (p.state) |s| m.state = s;
     m.updated = self.tick();
 }
@@ -545,6 +666,7 @@ fn patchMilestone(self: *FakeForge, m: *contract.Milestone, p: contract.Mileston
 pub fn blockedBy(self: *FakeForge, arena: Allocator, number: u64) Error![]const u64 {
     _ = arena;
     _ = try self.before();
+    try self.linksUp();
     const i = self.find(number) orelse return self.notFound();
     return i.blockers.items;
 }
@@ -552,6 +674,7 @@ pub fn blockedBy(self: *FakeForge, arena: Allocator, number: u64) Error![]const 
 pub fn children(self: *FakeForge, arena: Allocator, number: u64) Error!?[]const u64 {
     _ = arena;
     _ = try self.before();
+    try self.linksUp();
     if (!self.sub_issues) return null;
     const i = self.find(number) orelse return self.notFound();
     return i.kids.items;
@@ -560,6 +683,8 @@ pub fn children(self: *FakeForge, arena: Allocator, number: u64) Error!?[]const 
 pub fn link(self: *FakeForge, arena: Allocator, l: contract.Link, add: bool) Error!void {
     _ = arena;
     const call = try self.before();
+    try self.linksUp();
+    try self.mayWrite(l.number);
     const i = self.find(l.number) orelse return self.notFound();
     const list = switch (l.kind) {
         .blocked_by => &i.blockers,
@@ -567,14 +692,38 @@ pub fn link(self: *FakeForge, arena: Allocator, l: contract.Link, add: bool) Err
         .child => if (self.sub_issues) &i.kids else &i.blockers,
     };
     const at = std.mem.findScalar(u64, list.items, l.other);
+    // As the real ones (checked): Forgejo answers 500 with no message to
+    // adding a dependency it has and to removing one it hasn't; GitHub 422
+    // to a link it has, 200 to removing a blocker it hasn't, 404 to
+    // removing a sub-issue it hasn't.
+    if (add and at != null) {
+        self.last_problem = "";
+        return if (self.sub_issues) error.Rejected else error.BadResponse;
+    }
+    if (!add and at == null) {
+        if (!self.sub_issues) {
+            self.last_problem = "";
+            return error.BadResponse;
+        }
+        if (l.kind == .child) return self.notFound();
+        i.updated = self.tick();
+        return;
+    }
+    if (add and l.kind == .child and self.sub_issues) if (self.max_kids) |m| {
+        if (i.kids.items.len >= m) {
+            self.last_problem = "too many sub-issues";
+            return error.Rejected;
+        }
+    };
     // A child has one parent (GitHub's `replace_parent`).
-    if (add and at == null and l.kind == .child) for (self.list.items) |*o| {
+    if (add and l.kind == .child) for (self.list.items) |*o| {
         if (std.mem.findScalar(u64, o.kids.items, l.other)) |k| _ = o.kids.orderedRemove(k);
     };
-    if (add and at == null) try list.append(self.gpa, l.other);
-    if (!add) if (at) |k| {
-        _ = list.orderedRemove(k);
-    };
+    if (add) {
+        try list.append(self.gpa, l.other);
+    } else {
+        _ = list.orderedRemove(at.?);
+    }
     i.updated = self.tick();
     self.writes += 1;
     try self.after(call);
@@ -609,6 +758,7 @@ pub fn me(self: *FakeForge, arena: Allocator) Error!contract.User {
 
 pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Error!contract.Made {
     const call = try self.before();
+    try self.fits(n.body, false);
     try self.checkAssignees(n.assignees);
     const now = self.tick();
     const number = self.next_number;
@@ -620,7 +770,7 @@ pub fn createIssue(self: *FakeForge, arena: Allocator, n: contract.NewIssue) Err
         .title = try self.gpa.dupe(u8, n.title),
         .body = try self.gpa.dupe(u8, n.body),
         .author = self.account.login,
-        .labels = try self.dupeList(n.labels),
+        .labels = try self.labelsAs(n.labels),
         .assignees = try self.dupeList(n.assignees),
         .milestone = if (n.milestone) |m| try self.useMilestone(m) else null,
         .created = now,
@@ -645,11 +795,29 @@ pub fn editIssue(
 ) Error!contract.Made {
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
-    if (p.assignees) |a| try self.checkAssignees(a);
+    try self.mayWrite(number);
+    if (p.body) |b| try self.fits(b, false);
+    if (self.no_duplicate_reason and p.state_reason == .duplicate) {
+        self.last_problem = "state_reason: duplicate is not a valid value";
+        return error.Rejected;
+    }
+    // Forgejo won't close an issue with open dependencies: 412.
+    if (p.state == .closed and self.repo.forge != .github) for (i.blockers.items) |b| {
+        const dep = self.find(b) orelse continue;
+        if (dep.state == .closed) continue;
+        self.last_problem = "cannot close this issue because it still has open dependencies";
+        return error.Rejected;
+    };
+    if (p.assignees) |a| self.checkAssignees(a) catch |err| {
+        // Forgejo's edit answers an assignee it can't take with 500.
+        if (self.repo.forge == .github) return err;
+        self.last_problem = "";
+        return error.BadResponse;
+    };
     const now = self.tick();
     if (p.title) |t| i.title = try self.gpa.dupe(u8, t);
     if (p.body) |b| i.body = try self.gpa.dupe(u8, b);
-    if (p.labels) |l| i.labels = try self.dupeList(l);
+    if (p.labels) |l| i.labels = try self.labelsAs(l);
     if (p.assignees) |a| i.assignees = try self.dupeList(a);
     if (p.milestone) |m| i.milestone = if (m.len == 0) null else try self.useMilestone(m);
     if (p.state) |st| {
@@ -697,6 +865,16 @@ pub fn createComment(
     _ = arena;
     const call = try self.before();
     const i = self.find(number) orelse return self.notFound();
+    try self.mayWrite(number);
+    if (self.max_body) |m| if (body.len > m) {
+        self.last_problem = "body is too long";
+        return error.Rejected;
+    };
+    try self.fits(body, true);
+    if (self.fail_comment) |x| if (std.mem.find(u8, body, x) != null) {
+        self.last_problem = "answered 502";
+        return error.BadResponse;
+    };
     const now = self.tick();
     self.next_id += 1;
     try i.comments.append(self.gpa, .{
@@ -727,6 +905,7 @@ pub fn editComment(
 ) Error!contract.MadeComment {
     _ = arena;
     const call = try self.before();
+    try self.fits(body, true);
     const c = try self.findComment(number, id);
     const now = self.tick();
     c.body = try self.gpa.dupe(u8, body);

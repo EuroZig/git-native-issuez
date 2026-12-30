@@ -12,7 +12,7 @@ const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
 const modal = @import("modal.zig");
 const milestone_view = @import("milestone_view.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const timeline_edit = @import("timeline_edit.zig");
 const star = @import("star.zig");
 const custom_view = @import("custom_view.zig");
@@ -159,8 +159,6 @@ pub fn App(comptime B: type) type {
                 name: []const u8,
                 views: ?[]const custom_view.Saved,
             ) bool,
-            /// Into the work tree's `.gitissuez`; null: not there.
-            share: ?*const fn (context: *anyopaque, view: custom_view.Saved) bool = null,
         };
 
         /// In place: the state points into the store.
@@ -440,7 +438,6 @@ pub fn App(comptime B: type) type {
                 .star => |choice| self.starChoice(choice),
                 .save_view => |sv| self.saveView(sv.slot, sv.name),
                 .delete_view => |slot| self.deleteView(slot),
-                .share_view => |slot| self.shareView(slot),
                 .templates_menu => self.templatesMenu(),
                 .save_template => |t| self.saveTemplate(t.name, t.replace),
                 .load_template => |t| self.loadTemplate(t.name, t.confirmed),
@@ -751,7 +748,10 @@ pub fn App(comptime B: type) type {
             custom_view.save(s, slot, name) catch return s.fail("out of memory", .{});
             const v = s.views[slot].?;
             const key = custom_view.keys[slot];
-            if (self.saveViews()) return s.info("view {s} saved: {c} shows it", .{ v.name, key });
+            if (self.saveViews()) return s.info(
+                "view {s} saved: {c} shows it, F shares it",
+                .{ v.name, key },
+            );
             s.fail("view {s} is on {c} for this session only: {s}", .{ v.name, key, unwritten });
         }
 
@@ -761,6 +761,8 @@ pub fn App(comptime B: type) type {
             const v = s.views[slot] orelse return;
             const name = s.fmtInput("{s}", .{v.name});
             custom_view.delete(s, slot);
+            // The repository's of that name shows again.
+            self.loadTeamViews();
             if (self.saveViews()) return s.info("view {s} deleted", .{name});
             s.fail("view {s} is gone for this session only: {s}", .{ name, unwritten });
         }
@@ -773,35 +775,11 @@ pub fn App(comptime B: type) type {
             const a = arena_state.allocator();
             const read = issuez.repo_config.load(B, a, self.store.backend);
             const cfg = (read catch null) orelse issuez.repo_config.RepoConfig{};
-            var team: std.ArrayList(custom_view.Saved) = .empty;
-            for (cfg.views) |v| team.append(a, .{
-                .name = v.name,
-                .key = if (v.key) |k| k - '0' else null,
-                .view = v.view,
-                .filter = v.filter,
-                .scope = v.scope,
-                .sort = v.sort,
-                .reverse = v.reverse,
-                .then = v.then,
-                .then_reverse = v.then_reverse,
-                .tree = v.tree,
-            }) catch return s.fail("out of memory", .{});
-            _ = custom_view.loadShared(s, team.items) catch s.fail("out of memory", .{});
+            _ = custom_view.loadShared(s, cfg.views) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
             // Read: the hidden ones of mirrors gone go too.
             if (read) |_| s.pruneHiddenForges() else |_| {}
-        }
-
-        fn shareView(self: *Self, slot: u8) void {
-            const s = &self.state;
-            s.closeModal();
-            const v = s.views[slot] orelse return;
-            const vs = self.views_store orelse return s.fail("sharing views isn't there", .{});
-            const share = vs.share orelse return s.fail("sharing views isn't there", .{});
-            if (!share(vs.context, v.toSaved(slot)))
-                return s.fail("view {s} couldn't be written to .gitissuez", .{v.name});
-            s.info("view {s} is in .gitissuez: commit it to share it", .{v.name});
         }
 
         const unwritten = "the state file couldn't be written";
@@ -846,7 +824,7 @@ pub fn App(comptime B: type) type {
                 },
             });
             const vs = self.views_store.?;
-            const views = custom_view.toSaved(s, s.input_arena.allocator()) catch
+            const views = custom_view.ownSaved(s, s.input_arena.allocator()) catch
                 return s.fail("out of memory", .{});
             if (!vs.set_template(vs.context, name, views)) return s.fail("{s}", .{unwritten});
             s.info("template {s} saved: {d} views", .{ name, views.len });
@@ -1351,11 +1329,12 @@ pub fn App(comptime B: type) type {
             s.openModal(.{ .sync_panel = panel });
         }
 
-        /// The forges' setup (F): opened, or what it asked carried out on
+        /// The repository's setup (F): opened, or what it asked carried out on
         /// `.gitissuez` and this clone's trust; then it shows again.
         fn mirrorSetup(self: *Self, op: mirror_setup.Op) void {
             switch (op) {
-                .open => self.openMirrorSetup(null),
+                // On the view shown: ⏎ shares it.
+                .open => self.openMirrorSetup(self.shownViewFocus()),
                 .add_start => self.mirrorAddStart(),
                 .add => |x| self.mirrorAdd(x.input, x.forge),
                 .add_named => |x| self.mirrorAddNamed(x.name, x.url),
@@ -1396,6 +1375,8 @@ pub fn App(comptime B: type) type {
                     self.openMirrorSetup(null);
                     self.state.info("removed {s} from .gitissuez", .{kept});
                 },
+                .view_share => |slot| self.viewShare(slot),
+                .view_remove => |name| self.viewRemove(name),
                 .issue_set => |x| self.issueSet(x.setting, x.value),
             }
         }
@@ -1409,6 +1390,7 @@ pub fn App(comptime B: type) type {
             const kept: ?SetupFocus = if (focus) |f| switch (f) {
                 .mirror => |n| .{ .mirror = s.fmtInput("{s}", .{n}) },
                 .person => |n| .{ .person = s.fmtInput("{s}", .{n}) },
+                .view => |v| .{ .view = .{ .name = s.fmtInput("{s}", .{v.name}), .slot = v.slot } },
                 .setting, .issue_setting, .send => f,
             } else null;
             s.closeModal();
@@ -1501,6 +1483,7 @@ pub fn App(comptime B: type) type {
                         null,
                 } }) catch {};
             }
+            self.viewRows(a, cfg.views, &rows);
             if (st.snap.remote.name) |remote| {
                 const head = std.fmt.allocPrint(a, "This clone  git config issue.{s}.send", .{
                     remote,
@@ -1515,6 +1498,104 @@ pub fn App(comptime B: type) type {
             panel.first();
             if (kept) |f| panel.select(f);
             s.openModal(.{ .mirror_setup = panel });
+        }
+
+        /// `.gitissuez`'s views, then the user's not in it; one row for
+        /// both by one name. Rows are in `a`.
+        fn viewRows(
+            self: *Self,
+            a: Allocator,
+            shared: []const rc.View,
+            rows: *std.ArrayList(mirror_setup.MirrorSetup.Row),
+        ) void {
+            const s = &self.state;
+            rows.append(a, .{ .heading = "Views  [view]" }) catch {};
+            const before = rows.items.len;
+            for (shared) |r| {
+                const own = for (s.views) |maybe| {
+                    const v = maybe orelse continue;
+                    if (!v.shared and std.mem.eql(u8, v.name, r.name)) break true;
+                } else false;
+                if (!own) rows.append(a, .{ .view = .{
+                    .name = r.name,
+                    .slot = null,
+                    .view = @tagName(r.shows),
+                    .filter = r.shows.filter(),
+                    .shared = .yes,
+                } }) catch {};
+            }
+            for (&s.views, 0..) |*maybe, n| if (maybe.*) |*v| {
+                if (v.shared) continue;
+                const there: ?rc.View = for (shared) |r| {
+                    if (std.mem.eql(u8, v.name, r.name)) break r;
+                } else null;
+                rows.append(a, .{ .view = .{
+                    .name = a.dupe(u8, v.name) catch "",
+                    .slot = @intCast(n),
+                    .view = @tagName(v.base),
+                    .filter = a.dupe(u8, v.filter) catch "",
+                    .shared = if (there) |r|
+                        if (v.toRepo().shows.eql(r.shows)) .yes else .differs
+                    else
+                        .no,
+                } }) catch {};
+            };
+            if (rows.items.len == before) rows.append(a, .{
+                .empty = "none yet: V in a view saves its filter and sort as one",
+            }) catch {};
+        }
+
+        /// The view of the user's or the repository's shown now, for `F`.
+        fn shownViewFocus(self: *Self) ?SetupFocus {
+            const s = &self.state;
+            const slot = s.custom orelse return null;
+            if (!custom_view.shown(s, slot)) return null;
+            const v = s.views[slot].?;
+            return .{ .view = .{ .name = v.name, .slot = if (v.shared) null else slot } };
+        }
+
+        fn viewShare(self: *Self, slot: u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const v = &(s.views[slot] orelse return);
+            var r = v.toRepo();
+            // The tab the file pins it to stays; without one, its tab here,
+            // unless another view of the file has that one.
+            const file = self.repoConfig(ia).views;
+            r.key = custom_view.keys[slot];
+            for (file) |there| if (!std.mem.eql(u8, there.name, r.name)) {
+                if (there.key == r.key) r.key = null;
+            };
+            for (file) |there| {
+                if (std.mem.eql(u8, there.name, r.name)) r.key = there.key orelse r.key;
+            }
+            var why: [issuez.filter.problem_max]u8 = undefined;
+            if (r.shows.filterProblem(&why)) |msg|
+                return s.fail("view {s} isn't shared, its filter: {s}", .{ v.name, msg });
+            const edits = rc.viewEdits(ia, r) catch |e| return switch (e) {
+                error.OutOfMemory => s.fail("out of memory", .{}),
+                error.InvalidValue => s.fail("that can't go into .gitissuez", .{}),
+            };
+            if (!self.editRepoConfig(ia, edits)) return;
+            const name = s.fmtInput("{s}", .{v.name});
+            // Moved: yours goes, from the state file too, and the file's
+            // takes its place, on the key the file pins.
+            custom_view.forget(s, slot);
+            self.loadTeamViews();
+            self.openMirrorSetup(.{ .view = .{ .name = name, .slot = null } });
+            if (!self.saveViews())
+                return s.fail("view {s} is in .gitissuez, but {s}", .{ name, unwritten });
+            s.info("view {s} is in .gitissuez: commit it to share it", .{name});
+        }
+
+        fn viewRemove(self: *Self, name_in: []const u8) void {
+            const s = &self.state;
+            const ia = s.input_arena.allocator();
+            const name = s.fmtInput("{s}", .{name_in});
+            if (!self.editRepoConfig(ia, &.{rc.removeView(name)})) return;
+            self.loadTeamViews();
+            self.openMirrorSetup(self.shownViewFocus());
+            s.info("removed the view {s} from .gitissuez; commit it to share that", .{name});
         }
 
         /// `.gitissuez` with `edits`; false after saying why not.
@@ -1967,8 +2048,9 @@ pub fn App(comptime B: type) type {
                         m,
                         mid,
                     ) and st.snap.issues[i].milestone_id != null else false,
-                    .none => st.snap.proj.milestone[i] == null and !filter.inherits(&st.snap, i),
-                    .inherit => filter.inherits(&st.snap, i),
+                    .none => st.snap.proj.milestone[i] == null and
+                        !filter.inherits(st.snap.source(), i),
+                    .inherit => filter.inherits(st.snap.source(), i),
                 };
                 if (there) continue;
                 moved[i] = true;
@@ -2037,7 +2119,7 @@ pub fn App(comptime B: type) type {
             // Each issue has one parent: none is reached twice.
             while (stack.pop()) |i| {
                 for (snap.proj.children[i]) |c| {
-                    if (moved[c] or !filter.followsParent(snap, c)) continue;
+                    if (moved[c] or !filter.followsParent(snap.source(), c)) continue;
                     count += 1;
                     try stack.append(a, c);
                 }

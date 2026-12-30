@@ -291,20 +291,32 @@ URL.
 | What | How |
 | --- | --- |
 | Title, description, state and reason | latest wins |
-| Labels, assignees | adds and removes |
+| Labels, assignees | adds and removes. A label there that can't be one here (with a comma, or over the limit of 64) stays there. GitHub's label names ignore case: its `bug` is the hub's `Bug`, which keeps its spelling here and on the other forges |
 | Priority, workflow state | as prefixed labels (`priority:high`, `status:review`; `mirrors.priorityLabel`, `workflowLabel`) |
-| Milestones | as objects: name, description, due date, open or closed; renames follow |
+| Milestones | as objects: name, description, due date, open or closed; renames follow. Forgejo's API can't clear a due date: one cleared here stays there, and doesn't come back. Two with one name here go as `v2` and `v2 (2)` there; while there are two, a title that is the name so (`v2 (3)`), a rename there included, is that name here |
 | Comments | new, edited, deleted |
+| Long text | GitHub takes 65536 characters in a description and 262144 bytes in a comment: longer, the copy there is cut, with a note that says so and how to read the whole (`git issue show`). The other forges get the whole. An edit of the cut copy on GitHub isn't taken in, note or no note (the mirror's state says which copies it cut): the whole text stays here and goes back |
 | Reactions | each person's own; the mirror's account shows an emoji where someone not on that forge reacted |
-| Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child |
-| Blockers | GitHub's and Forgejo's dependencies |
-| Images | uploaded to Forgejo; on GitHub, a link into the repository's LFS when the run's git remote is that repository, else a note; images on a forge become attachments here |
+| Sub-issues | GitHub's sub-issues; on Forgejo, which has none, the parent depends on the child. Forgejo's dependencies come in as blockers, as there is no telling them apart; a parent set here later for one of them reuses that dependency, and the hub keeps both (another mirror gets the blocker and the sub-issue) |
+| Blockers | GitHub's and Forgejo's dependencies. Forgejo won't close an issue whose dependencies (its blockers, and on Forgejo its children) are open: the close waits there until they are closed, the rest of the issue goes, and the run exits 3. Closed here together, they close there in one run |
+| Images | uploaded to Forgejo; on GitHub, a link into the repository's LFS when the run's git remote is that repository, else a note (`_(image not mirrored: shot)_`) that keeps, hidden, which attachment it stands for: an edit there brings the image back here, not the note; images on a forge become attachments here |
 | Closes by commits | a close by a commit whose `fixes #n` names another issue (numbers differ) is undone |
 | Hidden comments | a comment a moderator hid on GitHub (spam, abuse, off-topic...) is deleted here and on the other forges, and stays hidden on GitHub; unhidden there, it is restored here. Seen in the daily full listing (hiding moves no update time). The other forges, which deleted it, don't get it back |
 | Locks | a conversation locked on a forge is locked here (`X-Locked`) and on the others, and the other way; GitHub takes only its own reasons (off-topic, too heated, resolved, spam). New comments from here on a locked issue wait until it is unlocked: the mirror's account could write behind the lock |
 
 Milestones are never deleted: one a forge no longer has is retired here, a
 retired one is closed on the forges.
+
+A forge's milestone titles are kept apart, on every forge alike: GitHub
+refuses a title it has, open or closed, and Forgejo's issues would name
+either. A milestone here whose name the forge already uses for another one
+(two clones each made a `v2`, or a retired `v2` is closed there) goes as `v2
+(2)`, `v2 (3)`, ..., the first title free there, and its issues name that
+title there. A run compares with the title it sent, so it isn't sent again,
+and the milestone keeps its name here; a rename here gets a fresh free
+title. With the name to itself (the other renamed), it gets the name there
+too, and a `v2 (2)` made on a forge is a milestone of its own. A forge's two
+milestones with one title come here as two (`git issue fsck` notes them).
 
 ### Pairing
 
@@ -314,9 +326,10 @@ the hub's marker (a run that stopped before writing the record), or for a
 Forgejo repository migrated from GitHub, by the migration's numbers and
 title. A marker counts only on what the mirror's own account wrote there,
 now or before (a token switched: the state keeps each account it wrote
-as). On anyone else's issue or comment it is dropped and the text taken
-as theirs, so nobody can claim an issue or comment here by copying its
-marker; a run reports how many it dropped. Except one way: someone who
+as). On anyone else's issue or comment it is dropped, with any more
+markers behind it, and the text taken as theirs, so nobody can claim an
+issue or comment here by copying its marker; a run reports how many it
+dropped. Except one way: someone who
 can't push can send what they wrote in their clone through the forge,
 as themselves, with a marker naming its ID there. An issue whose marked
 UUID is new here (no issue has it, none was purged) is imported under it,
@@ -346,6 +359,12 @@ neither imported nor sent: `git issue mirror link --list` shows them,
   (`issuez/forge-sync.lock` in the repository's git directory, held by
   the running process and released when it ends, also when it crashes)
   and exits with 75.
+- **Two hosts at once** (CI and a clone of yours, say): each keeps its own
+  `refs/issuez-mirror/<name>`, and the second to push brings both together:
+  the other's, and of its own what the forge doesn't show again (images
+  uploaded, creates begun, the accounts it wrote as). The next run lists
+  every issue once for the rest. 75 only when another host is ahead three
+  times in a row, or the state there is another repository's.
 - **Lost state**: deleting `refs/issuez-mirror/*` pairs everything again
   from records and markers; nothing is doubled.
 
@@ -461,14 +480,28 @@ Cron isn't CI: that clone runs its mirrors with
 `git config issue.mirrorOnSync true` (or `--mirror <name>` in the line).
 A bare clone reads `.gitissuez` from `HEAD`. Exit status: 0 done; 1
 something failed (what landed stays); 2 the setup (no mirrors, untrusted,
-visibility) or held deletes; 75 try again later (rate limit, write budget,
-another run). `--json` gives the result as one JSON object, also when it
+visibility) or held deletes; 3 only items a forge refused failed: a
+blocker or sub-issue (GitHub's limit of 100 sub-issues, say), a
+reaction (one the instance doesn't allow), an image (too large), a
+milestone, or a close Forgejo holds while the issue's dependencies are open; everything else landed and
+the next run sends them again, so a hook can let 3 pass; 75 try again later (rate limit, write budget,
+another run), when nothing else failed.
+`--json` gives the result as one JSON object, also when it
 fails: `exit_code`, the part that failed (`failed_phase`: `setup`,
 `merge`, `send`, `mirror`, `push`, `publish-state`), per forge what came
-in (`pulled`) and what went out (`pushed`, with each issue that failed),
+in (`pulled`) and what went out (`pushed`, with each issue that failed,
+`refused` when the forge refused it for good),
 issues linked to the catalog milestone their milestone names
-(`milestones_linked`), issues an `--event` showed the mirror had seen (`current`), deletes held (`held`), forges that failed or couldn't run (`failures`:
-`target`, `error` such as `NotTrusted` or `Network`, `problem`), why the
+(`milestones_linked`), issues an `--event` showed the mirror had seen
+(`current`), deletes held (`held`), forges that failed or couldn't run
+(`failures`:
+`target`, `number`, `error` such as `NotTrusted` or `Network`, `problem`,
+and `refused`, true for one item a forge refused), the relations
+written, or with `--dry-run` to write (`links`: `target`, `number`,
+`other`, `kind` `blocked_by` or `child`, `add`), with `--dry-run` the
+run's other writes in words (`planned`: `target`, `number`, `what`:
+milestones, before the push; images in and out and reactions, after
+it), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
 `push`, `mirror` or `as_you`; else null), and the git remote's part
@@ -520,7 +553,7 @@ name: issuez
 # every input is set in the "By hand" step, every output read in the last.
 #
 # Both versions are pinned to the latest releases: the action's tag
-# (EuroZig/issuez-sync@v1.2.0) and git-native-issuez's (version). A release
+# (EuroZig/issuez-sync@v1.3.0) and git-native-issuez's (version). A release
 # updates them (CONTRIBUTING.md, Releasing). @v1 would follow every 1.x
 # release of the action, and version: latest every release of
 # git-native-issuez.
@@ -554,6 +587,9 @@ on:
       fail-on-retry:
         type: boolean
         description: "Fail on exit 75 (try again later) instead of a warning"
+      fail-on-refused:
+        type: boolean
+        description: "Fail on exit 3 (only items a forge refused) instead of a warning"
 
 permissions:
   contents: write                  # push refs/issues/* and the mirror states
@@ -577,9 +613,9 @@ jobs:
         if: >-
           github.event_name == 'issues' ||
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -589,27 +625,27 @@ jobs:
       - name: Another forge's issue
         id: dispatch
         if: github.event_name == 'repository_dispatch'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
       - name: Hourly, what changed
         id: hourly
         if: github.event.schedule == '17 * * * *'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
       - name: Daily, every issue
         id: daily
         if: github.event.schedule == '41 3 * * *'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.9.1'
+          version: '0.10.0'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -617,11 +653,11 @@ jobs:
       - name: By hand
         id: by-hand
         if: github.event_name == 'workflow_dispatch'
-        uses: EuroZig/issuez-sync@v1.2.0
+        uses: EuroZig/issuez-sync@v1.3.0
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.9.1'
+          version: '0.10.0'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -644,6 +680,7 @@ jobs:
           # end at once; the job's token starts none.
           skip-actor: ''
           fail-on-retry: ${{ inputs.fail-on-retry }}
+          fail-on-refused: ${{ inputs.fail-on-refused }}
           working-directory: .
           # Who issues are written as, when the repository has no identity.
           git-user-name: github-actions[bot]
@@ -672,7 +709,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.9.1`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.10.0`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |
@@ -684,6 +721,7 @@ covers the forge the workflow runs on.
 | `args` | | more options for `git issue sync` (`--max-writes 100`) |
 | `skip-actor` | | a dedicated mirror account's login: runs its writes start end at once |
 | `fail-on-retry` | `false` | fail on exit 75 (try again later) instead of a warning |
+| `fail-on-refused` | `false` | fail on exit 3 (only items a forge refused) instead of a warning (issuez-sync 1.3.0 and later) |
 | `working-directory` | `.` | the checked-out repository |
 | `git-user-name`, `git-user-email` | github-actions[bot] | who issues are written as, when the repository has no identity |
 
@@ -691,7 +729,7 @@ covers the forge the workflow runs on.
 | --- | --- |
 | `version` | the installed `git-issue` version |
 | `mode` | what the run did: `incremental`, `full`, `issue` or `none` |
-| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 75 try again later |
+| `exit-code` | `git issue sync`'s exit status: 0 done, 1 failed, 2 setup, 3 items refused, 75 try again later |
 | `changed` | `true` when the run changed something here or on a forge |
 | `result` | `git issue sync --json`'s result |
 

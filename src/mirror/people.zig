@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const issue_model = @import("../model/issue.zig");
 const Signature = @import("../backend/object.zig").Signature;
 const repo_config = @import("../engine/repo_config.zig");
+const gitconfig = @import("../format/gitconfig.zig");
 const exporter = @import("Exporter.zig");
 
 pub const Suggestion = struct {
@@ -116,11 +117,21 @@ pub fn edits(
     return out.items;
 }
 
-/// The sections, ready to paste.
-pub fn write(w: *std.Io.Writer, suggestions: []const Suggestion) std.Io.Writer.Error!void {
+/// The sections, ready to paste: quoted as `.gitissuez` reads them back
+/// (`C# Dev` would be `C` and a comment unquoted).
+pub fn write(
+    arena: Allocator,
+    w: *std.Io.Writer,
+    suggestions: []const Suggestion,
+) (std.Io.Writer.Error || Allocator.Error)!void {
     for (suggestions) |p| {
-        try w.print("\n[person \"{s}\"]\n\tname = {s}\n\t# email = \n", .{ p.key, p.name });
-        for (p.logins) |l| try w.print("\t{s} = {s}\n", .{ l.mirror, l.login });
+        try w.print("\n{s}\n{s}\n\t# email = \n", .{
+            try gitconfig.headerText(arena, "person", p.key),
+            try gitconfig.keyText(arena, "\t", "name", p.name),
+        });
+        for (p.logins) |l| {
+            try w.print("{s}\n", .{try gitconfig.keyText(arena, "\t", l.mirror, l.login)});
+        }
     }
 }
 
@@ -156,13 +167,32 @@ test "suggest: by name, logins in the mirrors' order, keyed by the default's" {
     };
     const got = try suggest(a, cfg, &sigs);
     var aw: std.Io.Writer.Allocating = .init(a);
-    try write(&aw.writer, got);
+    try write(a, &aw.writer, got);
     try testing.expectEqualStrings("\n[person \"ada-l-2\"]\n\tname = Ada\n\t# email = \n" ++
         "\tgithub = ada\n\tcodeberg = ada-l\n" ++
         "\n[person \"zed\"]\n\tname = Zed\n\t# email = \n\tgithub = zed\n", aw.written());
     // Loaded in another order: the same.
     std.mem.reverse(Signature, &sigs);
     var again: std.Io.Writer.Allocating = .init(a);
-    try write(&again.writer, try suggest(a, cfg, &sigs));
+    try write(a, &again.writer, try suggest(a, cfg, &sigs));
     try testing.expectEqualStrings(aw.written(), again.written());
+}
+
+test "write: names git config would read otherwise come back as they are" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const names = [_][]const u8{ "C# Dev", "Robert \"Bob\" Smith", "semi;colon", " pad\\ " };
+    var found: [names.len]Suggestion = undefined;
+    for (&found, names, 0..) |*f, name, n| f.* = .{
+        .key = try std.fmt.allocPrint(a, "k{d}", .{n}),
+        .name = name,
+        .logins = &.{.{ .mirror = "github", .login = "x" }},
+    };
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try aw.writer.writeAll("[mirror \"github\"]\n\turl = github:acme/app\n");
+    try write(a, &aw.writer, &found);
+    const cfg = try repo_config.parse(a, aw.written());
+    try testing.expectEqual(names.len, cfg.people.len);
+    for (cfg.people, names) |p, name| try testing.expectEqualStrings(name, p.name.?);
 }

@@ -16,6 +16,35 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.10.0]($section.id('v0.10.0').data('date','2026-12-30'))
+
+- **One refused item no longer fails every sync:** what a forge refuses
+  for good (a reaction, an image, a sub-issue, a milestone) fails alone,
+  and everything else goes. `git issue sync` exits
+  with 3 when only such items failed, so a pre-push hook can let it pass;
+  issuez-sync 1.3.0 shows a warning.
+- **Closing on Forgejo:** it won't close an issue whose blockers or
+  children are open. The close waits there until they are closed, and an
+  epic closed together with its children closes in one run.
+- **GitHub's limits and labels:** text too long for GitHub is cut there
+  with a note, and the whole stays here. Its `bug` is your `Bug`.
+- **Milestone names stay apart:** a second open or completed milestone
+  with a name is refused. Two that clones each made go to the forges as
+  `v2` and `v2 (2)`, and `git issue fsck` notes them.
+- **`sync --dry-run` previews every phase:** relations, milestones, images
+  and reactions too.
+- **Shared views:** `F` in the terminal UI lists the views, shares yours in
+  `.gitissuez` and takes one out. A bad value in the file is reported.
+- **Filters say what's wrong:** a value there isn't (`is:overdue`) and a
+  likely typo (`label:bgu`) are named in the status line.
+- **Filters complete what you type:** a list under the terminal UI's
+  filter offers the keys and the labels, milestones and people there are,
+  best match first; `Tab` puts one in. The library, the C API and the Go
+  binding complete a filter too.
+- **Views from programs:** the library, the C API and the Go binding run a
+  view as the terminal UI does. Breaking: a view's kind, scope and sorts
+  are enums now, not strings.
+
 # [v0.9.1]($section.id('v0.9.1').data('date','2026-12-21'))
 
 - **Event runs that bring nothing:** `git issue sync --issue <url>

@@ -587,6 +587,9 @@ pub fn reportEngineError(err: *std.Io.Writer, e: anyerror) void {
             "move them first (see 'git issue milestone show')\n",
         error.BlockedMilestone => "error: a milestone it is blocked by is still open; complete " ++
             "that one first (see 'git issue milestone show')\n",
+        error.MilestoneNameTaken => "error: an open or completed milestone has that name " ++
+            "already; pick another name, or rename or retire that one " ++
+            "(see 'git issue milestone ls --all')\n",
         error.NothingToEdit => "error: at least one edit option is required\n",
         // Its own messages say which value; this is the rest.
         error.InvalidValue => "error: invalid value\n",
@@ -706,6 +709,7 @@ pub fn validateEmail(err: *std.Io.Writer, field: []const u8, email: []const u8) 
         .missing_local_part => "email missing local part (before @)",
         .missing_domain => "email missing domain (between @ and .)",
         .missing_tld => "email missing TLD (after final .)",
+        .comma => "email must not contain a comma",
     };
     err.print("error: {s} {s}\n", .{ field, what }) catch {};
     return false;
@@ -728,24 +732,17 @@ pub fn priorityOf(err: *std.Io.Writer, value: []const u8) ?issuez.format.core.Pr
     };
 }
 
-/// Each a ref name git takes, and without a comma when `in_set`. False
-/// after saying which isn't.
-pub fn validateRefs(
-    err: *std.Io.Writer,
-    flag: []const u8,
-    refs: []const []const u8,
-    in_set: bool,
-) bool {
+/// Each a ref name git takes, without a comma: the separator of the set
+/// the refs are written as. False after saying which isn't.
+pub fn validateRefs(err: *std.Io.Writer, flag: []const u8, refs: []const []const u8) bool {
     for (refs) |r| {
         if (!issuez.format.fields.isRefName(r)) {
             err.print("error: {s} takes a branch or tag name, not '{s}'\n", .{ flag, r }) catch {};
             return false;
         }
-        if (in_set and std.mem.findScalar(u8, r, ',') != null) {
-            err.print(
-                "error: {s} '{s}': refs with a comma can't be one of several\n",
-                .{ flag, r },
-            ) catch {};
+        if (std.mem.findScalar(u8, r, ',') != null) {
+            err.print("error: {s} '{s}': a ref name must not contain a comma\n", .{ flag, r }) catch
+                {};
             return false;
         }
     }

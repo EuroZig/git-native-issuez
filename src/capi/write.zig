@@ -134,8 +134,8 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
             ),
             .ref => if (!fields_fmt.isRefName(s)) {
                 try check.addValue(.bad_format, s, "not a branch or tag name");
-            } else if (verb == .add and std.mem.findScalar(u8, s, ',') != null) {
-                try check.addValue(.bad_format, s, "refs with a comma can't be one of several");
+            } else if (std.mem.findScalar(u8, s, ',') != null) {
+                try check.addValue(.bad_format, s, "a ref name must not contain a comma");
             },
             .rank => if (!issuez.format.rank.valid(s)) try check.addValue(
                 .bad_format,
@@ -878,6 +878,7 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.OpenWorkInMilestone,
         error.BlockedMilestone,
         => .milestone,
+        error.MilestoneNameTaken => if (p.milestone.name != null) .name else .milestone_status,
         error.OpenDescendants, error.ClosedAncestor => if (p.has_state) .state else .parent,
         error.ActiveChildren => .deleted,
         error.UnsupportedType,

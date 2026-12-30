@@ -54,9 +54,11 @@ pub fn command(scope: Scope, exe: []const u8) Command {
     };
 }
 
-/// The native client command; only supported automatic scopes are accepted.
+/// The native client command; only supported automatic scopes are accepted,
+/// and a name the client's CLI can't take for an option.
 pub fn clientArgv(arena: Allocator, options: Options, cmd: Command) ![]const []const u8 {
     if (!options.client.supports(options.scope)) return error.UnsupportedScope;
+    if (!validName(options.name)) return error.InvalidName;
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ @tagName(options.client), "mcp", "add" });
     switch (options.client) {
@@ -69,6 +71,12 @@ pub fn clientArgv(arena: Allocator, options: Options, cmd: Command) ![]const []c
     try argv.appendSlice(arena, &.{ "--", cmd.command });
     try argv.appendSlice(arena, cmd.args);
     return argv.items;
+}
+
+/// Not empty, and not read as an option: the clients' CLIs take the name
+/// before `--`.
+fn validName(name: []const u8) bool {
+    return name.len > 0 and name[0] != '-';
 }
 
 /// The selected client's configuration, to merge into its config file.
@@ -179,6 +187,10 @@ pub fn run(
         return 0;
     }
 
+    if (!validName(options.name)) {
+        try err.print("error: --name must not be empty or start with '-'\n", .{});
+        return 1;
+    }
     if (!options.client.supports(options.scope)) {
         try err.print(
             "error: --client {s} does not support automatic --scope {s} registration\n",
@@ -325,6 +337,8 @@ test "native client arguments and unsupported scopes" {
         .client = .opencode,
         .scope = .local,
     }, user));
+    for ([_][]const u8{ "", "-x", "--scope=project" }) |name|
+        try testing.expectError(error.InvalidName, clientArgv(a, .{ .name = name }, user));
 }
 
 test "client configuration formats and escaping" {

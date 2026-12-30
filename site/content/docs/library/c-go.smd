@@ -22,6 +22,10 @@ example-c-quickstart` runs
 views), and `issuez_repo_config_add_mirror`, `_set_view` and the others
 edit it as `git issue` does, keeping the file's comments
 ([docs/config.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/config.md)).
+`issuez_view_issues` and `issuez_view_milestones` run one of its views, or a
+filter of yours, as the terminal UI does. `issuez_complete_filter` and
+`issuez_complete_milestone_filter` complete a filter's term at the cursor
+as its filter does, and `issuez_fuzzy_match` matches one string.
 
 >[]($block.attrs('warning'))
 >Before 1.0, the header and the library must have the same minor version.
@@ -33,5 +37,7 @@ $ go get github.com/EuroZig/git-native-issuez-go/issuez
 ```
 
 The module comes with the release's libraries. `Repo.Config` reads
-`.gitissuez`, and `AddMirror`, `SetView` and the others edit it. See
+`.gitissuez`, and `AddMirror`, `SetView` and the others edit it;
+`ViewIssues` and `ViewMilestones` run a view; `CompleteFilter`,
+`CompleteMilestoneFilter` and `FuzzyMatch` complete a filter. See
 [bindings/go](https://github.com/EuroZig/git-native-issuez/blob/main/bindings/go/README.md).

@@ -237,8 +237,8 @@ pub const CreateSpec = struct {
     lock_reason: ?[]const u8 = null,
     /// `X-Ref`, a branch or tag.
     ref: ?[]const u8 = null,
-    /// More branches and tags it is about, after `ref` (`X-Refs`). With
-    /// several, none may contain a comma.
+    /// More branches and tags it is about, after `ref` (`X-Refs`). None
+    /// may contain a comma, `ref` neither (`isWritableRef`).
     refs: []const []const u8 = &.{},
     /// Host fields, as `extra` in `EditSpec`.
     extra: []const HostField = &.{},
@@ -538,7 +538,7 @@ pub const EditSpec = struct {
     /// `X-Ref`, a branch or tag: the only one, or none (`X-Refs` too).
     ref: ?TextEdit = null,
     /// Branches and tags it is about besides, or no longer, after `ref`
-    /// applies. With several, none may contain a comma.
+    /// applies. None may contain a comma, `ref` neither (`isWritableRef`).
     add_refs: []const []const u8 = &.{},
     remove_refs: []const []const u8 = &.{},
     /// Host fields (`X-Forgejo-...`): `X-` keys the format doesn't use.
@@ -918,6 +918,10 @@ pub fn Repo(comptime B: type) type {
             OpenWorkInMilestone,
             /// Completing a milestone that an open milestone blocks.
             BlockedMilestone,
+            /// A milestone that isn't retired has the name already: creating
+            /// one with it, renaming one to it, or bringing back a retired one
+            /// (`milestone.zig`, `nameTaken`).
+            MilestoneNameTaken,
             /// `Repo.policy` refused it: in a clone that sends through a
             /// forge, something the forge wouldn't take from you there.
             /// `diagnostics` has the field and why.
@@ -1489,6 +1493,7 @@ pub fn Repo(comptime B: type) type {
                 for (spec.refs) |v| {
                     if (!labels_fmt.contains(all.items, v)) try all.append(arena, v);
                 }
+                for (all.items) |r| if (!fields_fmt.isWritableRef(r)) return error.InvalidValue;
                 try appendRefs(arena, &list, all.items, false);
             }
             try checkHostFields(spec.extra);
@@ -2665,9 +2670,9 @@ pub fn Repo(comptime B: type) type {
                 try self.checkText(v, self.limits.max_trailer_value_bytes);
             }
             if (spec.ref) |v| {
-                if (v == .set and !fields_fmt.isRefName(v.set)) return error.InvalidValue;
+                if (v == .set and !fields_fmt.isWritableRef(v.set)) return error.InvalidValue;
             }
-            for (spec.add_refs) |v| if (!fields_fmt.isRefName(v)) return error.InvalidValue;
+            for (spec.add_refs) |v| if (!fields_fmt.isWritableRef(v)) return error.InvalidValue;
             if (spec.ref != null or spec.add_refs.len > 0 or spec.remove_refs.len > 0)
                 try changes.append(arena, .ref);
             try checkHostFields(spec.extra);
@@ -3929,7 +3934,7 @@ fn appendAssignees(
 /// `X-Ref` with the first, and `X-Refs` with all of them when there are
 /// several, as the assignees (format.md §3): one alone reads back as that
 /// one in 0.8 too. `clear` writes an empty `X-Ref` for none. A set's members
-/// can't contain its separator.
+/// can't contain its separator, nor can a new ref alone (`isWritableRef`).
 fn appendRefs(
     arena: Allocator,
     list: *std.ArrayList(trailers.Trailer),
@@ -4875,6 +4880,15 @@ test "several refs: create, add, remove, set one, commas refused" {
     try testing.expectError(
         error.InvalidValue,
         repo.edit(arena, ref, .{ .add_refs = &.{"a b"} }, .{}),
+    );
+    // Alone too: a second couldn't be added to it later.
+    try testing.expectError(
+        error.InvalidValue,
+        repo.edit(arena, ref, .{ .ref = .{ .set = "a,b" } }, .{}),
+    );
+    try testing.expectError(
+        error.InvalidValue,
+        repo.create(arena, .{ .title = "Comma", .ref = "a,b" }, .{}),
     );
     const cleared = try repo.edit(arena, ref, .{ .ref = .clear }, .{});
     issue = try repo.load(arena, .{ .name = ref, .tip = cleared.tip });

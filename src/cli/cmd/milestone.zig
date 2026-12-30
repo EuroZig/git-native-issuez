@@ -14,7 +14,9 @@ pub const help =
     \\
     \\Manage milestones. They live in refs/milestones/ and sync with the
     \\issues. A milestone is named by an ID prefix or its exact name (a
-    \\retired one by its ID only).
+    \\retired one by its ID only). Names are kept apart: create, a rename,
+    \\and reopen or complete of a retired one are refused when an open or
+    \\completed milestone has the name (byte for byte, case included).
     \\
     \\Subcommands:
     \\   create <name>       Create a milestone (--due, -m, --blocked-by)

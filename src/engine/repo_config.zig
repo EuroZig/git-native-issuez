@@ -11,6 +11,8 @@ const gitconfig = @import("../format/gitconfig.zig");
 const contract = @import("../backend/contract.zig");
 const ic = @import("../import/contract.zig");
 const settings_mod = @import("settings.zig");
+const filter_mod = @import("filter.zig");
+const milestone_filter = @import("milestone_filter.zig");
 
 pub const file_name = ".gitissuez";
 
@@ -69,19 +71,100 @@ pub const Person = struct {
     }
 };
 
-/// As `parse` reads it: what the file leaves out is the view's default
-/// (`viewDefaults`).
+/// A `[view "<name>"]`. `parse` gives what the file leaves out as the
+/// view's default (`viewDefaults`).
 pub const View = struct {
     name: []const u8,
+    /// The tab's digit: `5` to `9` or `0`.
     key: ?u8 = null,
-    view: []const u8 = "list",
-    filter: []const u8 = "",
-    scope: []const u8 = "open",
-    sort: []const u8 = "",
-    reverse: bool = false,
-    then: []const u8 = "",
-    then_reverse: bool = false,
-    tree: bool = false,
+    shows: Shows,
+
+    pub const Kind = enum { list, board, milestones, timeline };
+
+    /// What it shows. Only milestones have their scopes and sorts, and
+    /// only issues a `then` and a `tree`.
+    pub const Shows = union(Kind) {
+        list: Issues,
+        board: Issues,
+        milestones: Milestones,
+        timeline: Issues,
+
+        pub fn filter(s: Shows) []const u8 {
+            return switch (s) {
+                inline else => |x| x.filter,
+            };
+        }
+
+        /// The issue views' part; null for milestones.
+        pub fn issues(s: Shows) ?Issues {
+            return switch (s) {
+                .list, .board, .timeline => |x| x,
+                .milestones => null,
+            };
+        }
+
+        /// What is wrong with the filter (`filter.problem`,
+        /// `milestone_filter.problem`); null when nothing is. In `buf`,
+        /// of `filter.problem_max`.
+        pub fn filterProblem(s: Shows, buf: []u8) ?[]const u8 {
+            return switch (s) {
+                .list, .board, .timeline => |x| filter_mod.problem(buf, x.filter),
+                .milestones => |x| milestone_filter.problem(buf, x.filter),
+            };
+        }
+
+        pub fn eql(a: Shows, b: Shows) bool {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            switch (a) {
+                inline else => |x, tag| {
+                    var y = @field(b, @tagName(tag));
+                    if (!std.mem.eql(u8, x.filter, y.filter)) return false;
+                    // Compared above: the rest is plain values.
+                    y.filter = x.filter;
+                    return std.meta.eql(x, y);
+                },
+            }
+        }
+    };
+
+    pub const Issues = struct {
+        /// `filter`'s text, like `label:bug -is:blocked`.
+        filter: []const u8 = "",
+        scope: filter_mod.Scope = .open,
+        sort: filter_mod.SortKey,
+        reverse: bool = false,
+        /// Orders the issues equal in `sort`.
+        then: ?filter_mod.SortKey = null,
+        then_reverse: bool = false,
+        /// Sub-issues under their parents (the list and the timeline).
+        tree: bool = false,
+
+        /// For `filter.rows` and `filter.board`.
+        pub fn query(v: Issues) filter_mod.Query {
+            return .{
+                .scope = v.scope,
+                .text = v.filter,
+                .key = v.sort,
+                .reverse = v.reverse,
+                .then = v.then,
+                .then_reverse = v.then_reverse,
+                .tree = v.tree,
+            };
+        }
+    };
+
+    pub const Milestones = struct {
+        /// `milestone_filter`'s text, like `is:at-risk`.
+        filter: []const u8 = "",
+        scope: milestone_filter.Scope = .open,
+        sort: milestone_filter.SortKey = .due,
+        reverse: bool = false,
+
+        /// For `milestone_filter.rows`.
+        pub fn query(v: Milestones) milestone_filter.Query {
+            return .{ .scope = v.scope, .text = v.filter, .key = v.sort, .reverse = v.reverse };
+        }
+    };
 };
 
 pub const Deletions = enum { mirror, hub };
@@ -189,7 +272,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     try problems.appendSlice(arena, p.problems);
     var mirrors: std.ArrayList(Mirror) = .empty;
     var people: std.ArrayList(Person) = .empty;
-    var views: std.ArrayList(View) = .empty;
+    var views: std.ArrayList(gitconfig.Entry) = .empty;
     var issue: std.ArrayList(contract.ConfigEntry) = .empty;
     var out: RepoConfig = .{};
     // Keys that name a mirror, checked once every mirror is known.
@@ -214,10 +297,11 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
                     std.mem.eql(u8, e.key, "commitnumbers")) try names.append(arena, e);
             },
             .person => try personKey(arena, &people, e),
-            .view => try viewKey(arena, &problems, &views, e),
+            .view => try views.append(arena, e),
             .issue => try issueKey(arena, &problems, &issue, e),
         }
     }
+    try invalidNames(arena, &problems, &mirrors);
     try caseOnlyNames(arena, &problems, &mirrors);
     for (mirrors.items) |m| if (m.url.len == 0)
         try problems.append(arena, .{ .line = 0, .message = "a mirror without url" });
@@ -253,19 +337,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     }
     out.mirrors = mirrors.items;
     out.people = people.items;
-    // What the file leaves out is the view's own default (`viewDefaults`):
-    // a timeline's sub-issues go under their parents unless `tree` says.
-    for (views.items) |*v| {
-        const d = viewDefaults(v.view);
-        if (v.sort.len == 0) v.sort = d.sort;
-        const tree_written = for (p.entries) |e| {
-            const here = e.subsection != null and std.mem.eql(u8, e.subsection.?, v.name);
-            if (std.mem.eql(u8, e.section, "view") and here and std.mem.eql(u8, e.key, "tree"))
-                break true;
-        } else false;
-        if (!tree_written) v.tree = d.tree;
-    }
-    out.views = views.items;
+    out.views = try viewsOf(arena, &problems, views.items);
     out.issue = issue.items;
     out.problems = problems.items;
     return out;
@@ -291,6 +363,33 @@ fn mirrorKey(
                 return bad(arena, problems, e, "a letter, then letters, digits and -");
             m.alias = e.value;
         },
+    }
+}
+
+/// A `[mirror]` whose name `readableMirrorName` refuses is dropped: a
+/// cloned repository's file must not hand shell completion anything but a
+/// plain word.
+fn invalidNames(
+    arena: Allocator,
+    problems: *Problems,
+    mirrors: *std.ArrayList(Mirror),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < mirrors.items.len) {
+        const m = mirrors.items[i];
+        if (readableMirrorName(m.name)) {
+            i += 1;
+            continue;
+        }
+        try problems.append(arena, .{
+            .line = 0,
+            .message = try std.fmt.allocPrint(
+                arena,
+                "[mirror \"{f}\"] is ignored: a name is letters, digits, -, _ and .",
+                .{std.zig.fmtString(m.name)},
+            ),
+        });
+        _ = mirrors.orderedRemove(i);
     }
 }
 
@@ -407,34 +506,133 @@ fn personKey(
     }
 }
 
+/// The views of the file's `[view]` keys, in its order. What a view is
+/// decides what its other keys take, so it is read first.
+fn viewsOf(
+    arena: Allocator,
+    problems: *Problems,
+    entries: []const gitconfig.Entry,
+) Allocator.Error![]const View {
+    var out: std.ArrayList(View) = .empty;
+    for (entries, 0..) |first, n| {
+        const name = first.subsection.?;
+        const seen = for (entries[0..n]) |e| {
+            if (std.mem.eql(u8, e.subsection.?, name)) break true;
+        } else false;
+        if (seen) continue;
+        if (!validViewName(name)) {
+            const msg = "a view's name is one line of at most 32 bytes";
+            try problems.append(arena, .{ .line = first.line, .message = msg });
+            continue;
+        }
+        var kind: ?View.Kind = .list;
+        for (entries[n..]) |e| if (isKeyOf(e, name, "view")) {
+            kind = std.meta.stringToEnum(View.Kind, e.value);
+            if (kind == null) try bad(arena, problems, e, "list, board, milestones or timeline");
+        };
+        // One a newer version adds, or a typo: nothing to show it as.
+        var v: View = .{ .name = name, .shows = viewDefaults(kind orelse continue) };
+        for (entries[n..]) |e| if (std.mem.eql(u8, e.subsection.?, name)) {
+            try viewKey(arena, problems, &v, e);
+        };
+        switch (v.shows) {
+            .list, .board, .timeline => |*x| if (x.then == null) {
+                x.then_reverse = false;
+            },
+            .milestones => {},
+        }
+        try out.append(arena, v);
+    }
+    return out.items;
+}
+
+fn isKeyOf(e: gitconfig.Entry, view: []const u8, key: []const u8) bool {
+    return std.mem.eql(u8, e.subsection.?, view) and std.mem.eql(u8, e.key, key);
+}
+
+/// A key of `v`; a value it doesn't take is a problem, and `v` keeps its
+/// own.
 fn viewKey(
     arena: Allocator,
     problems: *Problems,
-    list: *std.ArrayList(View),
+    v: *View,
     e: gitconfig.Entry,
 ) Allocator.Error!void {
-    const v = for (list.items) |*x| {
-        if (std.mem.eql(u8, x.name, e.subsection.?)) break x;
-    } else blk: {
-        try list.append(arena, .{ .name = e.subsection.? });
-        break :blk &list.items[list.items.len - 1];
-    };
     const Key = enum { key, view, filter, scope, sort, reverse, then, thenreverse, tree };
-    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
-        .key => {
-            const ok = e.value.len == 1 and std.ascii.isDigit(e.value[0]);
-            if (!ok) return bad(arena, problems, e, "a digit");
+    const key = std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e);
+    const flag = "true or false";
+    switch (key) {
+        .view => {},
+        .key => if (e.value.len == 1 and validViewKey(e.value[0])) {
             v.key = e.value[0];
+        } else return bad(arena, problems, e, "5 to 9 or 0"),
+        .filter, .scope, .sort, .reverse => switch (v.shows) {
+            inline else => |*x| switch (key) {
+                .filter => {
+                    x.filter = e.value;
+                    // Kept: it matches nothing, as where it was written.
+                    var buf: [filter_mod.problem_max]u8 = undefined;
+                    const why = v.shows.filterProblem(&buf) orelse return;
+                    const msg = try std.fmt.allocPrint(arena, "wrong: {s}", .{why});
+                    try bad(arena, problems, e, msg);
+                },
+                .scope => try enumKey(arena, problems, @TypeOf(x.scope), &x.scope, e),
+                .sort => try enumKey(arena, problems, @TypeOf(x.sort), &x.sort, e),
+                .reverse => x.reverse = parseFlag(e.value) orelse
+                    return bad(arena, problems, e, flag),
+                else => unreachable,
+            },
         },
-        .view => v.view = e.value,
-        .filter => v.filter = e.value,
-        .scope => v.scope = e.value,
-        .sort => v.sort = e.value,
-        .reverse => v.reverse = isTrue(e.value),
-        .then => v.then = e.value,
-        .thenreverse => v.then_reverse = isTrue(e.value),
-        .tree => v.tree = isTrue(e.value),
+        .then, .thenreverse, .tree => switch (v.shows) {
+            .list, .board, .timeline => |*x| switch (key) {
+                // Written empty: none.
+                .then => if (e.value.len == 0) {
+                    x.then = null;
+                } else {
+                    var then: filter_mod.SortKey = undefined;
+                    if (!try enumKeyOk(arena, problems, filter_mod.SortKey, &then, e)) return;
+                    x.then = then;
+                },
+                .thenreverse => x.then_reverse = parseFlag(e.value) orelse
+                    return bad(arena, problems, e, flag),
+                .tree => x.tree = parseFlag(e.value) orelse return bad(arena, problems, e, flag),
+                else => unreachable,
+            },
+            .milestones => return bad(arena, problems, e, "not for a milestones view"),
+        },
     }
+}
+
+fn enumKey(
+    arena: Allocator,
+    problems: *Problems,
+    comptime E: type,
+    to: *E,
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    _ = try enumKeyOk(arena, problems, E, to, e);
+}
+
+/// False, and `to` as it was, when `e` isn't one of `E`'s.
+fn enumKeyOk(
+    arena: Allocator,
+    problems: *Problems,
+    comptime E: type,
+    to: *E,
+    e: gitconfig.Entry,
+) Allocator.Error!bool {
+    if (std.meta.stringToEnum(E, e.value)) |x| {
+        to.* = x;
+        return true;
+    }
+    const want = comptime blk: {
+        var text: []const u8 = "one of ";
+        for (std.enums.values(E), 0..) |x, n| text = text ++ (if (n > 0) ", " else "") ++
+            @tagName(x);
+        break :blk text;
+    };
+    try bad(arena, problems, e, want);
+    return false;
 }
 
 fn issueKey(
@@ -505,11 +703,15 @@ fn unknown(arena: Allocator, problems: *Problems, e: gitconfig.Entry) Allocator.
     });
 }
 
-fn isTrue(v: []const u8) bool {
+/// git's booleans; null for anything else.
+fn parseFlag(v: []const u8) ?bool {
     for ([_][]const u8{ "true", "yes", "on", "1" }) |t| {
         if (std.ascii.eqlIgnoreCase(v, t)) return true;
     }
-    return false;
+    for ([_][]const u8{ "false", "no", "off", "0", "" }) |t| {
+        if (std.ascii.eqlIgnoreCase(v, t)) return false;
+    }
+    return null;
 }
 
 fn number(v: []const u8) ?u32 {
@@ -558,6 +760,17 @@ pub fn validMirrorName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64 or !std.ascii.isAlphabetic(name[0])) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
     return true;
+}
+
+/// A name a `[mirror]` written by hand may have, wider than
+/// `validMirrorName` as 0.9 took them (`my_forge`, `codeberg.org`): letters,
+/// digits, `-`, `_` and `.`, as its state ref takes them (not first `-` or
+/// `.`, no `..`). Nothing in it a shell expands.
+pub fn readableMirrorName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '-' or name[0] == '.') return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.')
+        return false;
+    return !std.mem.endsWith(u8, name, ".lock") and std.mem.find(u8, name, "..") == null;
 }
 
 /// What `proposeMirror` makes of what was typed or pasted.
@@ -1091,22 +1304,19 @@ pub fn personLogins(
     return out.items;
 }
 
-/// The views `[view "<name>"]` can be.
-pub const view_names = [_][]const u8{ "list", "board", "milestones", "timeline" };
+/// What a view is with nothing set, so what `.gitissuez` leaves out.
+pub fn viewDefaults(kind: View.Kind) View.Shows {
+    return switch (kind) {
+        .list => .{ .list = .{ .sort = .updated } },
+        .board => .{ .board = .{ .sort = .rank } },
+        .timeline => .{ .timeline = .{ .sort = .start, .tree = true } },
+        .milestones => .{ .milestones = .{} },
+    };
+}
 
-/// What a view is with nothing set, so what `.gitissuez` leaves out: each
-/// key a reader takes when the file doesn't say. `view` unknown: a list's.
-pub fn viewDefaults(view: []const u8) View {
-    const is = struct {
-        fn f(a: []const u8, b: []const u8) bool {
-            return std.mem.eql(u8, a, b);
-        }
-    }.f;
-    if (is(view, "board")) return .{ .name = "", .view = "board", .sort = "rank" };
-    if (is(view, "timeline"))
-        return .{ .name = "", .view = "timeline", .sort = "start", .tree = true };
-    if (is(view, "milestones")) return .{ .name = "", .view = "milestones", .sort = "due" };
-    return .{ .name = "", .view = "list", .sort = "updated" };
+/// A tab's digit: 1 to 4 are the default views'.
+fn validViewKey(k: u8) bool {
+    return k == '0' or (k >= '5' and k <= '9');
 }
 
 /// A view's name: one line of at most 32 bytes, not blank, no tab.
@@ -1118,45 +1328,45 @@ pub fn validViewName(name: []const u8) bool {
 
 /// `[view "<name>"]` as `v` has it, in place of what is there: `view`
 /// always, `key` when set, the rest only where they differ from
-/// `viewDefaults` (an empty `sort` is the view's own). InvalidValue: not
-/// a view of `view_names`, a key other than `5`-`9` or `0`, or a name
-/// `validViewName` refuses.
+/// `viewDefaults`. InvalidValue: a key other than `5`-`9` or `0`, a name
+/// `validViewName` refuses, or a filter of several lines or with a
+/// `Shows.filterProblem`.
 pub fn viewEdits(arena: Allocator, v: View) (Allocator.Error || error{InvalidValue})![]const Edit {
     if (!validViewName(v.name)) return error.InvalidValue;
-    for (view_names) |n| {
-        if (std.mem.eql(u8, n, v.view)) break;
-    } else return error.InvalidValue;
-    if (v.key) |k| if (!(k == '0' or (k >= '5' and k <= '9'))) return error.InvalidValue;
-    for ([_][]const u8{ v.filter, v.scope, v.sort, v.then }) |t| {
-        if (std.mem.findAny(u8, t, "\r\n") != null) return error.InvalidValue;
-    }
-    const d = viewDefaults(v.view);
-    const sort = if (v.sort.len == 0) d.sort else v.sort;
+    if (v.key) |k| if (!validViewKey(k)) return error.InvalidValue;
+    if (std.mem.findAny(u8, v.shows.filter(), "\r\n") != null) return error.InvalidValue;
+    var why: [filter_mod.problem_max]u8 = undefined;
+    if (v.shows.filterProblem(&why) != null) return error.InvalidValue;
     const Row = struct { []const u8, ?[]const u8 };
     const flag = struct {
         fn f(x: bool, default: bool) ?[]const u8 {
             return if (x == default) null else if (x) "true" else "false";
         }
     }.f;
-    const text = struct {
-        fn f(x: []const u8, default: []const u8) ?[]const u8 {
-            return if (std.mem.eql(u8, x, default)) null else x;
-        }
-    }.f;
-    const key: ?[]const u8 = if (v.key) |k| try arena.dupe(u8, &.{k}) else null;
-    const rows = [_]Row{
-        .{ "view", v.view },
-        .{ "key", key },
-        .{ "filter", text(v.filter, d.filter) },
-        .{ "scope", text(v.scope, d.scope) },
-        .{ "sort", text(sort, d.sort) },
-        .{ "reverse", flag(v.reverse, d.reverse) },
-        .{ "then", text(v.then, d.then) },
-        .{ "thenReverse", if (v.then.len == 0) null else flag(v.then_reverse, false) },
-        .{ "tree", flag(v.tree, d.tree) },
-    };
+    var rows: std.ArrayList(Row) = .empty;
+    try rows.append(arena, .{ "view", @tagName(v.shows) });
+    try rows.append(arena, .{ "key", if (v.key) |k| try arena.dupe(u8, &.{k}) else null });
+    switch (viewDefaults(v.shows)) {
+        inline else => |d, tag| {
+            const x = @field(v.shows, @tagName(tag));
+            try rows.appendSlice(arena, &.{
+                .{ "filter", if (x.filter.len > 0) x.filter else null },
+                .{ "scope", if (x.scope != d.scope) @tagName(x.scope) else null },
+                .{ "sort", if (x.sort != d.sort) @tagName(x.sort) else null },
+                .{ "reverse", flag(x.reverse, d.reverse) },
+            });
+        },
+    }
+    // Unset on milestones, which have none: from what it was before.
+    const x = v.shows.issues();
+    const then = if (x) |i| i.then else null;
+    try rows.appendSlice(arena, &.{
+        .{ "then", if (then) |t| @tagName(t) else null },
+        .{ "thenReverse", if (then != null) flag(x.?.then_reverse, false) else null },
+        .{ "tree", if (x) |i| flag(i.tree, viewDefaults(v.shows).issues().?.tree) else null },
+    });
     var out: std.ArrayList(Edit) = .empty;
-    for (rows) |r| try out.append(arena, if (r[1]) |value|
+    for (rows.items) |r| try out.append(arena, if (r[1]) |value|
         .{ .set = .{ .section = "view", .subsection = v.name, .key = r[0], .value = value } }
     else
         .{ .unset = .{ .section = "view", .subsection = v.name, .key = r[0] } });
@@ -1287,7 +1497,7 @@ test parse {
     try testing.expectEqual(@as(usize, 1), c.issue.len);
     try testing.expectEqualStrings("issue.workflowstates", c.issue[0].key);
     try testing.expectEqual(@as(?u8, '5'), c.views[0].key);
-    try testing.expectEqualStrings("board", c.views[0].view);
+    try testing.expectEqualStrings("label:bug", c.views[0].shows.board.filter);
     // mirrors.remote, mirror.primary, issue.remote and core.* are refused.
     try testing.expectEqual(@as(usize, 4), c.problems.len);
     const want = "unknown key mirrors.remote";
@@ -1436,6 +1646,39 @@ test "parse: mirror names differing only in case: the later is ignored" {
     try testing.expect(std.mem.find(u8, c.problems[0].message, "names ignore case") != null);
     // A name proposed for a new one is free of them too.
     try testing.expectEqualStrings("github-2", try freeName(a, c, "GITHUB"));
+}
+
+test "parse: a mirror name that isn't a plain word is ignored" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Shell completion offers the names: one from a cloned repository
+    // mustn't run anything there.
+    const c = try parse(a,
+        \\[mirrors]
+        \\    default = x$(touch${IFS}pwned)
+        \\[mirror "x$(touch${IFS}pwned)"]
+        \\    url = github:acme/app
+        \\[mirror "a b"]
+        \\    url = github:acme/other
+        \\[mirror "-x"]
+        \\    url = github:acme/third
+        \\[mirror "codeberg"]
+        \\    url = forgejo:acme/app
+        \\[mirror "my_forge"]
+        \\    url = forgejo:acme/more
+        \\[mirror "codeberg.org"]
+        \\    url = forgejo:acme/last
+    );
+    // What 0.9 took by hand stays.
+    try testing.expectEqual(@as(usize, 3), c.mirrors.len);
+    try testing.expectEqualStrings("codeberg", c.mirrors[0].name);
+    try testing.expectEqualStrings("my_forge", c.mirrors[1].name);
+    try testing.expectEqualStrings("codeberg.org", c.mirrors[2].name);
+    try testing.expect(c.settings.default == null);
+    // The three names, then the default that names none.
+    try testing.expectEqual(@as(usize, 4), c.problems.len);
+    try testing.expect(std.mem.find(u8, c.problems[0].message, "is ignored") != null);
 }
 
 test "aliasEdits: settings naming the old alias follow it" {
@@ -1673,36 +1916,106 @@ test "viewEdits: what differs from the view's defaults, in place of what was the
     const a = arena_state.allocator();
     const text = "# shared views\n[view \"Bugs\"]\n\tview = list\n\tfilter = old\n\ttree = true\n";
     // A board, sorted as boards are: only view, key and filter written.
-    const board: View = .{ .name = "Bugs", .key = '5', .view = "board", .filter = "label:bug" };
+    const board: View = .{
+        .name = "Bugs",
+        .key = '5',
+        .shows = .{ .board = .{ .filter = "label:bug", .sort = .rank } },
+    };
     const out = try gitconfig.edit(a, text, try viewEdits(a, board));
     try testing.expect(std.mem.startsWith(u8, out, "# shared views\n"));
     const c = try parse(a, out);
     try testing.expectEqual(@as(usize, 0), c.problems.len);
     try testing.expectEqual(@as(usize, 1), c.views.len);
     const v = c.views[0];
-    try testing.expectEqualStrings("board", v.view);
-    try testing.expectEqualStrings("label:bug", v.filter);
     try testing.expectEqual(@as(?u8, '5'), v.key);
-    try testing.expect(!v.tree);
+    try testing.expect(v.shows.eql(board.shows));
     try testing.expect(std.mem.indexOf(u8, out, "sort") == null);
     // Another sort and a reverse are written; removing it drops the section.
     const sorted = try gitconfig.edit(a, out, try viewEdits(a, .{
         .name = "Bugs",
-        .view = "board",
-        .sort = "due",
-        .reverse = true,
+        .shows = .{ .board = .{ .sort = .due, .reverse = true } },
     }));
     const s = (try parse(a, sorted)).views[0];
-    try testing.expectEqualStrings("due", s.sort);
-    try testing.expect(s.reverse and s.key == null);
+    try testing.expectEqual(filter_mod.SortKey.due, s.shows.board.sort);
+    try testing.expect(s.shows.board.reverse and s.key == null);
+    // Milestones instead: what only issues have goes.
+    const then = try gitconfig.edit(a, sorted, try viewEdits(a, .{
+        .name = "Bugs",
+        .shows = .{ .timeline = .{ .sort = .due, .then = .rank, .then_reverse = true } },
+    }));
+    try testing.expect(std.mem.find(u8, then, "tree = false") != null);
+    const ms = try gitconfig.edit(a, then, try viewEdits(a, .{
+        .name = "Bugs",
+        .shows = .{ .milestones = .{ .scope = .all, .sort = .health } },
+    }));
+    try testing.expectEqualStrings("# shared views\n[view \"Bugs\"]\n\tview = milestones\n" ++
+        "\tsort = health\n\tscope = all\n", ms);
     const gone = try parse(a, try gitconfig.edit(a, sorted, &.{removeView("Bugs")}));
     try testing.expectEqual(@as(usize, 0), gone.views.len);
     for ([_]View{
-        .{ .name = "x", .view = "kanban" },
-        .{ .name = "x", .key = '3' },
-        .{ .name = "" },
-        .{ .name = "x", .filter = "a\nb" },
+        .{ .name = "x", .key = '3', .shows = viewDefaults(.list) },
+        .{ .name = "", .shows = viewDefaults(.list) },
+        .{ .name = "x", .shows = .{ .milestones = .{ .filter = "a\nb" } } },
+        .{ .name = "x", .shows = .{ .list = .{ .filter = "is:overdue", .sort = .due } } },
+        .{ .name = "x", .shows = .{ .milestones = .{ .filter = "is:child" } } },
     }) |bad_view| try testing.expectError(error.InvalidValue, viewEdits(a, bad_view));
+}
+
+test "parse: a view's bad values are problems, the view's defaults in their place" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const c = try parse(arena_state.allocator(),
+        \\[view "x"]
+        \\  scope = completed
+        \\  key = 3
+        \\  sort = priorty
+        \\  then = nope
+        \\  thenReverse = true
+        \\  reverse = maybe
+        \\  tree
+        \\  filter = label:bug
+        \\[view "gantt"]
+        \\  view = gantt
+        \\  scope = opne
+        \\[view "ms"]
+        \\  scope = completed
+        \\  tree = true
+        \\  reverse = off
+        \\  view = milestones
+        \\[view "abcdefghijklmnopqrstuvwxyz0123456"]
+        \\  view = list
+        \\[view "late"]
+        \\  filter = is:overdue p:high
+        \\
+    );
+    try testing.expectEqual(@as(usize, 3), c.views.len);
+    try testing.expectEqualStrings("is:overdue p:high", c.views[2].shows.list.filter);
+    try testing.expectEqualStrings("x", c.views[0].name);
+    try testing.expectEqual(@as(?u8, null), c.views[0].key);
+    const x: View.Shows = .{ .list = .{ .filter = "label:bug", .sort = .updated, .tree = true } };
+    try testing.expect(c.views[0].shows.eql(x));
+    // `view` last in the section: the keys before it are its own all the same.
+    const ms: View.Shows = .{ .milestones = .{ .scope = .completed } };
+    try testing.expect(c.views[1].shows.eql(ms));
+    const want = [_]struct { u32, []const u8 }{
+        .{ 2, "view.scope is one of open, done, all" },
+        .{ 3, "view.key is 5 to 9 or 0" },
+        .{ 4, "view.sort is one of updated, created, priority, title, state, due, start, " ++
+            "id, rank" },
+        .{ 5, "view.then is one of updated, created, priority, title, state, due, start, " ++
+            "id, rank" },
+        .{ 7, "view.reverse is true or false" },
+        .{ 11, "view.view is list, board, milestones or timeline" },
+        .{ 15, "view.tree is not for a milestones view" },
+        .{ 19, "a view's name is one line of at most 32 bytes" },
+        .{ 21, "view.filter is wrong: unknown is:overdue, try blocked, child, root, parent, " ++
+            "unassigned, conflict, problem, unpushed, quarantined, open, done, closed" },
+    };
+    try testing.expectEqual(want.len, c.problems.len);
+    for (want, c.problems) |w, p| {
+        try testing.expectEqual(w[0], p.line);
+        try testing.expectEqualStrings(w[1], p.message);
+    }
 }
 
 test "urlEdit, checkNewMirror, issueSettings" {

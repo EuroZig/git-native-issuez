@@ -217,8 +217,9 @@ remote's history was refused for (`!`) and what is left in conflict
 background, and sends your issues to the forge as you or runs the
 mirrors where that's on; `Y` opens the sync panel, where quarantines are
 resolved, conflicts opened and `m` runs the mirrors. `F` sets up the
-forges the issues are mirrored to (see [docs/mirror.md](docs/mirror.md))
-and this clone's Send as you; the list, the cards and an issue show its
+forges the issues are mirrored to (see [docs/mirror.md](docs/mirror.md)),
+the rest of `.gitissuez` (people, settings, shared views) and this clone's
+Send as you; the list, the cards and an issue show its
 IDs there (`gh#40`, a forge's alias or name), and each forge's
 `show IDs` box in `F` (a click, or `v`) hides them from the list and
 cards for you; `I` imports issues from GitHub, Gitea or
@@ -254,6 +255,22 @@ deletes the view shown. Each repository has its own views (its worktrees
 share them), kept in the TUI's state file, `git-issue/tui.zon`. `ctrl+t`,
 or `☰` after the tabs, saves them under a name as a template, for loading
 in place of another repository's.
+
+Views for everyone who works on the repository go in `.gitissuez`, the
+config file committed with the code. They show beside your own, marked
+`⌂`:
+
+```ini
+[view "bugs"]
+	view = board
+	filter = label:bug
+```
+
+To share a view of yours, press `F` in it, then `⏎`: that writes the
+section, and the others get it once you commit and push the file. `F`
+lists all the views, yours and the shared ones; `d` there takes one out of
+`.gitissuez` again, and yours stays. [docs/config.md](docs/config.md) lists
+the keys a view takes.
 
 ### Coding agents (MCP)
 

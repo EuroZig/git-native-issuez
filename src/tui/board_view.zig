@@ -7,7 +7,7 @@ const vaxis = @import("vaxis");
 const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const store = @import("store.zig");
 const text_mod = @import("text.zig");
 const list_view = @import("list_view.zig");
@@ -36,6 +36,8 @@ pub const State = struct {
     first: u16 = 0,
     /// Cards that fit in a column.
     visible: u16 = 1,
+    /// The room each card's sub-issue count takes: the board's widest.
+    progress_width: u16 = 3,
 
     pub fn selectedIssue(b: *const State) ?u32 {
         if (b.column >= b.columns.len) return null;
@@ -60,10 +62,15 @@ pub const State = struct {
 pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     const b = &s.board;
     const snap = s.snap;
-    _ = try list_view.drawFilterBar(s, f, win.child(.{ .height = 1 }), false);
+    _ = try list_view.drawFilterBar(s, f, win.child(.{ .height = 1 }), false, 0);
     var q = s.currentQuery();
     q.tree = false;
-    b.columns = try capped(f.arena, try filter.board(f.arena, snap, q));
+    b.columns = try capped(f.arena, try filter.board(f.arena, snap.source(), q));
+    var most: u32 = 0;
+    for (b.columns) |c| for (c.cards) |i| if (snap.proj.progress(i)) |p| {
+        most = @max(most, p.total);
+    };
+    b.progress_width = ui.progressTextWidth(most);
     const ncols: u16 = @intCast(b.columns.len);
 
     // Keep the selection on its card.
@@ -188,13 +195,13 @@ fn drawColumn(s: *AppState, f: ui.Frame, win: ui.Window, c: u16) Allocator.Error
         try drawCard(s, f, card, col.cards[index], selected, dragged);
         try f.hit(card, .{ .card = .{ .column = c, .index = index } });
         if (grouped and (index == 0 or
-            !filter.sameGroup(snap, q, col.cards[index - 1], col.cards[index])))
+            !filter.sameGroup(snap.source(), q, col.cards[index - 1], col.cards[index])))
         {
             // In the gap above the card, or under the header for the top.
             const win_y, const at = if (y == 0) .{ inner, @as(u16, 1) } else .{ body, y - 1 };
             ui.divider(win_y.child(.{ .y_off = at, .height = 1 }), try filter.groupName(
                 f.arena,
-                snap,
+                snap.source(),
                 q,
                 col.cards[index],
             ));
@@ -261,7 +268,7 @@ fn lands(s: *const AppState, d: AppState.Drag) ?Landing {
     const slot = @min(d.slot orelse return null, col.cards.len);
     // Sorted by a key then by rank: among the cards of its group.
     const i = s.snap.find(d.id.slice()) orelse return null;
-    const g = filter.groupIn(s.snap, s.currentQuery(), col.cards, i) orelse return null;
+    const g = filter.groupIn(s.snap.source(), s.currentQuery(), col.cards, i) orelse return null;
     if (slot < g.start or slot > g.end) return null;
     const cards = col.cards[g.start..g.end];
     const local = slot - g.start;
@@ -281,9 +288,9 @@ fn outsideGroup(s: *AppState, d: AppState.Drag, column: u16) ?[]const u8 {
     const cards = s.board.columns[column].cards;
     const slot = @min(d.slot orelse return null, cards.len);
     const i = s.snap.find(d.id.slice()) orelse return null;
-    const g = filter.groupIn(s.snap, q, cards, i) orelse return null;
+    const g = filter.groupIn(s.snap.source(), q, cards, i) orelse return null;
     if (slot >= g.start and slot <= g.end) return null;
-    return filter.groupName(s.input_arena.allocator(), s.snap, q, i) catch "its group";
+    return filter.groupName(s.input_arena.allocator(), s.snap.source(), q, i) catch "its group";
 }
 
 /// Where the issue is in a column, if it is there.
@@ -319,8 +326,18 @@ fn drawCard(
     while (y < win.height) : (y += 1) _ = ui.text(win, 0, y, if (selected) "┃" else "│", edge);
     const inner = win.child(.{ .x_off = 2, .width = win.width -| 3 });
 
-    // ID, priority, progress.
-    var l: ui.Line = .{ .f = f, .win = inner };
+    // Sub-issues done of all, at the top right; the ID, priority and
+    // forge IDs before them.
+    var top = inner;
+    if (snap.proj.progress(i)) |p| {
+        const bar: u16 = if (inner.width >= 28) 5 else 0;
+        const w = ui.progressWidth(s.board.progress_width, bar);
+        if (w + 9 <= inner.width) {
+            ui.progressBadge(f, inner, inner.width - w, 0, bar, s.board.progress_width, p, bg);
+            top = inner.child(.{ .width = inner.width - w - 1 });
+        }
+    }
+    var l: ui.Line = .{ .f = f, .win = top };
     l.text(issuez.format.uuid.shortId(issue.id), .{ .fg = palette.id, .bg = bg });
     if (s.snap.remote.isQuarantined(issue.id)) {
         l.text("!", .{ .fg = palette.err, .bg = bg, .bold = true });
@@ -328,13 +345,10 @@ fn drawCard(
     l.x += 1;
     if (issue.field("Priority")) |p| l.word(p, .{ .fg = ui.priorityColor(p), .bg = bg });
     if (snap.proj.activelyBlocked(i)) l.word("blocked", .{ .fg = palette.err, .bg = bg });
-    if (snap.proj.progress(i)) |p| {
-        l.text(f.fmt("{d}/{d}", .{ p.closed, p.total }), .{ .fg = palette.muted, .bg = bg });
-    }
     // Its forge IDs, as far as they fit.
     for (try s.forgeIds(f.arena, i)) |id| {
         const t = f.fmt("{f}", .{id});
-        if (l.x + 1 + t.len > inner.width) break;
+        if (l.x + 1 + t.len > top.width) break;
         l.word(t, .{ .fg = palette.medium, .bg = bg });
     }
 
@@ -441,11 +455,11 @@ fn reorder(s: *AppState, delta: i32) Allocator.Error!AppState.Action {
     if (notInYourOrder(s)) |why| return s.noted("{s}", .{why});
     const cards = b.columns[b.column].cards;
     const q = s.currentQuery();
-    const g = filter.groupIn(s.snap, q, cards, i).?;
+    const g = filter.groupIn(s.snap.source(), q, cards, i).?;
     const to = @as(i64, b.index) + delta;
     if (to >= 0 and to < cards.len and (to < g.start or to >= g.end)) return s.noted(
         "rank orders cards within {s}",
-        .{try filter.groupName(s.input_arena.allocator(), s.snap, q, i)},
+        .{try filter.groupName(s.input_arena.allocator(), s.snap.source(), q, i)},
     );
     const action = try s.reorderStep(cards[g.start..g.end], b.index - g.start, delta);
     if (action != .none) b.follow = true;

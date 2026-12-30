@@ -11,9 +11,9 @@ const issuez = @import("issuez");
 
 const ui = @import("ui.zig");
 const store = @import("store.zig");
-const filter = @import("filter.zig");
+const filter = @import("issuez").filter;
 const dates = issuez.format.dates;
-const mf = @import("milestone_filter.zig");
+const mf = @import("issuez").milestone_filter;
 const list_view = @import("list_view.zig");
 const milestones_view = @import("milestones_view.zig");
 const modal_mod = @import("modal.zig");
@@ -161,10 +161,14 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
 
     if (!v.split) v.pane = 0;
 
-    const data = try mf.Data.of(f.arena, snap, s.today, s.utc_offset_s);
+    const data = try mf.Data.of(f.arena, &snap.proj, snap.milestones, s.today, s.utc_offset_s);
     const head_rows: u16 = try drawHeader(s, f, win, data);
     const bar = win.child(.{ .y_off = head_rows, .height = 1 });
-    const used = try list_view.drawFilterBar(s, f, bar, true);
+    // Room for the marks drawn after the panes: as wide as they can be.
+    const n = v.marks.items.len;
+    const marks = f.fmt("{d} marked, {d} hidden", .{ n, n });
+    const marks_w: u16 = if (n == 0) 0 else @intCast(2 + marks.len);
+    const used = try list_view.drawFilterBar(s, f, bar, true, marks_w);
     const body = win.child(.{ .y_off = head_rows + 1, .height = win.height -| (head_rows + 1) });
 
     // Drops go to the pane under the pointer.
@@ -306,7 +310,7 @@ fn drawPane(
     const scope = v.paneScope(p);
     var q = s.currentQuery();
     q.milestone = scope;
-    const rows = try filter.rows(f.arena, s.snap, q);
+    const rows = try filter.rows(f.arena, s.snap.source(), q);
     var table = win;
     if (v.split) {
         // The pane's title, which picks its milestone in the right one.
@@ -357,7 +361,7 @@ fn emptyMessage(s: *AppState, f: ui.Frame, scope: Scope) []const u8 {
     const snap = s.snap;
     var total: u32 = 0;
     for (snap.issues, 0..) |issue, i| {
-        if (!issue.deleted and scope.holds(snap, @intCast(i))) total += 1;
+        if (!issue.deleted and scope.holds(snap.source(), @intCast(i))) total += 1;
     }
     if (total > 0) return f.fmt(
         "None of the {d} issues here match: f changes the scope, / the filter.",
@@ -430,7 +434,7 @@ fn targets(s: *AppState) []const Id {
 pub fn linkOwner(snap: *const Snapshot, i: u32) u32 {
     var cur = i;
     var guard: u32 = 0;
-    while (filter.inherits(snap, cur) and guard < 64) : (guard += 1) {
+    while (filter.inherits(snap.source(), cur) and guard < 64) : (guard += 1) {
         const p = snap.proj.parent[cur];
         if (p == none) break;
         cur = p;
@@ -572,7 +576,7 @@ pub fn openMoveMenu(s: *AppState) void {
 fn allIn(snap: *const Snapshot, ids: []const Id, scope: Scope) bool {
     for (ids) |*id| {
         const i = snap.find(id.slice()) orelse return false;
-        if (!scope.holds(snap, i)) return false;
+        if (!scope.holds(snap.source(), i)) return false;
     }
     return true;
 }
@@ -590,7 +594,7 @@ pub fn openAddPicker(s: *AppState) void {
     var order: std.ArrayList(u32) = .empty;
     for (snap.issues, 0..) |issue, n| {
         const i: u32 = @intCast(n);
-        if (issue.deleted or scope.holds(snap, i)) continue;
+        if (issue.deleted or scope.holds(snap.source(), i)) continue;
         order.append(a, i) catch {};
     }
     // Open first, then the most recently touched.
@@ -618,7 +622,7 @@ pub fn openAddPicker(s: *AppState) void {
             .detail = std.fmt.allocPrint(
                 a,
                 "{s}{s}",
-                .{ where, if (filter.inherits(snap, i)) " (inherited)" else "" },
+                .{ where, if (filter.inherits(snap.source(), i)) " (inherited)" else "" },
             ) catch "",
             .value = a.dupe(u8, issue.id) catch "",
             .done = snap.isDone(i),

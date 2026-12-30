@@ -5,8 +5,8 @@
 # --uninstall removes all of it again; the issues in your repositories stay.
 #
 #   curl -fsSL https://raw.githubusercontent.com/EuroZig/git-native-issuez/main/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- --flavor minimal --version 0.9.1 --prefix ~/opt
-#   sh install.sh --from zig-out/release --version 0.9.1    # local archives
+#   curl -fsSL .../install.sh | sh -s -- --flavor minimal --version 0.10.0 --prefix ~/opt
+#   sh install.sh --from zig-out/release --version 0.10.0    # local archives
 #   sh install.sh --uninstall --prefix ~/opt                 # or: update-git-native-issuez --uninstall
 set -eu
 
@@ -102,6 +102,10 @@ main() {
         shift
     done
     version=${version#v}
+    # cd, mkdir, rm and cp would read it as an option.
+    for d in "$prefix" "$from"; do
+        case "$d" in -*) die "$d starts with -: give ./$d" ;; esac
+    done
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT

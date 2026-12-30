@@ -27,6 +27,7 @@ const milestone_mod = @import("../engine/milestone.zig");
 const images_mod = @import("images.zig");
 const text = @import("text.zig");
 const refs = @import("refs.zig");
+const labels_fmt = @import("../format/labels.zig");
 const labels_mod = @import("labels.zig");
 const object = @import("../backend/object.zig");
 
@@ -137,6 +138,9 @@ pub const Options = struct {
     /// A dry run's: copies its pull would link (issue UUID → number here),
     /// so they show as updated, not created.
     would_link: ?*const std.StringHashMapUnmanaged(u64) = null,
+    /// A dry run's: the state as its pull left it (transferred, deleted
+    /// there), to preview the push against instead of the saved one.
+    preview: ?*const state_mod.State = null,
 };
 
 pub const Logins = struct {
@@ -177,7 +181,19 @@ pub const Done = struct {
     }
 };
 
-pub const Failure = struct { id: []const u8, number: ?u64, err: anyerror, problem: []const u8 };
+pub const Failure = struct {
+    id: []const u8,
+    number: ?u64,
+    err: anyerror,
+    problem: []const u8,
+    /// The forge refused it for good (a 422; Forgejo's 412 to a close
+    /// with open dependencies; a 403 of that issue's): the rest landed,
+    /// and the next run sends it again.
+    refused: bool = false,
+    /// A close Forgejo refused (412) for a dependency that was open: once
+    /// that is closed or gone there, it goes.
+    waits: bool = false,
+};
 
 pub const Result = struct {
     target: []const u8,
@@ -228,8 +244,20 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             verified_account: bool,
             /// Every issue here, for `#n` references.
             issues: []const HubIssue = &.{},
+            /// An issue's failure the run words itself (a close it holds),
+            /// in place of the forge's last words.
+            note: ?[]const u8 = null,
+            /// The issue's failure is `Failure.waits`.
+            waits: bool = false,
+            /// The last `desiredBody` or `desiredComment` was cut (`fit`).
+            cut: bool = false,
+            /// The issue's Forbidden is `heldCreate`'s, not the forge's.
+            held_create: bool = false,
+            /// `holdsClose`'s, made on its first call.
+            held_closes: ?std.StringHashMapUnmanaged(void) = null,
             /// Catalog milestones' names by ID: an issue linked to one has
-            /// its name now, renamed or not.
+            /// its name now, renamed or not; one paired there, the title
+            /// it has there (`v2 (2)` for a second `v2`, milestones.zig).
             milestone_names: std.StringHashMapUnmanaged([]const u8) = .empty,
             budget: *ic.WriteBudget,
             store: *Store,
@@ -345,9 +373,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         // trust (whose marked issues the search skips), there's
                         // no telling: held.
                         const author = p.account orelse ctx.state.account orelse
-                            return error.Forbidden;
+                            return ctx.heldCreate();
                         const ours = ctx.verified_account and ctx.account.sameAccount(author);
-                        if (!ours and !ctx.state.trusts(author)) return error.Forbidden;
+                        if (!ours and !ctx.state.trusts(author)) return ctx.heldCreate();
                     }
                     // Maybe already there: waits for `mirror link`.
                     if (ctx.state.proposed(issue.id)) return Done.of(issue, null, .skipped);
@@ -409,9 +437,248 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return labels_mod.join(a, issue.labels, issue.priority, issue.workflow, map);
             }
 
+            /// Labels there the hub can't take (a comma), or had no room for
+            /// (`left_labels`, kept up to date): an edit of the labels, which
+            /// sets them all, leaves them there.
+            fn leftThere(
+                ctx: *Run,
+                snap: *state_mod.Issue,
+                hub: []const []const u8,
+            ) Allocator.Error![]const []const u8 {
+                const a = ctx.arena;
+                const there = if (ctx.options.labels) |map|
+                    (try labels_mod.split(a, snap.labels, map)).plain
+                else
+                    snap.labels;
+                var out: std.ArrayList([]const u8) = .empty;
+                var no_room: std.ArrayList([]const u8) = .empty;
+                for (there) |l| {
+                    const is_here = if (ctx.r.forge == .github)
+                        within(&.{l}, hub)
+                    else
+                        contains(hub, l);
+                    if (is_here) continue;
+                    if (contains(snap.left_labels, l)) {
+                        try no_room.append(a, l);
+                    } else if (labels_fmt.validate(l)) |_| continue else |_| {}
+                    try out.append(a, l);
+                }
+                snap.left_labels = no_room.items;
+                return out.items;
+            }
+
             /// `own`: the copy there is its author's post (sent as them),
             /// which stays without a header.
+            /// Sets `cut`: whether the text was cut for GitHub's limit.
             fn desiredBody(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
+                return ctx.fit(issue, try ctx.bodyText(issue, own), github_body_chars, .chars);
+            }
+
+            fn desiredComment(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
+                return ctx.fit(issue, try ctx.commentText(issue, c), github_comment_bytes, .bytes);
+            }
+
+            /// Text over GitHub's limit, cut there with a note; the whole
+            /// is here. Others take the hub's 1 MiB.
+            fn fit(
+                ctx: *Run,
+                issue: HubIssue,
+                t: []const u8,
+                max: usize,
+                unit: enum { chars, bytes },
+            ) Allocator.Error![]const u8 {
+                ctx.cut = false;
+                if (ctx.r.forge != .github) return t;
+                const total = if (unit == .bytes) t.len else codepoints(t);
+                if (total <= max) return t;
+                ctx.cut = true;
+                const note = try std.fmt.allocPrint(
+                    ctx.arena,
+                    "\n\n{s} at {d} of {d} {s}; the whole text: `git issue show {s}`._\n",
+                    .{ cut_note, max - 512, total, @tagName(unit), shortId(issue.id) },
+                );
+                const keep = max - 512;
+                const end = if (unit == .bytes) boundary(t, keep) else byteOf(t, keep);
+                return std.mem.concat(ctx.arena, u8, &.{ t[0..end], note });
+            }
+
+            /// The state and reason to send: `duplicate` is not planned
+            /// where the forge refused it.
+            fn stateOf(ctx: *const Run, issue: HubIssue) struct { ic.State, ?ic.StateReason } {
+                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
+                if (reason == .duplicate and ctx.state.no_duplicate) return .{ st, .not_planned };
+                return .{ st, reason };
+            }
+
+            /// What of an issue failed, while its other parts go on.
+            const Failed = struct {
+                err: ?Error = null,
+                /// The forge's words for `err`.
+                words: []const u8 = "",
+                waits: bool = false,
+            };
+
+            const Again = struct {
+                number: u64,
+                patch: *ic.IssuePatch,
+                err: Error,
+                /// The assignees it has and still should.
+                kept: []const []const u8,
+                missing: []const []const u8,
+                assignees: []const []const u8,
+                d: *Done,
+                failed: *Failed,
+                reason: *?ic.StateReason,
+            };
+
+            /// An edit the forge refused, sent again without what it won't
+            /// take, each once: `duplicate` on a GitHub without it (not
+            /// planned, from now on), a close Forgejo holds for open
+            /// dependencies (412; the rest goes), an assignee (the others
+            /// go). Null: it failed, in `failed`; `patch` is what was sent.
+            fn editAgain(ctx: *Run, a: Again) Error!?ic.Made {
+                const gh = ctx.r.forge == .github;
+                var err = a.err;
+                var tried_duplicate = false;
+                var tried_close = false;
+                for (0..3) |_| {
+                    if (err == error.Rejected and gh and a.patch.state_reason == .duplicate and
+                        !tried_duplicate)
+                    {
+                        tried_duplicate = true;
+                        var again = a.patch.*;
+                        again.state_reason = .not_planned;
+                        try ctx.write();
+                        if (ctx.self.forge.editIssue(ctx.arena, a.number, again)) |m| {
+                            ctx.state.no_duplicate = true;
+                            a.patch.* = again;
+                            a.reason.* = .not_planned;
+                            return m;
+                        } else |e| if (e != error.Rejected) {
+                            try ctx.keepGoing(e, a.failed);
+                            return null;
+                        }
+                        // Refused for something else: the others.
+                        continue;
+                    }
+                    const closing = a.patch.state == .closed;
+                    if (err == error.Rejected and !gh and closing and !tried_close) {
+                        tried_close = true;
+                        var again = a.patch.*;
+                        again.state = null;
+                        again.state_reason = null;
+                        try ctx.keepGoing(err, a.failed);
+                        a.failed.waits = true;
+                        a.patch.* = again;
+                        if (again.isEmpty()) return null;
+                        try ctx.write();
+                        const sent = ctx.self.forge.editIssue(ctx.arena, a.number, again);
+                        if (sent) |m| return m else |e| err = e;
+                        continue;
+                    }
+                    // Forgejo answers an assignee it can't take with 500.
+                    const refused = err == error.Rejected or (err == error.BadResponse and !gh);
+                    if (refused and a.patch.assignees != null) {
+                        var again = a.patch.*;
+                        again.assignees = a.kept;
+                        const left = try without(ctx.arena, a.assignees, a.kept);
+                        a.d.unassigned = try both(ctx.arena, a.missing, left);
+                        try ctx.write();
+                        const sent = ctx.self.forge.editIssue(ctx.arena, a.number, again);
+                        if (sent) |m| return m else |e| {
+                            // Both refused, the reason and an assignee: both off.
+                            const both_refused = e == error.Rejected and tried_duplicate and
+                                again.state_reason == .duplicate;
+                            if (!both_refused) {
+                                try ctx.keepGoing(e, a.failed);
+                                return null;
+                            }
+                            again.state_reason = .not_planned;
+                            try ctx.write();
+                            const retried = ctx.self.forge.editIssue(ctx.arena, a.number, again);
+                            const m = retried catch |e2| {
+                                try ctx.keepGoing(e2, a.failed);
+                                return null;
+                            };
+                            ctx.state.no_duplicate = true;
+                            a.patch.state_reason = .not_planned;
+                            a.reason.* = .not_planned;
+                            return m;
+                        }
+                    }
+                    break;
+                }
+                try ctx.keepGoing(err, a.failed);
+                return null;
+            }
+
+            /// Forgejo won't close an issue with open dependencies (412): on
+            /// Forgejo its blockers and its children, those there.
+            fn holdsClose(ctx: *Run, issue: HubIssue) Allocator.Error!bool {
+                if (ctx.r.forge == .github) return false;
+                if (ctx.held_closes == null) {
+                    // Once a run: issues with an open blocker or child there.
+                    var open: std.StringHashMapUnmanaged(void) = .empty;
+                    for (ctx.issues) |o| {
+                        const there = ctx.numberOf(o) != null;
+                        if (o.deleted or ctx.self.repo.isDone(o) or !there) continue;
+                        try open.put(ctx.arena, o.id, {});
+                    }
+                    var held: std.StringHashMapUnmanaged(void) = .empty;
+                    for (ctx.issues) |o| {
+                        if (o.parent) |p| if (open.contains(o.id)) try held.put(ctx.arena, p, {});
+                        for (o.blocked_by) |x| {
+                            if (open.contains(x)) try held.put(ctx.arena, o.id, {});
+                        }
+                    }
+                    ctx.held_closes = held;
+                }
+                return ctx.held_closes.?.contains(issue.id);
+            }
+
+            /// The dependencies issue `number` has there, taken off: it is
+            /// deleted here. One that won't go stays, and the close waits.
+            fn dropDependencies(ctx: *Run, number: u64) Error!void {
+                const forge = ctx.self.forge;
+                // What ends the run (the network, a limit) ends it here too;
+                // one that won't go is left, and the close waits.
+                const deps = forge.blockedBy(ctx.arena, number) catch |err| {
+                    if (err == error.OutOfMemory or stops(err)) return err;
+                    return;
+                };
+                for (deps) |other| {
+                    try ctx.write();
+                    forge.link(ctx.arena, .{
+                        .kind = .blocked_by,
+                        .number = number,
+                        .other = other,
+                    }, false) catch |err| if (err == error.OutOfMemory or stops(err)) return err;
+                }
+            }
+
+            /// A close held there (`holdsClose`): the issue's failure,
+            /// refused, after the rest went.
+            fn heldClose(held: bool, failed: *Failed) void {
+                if (!held or failed.err != null) return;
+                failed.err = error.Rejected;
+                failed.words = "closed here, held there until its dependencies are closed";
+            }
+
+            /// A create whose answer was lost, by an account this run can't
+            /// tell: held, and the push stops (not the forge's 403).
+            fn heldCreate(ctx: *Run) Error {
+                ctx.note = "a create whose answer was lost, by an account " ++
+                    "this run can't tell: held";
+                ctx.held_create = true;
+                return error.Forbidden;
+            }
+
+            /// GitHub refused `duplicate` (an older Enterprise Server?).
+            fn dupRefused(ctx: *const Run, err: anyerror, reason: ?ic.StateReason) bool {
+                return err == error.Rejected and reason == .duplicate and ctx.r.forge == .github;
+            }
+
+            fn bodyText(ctx: *Run, issue: HubIssue, own: bool) Allocator.Error![]const u8 {
                 if (ctx.isFromHere(issue)) return ownRefs(ctx.arena, ctx.r, try ctx.refsOut(
                     issue.description,
                 ));
@@ -452,8 +719,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return .{ .forge = o.siteName(), .number = n, .url = url };
             }
 
-            /// Logins for the assignees, and the emails without one.
-            fn desiredAssignees(ctx: *Run, issue: HubIssue) Allocator.Error!struct {
+            /// Logins for the assignees, and the emails without one. A login
+            /// ignores case: one in `there` is as the forge writes it.
+            fn desiredAssignees(
+                ctx: *Run,
+                issue: HubIssue,
+                there: []const []const u8,
+            ) Allocator.Error!struct {
                 []const []const u8,
                 []const []const u8,
             } {
@@ -469,7 +741,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     // One person behind two addresses: one login.
                     for (logins.items) |y| {
                         if (std.ascii.eqlIgnoreCase(x, y)) break;
-                    } else try logins.append(ctx.arena, x);
+                    } else try logins.append(ctx.arena, for (there) |y| {
+                        if (std.ascii.eqlIgnoreCase(x, y)) break y;
+                    } else x);
                 }
                 return .{ logins.items, missing.items };
             }
@@ -487,7 +761,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 return commentNumber(ctx.r, cid);
             }
 
-            fn desiredComment(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
+            fn commentText(ctx: *Run, issue: HubIssue, c: Comment) Allocator.Error![]const u8 {
                 const t = try ctx.refsOut(try c.currentText(ctx.arena));
                 if (ctx.commentFromHere(c) != null) return ownRefs(ctx.arena, ctx.r, t);
                 const hex = c.oid.hex();
@@ -528,8 +802,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             // --- Writes.
 
             fn create(ctx: *Run, issue: HubIssue) Error!Done {
-                const assignees, const missing = try ctx.desiredAssignees(issue);
+                const assignees, const missing = try ctx.desiredAssignees(issue, &.{});
                 const body = try ctx.desiredBody(issue, false);
+                const body_cut = ctx.cut;
                 var d = Done.of(issue, null, .created);
                 d.unassigned = missing;
                 if (ctx.options.dry_run) {
@@ -554,7 +829,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const new: ic.NewIssue = .{
                     .title = issue.title,
                     .body = body,
-                    .labels = try ctx.desiredLabels(issue),
+                    .labels = try oneCase(ctx.arena, ctx.r.forge, try ctx.desiredLabels(issue)),
                     .assignees = assignees,
                     .milestone = ctx.milestoneOf(issue),
                 };
@@ -591,14 +866,40 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     snap = try ctx.snapshotOf(issue.id, observed);
                     snap.refused = refused;
                 }
+                snap.cut = body_cut;
                 try ctx.checkpoint(snap);
-                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
-                if (st == .closed) {
+                // Each part fails alone: the issue's next run sends it again.
+                var failed: Failed = .{};
+                const st, var reason = ctx.stateOf(issue);
+                const held = st == .closed and (try ctx.holdsClose(issue));
+                if (st == .closed and !held) close: {
                     try ctx.write();
-                    const e = try ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                    const sent = ctx.self.forge.editIssue(ctx.arena, made.number, .{
                         .state = .closed,
                         .state_reason = reason,
                     });
+                    const e = sent catch |err| retry: {
+                        if (!ctx.dupRefused(err, reason)) {
+                            try ctx.keepGoing(err, &failed);
+                            // Forgejo's 412: a dependency made there.
+                            failed.waits = err == error.Rejected and ctx.r.forge != .github;
+                            break :close;
+                        }
+                        try ctx.write();
+                        const m = ctx.self.forge.editIssue(ctx.arena, made.number, .{
+                            .state = .closed,
+                            .state_reason = .not_planned,
+                        }) catch |again| {
+                            // Refused for something else: the first answer.
+                            const e = if (again == error.Rejected) err else again;
+                            try ctx.keepGoing(e, &failed);
+                            break :close;
+                        };
+                        // A GitHub without `duplicate`: not planned, from now on.
+                        ctx.state.no_duplicate = true;
+                        reason = .not_planned;
+                        break :retry m;
+                    };
                     ctx.saw(e.updated);
                     snap.state = if (e.observed) |observed| observed.state else .closed;
                     snap.reason = if (e.observed) |observed| observed.state_reason else reason;
@@ -606,11 +907,16 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 }
                 if (issue.locked) {
                     try ctx.write();
-                    try ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason);
-                    snap.locked = true;
+                    if (ctx.self.forge.lock(ctx.arena, made.number, true, issue.lock_reason)) {
+                        snap.locked = true;
+                    } else |err| try ctx.keepGoing(err, &failed);
                 }
                 try ctx.checkpoint(snap);
-                try ctx.syncComments(issue, made.number, &d, false);
+                ctx.syncComments(issue, made.number, &d, false, &failed) catch |err| {
+                    try ctx.keepGoing(err, &failed);
+                };
+                heldClose(held, &failed);
+                try ctx.report(failed);
                 return d;
             }
 
@@ -669,11 +975,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     s.comments = cs.items;
                     break :blk s;
                 };
-                const assignees, const missing = try ctx.desiredAssignees(issue);
+                const tried = try both(ctx.arena, snap.assignees, snap.refused);
+                const assignees, const missing = try ctx.desiredAssignees(issue, tried);
                 // Seen without a header: posted by its author, not copied.
                 const own = if (snap.header) |h| std.mem.eql(u8, &h, &fingerprint("")) else false;
                 const body = try ctx.desiredBody(issue, own);
-                const st, const reason = desiredState(ctx.self.repo, ctx.r.forge, issue);
+                const body_cut = ctx.cut;
+                const st, var reason = ctx.stateOf(issue);
                 var patch: ic.IssuePatch = .{};
                 var fields: std.ArrayList([]const u8) = .empty;
                 if (!std.mem.eql(u8, &snap.title, &fingerprint(issue.title))) {
@@ -696,17 +1004,24 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     try fields.append(ctx.arena, "body");
                 }
                 const reason_changed = st == .closed and snap.reason != reason and reason != null;
-                if (snap.state != st or reason_changed) {
+                // Forgejo won't close it yet: no request until it would.
+                const held = st == .closed and snap.state != .closed and
+                    try ctx.holdsClose(issue);
+                if (!held and (snap.state != st or reason_changed)) {
                     patch.state = st;
                     patch.state_reason = reason;
                     try fields.append(ctx.arena, "state");
                 }
-                const want_labels = try ctx.desiredLabels(issue);
-                if (!sameSet(snap.labels, want_labels)) {
+                const hub_labels = try ctx.desiredLabels(issue);
+                const left = try ctx.leftThere(&snap, hub_labels);
+                const parts = [_][]const []const u8{ hub_labels, left };
+                const all_labels = try std.mem.concat(ctx.arena, []const u8, &parts);
+                const want_labels = try oneCase(ctx.arena, ctx.r.forge, all_labels);
+                // GitHub's label names ignore case: its `bug` is our `Bug`.
+                if (!sameLabels(ctx.r.forge, snap.labels, want_labels)) {
                     patch.labels = want_labels;
                     try fields.append(ctx.arena, "labels");
                 }
-                const tried = try both(ctx.arena, snap.assignees, snap.refused);
                 if (!sameSet(tried, assignees)) {
                     patch.assignees = assignees;
                     try fields.append(ctx.arena, "assignees");
@@ -719,20 +1034,26 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 var d = Done.of(issue, number, .updated);
                 d.fields = fields.items;
                 d.unassigned = missing;
-                if (!patch.isEmpty() and !ctx.options.dry_run) {
+                // Refused, the assignees it has and still should: the
+                // others go, and the refused aren't tried again.
+                const kept = try common(ctx.arena, snap.assignees, assignees);
+                // Each part fails alone: the issue's next run sends it again.
+                var failed: Failed = .{};
+                if (!patch.isEmpty() and !ctx.options.dry_run) edit: {
                     try ctx.write();
                     const forge = ctx.self.forge;
                     const answer = forge.editIssue(ctx.arena, number, patch);
-                    const edited = answer catch |err| switch (err) {
-                        error.Rejected => if (patch.assignees != null) blk: {
-                            var again = patch;
-                            again.assignees = null;
-                            d.unassigned = try both(ctx.arena, missing, assignees);
-                            try ctx.write();
-                            break :blk try ctx.self.forge.editIssue(ctx.arena, number, again);
-                        } else return err,
-                        else => return err,
-                    };
+                    const edited = answer catch |err| (try ctx.editAgain(.{
+                        .number = number,
+                        .patch = &patch,
+                        .err = err,
+                        .kept = kept,
+                        .missing = missing,
+                        .assignees = assignees,
+                        .d = &d,
+                        .failed = &failed,
+                        .reason = &reason,
+                    })) orelse break :edit;
                     // What the forge says it shows now, else what was sent.
                     const actual: ?state_mod.Issue = if (edited.observed) |observed|
                         try ctx.snapshotOf(issue.id, observed)
@@ -743,6 +1064,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (patch.body != null) {
                         snap.body = if (actual) |a| a.body else content(body);
                         snap.header = if (actual) |a| a.header else header;
+                        snap.cut = body_cut;
                     }
                     if (patch.state != null) {
                         snap.state = if (actual) |a| a.state else st;
@@ -751,15 +1073,21 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (patch.labels) |l| snap.labels = if (actual) |a| a.labels else l;
                     if (patch.assignees != null) {
                         const refused = d.unassigned.len > missing.len;
-                        const sent = if (refused) snap.assignees else assignees;
+                        const sent = if (refused) kept else assignees;
                         snap.assignees = if (actual) |a| a.assignees else sent;
-                        snap.refused = if (refused) assignees else &.{};
+                        snap.refused = if (refused)
+                            try without(ctx.arena, assignees, kept)
+                        else
+                            &.{};
                     }
                     if (patch.milestone != null)
                         snap.milestone = if (actual) |a| a.milestone else ctx.milestoneOf(issue);
                     ctx.saw(edited.updated);
                     try ctx.checkpoint(snap);
                 }
+                // The copy is the text sent, now or before (a state lost, or
+                // an old version's): cut as that text is.
+                if (std.mem.eql(u8, &snap.body, &content(body))) snap.cut = body_cut;
                 // Locked or unlocked here: there too, before the comments
                 // (a lock holds new ones back).
                 if (issue.locked != snap.locked) {
@@ -769,12 +1097,17 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     d.fields = with.items;
                     if (!ctx.options.dry_run) {
                         try ctx.write();
-                        try ctx.self.forge.lock(ctx.arena, number, issue.locked, issue.lock_reason);
-                        snap.locked = issue.locked;
+                        const forge = ctx.self.forge;
+                        if (forge.lock(ctx.arena, number, issue.locked, issue.lock_reason)) {
+                            snap.locked = issue.locked;
+                        } else |err| try ctx.keepGoing(err, &failed);
                     }
                 }
                 try ctx.state.put(ctx.arena, snap);
-                try ctx.syncComments(issue, number, &d, true);
+                ctx.syncComments(issue, number, &d, true, &failed) catch |err|
+                    try ctx.keepGoing(err, &failed);
+                heldClose(held, &failed);
+                try ctx.report(failed);
                 if (d.fields.len == 0 and d.comments_posted == 0 and d.comments_edited == 0 and
                     d.comments_deleted == 0 and d.repaired == 0) d.action = .unchanged;
                 return d;
@@ -787,6 +1120,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 number: u64,
                 d: *Done,
                 known: bool,
+                failed: *Failed,
             ) Error!void {
                 const forge = ctx.self.forge;
                 var links = try ctx.commentLinks(issue);
@@ -794,8 +1128,14 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 var snap = snap_ptr.*;
                 var kept: std.ArrayList(state_mod.Comment) = .empty;
                 try kept.appendSlice(ctx.arena, snap.comments);
+                // Comments cut for GitHub's limit, as their copies are.
+                var cuts: std.ArrayList([]const u8) = .empty;
+                try cuts.appendSlice(ctx.arena, snap.cut_comments);
                 // What a stopped run posted, including its observed body.
                 var posted: ?std.StringHashMapUnmanaged(ic.Comment) = null;
+                // An edit or delete fails alone; a new comment refused for
+                // good (too long) too, but any other failure stops the
+                // new ones: they go in order.
                 for (issue.comments) |c| {
                     if (!isText(c)) continue;
                     const hex = c.oid.hex();
@@ -813,14 +1153,27 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         try ctx.write();
                         forge.deleteComment(ctx.arena, number, id) catch |err| switch (err) {
                             error.NotFound => {},
-                            else => return err,
+                            else => {
+                                try ctx.keepGoing(err, failed);
+                                continue;
+                            },
                         };
                         removeKept(&kept, oid);
                         snap.comments = kept.items;
+                        try setCut(ctx.arena, &cuts, oid, false);
+                        snap.cut_comments = cuts.items;
                         try ctx.checkpoint(snap);
                         continue;
                     }
                     const want = try ctx.desiredComment(issue, c);
+                    const want_cut = ctx.cut;
+                    // The copy is that text already (a state lost, or an old
+                    // version's): it is cut as that text is.
+                    const was = findKept(kept.items, oid);
+                    if (was) |k| if (std.mem.eql(u8, &k.body, &content(want))) {
+                        try setCut(ctx.arena, &cuts, oid, want_cut);
+                        snap.cut_comments = cuts.items;
+                    };
                     if (linked) |id| {
                         const have = findKept(kept.items, oid);
                         const as_written = if (ctx.commentFromHere(c) != null)
@@ -846,6 +1199,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         if (have == null) {
                             // Linked, never seen: what is there now is its text.
                             try kept.append(ctx.arena, kept1(oid, id, want));
+                            try setCut(ctx.arena, &cuts, oid, want_cut);
+                            snap.cut_comments = cuts.items;
                             if (known) continue;
                         }
                         d.comments_edited += 1;
@@ -857,10 +1212,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                                     removeKept(&kept, oid);
                                     continue;
                                 },
-                                else => return err,
+                                else => {
+                                    try ctx.keepGoing(err, failed);
+                                    continue;
+                                },
                             };
                         setKept(&kept, oid, id, edited.body orelse want);
                         snap.comments = kept.items;
+                        try setCut(ctx.arena, &cuts, oid, want_cut);
+                        snap.cut_comments = cuts.items;
                         try ctx.checkpoint(snap);
                         continue;
                     }
@@ -879,27 +1239,66 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                         try ctx.recordComment(issue, number, c.oid, rc.id);
                         try kept.append(ctx.arena, kept1(oid, rc.id, rc.body));
                         snap.comments = kept.items;
+                        if (std.mem.eql(u8, &content(rc.body), &content(want))) {
+                            try setCut(ctx.arena, &cuts, oid, want_cut);
+                            snap.cut_comments = cuts.items;
+                        }
                         try ctx.checkpoint(snap);
                         if (!std.mem.eql(u8, &content(rc.body), &content(want))) {
                             try ctx.write();
-                            const edited = try forge.editComment(ctx.arena, number, rc.id, want);
+                            const sent = forge.editComment(ctx.arena, number, rc.id, want);
+                            const edited = sent catch |err| {
+                                try ctx.keepGoing(err, failed);
+                                continue;
+                            };
                             setKept(&kept, oid, rc.id, edited.body orelse want);
+                            try setCut(ctx.arena, &cuts, oid, want_cut);
+                            snap.cut_comments = cuts.items;
                             try ctx.checkpoint(snap);
                             d.comments_edited += 1;
                         }
                         continue;
                     }
                     try ctx.write();
-                    const made = try ctx.self.forge.createComment(ctx.arena, number, want);
+                    const made = ctx.self.forge.createComment(ctx.arena, number, want) catch |err| {
+                        if (err != error.Rejected) return err;
+                        d.comments_posted -= 1;
+                        try ctx.keepGoing(err, failed);
+                        continue;
+                    };
                     ctx.saw(made.updated);
                     try ctx.learn(made.author);
                     try ctx.recordComment(issue, number, c.oid, made.id);
                     try kept.append(ctx.arena, kept1(oid, made.id, made.body orelse want));
                     snap.comments = kept.items;
+                    try setCut(ctx.arena, &cuts, oid, want_cut);
+                    snap.cut_comments = cuts.items;
                     try ctx.checkpoint(snap);
                 }
                 snap.comments = kept.items;
+                snap.cut_comments = cuts.items;
                 try ctx.state.put(ctx.arena, snap);
+            }
+
+            /// A part of an issue failed: the first failure is the issue's,
+            /// unless it ends the run. One the forge refused yields to one
+            /// it didn't: refused alone says that the rest landed.
+            fn keepGoing(ctx: *Run, err: Error, failed: *Failed) Error!void {
+                if (err == error.OutOfMemory or stops(err)) return err;
+                // Gone there: the next run lists all, whatever else failed.
+                if (err == error.NotFound) ctx.state.full = 0;
+                if (failed.err) |was|
+                    if (was != error.Rejected or err == error.Rejected) return;
+                failed.err = err;
+                failed.words = try ctx.arena.dupe(u8, ctx.self.forge.problem());
+            }
+
+            /// The issue's failure, if a part of it failed.
+            fn report(ctx: *Run, failed: Failed) Error!void {
+                const err = failed.err orelse return;
+                ctx.note = failed.words;
+                ctx.waits = failed.waits;
+                return err;
             }
 
             fn postedByMarker(ctx: *Run, number: u64) Error!std.StringHashMapUnmanaged(ic.Comment) {
@@ -943,8 +1342,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 };
                 if (!gone) {
                     // The API can't: closed, with a note in place of the body.
-                    try ctx.write();
-                    _ = try ctx.self.forge.editIssue(ctx.arena, number, .{
+                    // Forgejo won't close one with open dependencies (412):
+                    // its own go first, as it is gone here (before the close
+                    // when the hub says so, else after its 412). One that
+                    // won't go: the note alone, and the close waits for the
+                    // next run (its snapshot stays).
+                    const forgejo = ctx.r.forge != .github;
+                    const predicted = forgejo and try ctx.holdsClose(issue);
+                    if (predicted) try ctx.dropDependencies(number);
+                    var note: ic.IssuePatch = .{
                         .state = .closed,
                         .state_reason = .not_planned,
                         .body = try std.fmt.allocPrint(
@@ -952,8 +1358,28 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                             "<!-- git-issue:issue={s} -->\n_Deleted._\n",
                             .{issue.id},
                         ),
-                    });
-                    d.fields = &.{"deleted"};
+                    };
+                    try ctx.write();
+                    var closed = ctx.self.forge.editIssue(ctx.arena, number, note);
+                    if (refusedClose(closed) and forgejo and !predicted) {
+                        try ctx.dropDependencies(number);
+                        try ctx.write();
+                        closed = ctx.self.forge.editIssue(ctx.arena, number, note);
+                    }
+                    if (refusedClose(closed) and forgejo) {
+                        note.state = null;
+                        note.state_reason = null;
+                        try ctx.write();
+                        _ = ctx.self.forge.editIssue(ctx.arena, number, note) catch |err| {
+                            if (err == error.OutOfMemory or stops(err)) return err;
+                        };
+                        ctx.note = "deleted here; its close there waits for its dependencies";
+                        return error.Rejected;
+                    }
+                    // Deleted there already (GitHub's admins can): gone.
+                    if (closed) |_| {
+                        d.fields = &.{"deleted"};
+                    } else |err| if (err != error.NotFound) return err;
                 }
                 ctx.state.remove(issue.id);
                 try ctx.save();
@@ -965,7 +1391,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             const r = self.forge.repository();
             var store = try Store.init(self.repo.backend, self.name);
             var rebuilt = false;
-            var state = (try store.load(arena, &rebuilt)) orelse state_mod.State{};
+            var state = if (options.preview) |p|
+                state_mod.State.parse(arena, try p.serialize(arena)) catch return error.InvalidValue
+            else
+                (try store.load(arena, &rebuilt)) orelse state_mod.State{};
             const url = try std.fmt.allocPrint(arena, "{f}", .{r});
             if (state.url.len == 0) {
                 state = .{ .url = url, .host = r.host };
@@ -1012,24 +1441,50 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             const issues = try self.repo.loadAll(arena);
             ctx.issues = issues;
             for (try milestone_mod.Catalog(B).fromRepo(self.repo).list(arena)) |m| {
-                try ctx.milestone_names.put(arena, m.id, m.name);
+                const there = if (ctx.state.milestoneOf(m.id)) |s| s.title else m.name;
+                try ctx.milestone_names.put(arena, m.id, there);
             }
             std.mem.sort(HubIssue, issues, {}, byCreated);
             const made_before = try ctx.madeBefore();
+            var push: ?bool = null;
+            // 403s in a row, with no write between.
+            var forbidden_row: u32 = 0;
             for (issues, 0..) |issue, n| {
                 if (options.progress) |p| p.call(p.context, n, issues.len);
                 if (options.only) |only| if (!only.contains(issue.id)) continue;
                 if (options.hold) |hold| if (hold.contains(issue.id)) continue;
                 const d = ctx.exportIssue(issue, made_before) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    const problem = try arena.dupe(u8, self.forge.problem());
+                    // Deleted or transferred there since the last full
+                    // listing, which is what sees it: the next run lists all.
+                    if (err == error.NotFound) ctx.state.full = 0;
+                    const problem = try arena.dupe(u8, ctx.note orelse self.forge.problem());
+                    ctx.note = null;
+                    const waits = ctx.waits;
+                    ctx.waits = false;
+                    const held = ctx.held_create;
+                    ctx.held_create = false;
+                    // A 403 the account gets everywhere stops the run: a
+                    // token without the scope, or three in a row with no
+                    // write between. One issue's (its author blocked the
+                    // account) is its own, for an account the forge knows
+                    // and lets push.
+                    if (err == error.Forbidden and !held) forbidden_row += 1;
+                    const scope = tokenRefused(problem);
+                    // A held create stops it as before, in its own words.
+                    const alone = !held and err == error.Forbidden and !scope and
+                        forbidden_row < 3 and ctx.verified_account and
+                        try mayPush(self.forge, arena, &push);
                     try failures.append(arena, .{
                         .id = issue.id,
-                        .number = ctx.numberOf(issue),
+                        .number = ctx.numberOf(issue) orelse
+                            if (ctx.state.find(issue.id)) |sn| sn.number else null,
                         .err = err,
                         .problem = problem,
+                        .refused = err == error.Rejected or alone,
+                        .waits = waits,
                     });
-                    if (stops(err)) {
+                    if (stops(err) and !alone) {
                         result.stopped = err;
                         result.problem = problem;
                         result.not_reached = issues.len - n - 1;
@@ -1037,7 +1492,10 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     }
                     continue;
                 };
-                if (d) |x| try done.append(arena, x);
+                if (d) |x| {
+                    if (x.action != .unchanged and x.action != .skipped) forbidden_row = 0;
+                    try done.append(arena, x);
+                }
             }
             ctx.state.cursor = @max(ctx.state.cursor, ctx.seen);
             if (!options.dry_run) {
@@ -1051,6 +1509,15 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             result.failures = failures.items;
             result.writes = budget.used - used_before;
             return result;
+        }
+
+        /// Whether the account may push there, asked once a run.
+        fn mayPush(forge: *F, arena: Allocator, known: *?bool) Allocator.Error!bool {
+            if (known.* == null) known.* = (forge.canPush(arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }) orelse false;
+            return known.*.?;
         }
 
         /// What ends the run: the forge or the budget, not one issue.
@@ -1080,6 +1547,24 @@ fn removeKept(list: *std.ArrayList(state_mod.Comment), oid: []const u8) void {
         _ = list.orderedRemove(n);
         return;
     };
+}
+
+/// `oid` in `cuts` or not, as its copy was cut or not.
+fn setCut(
+    arena: Allocator,
+    cuts: *std.ArrayList([]const u8),
+    oid: []const u8,
+    on: bool,
+) Allocator.Error!void {
+    for (cuts.items, 0..) |c, k| if (std.mem.eql(u8, c, oid)) {
+        if (!on) _ = cuts.orderedRemove(k);
+        return;
+    };
+    if (on) try cuts.append(arena, oid);
+}
+
+fn refusedClose(answer: anytype) bool {
+    return if (answer) |_| false else |err| err == error.Rejected;
 }
 
 fn kept1(oid: []const u8, id: u64, body: []const u8) state_mod.Comment {
@@ -1112,6 +1597,111 @@ fn setKept(
         c.header = fingerprint(text.headerOf(body));
         return;
     };
+}
+
+/// Those of `a` in `b`.
+fn common(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (a) |x| if (contains(b, x)) try out.append(arena, x);
+    return out.items;
+}
+
+/// Those of `a` not in `b`.
+fn without(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (a) |x| if (!contains(b, x)) try out.append(arena, x);
+    return out.items;
+}
+
+fn contains(set: []const []const u8, x: []const u8) bool {
+    for (set) |y| if (std.mem.eql(u8, x, y)) return true;
+    return false;
+}
+
+/// A 403 in the words a forge says the token can't (Forgejo: "does not
+/// have at least one of required scope(s)"; GitHub: "Resource not
+/// accessible by personal access token" or "by integration"): the
+/// token's, not one item's. The forge's words, not a URL's.
+pub fn tokenRefused(problem: []const u8) bool {
+    return std.mem.find(u8, problem, "required scope") != null or
+        std.mem.find(u8, problem, "Resource not accessible by") != null;
+}
+
+/// GitHub's limits (checked on github.com): an issue's body 65536
+/// characters, a comment 262144 bytes.
+const github_body_chars = 65536;
+const github_comment_bytes = 262144;
+/// Starts the note on a text cut for GitHub: a text with it there is the
+/// cut copy, not someone's edit to take in.
+pub const cut_note = "_Cut for GitHub's limit";
+
+fn codepoints(t: []const u8) usize {
+    var n: usize = 0;
+    for (t) |b| n += @intFromBool(b & 0xC0 != 0x80);
+    return n;
+}
+
+/// The byte where code point `k` starts (or the end).
+fn byteOf(t: []const u8, k: usize) usize {
+    var n: usize = 0;
+    for (t, 0..) |b, at| if (b & 0xC0 != 0x80) {
+        if (n == k) return at;
+        n += 1;
+    };
+    return t.len;
+}
+
+/// `at` or before it, where no UTF-8 sequence is cut.
+fn boundary(t: []const u8, at: usize) usize {
+    var e = @min(at, t.len);
+    while (e > 0 and e < t.len and t[e] & 0xC0 == 0x80) e -= 1;
+    return e;
+}
+
+fn shortId(id: []const u8) []const u8 {
+    return id[0..@min(7, id.len)];
+}
+
+test "fit: cut at a code point, with room for the note" {
+    try testing.expectEqual(@as(usize, 3), codepoints("aé€"));
+    try testing.expectEqual(@as(usize, 3), byteOf("aé€", 2));
+    try testing.expectEqual(@as(usize, 1), boundary("aé", 2));
+}
+
+/// GitHub keeps one label of names that differ only in case (`Bug` and
+/// `bug` here): as sets, ignoring case, either way round.
+fn sameLabels(forge: ic.Forge, a: []const []const u8, b: []const []const u8) bool {
+    if (forge != .github) return sameSet(a, b);
+    return within(a, b) and within(b, a);
+}
+
+fn within(a: []const []const u8, b: []const []const u8) bool {
+    for (a) |x| {
+        for (b) |y| {
+            if (std.ascii.eqlIgnoreCase(x, y)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// On GitHub, the first of labels that differ only in case: it takes one.
+fn oneCase(
+    arena: Allocator,
+    forge: ic.Forge,
+    labels: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    if (forge != .github) return labels;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (labels) |l| if (!within(&.{l}, out.items)) try out.append(arena, l);
+    return out.items;
 }
 
 fn sameSet(a: []const []const u8, b: []const []const u8) bool {
@@ -1646,5 +2236,226 @@ test "export: a new forge's link reaches the headers of copies made before" {
         f,
         " · also on [GitHub #5](https://github.com/acme/app/issues/5)_",
     ));
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: an assignee replaced by one the forge refuses: the old one goes, once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(47);
+    const a = try t.repo.create(t.arena, .{
+        .title = "Assigned",
+        .assignees = &.{.byEmail("ada@noreply.codeberg.org")},
+    }, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), (try t.remoteOf(a.id)).assignees.len);
+    // eve isn't a collaborator there: Forgejo's edit answers 500.
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .set_assignees = &.{.byEmail("eve@noreply.codeberg.org")},
+    }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
+    try testing.expectEqual(@as(usize, 0), (try t.remoteOf(a.id)).assignees.len);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: deleted here and there already, where the API can't delete: dropped once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(48);
+    t.forge.can_delete = false;
+    const a = try t.repo.create(t.arena, .{ .title = "Spam" }, .{});
+    _ = try t.run(.{});
+    (try t.remoteOf(a.id)).deleted = true;
+    _ = try t.repo.setDeleted(t.arena, a.id, .{}, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(@as(usize, 1), r.count(.deleted));
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a 403 on one issue fails it alone; one everywhere stops the run" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(49);
+    const a = try t.repo.create(t.arena, .{ .title = "First" }, .{});
+    const b = try t.repo.create(t.arena, .{ .title = "Second" }, .{});
+    _ = try t.run(.{});
+    // a's author blocked the account there.
+    t.forge.forbidden = (try t.remoteOf(a.id)).number;
+    for ([_][]const u8{ a.id, b.id }) |id| {
+        _ = try t.repo.comment(t.arena, id, .{ .text = "Hi" }, .{});
+    }
+    const r = try t.run(.{});
+    try testing.expect(r.stopped == null);
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expectEqual(error.Forbidden, r.failures[0].err);
+    try testing.expectEqual(@as(usize, 1), (try t.remoteOf(b.id)).comments.items.len);
+    // The account may push nowhere: the run stops.
+    t.forge.collaborators = &.{"ada"};
+    t.forge.forbidden = (try t.remoteOf(b.id)).number;
+    _ = try t.repo.comment(t.arena, b.id, .{ .text = "Again" }, .{});
+    try testing.expectEqual(error.Forbidden, (try t.run(.{})).stopped.?);
+}
+
+test "export: a comment the forge refuses fails alone; the ones after it go" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(50);
+    t.forge.max_body = 200;
+    const a = try t.repo.create(t.arena, .{ .title = "Logs" }, .{});
+    const long: [300]u8 = @splat('x');
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = &long }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "Short" }, .{});
+    for (0..2) |_| {
+        const r = try t.run(.{});
+        try testing.expectEqual(@as(usize, 1), r.failures.len);
+        try testing.expectEqual(error.Rejected, r.failures[0].err);
+        try testing.expectEqual(@as(usize, 1), (try t.remoteOf(a.id)).comments.items.len);
+    }
+}
+
+test "export: a GitHub without `duplicate` as a close's reason gets not planned, once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(51);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    t.forge.no_duplicate_reason = true;
+    const a = try t.repo.create(t.arena, .{ .title = "Same as #1" }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const there = try t.remoteOf(a.id);
+    try testing.expectEqual(ic.State.closed, there.state);
+    try testing.expectEqual(ic.StateReason.not_planned, there.state_reason.?);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: an assignee GitHub refuses beside a close as duplicate leaves `duplicate` alone" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(52);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    const a = try t.repo.create(t.arena, .{ .title = "Same as the other" }, .{});
+    _ = try t.run(.{});
+    // eve isn't a collaborator: the edit's 422 is about her, not the reason.
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .set_assignees = &.{.byEmail("eve@users.noreply.github.com")},
+    }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    try testing.expectEqual(ic.StateReason.duplicate, (try t.remoteOf(a.id)).state_reason.?);
+    try testing.expectEqualStrings("eve", r.done[0].unassigned[0]);
+    // The next close as duplicate goes as one.
+    const b = try t.repo.create(t.arena, .{ .title = "Same again" }, .{});
+    _ = try t.repo.setState(t.arena, b.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    _ = try t.run(.{});
+    try testing.expectEqual(ic.StateReason.duplicate, (try t.remoteOf(b.id)).state_reason.?);
+    try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a 403 on every issue stops the push: three in a row, or a token's scope at once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(53);
+    var ids: [5][]const u8 = undefined;
+    for (&ids, 0..) |*id, k| {
+        const title = try std.fmt.allocPrint(t.arena, "Issue {d}", .{k});
+        id.* = (try t.repo.create(t.arena, .{ .title = title }, .{})).id;
+    }
+    _ = try t.run(.{});
+    for (ids) |id| _ = try t.repo.comment(t.arena, id, .{ .text = "More" }, .{});
+    t.forge.forbidden_all = "blocked";
+    const r = try t.run(.{});
+    try testing.expectEqual(error.Forbidden, r.stopped.?);
+    try testing.expectEqual(@as(usize, 3), r.failures.len);
+    t.forge.forbidden_all = "token does not have at least one of required scope(s)";
+    const scoped = try t.run(.{});
+    try testing.expectEqual(error.Forbidden, scoped.stopped.?);
+    try testing.expectEqual(@as(usize, 1), scoped.failures.len);
+}
+
+test "export: a comment that fails for good lets the next go; one that fails otherwise holds them" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(54);
+    t.forge.fail_comment = "boom";
+    const a = try t.repo.create(t.arena, .{ .title = "Order" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "boom" }, .{});
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = "after" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expect(!r.failures[0].refused);
+    // In order: the one after waits for it.
+    try testing.expectEqual(@as(usize, 0), (try t.remoteOf(a.id)).comments.items.len);
+    t.forge.fail_comment = null;
+    _ = try t.run(.{});
+    const there = (try t.remoteOf(a.id)).comments.items;
+    try testing.expectEqual(@as(usize, 2), there.len);
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, there[1].body, "\n"), "after"));
+}
+
+test "export: a close Forgejo refuses for a dependency here unseen waits; the rest goes" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(55);
+    const a = try t.repo.create(t.arena, .{ .title = "Waits" }, .{});
+    _ = try t.run(.{});
+    // A dependency made there on an issue the hub doesn't have.
+    const other = try t.forge.openBy("ada", "Elsewhere", "");
+    try (try t.remoteOf(a.id)).blockers.append(t.forge.gpa, other);
+    _ = try t.repo.edit(t.arena, a.id, .{ .title = "Waits, done" }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "completed" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 1), r.failures.len);
+    try testing.expect(r.failures[0].refused);
+    try testing.expectEqualStrings("Waits, done", (try t.remoteOf(a.id)).title);
+    try testing.expectEqual(ic.State.open, (try t.remoteOf(a.id)).state);
+}
+
+test "export: a comment over GitHub's bytes is cut on a UTF-8 boundary" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(56);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    const a = try t.repo.create(t.arena, .{ .title = "Long" }, .{});
+    var long: std.ArrayList(u8) = .empty;
+    for (0..90_001) |_| try long.appendSlice(t.arena, "€");
+    _ = try t.repo.comment(t.arena, a.id, .{ .text = long.items }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const body = (try t.remoteOf(a.id)).comments.items[0].body;
+    try testing.expect(body.len <= 262_144);
+    try testing.expect(std.unicode.utf8ValidateSlice(body));
+    try testing.expect(std.mem.find(u8, body, cut_note) != null);
+}
+
+test tokenRefused {
+    try testing.expect(tokenRefused("token does not have at least one of required scope(s)"));
+    try testing.expect(tokenRefused("Resource not accessible by integration"));
+    // A URL's words aren't the forge's.
+    const url = "github.com refused repos/telescope/scope-lab/issues/1: blocked";
+    try testing.expect(!tokenRefused(url));
+}
+
+test "export: no `duplicate` there and a refused assignee in one edit: both off, once" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(57);
+    t.forge.repo = try ic.Repository.parse("github:acme/app");
+    t.forge.no_duplicate_reason = true;
+    const a = try t.repo.create(t.arena, .{ .title = "Same as the other" }, .{});
+    _ = try t.run(.{});
+    _ = try t.repo.edit(t.arena, a.id, .{
+        .set_assignees = &.{.byEmail("eve@users.noreply.github.com")},
+    }, .{});
+    _ = try t.repo.setState(t.arena, a.id, .{ .state = .closed, .reason = "duplicate" }, .{});
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    const there = try t.remoteOf(a.id);
+    try testing.expectEqual(ic.State.closed, there.state);
+    try testing.expectEqual(ic.StateReason.not_planned, there.state_reason.?);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
 }
