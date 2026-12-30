@@ -11,6 +11,18 @@ const Value = std.json.Value;
 
 pub const Dialect = enum { github, gitea };
 
+/// The issue or comment a target is about: `issues/12`,
+/// `issues/comments/7`; null for the rest.
+fn resourceOf(target: []const u8) ?[]const u8 {
+    const at = std.mem.find(u8, target, "issues/") orelse return null;
+    var end = at + "issues/".len;
+    if (std.mem.startsWith(u8, target[end..], "comments/")) end += "comments/".len;
+    const digits = end;
+    while (end < target.len and std.ascii.isDigit(target[end])) end += 1;
+    if (end == digits) return null;
+    return target[at..end];
+}
+
 /// A GitHub, Gitea or Forgejo repository read over transport `T`: the
 /// dialect follows the repository's forge.
 pub fn Rest(comptime T: type) type {
@@ -34,6 +46,10 @@ pub fn Rest(comptime T: type) type {
         labels: ?std.StringHashMapUnmanaged(u64) = null,
         milestone_ids: ?std.StringHashMapUnmanaged(u64) = null,
         budget: ?*contract.WriteBudget = null,
+        /// `prefetch`'s answers by target, each taken once by the read it
+        /// was for; a write drops its issue's. In the prefetch's arena,
+        /// until `forgetPrefetched`.
+        prefetched: std.StringHashMapUnmanaged(contract.Response) = .empty,
 
         pub fn setWriteBudget(self: *Self, budget: ?*contract.WriteBudget) void {
             self.budget = budget;
@@ -58,6 +74,67 @@ pub fn Rest(comptime T: type) type {
             return self.problem_buf[0..self.problem_len];
         }
 
+        /// Makes `reads` at once where the transport can (HTTP), for the
+        /// methods to take their first pages from; the rest, and what
+        /// failed here, they read themselves. In `arena`, which outlives
+        /// the reads; `forgetPrefetched` before it goes.
+        pub fn prefetch(self: *Self, arena: Allocator, reads: []const contract.Read) !void {
+            if (!@hasDecl(T, "getMany") or reads.len == 0) return;
+            self.forgetPrefetched();
+            const targets = try arena.alloc([]const u8, reads.len);
+            for (reads, targets) |r, *t| t.* = try self.readTarget(arena, r);
+            const out = try arena.alloc(?contract.Response, reads.len);
+            self.transport.getMany(arena, targets, out);
+            for (targets, out) |t, r| {
+                const got = r orelse continue;
+                if (got.status < 200 or got.status > 299) continue; // read again, reported
+                try self.prefetched.put(arena, t, got);
+            }
+        }
+
+        pub fn forgetPrefetched(self: *Self) void {
+            self.prefetched = .empty;
+        }
+
+        /// The first page a read's method asks for.
+        fn readTarget(self: *Self, arena: Allocator, r: contract.Read) Allocator.Error![]const u8 {
+            return switch (r) {
+                .comments => |n| self.dialectPath(
+                    arena,
+                    "/issues/{d}/comments?per_page=100",
+                    "/issues/{d}/comments",
+                    .{n},
+                ),
+                .timeline => |n| self.dialectPath(
+                    arena,
+                    "/issues/{d}/timeline?per_page=100",
+                    "/issues/{d}/timeline?limit=50",
+                    .{n},
+                ),
+                .reactions => |x| self.reactionsTarget(arena, x.number, x.comment),
+                .blocked_by => |n| self.dialectPath(
+                    arena,
+                    "/issues/{d}/dependencies/blocked_by?per_page=100",
+                    "/issues/{d}/dependencies?limit=50",
+                    .{n},
+                ),
+                .children => |n| self.path(arena, "/issues/{d}/sub_issues?per_page=100", .{n}),
+            };
+        }
+
+        /// A write's issue (or comment) is read afresh after it.
+        fn dropPrefetched(self: *Self, target: []const u8) void {
+            if (self.prefetched.count() == 0) return;
+            const of = resourceOf(target) orelse return;
+            var it = self.prefetched.keyIterator();
+            while (it.next()) |k| {
+                const other = resourceOf(k.*) orelse continue;
+                if (!std.mem.eql(u8, other, of)) continue;
+                _ = self.prefetched.remove(k.*);
+                it = self.prefetched.keyIterator(); // removed under it: again
+            }
+        }
+
         fn fail(self: *Self, err: Error, comptime fmt: []const u8, args: anytype) Error {
             self.problem_from_transport = false;
             const text = std.fmt.bufPrint(&self.problem_buf, fmt, args) catch blk: {
@@ -71,6 +148,8 @@ pub fn Rest(comptime T: type) type {
 
         fn get(self: *Self, arena: Allocator, target: []const u8) Error!contract.Response {
             self.status = 0;
+            if (self.prefetched.fetchRemove(target)) |kv|
+                return self.answer(arena, target, kv.value);
             // A transport's errors are SourceError's (assertTransport).
             const r = self.transport.get(arena, target) catch |err| {
                 self.problem_from_transport = true;
@@ -103,6 +182,7 @@ pub fn Rest(comptime T: type) type {
             json: ?[]const u8,
         ) Error!contract.Response {
             self.status = 0;
+            self.dropPrefetched(target);
             const r = self.transport.send(arena, method, target, json) catch |err| {
                 self.problem_from_transport = true;
                 return err;
@@ -821,17 +901,26 @@ pub fn Rest(comptime T: type) type {
                 self.path(arena, "/issues/{d}/reactions", .{number});
         }
 
+        fn reactionsTarget(
+            self: *Self,
+            arena: Allocator,
+            number: u64,
+            comment: ?u64,
+        ) Allocator.Error![]const u8 {
+            const base = try self.reactionPath(arena, number, comment);
+            return std.fmt.allocPrint(arena, "{s}{s}", .{ base, switch (self.dialect) {
+                .github => "?per_page=100",
+                .gitea => "",
+            } });
+        }
+
         pub fn reactions(
             self: *Self,
             arena: Allocator,
             number: u64,
             comment: ?u64,
         ) Error![]const contract.Reaction {
-            const base = try self.reactionPath(arena, number, comment);
-            const first = try std.fmt.allocPrint(arena, "{s}{s}", .{ base, switch (self.dialect) {
-                .github => "?per_page=100",
-                .gitea => "",
-            } });
+            const first = try self.reactionsTarget(arena, number, comment);
             var out: std.ArrayList(contract.Reaction) = .empty;
             for (try self.all(arena, first)) |v| {
                 const content = str(field(v, "content")) orelse continue;

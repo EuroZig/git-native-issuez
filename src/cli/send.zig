@@ -223,11 +223,12 @@ pub fn preview(
     mode: sender.Mode,
 ) void {
     const arena = ctx.arena;
+    const key = sender.remoteKeyOf(arena, remote) catch return;
+    if (!(sender.anyUnsettled(B, repo, arena, key) catch true)) return;
     if (mode == .author) {
         var conn = authorConnection(B, ctx, remote, r) orelse return;
         conn.deinit();
     }
-    const key = sender.remoteKeyOf(arena, remote) catch return;
     const n = sender.outgoing(B, repo, arena, key, r, mode, &.{}) catch |e| {
         ctx.err.print("warning: couldn't tell what would be sent: {s}\n", .{
             @errorName(e),
@@ -261,9 +262,12 @@ pub fn asAuthor(
     const arena = ctx.arena;
     const r = as_me.repository;
     const site = r.forge.displayName();
+    const key = sender.remoteKeyOf(arena, remote) catch return;
+    // Every issue as the remote has it: nothing to send, no token to read
+    // nor forge to ask (a push hook's sync, most of the time).
+    if (!(sender.anyUnsettled(B, repo, arena, key) catch true)) return;
     var conn = authorConnection(B, ctx, remote, r) orelse return;
     defer conn.deinit();
-    const key = sender.remoteKeyOf(arena, remote) catch return;
     var s = issuez.mirror.Sender(B, AnyForge).init(repo, &conn.forge);
     const result = s.run(arena, .{ .remote = key, .mode = .author }) catch |e| {
         ctx.err.print("warning: sending to {s} as you failed: {s}", .{

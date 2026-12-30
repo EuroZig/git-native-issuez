@@ -72,6 +72,7 @@ $ git issue sync --no-mirror                 # no mirror, also in CI
 $ git issue sync --no-send                   # nothing sent to the forge as you
 $ git issue sync --issue https://github.com/acme/app/issues/12
 $ git issue sync --full                      # list every issue, not only what changed
+$ git issue sync --incremental               # what changed, even when the daily listing is due
 $ git issue sync --json
 ```
 

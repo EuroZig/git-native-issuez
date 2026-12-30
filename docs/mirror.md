@@ -234,7 +234,16 @@ nothing to do reads one page of each forge's issues instead of one per
 100. Some changes there don't move an issue's update time: deletes,
 transfers, reactions, and on some forges comment edits and sub-issue
 links. They come in with a listing of every issue, which a run does once
-a day (the state's `full` time), or now with `--full`.
+a day (the state's `full` time), or now with `--full`. `--incremental`
+leaves it to another run: a pre-push hook's sync then lists only what
+changed, while a scheduled one in CI lists every issue (a mirror's first
+run lists them all the same). After two hosts ran at once, such a run
+lists what changed since the earlier of their two listings.
+
+A listing of every issue reads each one's comments, timeline, reactions
+and links (Forgejo has no counts of them to skip by): over HTTP, eight
+of these reads go at once, so a few hundred issues take about a minute
+instead of several.
 
 ### Who wins
 

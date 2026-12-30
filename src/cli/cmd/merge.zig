@@ -87,6 +87,10 @@ pub const sync_help =
     \\   --full              List every issue on every forge, not only what changed
     \\                       since the last run (done at least once a day: deletes,
     \\                       transfers and reactions there show only then)
+    \\   --incremental       Only what changed since the last run, also when the
+    \\                       daily listing of every issue is due: for a pre-push
+    \\                       hook, while CI's scheduled sync lists them (a mirror's
+    \\                       first run lists every issue all the same)
     \\   --dry-run           Preview the merge, the forge changes and what would be
     \\                       sent as you, without changing this clone's refs or
     \\                       sending anything
@@ -191,6 +195,7 @@ const SyncFlags = struct {
     issue_texts: std.ArrayList([]const u8) = .empty,
     event: ?[]const u8 = null,
     full: bool = false,
+    incremental: bool = false,
     dry_run: bool = false,
     confirm: bool = false,
     quiet: bool = false,
@@ -229,6 +234,7 @@ fn sync(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8
             .{ "--issue", .{ .list = &f.issue_texts } },
             .{ "--event", .{ .text = &f.event } },
             .{ "--full", .{ .on = &f.full } },
+            .{ "--incremental", .{ .on = &f.incremental } },
             .{ "--dry-run", .{ .on = &f.dry_run } },
             .{ "--confirm", .{ .on = &f.confirm } },
             .{ "--quiet", .{ .on = &f.quiet } },
@@ -257,10 +263,14 @@ fn syncWith(
 ) u8 {
     const arena = ctx.arena;
     const forge_only = f.issue_texts.items.len > 0 or f.event != null or f.full or
-        f.confirm or f.max_text != null or f.transport != null;
+        f.incremental or f.confirm or f.max_text != null or f.transport != null;
     if (f.no_mirror and (f.mirror_names.items.len > 0 or forge_only))
         return common.fail(ctx.err, "error: --no-mirror runs no mirror: --mirror, --issue, " ++
-            "--event, --full, --confirm, --max-writes and --transport are for the mirrors\n");
+            "--event, --full, --incremental, --confirm, --max-writes and --transport " ++
+            "are for the mirrors\n");
+    if (f.full and f.incremental)
+        return common.fail(ctx.err, "error: --full lists every issue, --incremental what " ++
+            "changed: one of them\n");
     if (f.event != null and f.issue_texts.items.len == 0)
         return common.fail(ctx.err, "error: --event says what an event showed of an " ++
             "--issue: name the issue too\n");
@@ -407,6 +417,7 @@ fn syncWith(
         .{
             .only = only,
             .full = f.full,
+            .incremental = f.incremental,
             .dry_run = f.dry_run,
             .confirm = f.confirm,
             .quiet = f.quiet or !f.dry_run,

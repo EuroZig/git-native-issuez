@@ -394,10 +394,15 @@ test "sync with push access: as you before the push, with a token you saved" {
     // Not in CI either: a note says what a saved token would do.
     if (sb.env.get("CI") == null) {
         try testing.expect(std.mem.find(u8, out.stderr, "not posting to GitHub as you") != null);
+        try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Also", "-m", "One more." }));
         out = try sb.run(&.{ exe, "sync", "--json", "origin" });
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
         const for_ = v.object.get("sign_in").?.object.get("for").?.string;
         try testing.expectEqualStrings("as_you", for_);
+        // Every issue as the remote has it: nothing would go, no note.
+        out = try sb.run(&.{ exe, "sync", "origin" });
+        try Sandbox.expectSuccess(out);
+        try testing.expect(std.mem.find(u8, out.stderr, "not posting to GitHub as you") == null);
     }
     _ = sb.env.swapRemove("GH_TOKEN");
 

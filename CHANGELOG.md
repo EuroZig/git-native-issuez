@@ -8,6 +8,27 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- `git issue sync --incremental`: only what changed on the forges, also
+  when the daily listing of every issue is due, for a pre-push hook while
+  CI's scheduled sync lists them. Before, the first push of a day could
+  wait minutes for it. After two hosts ran at once such a run lists what
+  changed since the earlier of their listings; one without it lists
+  every issue, as before.
+
+### Changed
+
+- A listing of every issue (`--full`, and once a day) reads eight issues'
+  comments, timelines, reactions and links at once over HTTP: 398 issues
+  on a Forgejo instance took 62 s instead of 277 s. Library:
+  `Rest.prefetch`, `Http.getMany`.
+- `git issue sync` sends nothing as you, and so reads no token and asks
+  the forge nothing, when every issue is as the remote has it. Before,
+  each sync asked the forge who you are and read a record per issue: a
+  sync with nothing to do took 5.7 s instead of 2.2 s for 398 issues,
+  and said "not posting to … as you" every time.
+
 ## [0.10.0] - 2026-12-30
 
 A sync no longer fails every run because of one thing a forge refuses

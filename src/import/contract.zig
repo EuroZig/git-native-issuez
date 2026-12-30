@@ -478,6 +478,17 @@ pub const Link = struct {
     other_id: ?u64 = null,
 };
 
+/// A read a run is about to make, for a forge that can make many at once
+/// (`prefetch`): the first page of each, as its method asks for it.
+pub const Read = union(enum) {
+    comments: u64,
+    timeline: u64,
+    /// An issue's, or with `comment` one of its comments'.
+    reactions: struct { number: u64, comment: ?u64 = null },
+    blocked_by: u64,
+    children: u64,
+};
+
 /// A reaction: `+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`,
 /// `rocket`, `eyes` (both forges' names).
 pub const Reaction = struct { content: []const u8, user: User, id: ?u64 = null };

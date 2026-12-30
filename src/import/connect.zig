@@ -36,6 +36,20 @@ pub const Transport = union(enum) {
         };
     }
 
+    /// Over HTTP, reads at once (`Http.getMany`); `gh` and `gt` read
+    /// one by one, when asked.
+    pub fn getMany(
+        self: Transport,
+        arena: Allocator,
+        targets: []const []const u8,
+        out: []?contract.Response,
+    ) void {
+        switch (self) {
+            .http => |t| t.getMany(arena, targets, out),
+            .cli => @memset(out, null),
+        }
+    }
+
     pub fn send(
         self: Transport,
         arena: Allocator,

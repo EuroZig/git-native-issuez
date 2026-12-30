@@ -184,6 +184,8 @@ pub const RunFlags = struct {
     only: []const issuez.mirror.run.Only = &.{},
     /// `--full`: list every issue.
     full: bool = false,
+    /// `--incremental`: what changed, also when the daily full listing is due.
+    incremental: bool = false,
     /// `git issue sync`: the remote it merges from before and pushes to
     /// after; the run syncs only the mirror states with it.
     caller_syncs: ?[]const u8 = null,
@@ -453,6 +455,7 @@ pub fn run(
         .deletions = if (cfg) |c| c.settings.deletions == .mirror else true,
         .only = flags.only,
         .full = flags.full,
+        .incremental = flags.incremental,
     }) catch |e| {
         if (e == error.OutOfMemory) return common.oom(ctx.err);
         common.reportRepoError(B, ctx, e);

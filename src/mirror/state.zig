@@ -1043,11 +1043,12 @@ fn commitState(
 /// The state after two hosts ran at once: theirs, and of ours what the
 /// forge's issues don't show again: images, creates begun, accounts,
 /// people, and what was hidden, moved away or kept apart. The next run
-/// lists every issue for the rest.
+/// lists every issue for the rest; one with `incremental` what changed
+/// since the earlier listing of the two, which has what ours wrote after.
 fn combined(arena: Allocator, ours: State, theirs: State) Allocator.Error!State {
     var s = theirs;
     s.cursor = @min(ours.cursor, theirs.cursor);
-    s.listed = 0;
+    s.listed = if (ours.listed == 0 or theirs.listed == 0) 0 else @min(ours.listed, theirs.listed);
     s.full = 0;
     s.no_duplicate = ours.no_duplicate or theirs.no_duplicate;
     if (s.account == null) s.account = ours.account;
@@ -1385,7 +1386,9 @@ test "combined: theirs, and of ours what no listing shows again" {
     try testing.expect(s.isApart(3, done) and !s.proposed(done) and s.proposed(begun));
     // The next run lists every issue.
     try testing.expectEqual(@as(i64, 5), s.cursor);
-    try testing.expectEqual(@as(i64, 0), s.listed + s.full);
+    // Or since the earlier listing, for a run that only lists what changed.
+    try testing.expectEqual(@as(i64, 0), s.full);
+    try testing.expectEqual(@as(i64, 9), s.listed);
 }
 
 test "store: save, load, compare-and-swap" {
