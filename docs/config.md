@@ -130,9 +130,10 @@ pinned to one key: the later takes a free one). A view of your own by
 the same name hides the file's, and one on a key the file pins keeps it,
 unless it is the file's view but for its key: such a copy (left by
 sharing it with an older version) waits, kept with your views, while the
-file's shows, on its key or else in the copy's place; without the view
-in the file (another branch, the share undone), yours is back. A value that isn't one of these is
-reported, and the default used; a view whose `view` is another one is
+file's shows, on its key or else in the copy's place. It waits while the
+file has a view by its name, changed since or not; without one (another
+branch, the share undone), yours is back, on its key or else a free one.
+A value that isn't one of these is reported, and the default used; a view whose `view` is another one is
 left out. A `filter` with a term that can match nothing (`is:late`,
 `p:hgih`) is reported and kept. By hand, a filter with double quotes goes
 in quotes itself, each of its own escaped, as in any git config file:

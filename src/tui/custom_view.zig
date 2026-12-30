@@ -252,12 +252,13 @@ fn freeCopies(s: *AppState) void {
 /// The repository's views, in place of those there were, on the keys
 /// the user's own leave free; a view of theirs with the same name hides
 /// one. One of theirs that is the file's view but for its key is a copy
-/// (sharing it leaves none now, older versions did): the file's takes the
-/// key the file pins, else the copy's, and the copy waits, kept. Views
-/// the file pins come first, so one it leaves unpinned takes no key
-/// another names; two pinned to one key, the later takes a free one. The
-/// one shown stays shown, its filter and sort as they are, while it is
-/// still there, on another key too. How many were placed.
+/// (sharing it leaves none now, older versions did): it waits, kept,
+/// while the file has a view by its name, changed since or not, and the
+/// file's takes the key the file pins, else the copy's. Views the file
+/// pins come first, so one it leaves unpinned takes no key another names;
+/// two pinned to one key, the later takes a free one. The one shown stays
+/// shown, its filter and sort as they are, while it is still there, on
+/// another key too. How many were placed.
 pub fn loadShared(s: *AppState, team: []const RepoView) Allocator.Error!usize {
     var was: ?View = null;
     for (&s.views, 0..) |*slot, n| if (slot.*) |*v| if (v.shared) {
@@ -274,61 +275,81 @@ pub fn loadShared(s: *AppState, team: []const RepoView) Allocator.Error!usize {
         } else leave(s);
         w.deinit(s.gpa);
     };
-    // Copies back on their keys; those placed below go again.
+    // Copies of views the file no longer has: back, on their key or a free
+    // one.
     var k: usize = 0;
     while (k < s.view_copies.items.len) {
         const c = s.view_copies.items[k];
-        if (s.views[c.slot] != null) {
+        const free = firstFree(s);
+        const n = if (inTeam(team, c.view.name) or free == null) {
             k += 1;
             continue;
-        }
-        s.views[c.slot] = c.view;
+        } else if (s.views[c.slot] == null) c.slot else free.?;
+        s.views[n] = c.view;
         _ = s.view_copies.swapRemove(k);
     }
+    // Yours as the file has them but for the key: copies, all of them
+    // before any of the file's takes a key.
+    for (&s.views, 0..) |*slot, o| if (slot.*) |*v| if (!v.shared) for (team) |r| {
+        if (!std.mem.eql(u8, v.name, r.name) or !v.toRepo().shows.eql(r.shows)) continue;
+        try s.view_copies.ensureUnusedCapacity(s.gpa, 1);
+        // Shown: the file's is, as a shared one shown is.
+        if (s.custom == @as(u8, @intCast(o)) and was == null) was = try v.dupe(s.gpa);
+        s.view_copies.appendAssumeCapacity(.{ .slot = @intCast(o), .view = v.* });
+        slot.* = null;
+        break;
+    };
     var added: usize = 0;
     for ([_]bool{ true, false }) |pinned| for (team) |r| {
         if ((r.key != null) != pinned) continue;
-        const own: ?u8 = for (s.views, 0..) |maybe, n| {
+        // Yours, another view by that name: it wins.
+        const taken = for (s.views) |maybe| {
             const v = maybe orelse continue;
-            if (std.mem.eql(u8, v.name, r.name)) break @intCast(n);
+            if (std.mem.eql(u8, v.name, r.name)) break true;
+        } else false;
+        if (taken) continue;
+        // A copy's key, when free, before any other free one.
+        const copy: ?u8 = for (s.view_copies.items) |c| {
+            if (std.mem.eql(u8, c.view.name, r.name) and s.views[c.slot] == null) break c.slot;
         } else null;
-        const free = for (s.views, 0..) |v, n| {
-            if (v == null) break @as(u8, @intCast(n));
-        } else null;
-        const at: ?u8 = if (r.key) |key| slotOf(key).? else null;
-        var n: u8 = undefined;
-        if (own) |o| {
-            const v = &s.views[o].?;
-            // Yours, another view by that name: it wins.
-            if (v.shared or !v.toRepo().shows.eql(r.shows)) continue;
-            try s.view_copies.ensureUnusedCapacity(s.gpa, 1);
-            // Shown: the file's is, as a shared one shown is.
-            if (s.custom == o and was == null) was = try v.dupe(s.gpa);
-            // A copy: the file's on its key, else in the copy's place.
-            n = if (at) |a| if (a == o or s.views[a] == null) a else o else o;
-            s.view_copies.appendAssumeCapacity(.{ .slot = o, .view = v.* });
-            s.views[o] = null;
-        } else if (at) |a| {
-            const holder = s.views[a] orelse {
-                n = a;
-                s.views[n] = try View.fromRepo(s.gpa, r);
-                added += 1;
-                continue;
-            };
-            // Pinned where one of yours is: it waits. Where another shared
-            // one is: a free key.
-            if (!holder.shared) continue;
-            n = free orelse continue;
-        } else n = free orelse continue;
+        const n = if (r.key) |key| blk: {
+            const at = slotOf(key).?;
+            const holder = s.views[at] orelse break :blk at;
+            // Pinned where one of yours is: it waits, unless its copy's key
+            // is free. Where another shared one is: a free key.
+            if (!holder.shared) break :blk copy orelse continue;
+            break :blk copy orelse firstFree(s) orelse continue;
+        } else copy orelse firstFree(s) orelse continue;
         s.views[n] = try View.fromRepo(s.gpa, r);
         added += 1;
     };
     return added;
 }
 
-/// The user's own on `slot`, gone for good: shared, the file has it now.
+fn firstFree(s: *const AppState) ?u8 {
+    for (s.views, 0..) |v, n| if (v == null) return @intCast(n);
+    return null;
+}
+
+fn inTeam(team: []const RepoView, name: []const u8) bool {
+    for (team) |r| if (std.mem.eql(u8, r.name, name)) return true;
+    return false;
+}
+
+/// The user's own on `slot`, gone for good, and any copy by its name:
+/// shared, the file has it now.
 pub fn forget(s: *AppState, slot: u8) void {
     const v = &(s.views[slot] orelse return);
+    var k: usize = 0;
+    while (k < s.view_copies.items.len) {
+        const c = &s.view_copies.items[k];
+        if (!std.mem.eql(u8, c.view.name, v.name)) {
+            k += 1;
+            continue;
+        }
+        c.view.deinit(s.gpa);
+        _ = s.view_copies.swapRemove(k);
+    }
     // Taken out with the shared ones on the next `loadShared`, shown or not.
     v.shared = true;
 }
@@ -336,17 +357,38 @@ pub fn forget(s: *AppState, slot: u8) void {
 /// How many views of the user's there are.
 pub fn count(s: *const AppState) usize {
     var n: usize = 0;
-    for (s.views) |v| n += @intFromBool(v != null);
+    for (s.views) |maybe| if (maybe) |v| {
+        n += @intFromBool(!v.shared);
+    };
     return n;
 }
 
 /// The views to write, by key; strings are the views'.
 pub fn toSaved(s: *const AppState, a: Allocator) Allocator.Error![]const Saved {
     var out: std.ArrayList(Saved) = .empty;
+    var used: [max]bool = @splat(false);
+    for (&s.views, 0..) |*slot, n| if (slot.*) |*v| {
+        if (v.shared) continue;
+        try out.append(a, v.toSaved(@intCast(n)));
+        used[n] = true;
+    };
+    // Copies on keys none of the others has: each read back on its own.
+    for (s.view_copies.items) |*c| {
+        const n = if (!used[c.slot]) c.slot else std.mem.findScalar(bool, &used, false) orelse
+            continue;
+        try out.append(a, c.view.toSaved(@intCast(n)));
+        used[n] = true;
+    }
+    return out.items;
+}
+
+/// The views shown that are the user's, for a template: not the copies
+/// waiting, nor the repository's.
+pub fn ownSaved(s: *const AppState, a: Allocator) Allocator.Error![]const Saved {
+    var out: std.ArrayList(Saved) = .empty;
     for (&s.views, 0..) |*slot, n| if (slot.*) |*v| {
         if (!v.shared) try out.append(a, v.toSaved(@intCast(n)));
     };
-    for (s.view_copies.items) |*c| try out.append(a, c.view.toSaved(c.slot));
     return out.items;
 }
 

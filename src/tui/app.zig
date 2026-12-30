@@ -824,7 +824,7 @@ pub fn App(comptime B: type) type {
                 },
             });
             const vs = self.views_store.?;
-            const views = custom_view.toSaved(s, s.input_arena.allocator()) catch
+            const views = custom_view.ownSaved(s, s.input_arena.allocator()) catch
                 return s.fail("out of memory", .{});
             if (!vs.set_template(vs.context, name, views)) return s.fail("{s}", .{unwritten});
             s.info("template {s} saved: {d} views", .{ name, views.len });

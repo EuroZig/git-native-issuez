@@ -113,8 +113,9 @@ typed.
   written as its `key` unless another view of the file has it. Yours, as
   the file has it but for its key, is a copy: it waits, kept, while the
   file's shows on the file's key (else in its place), so a `key` set in
-  `.gitissuez` takes effect for the one who shared it too; without the
-  view in the file, yours is back. Views the file pins take their tabs
+  `.gitissuez` takes effect for the one who shared it too; without a
+  view by its name in the file, yours is back, on a free tab if its own
+  is taken. Views the file pins take their tabs
   before those it leaves unpinned, and of two pinned to one key the later
   takes a free one; before, an earlier unpinned one could take a later
   one's tab and leave it out. A shared view's tab has its `⌂` after the

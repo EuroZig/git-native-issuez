@@ -5747,6 +5747,90 @@ test "views: sharing writes no key another view of .gitissuez pins; both show" {
     try testing.expectEqual(0, user_state.viewsOf(mem.state, "/repo/.git").len);
 }
 
+test "views: a copy waits while .gitissuez has the view, changed or not; pinned ones get theirs" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"x\"]\n\tkey = 5\n\tfilter = label:x\n" ++
+            "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    const arena = h.arena_state.allocator();
+    // A copy of a on 5, where x is pinned: x gets 5 all the same, each time.
+    _ = try custom_view.load(s, &.{.{ .name = "a", .key = 5, .filter = "label:a" }});
+    for (0..2) |_| {
+        h.app.loadTeamViews();
+        try h.draw();
+        try testing.expect(h.shows("5 x ⌂"));
+        try testing.expect(h.shows("8 a ⌂"));
+    }
+    // A teammate changes a: the file's, changed, shows; the copy waits.
+    const changed = "[view \"x\"]\n\tkey = 5\n\tfilter = label:x\n" ++
+        "[view \"a\"]\n\tkey = 8\n\tfilter = label:aa\n";
+    _ = try h.sim.writeRepoFile(arena, ".gitissuez", changed);
+    h.app.loadTeamViews();
+    try testing.expectEqualStrings("label:aa", s.views[custom_view.slotOf('8').?].?.filter);
+    try testing.expectEqual(@as(usize, 1), s.view_copies.items.len);
+}
+
+test "views: a copy is written on a key of its own, and back on a free one" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    const arena = h.arena_state.allocator();
+    _ = try custom_view.load(s, &.{.{ .name = "a", .key = 5, .filter = "label:a" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    // z saved on 5, the copy's key, while it waits.
+    try custom_view.save(s, 0, "z");
+    const saved = try custom_view.toSaved(s, arena);
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqual(@as(?u8, 5), saved[0].key);
+    try testing.expectEqual(@as(?u8, 6), saved[1].key);
+    // Read back, without a in the file: both there. The strings are the
+    // views', which load frees.
+    const back = try arena.dupe(custom_view.Saved, saved);
+    for (back) |*b| {
+        b.name = try arena.dupe(u8, b.name);
+        b.filter = try arena.dupe(u8, b.filter);
+    }
+    _ = try custom_view.load(s, back);
+    _ = try h.sim.writeRepoFile(arena, ".gitissuez", "");
+    h.app.loadTeamViews();
+    try testing.expectEqualStrings("z", s.views[0].?.name);
+    try testing.expectEqualStrings("a", s.views[1].?.name);
+}
+
+test "views: an edited shared view shared again: the copy by its name goes with it" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try custom_view.load(s, &.{.{ .name = "a", .key = 5, .filter = "label:a" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    // a on 8, its filter changed, saved there as yours, then shared.
+    try h.press('8', .{});
+    try h.press('/', .{});
+    try h.typeText("a");
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings("label:aa", s.search.text());
+    try custom_view.save(s, custom_view.slotOf('8').?, "a");
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view a is in .gitissuez: commit it to share it"));
+    try testing.expectEqual(@as(usize, 0), s.view_copies.items.len);
+    try testing.expect(s.views[0] == null);
+    try testing.expectEqual(custom_view.slotOf('8'), s.custom);
+    try testing.expectEqualStrings("label:aa", s.views[custom_view.slotOf('8').?].?.filter);
+    try testing.expect(std.mem.find(u8, h.sim.readFile(".gitissuez").?, "label:aa") != null);
+}
+
 test "views: one .gitissuez leaves unpinned takes no tab a later one pins" {
     const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
         .path = ".gitissuez",

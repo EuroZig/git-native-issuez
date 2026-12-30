@@ -1520,10 +1520,14 @@ fn runOk(
     return result.stdout;
 }
 
-/// Its end: after a hook's output, git's words.
+/// Its end: after a hook's output, git's words. Cut, from a line's start.
 fn keepStderr(gp: *GitProcess, stderr: []const u8) void {
-    const n: u16 = @intCast(@min(stderr.len, max_stderr_kept));
-    @memcpy(gp.last_stderr[0..n], stderr[stderr.len - n ..]);
+    var tail = stderr[stderr.len - @min(stderr.len, max_stderr_kept) ..];
+    if (tail.len < stderr.len) if (std.mem.findScalar(u8, tail, '\n')) |nl| {
+        if (nl + 1 < tail.len) tail = tail[nl + 1 ..];
+    };
+    const n: u16 = @intCast(tail.len);
+    @memcpy(gp.last_stderr[0..n], tail);
     gp.last_stderr_len = n;
 }
 
