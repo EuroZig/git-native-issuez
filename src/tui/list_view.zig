@@ -65,6 +65,8 @@ const Column = enum {
 
 const Layout = struct {
     widths: std.EnumArray(Column, u16),
+    /// The room each row's sub-issue count takes: the list's widest.
+    progress: u16 = 3,
 
     /// The title's least width: the Forge column yields to it.
     const title_min = 24;
@@ -200,7 +202,12 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
     }
 
     // Sized to the rows in view: after the scroll settles.
-    const lay = Layout.of(win.width, try forgeWidth(s, f.arena, l, body.height));
+    var lay = Layout.of(win.width, try forgeWidth(s, f.arena, l, body.height));
+    var most: u32 = 0;
+    for (l.rows) |r| if (snap.proj.progress(r.issue)) |p| {
+        most = @max(most, p.total);
+    };
+    lay.progress = ui.progressTextWidth(most);
     try drawHeader(f, head, lay, t.query);
 
     if (t.pane) |p| try f.hit(body, .{ .mpane = p });
@@ -478,11 +485,10 @@ fn drawRow(
                 // from row to row; the title before them.
                 var title = cell;
                 if (snap.proj.progress(i)) |p| {
-                    const t = ui.progressText(f, p);
                     const bar: u16 = if (cell.width >= 40) 5 else 0;
-                    const bw = ui.progressWidth(t, bar);
+                    const bw = ui.progressWidth(lay.progress, bar);
                     if (bw + 12 <= cell.width) {
-                        ui.progressBadge(cell, cell.width - bw, 0, bar, p, t, bg);
+                        ui.progressBadge(f, cell, cell.width - bw, 0, bar, lay.progress, p, bg);
                         title = cell.child(.{ .width = cell.width - bw - 1 });
                     }
                 }

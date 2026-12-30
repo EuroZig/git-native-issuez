@@ -6055,3 +6055,24 @@ test "open and done counts: in the filter bar, of what the filter holds" {
     try h.draw();
     try testing.expect(h.shows("2 open · 1 done"));
 }
+
+test "sub-issue counts line up, right-aligned, with the bars before them" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const small = try st.create(.{ .title = "Small" });
+    const big = try st.create(.{ .title = "Big" });
+    for (0..2) |_| _ = try st.create(.{ .title = "s", .parent = small.slice() });
+    for (0..12) |_| _ = try st.create(.{ .title = "b", .parent = big.slice() });
+    try h.draw();
+    for ([_]u21{ '1', '2' }) |view| {
+        try h.press(view, .{});
+        try h.draw();
+        // "0/2" padded to the width of "0/12": their last digits in one
+        // column, and so their bars.
+        const a = h.posOf("0/2").?;
+        const b = h.posOf("0/12").?;
+        try testing.expect(a.y != b.y);
+        try testing.expectEqual(a.x + 3, b.x + 4);
+    }
+}

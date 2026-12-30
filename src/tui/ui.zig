@@ -530,31 +530,35 @@ pub fn drawCounts(f: Frame, bar: Window, from: u16, end: u16, c: filter.Counts) 
     _ = text(bar, end - w, 0, t, .{ .fg = palette.muted, .bg = palette.panel_bg });
 }
 
-/// An issue's sub-issues, done of all (`2/5`), for `progressBadge`.
-pub fn progressText(f: Frame, p: issuez.projection.Progress) []const u8 {
-    return f.fmt("{d}/{d}", .{ p.closed, p.total });
+/// The widest `done/total` for totals up to `max_total`: the room every
+/// badge of a list or board takes for its count, so that they line up.
+pub fn progressTextWidth(max_total: u32) u16 {
+    const digits: u16 = std.math.log10_int(@max(max_total, 1)) + 1;
+    return 2 * digits + 1;
 }
 
-/// How wide `progressBadge` draws `t`, with a bar of `bar` cells.
-pub fn progressWidth(t: []const u8, bar: u16) u16 {
-    const tw: u16 = @intCast(@min(t.len, 32));
+/// How wide `progressBadge` draws, with a bar of `bar` cells and `tw` for
+/// the count.
+pub fn progressWidth(tw: u16, bar: u16) u16 {
     return if (bar == 0) tw else bar + 1 + tw;
 }
 
-/// Sub-issues at a glance: a bar of `bar` cells (none for 0), then `t`
-/// in bold, the accent's color while some are open, `ok`'s once all are
-/// done.
+/// Sub-issues at a glance: a bar of `bar` cells (none for 0), then
+/// `done/total` right-aligned in `tw` cells, in bold: the accent's color
+/// while some are open, `ok`'s once all are done.
 pub fn progressBadge(
+    f: Frame,
     win: Window,
     col: u16,
     row: u16,
     bar: u16,
+    tw: u16,
     p: issuez.projection.Progress,
-    t: []const u8,
     bg: vaxis.Color,
 ) void {
     if (bar > 0) progressBar(win, col, row, bar, p.closed, 0, p.total, bg);
-    const x = if (bar == 0) col else col + bar + 1;
+    const t = f.fmt("{d}/{d}", .{ p.closed, p.total });
+    const x = (if (bar == 0) col else col + bar + 1) + (tw -| @as(u16, @intCast(t.len)));
     const fg = if (p.closed >= p.total) palette.ok else palette.accent;
     _ = text(win, x, row, t, .{ .fg = fg, .bg = bg, .bold = true });
 }

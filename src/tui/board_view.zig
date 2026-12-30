@@ -36,6 +36,8 @@ pub const State = struct {
     first: u16 = 0,
     /// Cards that fit in a column.
     visible: u16 = 1,
+    /// The room each card's sub-issue count takes: the board's widest.
+    progress_width: u16 = 3,
 
     pub fn selectedIssue(b: *const State) ?u32 {
         if (b.column >= b.columns.len) return null;
@@ -64,6 +66,11 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     var q = s.currentQuery();
     q.tree = false;
     b.columns = try capped(f.arena, try filter.board(f.arena, snap.source(), q));
+    var most: u32 = 0;
+    for (b.columns) |c| for (c.cards) |i| if (snap.proj.progress(i)) |p| {
+        most = @max(most, p.total);
+    };
+    b.progress_width = ui.progressTextWidth(most);
     const ncols: u16 = @intCast(b.columns.len);
 
     // Keep the selection on its card.
@@ -323,11 +330,10 @@ fn drawCard(
     // forge IDs before them.
     var top = inner;
     if (snap.proj.progress(i)) |p| {
-        const t = ui.progressText(f, p);
         const bar: u16 = if (inner.width >= 28) 5 else 0;
-        const w = ui.progressWidth(t, bar);
+        const w = ui.progressWidth(s.board.progress_width, bar);
         if (w + 9 <= inner.width) {
-            ui.progressBadge(inner, inner.width - w, 0, bar, p, t, bg);
+            ui.progressBadge(f, inner, inner.width - w, 0, bar, s.board.progress_width, p, bg);
             top = inner.child(.{ .width = inner.width - w - 1 });
         }
     }
