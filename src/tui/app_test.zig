@@ -6031,3 +6031,27 @@ test "sub-issues done of all: at the right of the list's title, the board card's
     try h.draw();
     try testing.expectEqual(ui.palette.ok, h.cellOf("3/3").?.style.fg);
 }
+
+test "open and done counts: in the filter bar, of what the filter holds" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    _ = try st.create(.{ .title = "Alpha", .labels = &.{"ui"} });
+    _ = try st.create(.{ .title = "Beta" });
+    const gamma = try st.create(.{ .title = "Gamma", .labels = &.{"ui"} });
+    try st.setState(gamma.slice(), .closed, null);
+    try h.draw();
+    // On the filter bar's row, not the top bar's; done ones counted though
+    // the scope shows open ones.
+    try testing.expectEqual(h.posOf("Sort").?.y, h.posOf("2 open · 1 done").?.y);
+    try h.press('/', .{});
+    try h.typeText("label:ui");
+    try h.draw();
+    try testing.expect(h.shows("1 open · 1 done"));
+    try h.press(K.escape, .{});
+    try h.press(K.escape, .{});
+    // The board's filter is its own.
+    try h.press('2', .{});
+    try h.draw();
+    try testing.expect(h.shows("2 open · 1 done"));
+}

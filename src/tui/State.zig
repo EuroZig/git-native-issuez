@@ -914,14 +914,6 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         try l.button(f.fmt("{d} {s}", .{ n, t[1] }), .{ .tab = t[0] }, ui.buttonStyle(active));
         l.x += 1;
     }
-    // Counts.
-    var open: u32 = 0;
-    var done: u32 = 0;
-    for (s.snap.issues, 0..) |issue, i| {
-        if (issue.deleted) continue;
-        if (s.snap.isDone(@intCast(i))) done += 1 else open += 1;
-    }
-    const counts = f.fmt("{d} open · {d} done", .{ open, done });
     const badge = s.syncBadge(f);
     // Right side buttons.
     const buttons = [_]struct { []const u8, ui.Command }{
@@ -986,14 +978,6 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
     if (back_label) |t| try l.button(t, .{ .command = .back }, ui.buttonStyle(true));
     if (bar.width > right + l.x + 2) {
         var x = bar.width - right;
-        const cw = bar.gwidth(counts);
-        if (x > l.x + cw + 2) _ = ui.text(
-            bar,
-            x - cw - 2,
-            0,
-            counts,
-            .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg },
-        );
         x += try ui.button(f, bar, x, 0, badge.text, .{ .command = .sync_panel }, badge.style);
         x += 1;
         for (buttons) |b| {

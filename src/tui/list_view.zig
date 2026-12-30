@@ -123,6 +123,10 @@ pub fn drawFilterBar(s: *AppState, f: ui.Frame, bar: ui.Window, tree: bool) Allo
     if (q.then != null) {
         try l.button(if (q.then_reverse) "↑" else "↓", .then_reverse, ui.buttonStyle(false));
     }
+    // What the filter holds: in the milestone view, the focused pane's.
+    var cq = s.currentQuery();
+    if (s.view == .milestone) cq.milestone = s.milestone.paneScope(s.milestone.pane);
+    ui.drawCounts(f, bar, l.x, bar.width -| 1, filter.counts(s.snap.source(), cq));
     return l.x;
 }
 

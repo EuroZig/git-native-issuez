@@ -885,6 +885,24 @@ fn sort(snap: Source, items: []u32, q: Query) void {
 }
 
 /// The list's rows.
+pub const Counts = struct { open: u32 = 0, done: u32 = 0 };
+
+/// How many issues the query's text and milestone match, open and done,
+/// whatever its scope: what a view's filter holds, shown or not.
+pub fn counts(snap: Source, q: Query) Counts {
+    var parsed: Parsed = .{};
+    const terms = parseTerms(q.text, &parsed);
+    var all = q;
+    all.scope = .all;
+    var c: Counts = .{};
+    for (0..snap.proj.issues.len) |idx| {
+        const i: u32 = @intCast(idx);
+        if (!shown(snap, i, all, terms)) continue;
+        if (snap.proj.isDone(i)) c.done += 1 else c.open += 1;
+    }
+    return c;
+}
+
 pub fn rows(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const Row {
     var parsed: Parsed = .{};
     const terms = parseTerms(q.text, &parsed);
@@ -1358,13 +1376,13 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
             return;
         },
         .priority => {
-            var counts: [std.enums.values(Priority).len]u32 = @splat(0);
+            var by_priority: [std.enums.values(Priority).len]u32 = @splat(0);
             for (proj.issues) |issue| {
                 if (issue.deleted) continue;
                 const p = known(Priority, issue.field("Priority") orelse continue) orelse continue;
-                counts[@backingInt(p)] += 1;
+                by_priority[@backingInt(p)] += 1;
             }
-            for (std.enums.values(Priority), counts) |p, n| try o.add(@tagName(p), n, .{
+            for (std.enums.values(Priority), by_priority) |p, n| try o.add(@tagName(p), n, .{
                 .kind = .priority,
                 .text = try print(a, "priority:{t}", .{p}),
                 .count = n,
@@ -1701,6 +1719,24 @@ test "rows: milestone:= is the whole name, milestone: part of it" {
     try testing.expectEqual(@as(usize, 0), try count(a, src, "m:=\"2026\""));
     try testing.expectEqual(@as(usize, 1), try count(a, src, "m:\"2026\""));
     try testing.expectEqual(@as(usize, 1), try count(a, src, "-m:=v1.0"));
+}
+
+test "counts: open and done as the scopes' rows, whatever the query's scope" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    const src: Source = .{ .proj = &fx.proj };
+    for ([_][]const u8{ "", "m:v1", "-m:=v1.0", "label:bug", "nothing-has-this" }) |text| {
+        for ([_]Scope{ .open, .done, .all }) |scope| {
+            const c = counts(src, .{ .scope = scope, .text = text });
+            const open = try rows(a, src, .{ .scope = .open, .text = text });
+            const done = try rows(a, src, .{ .scope = .done, .text = text });
+            try testing.expectEqual(open.len, c.open);
+            try testing.expectEqual(done.len, c.done);
+        }
+    }
+    try testing.expect(counts(src, .{}).open + counts(src, .{}).done > 0);
 }
 
 test "complete: the cursor's term, in the middle; nothing to offer" {

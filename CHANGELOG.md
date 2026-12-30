@@ -108,6 +108,10 @@ typed.
   and at the top right of its card on the board, a short bar and `2/5` in
   bold, green once all are done. Before, `2/5` followed the title or the
   priority in grey.
+- TUI: `12 open · 30 done` counts what the view's filter holds, open and
+  done whichever the scope shows, at the right of the filter's bar (in a
+  milestone, the focused pane's); before, it counted every issue, in the
+  top bar. Library: `filter.counts`.
 - **Breaking for the library, the C API and Go:** a view of `.gitissuez`
   is typed, not strings (0384039). Library: `repo_config.View.shows`, a
   union of `list`, `board`, `timeline` and `milestones` with enums for

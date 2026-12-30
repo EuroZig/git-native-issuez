@@ -521,6 +521,15 @@ pub fn healthGlyph(h: issuez.schedule.Health) []const u8 {
     };
 }
 
+/// `12 open · 30 done`: what the view's filter holds, at the right of its
+/// bar, ending before `end`; nothing when it doesn't fit after `from`.
+pub fn drawCounts(f: Frame, bar: Window, from: u16, end: u16, c: filter.Counts) void {
+    const t = f.fmt("{d} open · {d} done", .{ c.open, c.done });
+    const w = bar.gwidth(t);
+    if (@as(u32, from) + 2 + w > end) return;
+    _ = text(bar, end - w, 0, t, .{ .fg = palette.muted, .bg = palette.panel_bg });
+}
+
 /// An issue's sub-issues, done of all (`2/5`), for `progressBadge`.
 pub fn progressText(f: Frame, p: issuez.projection.Progress) []const u8 {
     return f.fmt("{d}/{d}", .{ p.closed, p.total });

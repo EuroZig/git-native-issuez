@@ -823,14 +823,19 @@ fn drawBar(s: *AppState, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
     try l.button(f.fmt("Deps: {s}", .{t.deps.label()}), .{ .tl_command = .deps }, off);
     l.x += 1;
     try l.button(f.fmt("Group: {s}", .{t.grouping.label()}), .{ .tl_command = .grouping }, off);
+    var end = bar.width -| 1;
     if (!t.editing) {
         const label = "✎ E edit";
         const w = bar.gwidth(label) + 2;
         if (bar.width > l.x +| w +| 2) {
+            end = bar.width - w - 3;
+            const at = l.x;
             l.x = bar.width - w - 1;
             try l.button(label, .{ .tl_command = .edit }, ui.buttonStyle(true));
+            l.x = at;
         }
     }
+    ui.drawCounts(f, bar, l.x, end, filter.counts(s.snap.source(), s.currentQuery()));
 }
 
 const months = [_][]const u8{
