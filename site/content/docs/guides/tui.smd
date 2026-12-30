@@ -14,7 +14,10 @@ the keys, and the mouse works everywhere.
 [The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority](<$image.siteAsset('screens/list.png').size(1600, 397).alt('The list: issues with their labels, priority, workflow state, assignee and due date, sorted by priority')>)
 
 The list (`1`) is sortable and filterable, optionally as a tree of
-sub-issues. The filter takes words and `key:value` terms:
+sub-issues. An issue with sub-issues shows how many of them are done, of
+all, at the right of its title and at the top right of its card on the
+board: a short bar and `2/5`, green once all are done. The filter takes
+words and `key:value` terms:
 
 ```
 label:ui @ada p:high is:blocked -label:wontfix milestone:"v1.0 Launch"

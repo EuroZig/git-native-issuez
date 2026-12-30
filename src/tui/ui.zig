@@ -521,6 +521,35 @@ pub fn healthGlyph(h: issuez.schedule.Health) []const u8 {
     };
 }
 
+/// An issue's sub-issues, done of all (`2/5`), for `progressBadge`.
+pub fn progressText(f: Frame, p: issuez.projection.Progress) []const u8 {
+    return f.fmt("{d}/{d}", .{ p.closed, p.total });
+}
+
+/// How wide `progressBadge` draws `t`, with a bar of `bar` cells.
+pub fn progressWidth(t: []const u8, bar: u16) u16 {
+    const tw: u16 = @intCast(@min(t.len, 32));
+    return if (bar == 0) tw else bar + 1 + tw;
+}
+
+/// Sub-issues at a glance: a bar of `bar` cells (none for 0), then `t`
+/// in bold, the accent's color while some are open, `ok`'s once all are
+/// done.
+pub fn progressBadge(
+    win: Window,
+    col: u16,
+    row: u16,
+    bar: u16,
+    p: issuez.projection.Progress,
+    t: []const u8,
+    bg: vaxis.Color,
+) void {
+    if (bar > 0) progressBar(win, col, row, bar, p.closed, 0, p.total, bg);
+    const x = if (bar == 0) col else col + bar + 1;
+    const fg = if (p.closed >= p.total) palette.ok else palette.accent;
+    _ = text(win, x, row, t, .{ .fg = fg, .bg = bg, .bold = true });
+}
+
 const eighths = [_][]const u8{ "", "▏", "▎", "▍", "▌", "▋", "▊", "▉" };
 
 /// A bar of `width` cells: `done` of `total` solid, then `active` lighter,

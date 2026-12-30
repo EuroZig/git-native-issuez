@@ -470,7 +470,19 @@ fn drawRow(
                 .{ .fg = palette.medium, .bg = bg, .dim = dim },
             ),
             .title => {
-                var l: ui.Line = .{ .f = f, .win = cell };
+                // Sub-issues done of all, at the cell's right, in line
+                // from row to row; the title before them.
+                var title = cell;
+                if (snap.proj.progress(i)) |p| {
+                    const t = ui.progressText(f, p);
+                    const bar: u16 = if (cell.width >= 40) 5 else 0;
+                    const bw = ui.progressWidth(t, bar);
+                    if (bw + 12 <= cell.width) {
+                        ui.progressBadge(cell, cell.width - bw, 0, bar, p, t, bg);
+                        title = cell.child(.{ .width = cell.width - bw - 1 });
+                    }
+                }
+                var l: ui.Line = .{ .f = f, .win = title };
                 if (row.depth > 0) {
                     l.x = @intCast(@min(@as(u32, row.depth - 1) * 2, cell.width / 2));
                     l.text("└ ", .{ .fg = palette.faint, .bg = bg });
@@ -481,10 +493,6 @@ fn drawRow(
                     .bold = selected and look.focused and !dim,
                     .strikethrough = (done and issue.state == .closed) or issue.deleted,
                 });
-                if (snap.proj.progress(i)) |p| l.word(
-                    f.fmt("{d}/{d}", .{ p.closed, p.total }),
-                    .{ .fg = palette.muted, .bg = bg },
-                );
                 if (row.inherited) l.text(
                     "↳ inherited",
                     .{ .fg = palette.faint, .bg = bg, .italic = true },

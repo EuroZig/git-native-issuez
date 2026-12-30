@@ -5995,3 +5995,39 @@ test "filter completion: a milestone with a blank goes in whole, quoted, and fil
     try testing.expectEqual(@as(usize, 1), s.list.rows.len);
     try testing.expect(h.shows("Work"));
 }
+
+test "sub-issues done of all: at the right of the list's title, the board card's top right" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const st = &h.app.store;
+    const epic = try st.create(.{ .title = "Epic" });
+    const a = try st.create(.{ .title = "Part a", .parent = epic.slice() });
+    const b = try st.create(.{ .title = "Part b", .parent = epic.slice() });
+    _ = try st.create(.{ .title = "Part c", .parent = epic.slice() });
+    try st.setState(a.slice(), .closed, null);
+    try h.draw();
+
+    // The list: bold, in the accent's color while some are open, right of
+    // the title.
+    const in_list = h.posOf("1/3").?;
+    try testing.expectEqual(h.posOf("Epic").?.y, in_list.y);
+    try testing.expect(in_list.x > h.posOf("Epic").?.x + "Epic".len + 1);
+    const cell = h.cellOf("1/3").?;
+    try testing.expect(cell.style.bold);
+    try testing.expectEqual(ui.palette.accent, cell.style.fg);
+
+    // The board: on the card's first line, after its ID.
+    try h.press('2', .{});
+    try h.draw();
+    const short = issuez.format.uuid.shortId(epic.slice());
+    const on_card = h.posOf("1/3").?;
+    try testing.expectEqual(h.posOf(short).?.y, on_card.y);
+    try testing.expect(on_card.x > h.posOf(short).?.x + short.len);
+    try testing.expect(h.cellOf("1/3").?.style.bold);
+
+    // All done: in `ok`'s color.
+    try st.setState(b.slice(), .closed, null);
+    try st.setState(h.snap().issues[h.byTitle("Part c").?].id, .closed, null);
+    try h.draw();
+    try testing.expectEqual(ui.palette.ok, h.cellOf("3/3").?.style.fg);
+}

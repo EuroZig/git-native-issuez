@@ -103,6 +103,11 @@ typed.
 
 ### Changed
 
+- TUI: an issue with sub-issues shows how many are done, of all, at a
+  glance: at the right of its title in the list, in line from row to row,
+  and at the top right of its card on the board, a short bar and `2/5` in
+  bold, green once all are done. Before, `2/5` followed the title or the
+  priority in grey.
 - **Breaking for the library, the C API and Go:** a view of `.gitissuez`
   is typed, not strings (0384039). Library: `repo_config.View.shows`, a
   union of `list`, `board`, `timeline` and `milestones` with enums for

@@ -319,8 +319,19 @@ fn drawCard(
     while (y < win.height) : (y += 1) _ = ui.text(win, 0, y, if (selected) "┃" else "│", edge);
     const inner = win.child(.{ .x_off = 2, .width = win.width -| 3 });
 
-    // ID, priority, progress.
-    var l: ui.Line = .{ .f = f, .win = inner };
+    // Sub-issues done of all, at the top right; the ID, priority and
+    // forge IDs before them.
+    var top = inner;
+    if (snap.proj.progress(i)) |p| {
+        const t = ui.progressText(f, p);
+        const bar: u16 = if (inner.width >= 28) 5 else 0;
+        const w = ui.progressWidth(t, bar);
+        if (w + 9 <= inner.width) {
+            ui.progressBadge(inner, inner.width - w, 0, bar, p, t, bg);
+            top = inner.child(.{ .width = inner.width - w - 1 });
+        }
+    }
+    var l: ui.Line = .{ .f = f, .win = top };
     l.text(issuez.format.uuid.shortId(issue.id), .{ .fg = palette.id, .bg = bg });
     if (s.snap.remote.isQuarantined(issue.id)) {
         l.text("!", .{ .fg = palette.err, .bg = bg, .bold = true });
@@ -328,13 +339,10 @@ fn drawCard(
     l.x += 1;
     if (issue.field("Priority")) |p| l.word(p, .{ .fg = ui.priorityColor(p), .bg = bg });
     if (snap.proj.activelyBlocked(i)) l.word("blocked", .{ .fg = palette.err, .bg = bg });
-    if (snap.proj.progress(i)) |p| {
-        l.text(f.fmt("{d}/{d}", .{ p.closed, p.total }), .{ .fg = palette.muted, .bg = bg });
-    }
     // Its forge IDs, as far as they fit.
     for (try s.forgeIds(f.arena, i)) |id| {
         const t = f.fmt("{f}", .{id});
-        if (l.x + 1 + t.len > inner.width) break;
+        if (l.x + 1 + t.len > top.width) break;
         l.word(t, .{ .fg = palette.medium, .bg = bg });
     }
 
