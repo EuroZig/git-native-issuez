@@ -157,6 +157,11 @@ typed.
 
 ### Fixed
 
+- A push whose pre-push hook says a lot (one running a build, its lints
+  and tests) no longer fails with "git produced more output than allowed"
+  when the push itself went: git's error output is kept to its last
+  64 KiB instead, and an error message quotes its end, git's own words.
+  `git issue sync` failed so pushing the mirror states.
 - On Forgejo, an issue whose dependencies came in as blockers and that
   got children here among them (`git issue edit A --parent E`) made every
   sync fail with `answered 500 to …/issues/E/dependencies`: the mirror
