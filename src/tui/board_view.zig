@@ -62,7 +62,7 @@ pub const State = struct {
 pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     const b = &s.board;
     const snap = s.snap;
-    _ = try list_view.drawFilterBar(s, f, win.child(.{ .height = 1 }), false);
+    _ = try list_view.drawFilterBar(s, f, win.child(.{ .height = 1 }), false, 0);
     var q = s.currentQuery();
     q.tree = false;
     b.columns = try capped(f.arena, try filter.board(f.arena, snap.source(), q));

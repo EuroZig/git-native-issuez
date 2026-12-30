@@ -5655,13 +5655,16 @@ test "views: sharing again keeps the tab .gitissuez pins; yours moves there, sti
     try testing.expect(h.shows("9 bugs ⌂"));
 }
 
-test "views: yours, as .gitissuez has it but for the key, is a copy: the file's key wins" {
+test "views: yours, as .gitissuez has it but for the key, is a copy: hidden, kept, back later" {
     const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
         .path = ".gitissuez",
         .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n" ++
             "[view \"b\"]\n\tkey = 9\n\tfilter = label:b\n",
     }} });
     defer h.destroy();
+    var mem: MemoryStore = .{ .arena = .init(testing.allocator) };
+    defer mem.arena.deinit();
+    h.app.views_store = mem.store();
     const s = &h.app.state;
     // a: a copy on 5, left by sharing it before; b: yours, another filter.
     _ = try custom_view.load(s, &.{
@@ -5675,11 +5678,73 @@ test "views: yours, as .gitissuez has it but for the key, is a copy: the file's 
     // b differs: yours wins, and F says so.
     try testing.expect(h.shows("6 b"));
     try testing.expect(s.views[custom_view.slotOf('9').?] == null);
+    // The copy is kept: written with yours, on its key, and reading the
+    // file wrote nothing.
     const saved = try custom_view.toSaved(s, h.arena_state.allocator());
-    try testing.expectEqual(@as(usize, 1), saved.len);
-    try testing.expectEqualStrings("b", saved[0].name);
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqualStrings("a", saved[1].name);
+    try testing.expectEqual(@as(?u8, 5), saved[1].key);
+    try testing.expectEqual(0, user_state.viewsOf(mem.state, "/repo/.git").len);
     try h.press('F', .{});
     try testing.expect(h.shows("6 b  shared, but yours differs"));
+    try h.press(K.escape, .{});
+    // The file without a (another branch, the share undone): yours is back.
+    const without_a = "[view \"b\"]\n\tkey = 9\n";
+    _ = try h.sim.writeRepoFile(h.arena_state.allocator(), ".gitissuez", without_a);
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expectEqualStrings("a", s.views[0].?.name);
+    try testing.expect(!s.views[0].?.shared);
+    try testing.expect(h.shows("5 a"));
+}
+
+test "views: a copy whose key the file pins is taken: the file's takes the copy's place" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"bugs\"]\n\tkey = 5\n\tfilter = label:bug\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    _ = try custom_view.load(s, &.{
+        .{ .name = "other", .key = 5, .filter = "label:x" },
+        .{ .name = "bugs", .key = 6, .filter = "label:bug" },
+    });
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(h.shows("5 other"));
+    try testing.expect(h.shows("6 bugs ⌂"));
+    const saved = try custom_view.toSaved(s, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 2), saved.len);
+}
+
+test "views: sharing writes no key another view of .gitissuez pins; both show" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"x\"]\n\tkey = 5\n\tfilter = label:x\n",
+    }} });
+    defer h.destroy();
+    var mem: MemoryStore = .{ .arena = .init(testing.allocator) };
+    defer mem.arena.deinit();
+    h.app.views_store = mem.store();
+    const s = &h.app.state;
+    // Yours on 5: x, pinned there, waits.
+    _ = try custom_view.load(s, &.{.{ .name = "mine", .key = 5, .filter = "label:mine" }});
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(!h.shows("x ⌂"));
+    try h.press('5', .{});
+    try h.press('F', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("view mine is in .gitissuez: commit it to share it"));
+    const text = h.sim.readFile(".gitissuez").?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "key = 5"));
+    try h.press(K.escape, .{});
+    try h.draw();
+    // x on its key, mine on a free one, shown still; yours gone, written so.
+    try testing.expect(h.shows("5 x ⌂"));
+    try testing.expect(h.shows("6 mine ⌂"));
+    try testing.expectEqual(custom_view.slotOf('6'), s.custom);
+    try testing.expectEqual(0, user_state.viewsOf(mem.state, "/repo/.git").len);
 }
 
 test "views: one .gitissuez leaves unpinned takes no tab a later one pins" {

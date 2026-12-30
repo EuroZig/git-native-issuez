@@ -94,9 +94,16 @@ const Layout = struct {
 };
 
 /// The filter text, scope, tree and sort controls of the view's issue
-/// query, shared with the board and the milestone view. Returns the
-/// columns used.
-pub fn drawFilterBar(s: *AppState, f: ui.Frame, bar: ui.Window, tree: bool) Allocator.Error!u16 {
+/// query, shared with the board and the milestone view, and at the right
+/// what the filter holds, where `reserve` columns after the controls
+/// leave room. Returns the columns the controls use.
+pub fn drawFilterBar(
+    s: *AppState,
+    f: ui.Frame,
+    bar: ui.Window,
+    tree: bool,
+    reserve: u16,
+) Allocator.Error!u16 {
     const q = s.issueQuery();
     const box_w: u16 = @min(@max(bar.width / 3, 20), 48);
     const hint = "filter: words, label:x, @who, p:high, is:blocked";
@@ -128,12 +135,12 @@ pub fn drawFilterBar(s: *AppState, f: ui.Frame, bar: ui.Window, tree: bool) Allo
     // What the filter holds: in the milestone view, the focused pane's.
     var cq = s.currentQuery();
     if (s.view == .milestone) cq.milestone = s.milestone.paneScope(s.milestone.pane);
-    ui.drawCounts(f, bar, l.x, bar.width -| 1, filter.counts(s.snap.source(), cq));
+    ui.drawCounts(f, bar, l.x +| reserve, bar.width -| 1, filter.counts(s.snap.source(), cq));
     return l.x;
 }
 
 pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
-    _ = try drawFilterBar(s, f, win.child(.{ .height = 1 }), true);
+    _ = try drawFilterBar(s, f, win.child(.{ .height = 1 }), true, 0);
     const rows = try filter.rows(f.arena, s.snap.source(), s.currentQuery());
     try drawTable(
         s,
@@ -494,7 +501,7 @@ fn drawRow(
                 }
                 var l: ui.Line = .{ .f = f, .win = title };
                 if (row.depth > 0) {
-                    l.x = @intCast(@min(@as(u32, row.depth - 1) * 2, cell.width / 2));
+                    l.x = @intCast(@min(@as(u32, row.depth - 1) * 2, title.width / 2));
                     l.text("└ ", .{ .fg = palette.faint, .bg = bg });
                 }
                 l.word(issue.title, .{

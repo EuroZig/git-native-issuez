@@ -884,7 +884,6 @@ fn sort(snap: Source, items: []u32, q: Query) void {
     );
 }
 
-/// The list's rows.
 pub const Counts = struct { open: u32 = 0, done: u32 = 0 };
 
 /// How many issues the query's text and milestone match, open and done,
@@ -903,6 +902,7 @@ pub fn counts(snap: Source, q: Query) Counts {
     return c;
 }
 
+/// The list's rows.
 pub fn rows(arena: Allocator, snap: Source, q: Query) Allocator.Error![]const Row {
     var parsed: Parsed = .{};
     const terms = parseTerms(q.text, &parsed);

@@ -164,7 +164,11 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
     const data = try mf.Data.of(f.arena, &snap.proj, snap.milestones, s.today, s.utc_offset_s);
     const head_rows: u16 = try drawHeader(s, f, win, data);
     const bar = win.child(.{ .y_off = head_rows, .height = 1 });
-    const used = try list_view.drawFilterBar(s, f, bar, true);
+    // Room for the marks drawn after the panes: as wide as they can be.
+    const n = v.marks.items.len;
+    const marks = f.fmt("{d} marked, {d} hidden", .{ n, n });
+    const marks_w: u16 = if (n == 0) 0 else @intCast(2 + marks.len);
+    const used = try list_view.drawFilterBar(s, f, bar, true, marks_w);
     const body = win.child(.{ .y_off = head_rows + 1, .height = win.height -| (head_rows + 1) });
 
     // Drops go to the pane under the pointer.

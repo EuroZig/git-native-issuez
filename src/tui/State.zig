@@ -223,6 +223,8 @@ tl_query: filter.Query = default_tl_query,
 tl_search: TextArea = .init(false),
 /// The user's views, by key: 5 first, 0 last.
 views: [custom_view.max]?custom_view.View = @splat(null),
+/// Copies of the repository's views, hidden while those show; the gpa's.
+view_copies: std.ArrayList(custom_view.Copy) = .empty,
 /// The one shown, by slot: its filter and sort are in its default view's
 /// query, whose own wait in `stash`.
 custom: ?u8 = null,
