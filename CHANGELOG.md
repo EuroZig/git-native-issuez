@@ -23,11 +23,31 @@ versions may change the library API; the on-disk format only ever grows (see
   comments, timelines, reactions and links at once over HTTP: 398 issues
   on a Forgejo instance took 62 s instead of 277 s. Library:
   `Rest.prefetch`, `Http.getMany`.
-- `git issue sync` sends nothing as you, and so reads no token and asks
-  the forge nothing, when every issue is as the remote has it. Before,
-  each sync asked the forge who you are and read a record per issue: a
-  sync with nothing to do took 5.7 s instead of 2.2 s for 398 issues,
-  and said "not posting to … as you" every time.
+- `git issue sync` with nothing to do takes under a second, fit for a
+  pre-push hook: 0.8 to 1.0 s for 398 issues mirrored to a Forgejo
+  instance that is also `origin`, instead of 5.3 s (9.4 s before the
+  fetch and push fixes below).
+  - When a mirror's repository is the git remote's own, its API says
+    whether the remote's refs moved (`git/refs`, `git/matching-refs`),
+    over the connection the mirror uses anyway, in one round with the
+    run's first reads: unmoved, no fetch. A fetch costs most of a second
+    on such an instance, whose `git-upload-pack` is slow to start, over
+    SSH or HTTPS alike.
+  - The mirror states come with the issues' fetch, not in one of their
+    own, and are pushed only when they differ from the remote's.
+  - The fetch leaves submodules alone: in a repository with one, each
+    sync fetched it too, over a connection of its own.
+  - It sends nothing as you, and so reads no token and asks the forge
+    nothing, when every issue is as the remote has it. Before, it asked
+    the forge who you are and read a record per issue (398 `git
+    rev-parse`), and said "not posting to … as you" every time.
+  - The forge's account and repository are read once a run, not once per
+    phase, and the lookup of issues a lost create may have made only
+    when an issue has no copy there yet.
+  - The CLI reads git's config and refs once per command, and again only
+    after its own writes (`OpenOptions.cache_reads`), and loads the
+    issues once while they stay as they are: a sync ran some 70 git
+    commands, at about 7 ms each, now 24.
 
 ## [0.10.0] - 2026-12-30
 

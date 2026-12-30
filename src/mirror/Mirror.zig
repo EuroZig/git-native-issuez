@@ -90,6 +90,28 @@ pub const Options = struct {
 /// for writes that landed while it ran, and for clocks a little apart.
 pub const listing_overlap: i64 = 10 * 60;
 
+/// Since when a run lists the issues of the forge `r` with state `st`:
+/// what changed since its last listing, or null for every issue (the
+/// first run, `full`, or `full_every` gone by). `now` is the hub's clock.
+pub fn listingSince(st: *const state_mod.State, options: Options, now: i64, r: ic.Repository) ?i64 {
+    if (options.full or options.link or options.reject) return null;
+    if (st.listed == 0) return null;
+    const due = st.full == 0 or now - st.full >= options.full_every;
+    if (due and !options.incremental) return null;
+    // Its url spelled otherwise since (`Acme/App` for `acme/app`):
+    // records without the instance match it exactly, so every copy
+    // is looked at once and linked again by its marker.
+    if (!sameSpelling(st, r)) return null;
+    return st.listed - listing_overlap;
+}
+
+fn sameSpelling(st: *const state_mod.State, r: ic.Repository) bool {
+    var buf: [512]u8 = undefined;
+    const url = std.fmt.bufPrint(&buf, "{f}", .{r}) catch return false;
+    return std.mem.eql(u8, st.url, url) and
+        (st.host.len == 0 or std.mem.eql(u8, st.host, r.host));
+}
+
 /// An issue for `Options.only`.
 pub const Only = union(enum) {
     /// An issue here, by its full ID.
@@ -728,6 +750,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
             defer if (comptime ic.WriteBudget.countsRequests(F)) for (self.targets) |t| {
                 t.forge.setWriteBudget(null);
+            };
+            // The first reads on every forge at once: a run with nothing to
+            // do waits for the network once, not four times.
+            if (comptime @hasDecl(F, "prefetch")) if (options.only.len == 0) {
+                for (self.targets, 0..) |t, i| t.forge.prefetch(arena, &.{
+                    .repo, .user, .milestones, .{ .issues = sinceOf(&ctx, i) },
+                }) catch {};
             };
             // With dry_run: the milestone writes it would make (`planned`).
             try syncMilestones(&ctx);
@@ -2212,25 +2241,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// listing, or null for every issue (the first run, `full`, or
         /// `full_every` gone by).
         fn sinceOf(ctx: *const Ctx, i: usize) ?i64 {
-            const st = &ctx.states[i];
             // `only` lists nothing; its issues are read one by one.
             if (ctx.scope != null) return null;
-            if (ctx.options.full or ctx.options.link or ctx.options.reject) return null;
-            if (st.listed == 0) return null;
-            const due = st.full == 0 or ctx.now - st.full >= ctx.options.full_every;
-            if (due and !ctx.options.incremental) return null;
-            // Its url spelled otherwise since (`Acme/App` for `acme/app`):
-            // records without the instance match it exactly, so every copy
-            // is looked at once and linked again by its marker.
-            if (!sameSpelling(st, ctx.self.targets[i].forge.repository())) return null;
-            return st.listed - listing_overlap;
-        }
-
-        fn sameSpelling(st: *const state_mod.State, r: ic.Repository) bool {
-            var buf: [512]u8 = undefined;
-            const url = std.fmt.bufPrint(&buf, "{f}", .{r}) catch return false;
-            return std.mem.eql(u8, st.url, url) and
-                (st.host.len == 0 or std.mem.eql(u8, st.host, r.host));
+            const r = ctx.self.targets[i].forge.repository();
+            return listingSince(&ctx.states[i], ctx.options, ctx.now, r);
         }
 
         /// One issue there, as a listing would show it; none when it's
@@ -4259,7 +4273,7 @@ const Host = struct {
     fn mirror(h: *Host, arena: Allocator) !Result {
         const s = @import("../engine/sync.zig").Sync(GitSim).fromRepo(h.repo);
         _ = try s.merge(arena, "origin", .{});
-        _ = try state_mod.fetchStates(GitSim, arena, &h.sim, "origin");
+        _ = try state_mod.fetchStates(GitSim, arena, &h.sim, "origin", false);
         var m = Mirror(GitSim, FakeForge).init(h.repo, h.targets);
         return m.run(arena, .{});
     }

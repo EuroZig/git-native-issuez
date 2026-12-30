@@ -189,6 +189,11 @@ pub const RunFlags = struct {
     /// `git issue sync`: the remote it merges from before and pushes to
     /// after; the run syncs only the mirror states with it.
     caller_syncs: ?[]const u8 = null,
+    /// The caller's merge fetched the mirror states too (`state.fetchSpec`).
+    states_fetched: bool = false,
+    /// The forge the caller opened for one of the mirrors (`RemoteMirror`):
+    /// taken over, with what it read.
+    opened: ?*RemoteMirror = null,
     /// Print the result (text or JSON); else only `result` gets it.
     print: bool = true,
     result: ?*?issuez.mirror.run.Result = null,
@@ -351,6 +356,109 @@ fn repositoryOf(ctx: anytype, m: repo_config.Mirror) ?contract.Repository {
     };
 }
 
+/// A mirror whose repository is the git remote's own (a Forgejo or GitHub
+/// repository that is also `origin`), opened before the merge: its API
+/// says whether the remote's refs moved, and the run goes on with it.
+pub const RemoteMirror = struct {
+    index: usize,
+    conn: forge_mod.Connection,
+    /// `run` has it, and closes it.
+    taken: bool = false,
+
+    pub fn deinit(rm: *RemoteMirror) void {
+        if (!rm.taken) rm.conn.deinit();
+    }
+};
+
+/// The mirror among `mirrors` whose repository the remote's URL names,
+/// opened; null when none is, or it reads one by one (`gh`, `gt`).
+pub fn openRemoteMirror(
+    comptime B: type,
+    ctx: *context.Context(B),
+    backend: *B,
+    mirrors: []const repo_config.Mirror,
+    remote: []const u8,
+    transport: ?[]const u8,
+) ?RemoteMirror {
+    const arena = ctx.arena;
+    if (!issuez.backend.contract.isValidRemoteName(remote)) return null;
+    const there = (imp.cli.remoteRepo(arena, backend, remote) catch null) orelse return null;
+    for (mirrors, 0..) |m, i| {
+        const r = m.repository() catch continue;
+        if (!std.ascii.eqlIgnoreCase(r.host, there.host) or
+            !std.ascii.eqlIgnoreCase(r.owner, there.owner) or
+            !std.ascii.eqlIgnoreCase(r.name, there.name)) continue;
+        var conn = forge_mod.open(B, ctx, r, .{
+            .mirror = m.name,
+            .transport = transport,
+        }) orelse return null;
+        if (!conn.forge.readsAtOnce()) {
+            conn.deinit();
+            return null;
+        }
+        return .{ .index = i, .conn = conn };
+    }
+    return null;
+}
+
+/// Whether the remote has what this clone fetched from it last, by its
+/// forge's API: then the merge needs no fetch (and its connection, which
+/// is most of a sync with nothing to do). The mirror's first reads go in
+/// the same round. False when unsure.
+pub fn remoteUnchanged(
+    comptime B: type,
+    ctx: *context.Context(B),
+    backend: *B,
+    rm: *RemoteMirror,
+    remote: []const u8,
+    /// The run's, for its first listing's `since` (`run.listingSince`).
+    options: issuez.mirror.run.Options,
+    now: i64,
+) bool {
+    const arena = ctx.arena;
+    const forge = &rm.conn.forge;
+    const sync = issuez.sync;
+    const spaces = sync.fetched_namespaces;
+    // The refs of each, the repository, the account, the milestones, issues.
+    var reads: [spaces.len + 1 + 4]contract.Read = undefined;
+    var names: [spaces.len + 1][]const u8 = undefined;
+    for (spaces, 0..) |ns, k| names[k] = ns.refPrefix()["refs/".len .. ns.refPrefix().len - 1];
+    names[spaces.len] = "issuez-mirror";
+    for (names, 0..) |n, k| reads[k] = .{ .refs = n };
+    reads[names.len..][0..3].* = .{ .repo, .user, .milestones };
+    var n_reads = names.len + 3;
+    // The first page of issues, as the run will list them if the state
+    // here is the remote's.
+    const name = ctx.repo_config.?.mirrors[rm.index].name;
+    if (issuez.mirror.state.Store(B).init(backend, name)) |store_v| {
+        var store = store_v;
+        if (store.load(arena, null) catch null) |st| {
+            const r = forge.repository();
+            reads[n_reads] = .{ .issues = issuez.mirror.run.listingSince(&st, options, now, r) };
+            n_reads += 1;
+        }
+    } else |_| {}
+    forge.prefetch(arena, reads[0..n_reads]) catch return false;
+    for (names, 0..) |n, k| {
+        const mine = (if (k < spaces.len)
+            sync.recordRef(arena, remote, .seen, spaces[k], "")
+        else
+            issuez.mirror.state.asidePrefix(arena, remote)) catch return false;
+        const had = backend.listRefs(arena, mine) catch return false;
+        const there = forge.refs(arena, n) catch return false;
+        if (had.len != there.len) return false;
+        var by_name: std.StringHashMapUnmanaged([]const u8) = .empty;
+        for (there) |x| by_name.put(arena, x.name["refs/".len + n.len + 1 ..], x.sha) catch
+            return false;
+        for (had) |x| {
+            const sha = by_name.get(x.name[mine.len..]) orelse return false;
+            const hex = x.oid.hex();
+            if (!std.ascii.eqlIgnoreCase(sha, hex.slice())) return false;
+        }
+    }
+    return true;
+}
+
 pub fn run(
     comptime B: type,
     ctx: *context.Context(B),
@@ -374,7 +482,11 @@ pub fn run(
         (if (c.defaultMirror()) |d| d.name else null)
     else if (mirrors.len == 1) mirrors[0].name else null;
     for (mirrors, 0..) |m, i| {
-        conns[i] = forgeOf(B, ctx, m, flags.transport) orelse
+        const given = if (flags.opened) |o| o.index == i and !o.taken else false;
+        if (given) {
+            conns[i] = flags.opened.?.conn;
+            flags.opened.?.taken = true;
+        } else conns[i] = forgeOf(B, ctx, m, flags.transport) orelse
             return setupFailed(ctx, flags, m.name, error.InvalidProvider, "");
         opened += 1;
         forges[i] = conns[i].forge;
@@ -436,7 +548,8 @@ pub fn run(
                 return failed(B, ctx, "merging from", name, e);
         }
         if (!flags.dry_run or B == issuez.GitProcess) {
-            _ = issuez.mirror.state.fetchStates(B, arena, repo.backend, name) catch |e|
+            const fetched = flags.states_fetched and flags.caller_syncs != null;
+            _ = issuez.mirror.state.fetchStates(B, arena, repo.backend, name, fetched) catch |e|
                 return failed(B, ctx, "fetching the mirror states from", name, e);
         }
     }

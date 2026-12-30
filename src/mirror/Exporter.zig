@@ -255,6 +255,8 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             held_create: bool = false,
             /// `holdsClose`'s, made on its first call.
             held_closes: ?std.StringHashMapUnmanaged(void) = null,
+            /// `madeBeforeOnce`'s.
+            made_before: ?std.StringHashMapUnmanaged(ic.Issue) = null,
             /// Catalog milestones' names by ID: an issue linked to one has
             /// its name now, renamed or not; one paired there, the title
             /// it has there (`v2 (2)` for a second `v2`, milestones.zig).
@@ -356,15 +358,19 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 }
             }
 
-            fn exportIssue(
-                ctx: *Run,
-                issue: HubIssue,
-                made_before: std.StringHashMapUnmanaged(ic.Issue),
-            ) Error!?Done {
+            /// `madeBefore`, read when an issue with no copy there first
+            /// needs it: a run that makes none asks the forge nothing.
+            fn madeBeforeOnce(ctx: *Run) Error!std.StringHashMapUnmanaged(ic.Issue) {
+                if (ctx.made_before == null) ctx.made_before = try ctx.madeBefore();
+                return ctx.made_before.?;
+            }
+
+            fn exportIssue(ctx: *Run, issue: HubIssue) Error!?Done {
                 if (issue.has_local_only) return null;
                 const number = ctx.numberOf(issue) orelse {
                     if (issue.deleted) return null;
-                    if (made_before.get(issue.id)) |m| return try ctx.adopt(issue, m);
+                    const made = try ctx.madeBeforeOnce();
+                    if (made.get(issue.id)) |m| return try ctx.adopt(issue, m);
                     if (ctx.state.pendingFor(issue.id)) |p| {
                         // A create whose response was lost. `madeBefore`
                         // searched its account's issues for the marker: not
@@ -1445,7 +1451,6 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 try ctx.milestone_names.put(arena, m.id, there);
             }
             std.mem.sort(HubIssue, issues, {}, byCreated);
-            const made_before = try ctx.madeBefore();
             var push: ?bool = null;
             // 403s in a row, with no write between.
             var forbidden_row: u32 = 0;
@@ -1453,7 +1458,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 if (options.progress) |p| p.call(p.context, n, issues.len);
                 if (options.only) |only| if (!only.contains(issue.id)) continue;
                 if (options.hold) |hold| if (hold.contains(issue.id)) continue;
-                const d = ctx.exportIssue(issue, made_before) catch |err| {
+                const d = ctx.exportIssue(issue) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     // Deleted or transferred there since the last full
                     // listing, which is what sees it: the next run lists all.

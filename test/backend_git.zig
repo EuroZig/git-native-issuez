@@ -279,6 +279,60 @@ test "cat-file session" {
     try runGit(gpa, &repo.env, repo.path, &.{ "git", "fsck", "--strict", "--no-dangling" });
 }
 
+test "cached reads: config and refs read once, again after this backend's own writes" {
+    const gpa = testing.allocator;
+    var repo = try Repo.init(gpa, &.{});
+    defer repo.deinit(gpa);
+    var git = try GitProcess.open(io, gpa, .{
+        .path = repo.path,
+        .environ_map = &repo.env,
+        .cache_reads = true,
+    });
+    defer git.close();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const c1 = try git.writeObject(.commit, try commitBytes(arena, .sha1, &.{}, "one\n"));
+    const a = "refs/issues/a7f3b2c1-4e5d-4a8b-9c1e-2f3a4b5c6d7e";
+    const b = "refs/issues/b8e4c3d2-5f6e-4b9c-8d2f-3a4b5c6d7e8f";
+    try testing.expectEqual(@as(usize, 0), (try git.listRefs(arena, "refs/issues/")).len);
+    const before = git.readGeneration().?;
+    // Another process's write isn't seen until this backend writes.
+    const c1_hex = c1.hex();
+    try runGit(gpa, &repo.env, repo.path, &.{ "git", "update-ref", a, c1_hex.slice() });
+    try testing.expectEqual(@as(usize, 0), (try git.listRefs(arena, "refs/issues/")).len);
+    try git.updateRefs(&.{.{ .name = b, .op = .{ .create = c1 } }});
+    try testing.expect(git.readGeneration().? != before);
+    try testing.expectEqual(@as(usize, 2), (try git.listRefs(arena, "refs/issues/")).len);
+    // for-each-ref's patterns: the ref, or those under it up to a slash.
+    try testing.expectEqual(@as(usize, 2), (try git.listRefs(arena, "refs/issues")).len);
+    try testing.expectEqual(@as(usize, 0), (try git.listRefs(arena, "refs/issue")).len);
+    try testing.expectEqual(@as(usize, 1), (try git.listRefs(arena, a)).len);
+
+    try testing.expect(try git.configGet(arena, "issue.remote") == null);
+    try runGit(gpa, &repo.env, repo.path, &.{ "git", "config", "issue.remote", "origin" });
+    try testing.expect(try git.configGet(arena, "issue.remote") == null);
+    try git.configAdd("remote.Up.url", "u1");
+    try git.configAdd("remote.Up.url", "u2");
+    try testing.expectEqualStrings("origin", (try git.configGet(arena, "issue.remote")).?);
+    // Section and name in any case, the subsection as written; the last.
+    try testing.expectEqualStrings("origin", (try git.configGet(arena, "Issue.REMOTE")).?);
+    try testing.expectEqualStrings("u2", (try git.configGet(arena, "remote.Up.url")).?);
+    try testing.expect(try git.configGet(arena, "remote.up.url") == null);
+    const all = try git.configGetAll(arena, "remote.Up.URL");
+    try testing.expectEqual(@as(usize, 2), all.len);
+    try testing.expectEqualStrings("u1", all[0]);
+    try git.configUnsetValue("remote.Up.url", "u2");
+    try testing.expectEqualStrings("u1", (try git.configGet(arena, "remote.Up.url")).?);
+
+    // The identity once; its time as git's (fixed here by GIT_*_DATE).
+    const one = try git.identity(arena);
+    const two = try git.identity(arena);
+    try testing.expectEqualStrings(one.author.email, two.author.email);
+    try testing.expectEqual(one.committer.time, two.committer.time);
+}
+
 test "ref transactions" {
     const gpa = testing.allocator;
     var repo = try Repo.init(gpa, &.{});

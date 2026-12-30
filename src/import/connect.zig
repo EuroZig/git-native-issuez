@@ -50,6 +50,10 @@ pub const Transport = union(enum) {
         }
     }
 
+    pub fn concurrent(self: Transport) bool {
+        return self == .http;
+    }
+
     pub fn send(
         self: Transport,
         arena: Allocator,

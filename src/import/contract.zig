@@ -487,7 +487,18 @@ pub const Read = union(enum) {
     reactions: struct { number: u64, comment: ?u64 = null },
     blocked_by: u64,
     children: u64,
+    /// A run's first reads: the repository, the account, the milestones,
+    /// and the first page of issues (all of them, or updated since).
+    repo,
+    user,
+    milestones,
+    issues: ?i64,
+    /// The repository's git refs under `refs/<ns>/` (`Rest.refs`).
+    refs: []const u8,
 };
+
+/// A git ref as the forge's API lists it.
+pub const GitRef = struct { name: []const u8, sha: []const u8 };
 
 /// A reaction: `+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`,
 /// `rocket`, `eyes` (both forges' names).

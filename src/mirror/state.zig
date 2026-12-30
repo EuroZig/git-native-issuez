@@ -1108,7 +1108,8 @@ fn setRef(comptime B: type, backend: *B, name: []const u8, old: ?Oid, new: Oid) 
 }
 
 /// Where `fetchAside` puts the remote's states.
-fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
+/// Where the remote's states are fetched to.
+pub fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
     const sync = @import("../engine/sync.zig");
     const named = contract_b.isValidRemoteName(remote);
     const key = if (named) remote else try sync.remoteKey(arena, remote);
@@ -1116,17 +1117,32 @@ fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
 }
 
 fn fetchAside(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) ![]const u8 {
+    try backend.fetch(arena, remote, &.{try fetchSpec(arena, remote)}, .{ .prune = true });
+    return asidePrefix(arena, remote);
+}
+
+/// The refspec that fetches the remote's states aside: for a fetch that
+/// brings them with the issues (`fetchStates`' `fetched`).
+pub fn fetchSpec(arena: Allocator, remote: []const u8) ![]const u8 {
     const aside = try asidePrefix(arena, remote);
-    const spec = try std.fmt.allocPrint(arena, "+{s}*:{s}*", .{ ref_prefix, aside });
-    try backend.fetch(arena, remote, &.{spec}, .{ .prune = true });
-    return aside;
+    return std.fmt.allocPrint(arena, "+{s}*:{s}*", .{ ref_prefix, aside });
 }
 
 /// The remote's mirror states, before a run and after its issues are
 /// merged: fetched aside, and taken where they are ahead of ours. Where
-/// another host ran meanwhile, both are brought `together`.
-pub fn fetchStates(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) !usize {
-    const aside = try fetchAside(B, arena, backend, remote);
+/// another host ran meanwhile, both are brought `together`. `fetched`:
+/// the issues' fetch brought them aside already (`fetchSpec`).
+pub fn fetchStates(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    remote: []const u8,
+    fetched: bool,
+) !usize {
+    const aside = if (fetched)
+        try asidePrefix(arena, remote)
+    else
+        try fetchAside(B, arena, backend, remote);
     var taken: usize = 0;
     for (try backend.listRefs(arena, aside)) |e| {
         const local = try std.fmt.allocPrint(arena, "{s}{s}", .{ ref_prefix, e.name[aside.len..] });
@@ -1156,10 +1172,15 @@ pub fn pushStates(
     names: []const []const u8,
 ) ![]const []const u8 {
     var specs: std.ArrayList([]const u8) = .empty;
+    const seen = try asidePrefix(arena, remote);
     for (names) |n| {
         // A mirror whose first run hasn't got far has no state yet.
         const ref = try std.fmt.allocPrint(arena, "{s}{s}", .{ ref_prefix, n });
-        if (try backend.resolveRef(ref) == null) continue;
+        const ours = (try backend.resolveRef(ref)) orelse continue;
+        // As the remote had it when fetched: nothing to push (a push
+        // costs a connection, and runs the hooks).
+        const at = try std.fmt.allocPrint(arena, "{s}{s}", .{ seen, n });
+        if (try backend.resolveRef(at)) |t| if (t.eql(ours)) continue;
         try specs.append(arena, try std.fmt.allocPrint(arena, "{s}:{s}", .{ ref, ref }));
     }
     var tries: usize = 1;

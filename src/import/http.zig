@@ -157,8 +157,10 @@ pub const Http = struct {
         std.debug.assert(targets.len == out.len);
         @memset(out, null);
         var batch: Batch = .{ .self = self, .arena = arena, .targets = targets, .out = out };
-        var workers: [concurrency]?Io.Future(void) = @splat(null);
-        for (workers[0..@min(concurrency, targets.len)]) |*w| {
+        var workers: [first_round]?Io.Future(void) = @splat(null);
+        // A run's first handful all at once; a listing's thousand by eight.
+        const n = if (targets.len <= first_round) targets.len else concurrency;
+        for (workers[0..n]) |*w| {
             w.* = self.io.concurrent(Batch.work, .{&batch}) catch break;
         }
         for (&workers) |*w| if (w.*) |*f| f.await(self.io);
@@ -168,6 +170,8 @@ pub const Http = struct {
 
     /// Reads `getMany` has going at once.
     pub const concurrency = 8;
+    /// Up to this many go at once, all of them.
+    const first_round = 10;
 
     const Batch = struct {
         self: *Http,
@@ -892,7 +896,7 @@ test "prefetch: reads at once, each taken once; a write reads its issue again" {
         .{ .blocked_by = 1 },
         .{ .blocked_by = 2 },
         .{ .blocked_by = 3 },
-        .{ .blocked_by = 4 }, // not found: read again, and said so then
+        .{ .blocked_by = 4 }, // not found: kept, the same answer twice
         .{ .reactions = .{ .number = 1 } },
         .{ .reactions = .{ .number = 1, .comment = 7 } },
     });
@@ -904,10 +908,10 @@ test "prefetch: reads at once, each taken once; a write reads its issue again" {
     try testing.expectEqual(@as(usize, 0), (try src.reactions(arena, 1, 7)).len);
     try testing.expectEqual(@as(usize, 6), server.seen.items.len);
     try testing.expectEqual(@as(usize, 0), (try src.blockedBy(arena, 4)).len);
-    try testing.expectEqual(@as(usize, 7), server.seen.items.len);
+    try testing.expectEqual(@as(usize, 6), server.seen.items.len);
     // Taken once: a second read asks the forge.
     _ = try src.blockedBy(arena, 1);
-    try testing.expectEqual(@as(usize, 8), server.seen.items.len);
+    try testing.expectEqual(@as(usize, 7), server.seen.items.len);
     // A write drops what was read of its issue before it, and only that.
     try src.prefetch(arena, &.{ .{ .blocked_by = 2 }, .{ .blocked_by = 3 } });
     try src.link(arena, .{ .kind = .blocked_by, .number = 3, .other = 9 }, true);

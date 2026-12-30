@@ -369,15 +369,39 @@ fn syncWith(
     else
         r;
     var delivery: ?issuez.sync.DeliveryCheck = null;
+    var remote_mirror: ?cmd_mirror.RemoteMirror = null;
+    defer if (remote_mirror) |*rm| rm.deinit();
     if (r) |name| {
         if (!f.dry_run) {
             if (cmd_send.checker(B, ctx, repo.backend, name, as_me != null)) |c|
                 delivery = c.delivery();
         }
+        // A mirror of the remote's own repository says whether its refs
+        // moved: unmoved, no fetch (a connection that is most of a sync
+        // with nothing to do).
+        if (!f.dry_run and mirrors.len > 0 and remote_mirror == null)
+            remote_mirror =
+                cmd_mirror.openRemoteMirror(B, ctx, repo.backend, mirrors, name, f.transport);
+        const unmoved = if (remote_mirror) |*rm| cmd_mirror.remoteUnchanged(
+            B,
+            ctx,
+            repo.backend,
+            rm,
+            target.?,
+            .{ .full = f.full, .incremental = f.incremental },
+            if (repo.identity(arena, null)) |id| id.committer.time else |_| 0,
+        ) else false;
+        // The mirror states with the issues: one connection, not two.
+        const states: []const []const u8 = if (mirrors.len == 0) &.{} else arena.dupe(
+            []const u8,
+            &.{issuez.mirror.state.fetchSpec(arena, target.?) catch return common.oom(ctx.err)},
+        ) catch return common.oom(ctx.err);
         const report = s.merge(arena, target.?, .{
+            .fetch = !unmoved,
             .check = f.dry_run and B != issuez.GitProcess,
             .delivery = delivery,
             .progress = ctx.sync_progress,
+            .also_fetch = states,
         }) catch |e| {
             code = syncError(B, ctx, e, name);
             return code;
@@ -426,6 +450,8 @@ fn syncWith(
             .transport = f.transport,
             .remote = r != null,
             .caller_syncs = target,
+            .states_fetched = r != null and mirrors.len > 0,
+            .opened = if (remote_mirror) |*rm| rm else null,
             .print = !f.json,
             .result = &rep.result,
         },

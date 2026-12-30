@@ -40,7 +40,11 @@ pub fn main(init: std.process.Init) u8 {
 
     // Opened up front. Commands that need a repository report a failure.
     var git = if (dispatch.usesRepository(args[0], rest))
-        GitProcess.open(io, init.gpa, .{ .path = ".", .environ_map = init.environ_map })
+        GitProcess.open(io, init.gpa, .{
+            .path = ".",
+            .environ_map = init.environ_map,
+            .cache_reads = true,
+        })
     else
         error.NotARepository;
     defer if (git) |*g| g.close() else |_| {};

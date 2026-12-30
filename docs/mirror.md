@@ -240,6 +240,13 @@ changed, while a scheduled one in CI lists every issue (a mirror's first
 run lists them all the same). After two hosts ran at once, such a run
 lists what changed since the earlier of their two listings.
 
+A sync whose git remote is one mirror's own repository (a Forgejo
+instance that is also `origin`) asks that forge's API whether the
+remote's issue refs and mirror states moved, together with the run's
+first reads, and fetches only when they did: a sync with nothing to do
+takes under a second. Over `gh` or `gt`, or with any other remote, it
+fetches as before.
+
 A listing of every issue reads each one's comments, timeline, reactions
 and links (Forgejo has no counts of them to skip by): over HTTP, eight
 of these reads go at once, so a few hundred issues take about a minute
