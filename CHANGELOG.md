@@ -108,6 +108,13 @@ typed.
   and at the top right of its card on the board, a short bar and `2/5` in
   bold, green once all are done. Before, `2/5` followed the title or the
   priority in grey.
+- TUI: sharing a view (`F`, `⏎`) moves it into `.gitissuez`: yours goes,
+  and the file's shows on the `key` the file pins, else on your tab, now
+  written as its `key`. Yours, as the file has it but for its key, is a
+  copy: it goes, so a `key` set in `.gitissuez` takes effect for the one
+  who shared it too. Views the file pins take their tabs before those it
+  leaves unpinned; before, an earlier unpinned one could take a later
+  one's tab and leave it out.
 - TUI: `12 open · 30 done` counts what the view's filter holds, open and
   done whichever the scope shows, at the right of the filter's bar (in a
   milestone, the focused pane's); before, it counted every issue, in the

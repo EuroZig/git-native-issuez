@@ -125,7 +125,11 @@ only where it differs from that view's defaults the rest.
 | `tree` | sub-issues under their parents (the timeline's default) | not there |
 
 `key` (a digit, `5` to `9` or `0`) pins its tab;
-without one it takes a free tab. A value that isn't one of these is
+without one it takes a free tab, after the pinned ones have theirs. A
+view of your own by the same name hides the file's, and one on a key the
+file pins keeps it, unless it is the file's view but for its key: such a
+copy (left by sharing it from an older version) goes, and the file's
+shows on its key. A value that isn't one of these is
 reported, and the default used; a view whose `view` is another one is
 left out. A `filter` with a term that can match nothing (`is:late`,
 `p:hgih`) is reported and kept. By hand, a filter with double quotes goes
@@ -134,8 +138,9 @@ in quotes itself, each of its own escaped, as in any git config file:
 and `Launch` is a word of its own. A backslash the filter has doubles the
 same way: the filter `m:="Say \"hi\""` is
 `filter = "m:=\"Say \\\"hi\\\"\""`. In the terminal UI, `F` lists the
-views: `⏎` on one of yours writes it here, escaped so (without your tab,
-keeping a `key` the file has), `d` removes one from the file.
+views: `⏎` on one of yours moves it here, escaped so: the file's view
+takes the place of yours, on the `key` the file has, else on your tab,
+written as its `key`. `d` removes one from the file.
 
 Anything else is reported and ignored. The file is repository content:
 it can't run anything, can't hold tokens, and can't name programs.

@@ -5592,23 +5592,23 @@ test "views: F shares yours in .gitissuez, updates it and takes it out again" {
     try testing.expect(h.shows("mine isn't in .gitissuez"));
     try h.press(K.enter, .{});
     try testing.expect(h.shows("view mine is in .gitissuez: commit it to share it"));
-    try testing.expect(h.shows("5 mine  shared  board"));
+    // Moved: the file has it, on its tab here; yours on 5 is gone, and your
+    // other one by that name hides the file's.
+    try testing.expect(s.views[0] == null);
+    try testing.expect(!h.shows("5 mine"));
     try testing.expect(h.shows("6 mine  shared, but yours differs"));
     const team = "# ours\n[view \"team\"]\n\tkey = 7\n\tfilter = label:bug\n";
-    const shared = team ++ "\n[view \"mine\"]\n\tview = board\n\tfilter = label:ui\n";
-    try testing.expectEqualStrings(shared, h.sim.readFile(".gitissuez").?);
-    // Again: nothing to write.
-    try h.press(K.enter, .{});
-    try testing.expect(h.shows("mine is in .gitissuez as you have it"));
+    const shared = team ++ "\n[view \"mine\"]\n\tview = board\n\tkey = 5\n" ++
+        "\tfilter = label:ui\n";
     try testing.expectEqualStrings(shared, h.sim.readFile(".gitissuez").?);
     // d takes it out, asked; yours stays.
+    s.modal.?.mirror_setup.select(.{ .view = .{ .name = "mine", .slot = 1 } });
     try h.press('d', .{});
     try testing.expect(h.shows("Remove the view mine from .gitissuez?"));
-    try testing.expect(h.shows("Yours stays, on 5."));
+    try testing.expect(h.shows("Yours stays, on 6."));
     s.modal.?.confirm.selected = 1;
     try h.press(K.enter, .{});
     try testing.expect(h.shows("removed the view mine from .gitissuez"));
-    try testing.expectEqual(@as(?u8, 0), s.custom);
     try testing.expect(std.mem.find(u8, h.sim.readFile(".gitissuez").?, "mine") == null);
     try h.press(K.escape, .{});
 
@@ -5625,7 +5625,7 @@ test "views: F shares yours in .gitissuez, updates it and takes it out again" {
     try testing.expect(s.views[custom_view.slotOf('7').?] == null);
 }
 
-test "views: sharing again keeps the tab .gitissuez pins; yours deleted, the shared one shows" {
+test "views: sharing again keeps the tab .gitissuez pins; yours moves there, still shown" {
     const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
         .path = ".gitissuez",
         .data = "[view \"bugs\"]\n\tkey = 9\n\tfilter = label:bug\n",
@@ -5639,18 +5639,60 @@ test "views: sharing again keeps the tab .gitissuez pins; yours deleted, the sha
     try h.press('F', .{});
     try testing.expect(h.shows("5 bugs  shared, but yours differs"));
     try h.press(K.enter, .{});
-    try testing.expect(h.shows("5 bugs  shared  list"));
     const text = h.sim.readFile(".gitissuez").?;
     try testing.expect(std.mem.find(u8, text, "key = 9") != null);
     try testing.expect(std.mem.find(u8, text, "filter = label:crash") != null);
     try testing.expect(std.mem.find(u8, text, "label:bug") == null);
-    try h.press(K.escape, .{});
-    try h.press('X', .{});
-    try testing.expect(!h.shows("Share in .gitissuez"));
-    try h.press('D', .{});
+    // Yours is gone, the file's on 9 and shown; the state file has none.
+    try testing.expect(h.shows("⌂ bugs  shared"));
     try testing.expect(s.views[0] == null);
+    try testing.expectEqual(custom_view.slotOf('9'), s.custom);
+    try testing.expectEqualStrings("label:crash", s.search.text());
+    const saved = try custom_view.toSaved(s, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 0), saved.len);
+    try h.press(K.escape, .{});
     try h.draw();
     try testing.expect(h.shows("9 ⌂ bugs"));
+}
+
+test "views: yours, as .gitissuez has it but for the key, is a copy: the file's key wins" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"a\"]\n\tkey = 8\n\tfilter = label:a\n" ++
+            "[view \"b\"]\n\tkey = 9\n\tfilter = label:b\n",
+    }} });
+    defer h.destroy();
+    const s = &h.app.state;
+    // a: a copy on 5, left by sharing it before; b: yours, another filter.
+    _ = try custom_view.load(s, &.{
+        .{ .name = "a", .key = 5, .filter = "label:a" },
+        .{ .name = "b", .key = 6, .filter = "label:mine" },
+    });
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(s.views[0] == null);
+    try testing.expect(h.shows("8 ⌂ a"));
+    // b differs: yours wins, and F says so.
+    try testing.expect(h.shows("6 b"));
+    try testing.expect(s.views[custom_view.slotOf('9').?] == null);
+    const saved = try custom_view.toSaved(s, h.arena_state.allocator());
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqualStrings("b", saved[0].name);
+    try h.press('F', .{});
+    try testing.expect(h.shows("6 b  shared, but yours differs"));
+}
+
+test "views: one .gitissuez leaves unpinned takes no tab a later one pins" {
+    const h = try Harness.createWorld(.{ .clones = &.{.{ .name = "local" }}, .files = &.{.{
+        .path = ".gitissuez",
+        .data = "[view \"loose\"]\n\tfilter = label:a\n" ++
+            "[view \"pinned\"]\n\tkey = 5\n\tfilter = label:b\n",
+    }} });
+    defer h.destroy();
+    h.app.loadTeamViews();
+    try h.draw();
+    try testing.expect(h.shows("5 ⌂ pinned"));
+    try testing.expect(h.shows("6 ⌂ loose"));
 }
 
 test "views: a shared one stays shown when .gitissuez is read again, while it is there" {

@@ -230,11 +230,29 @@ pub fn load(s: *AppState, saved: []const Saved) Allocator.Error!usize {
     return count(s);
 }
 
+pub const Loaded = struct {
+    /// The repository's views placed.
+    added: usize = 0,
+    /// The user's own that were copies of one, but for the key: gone, the
+    /// state file to be written without them.
+    dropped: usize = 0,
+};
+
 /// The repository's views, in place of those there were, on the keys
 /// the user's own leave free; a view of theirs with the same name hides
-/// one. The one shown stays shown, its filter and sort as they are, while
-/// it is still there, on another key too. How many there are now.
-pub fn loadShared(s: *AppState, team: []const RepoView) Allocator.Error!usize {
+/// one, unless it is the same view on another key: a copy, left by
+/// sharing it, which goes. Views the file pins come first, so one it
+/// leaves unpinned takes no key another names. The one shown stays shown, its filter and
+/// sort as they are, while it is still there, on another key too.
+pub fn loadShared(s: *AppState, team: []const RepoView) Allocator.Error!Loaded {
+    var out: Loaded = .{};
+    for (&s.views) |*slot| if (slot.*) |*v| if (!v.shared) for (team) |r| {
+        if (!std.mem.eql(u8, v.name, r.name) or !v.toRepo().shows.eql(r.shows)) continue;
+        // Gone below as a shared one: shown, the file's stays shown.
+        v.shared = true;
+        out.dropped += 1;
+        break;
+    };
     var was: ?View = null;
     for (&s.views, 0..) |*slot, n| if (slot.*) |*v| if (v.shared) {
         if (s.custom == @as(u8, @intCast(n))) was = v.* else v.deinit(s.gpa);
@@ -250,23 +268,22 @@ pub fn loadShared(s: *AppState, team: []const RepoView) Allocator.Error!usize {
         } else leave(s);
         w.deinit(s.gpa);
     };
-    var added: usize = 0;
-    for (team) |r| {
+    for ([_]bool{ true, false }) |pinned| for (team) |r| {
+        if ((r.key != null) != pinned) continue;
         const taken = for (s.views) |maybe| {
             const v = maybe orelse continue;
             if (std.mem.eql(u8, v.name, r.name)) break true;
         } else false;
         if (taken) continue;
-        const n = if (r.key) |key|
-            slotOf(key).?
-        else for (s.views, 0..) |v, k| {
+        // Pinned to a key one of the user's own takes: it waits.
+        const n = if (r.key) |key| slotOf(key).? else for (s.views, 0..) |v, k| {
             if (v == null) break @as(u8, @intCast(k));
         } else continue;
         if (s.views[n] != null) continue;
         s.views[n] = try View.fromRepo(s.gpa, r);
-        added += 1;
-    }
-    return added;
+        out.added += 1;
+    };
+    return out;
 }
 
 /// How many views of the user's there are.

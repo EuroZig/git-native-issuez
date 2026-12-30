@@ -775,7 +775,12 @@ pub fn App(comptime B: type) type {
             const a = arena_state.allocator();
             const read = issuez.repo_config.load(B, a, self.store.backend);
             const cfg = (read catch null) orelse issuez.repo_config.RepoConfig{};
-            _ = custom_view.loadShared(s, cfg.views) catch s.fail("out of memory", .{});
+            const loaded = custom_view.loadShared(s, cfg.views) catch blk: {
+                s.fail("out of memory", .{});
+                break :blk custom_view.Loaded{};
+            };
+            // Copies of shared ones gone: the state file without them.
+            if (loaded.dropped > 0 and !self.saveViews()) s.fail("{s}", .{unwritten});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
             // Read: the hidden ones of mirrors gone go too.
@@ -1559,9 +1564,10 @@ pub fn App(comptime B: type) type {
             const ia = s.input_arena.allocator();
             const v = &(s.views[slot] orelse return);
             var r = v.toRepo();
-            // The tab the file pins it to stays.
+            // The tab the file pins it to stays; without one, its tab here.
+            r.key = custom_view.keys[slot];
             for (self.repoConfig(ia).views) |there| {
-                if (std.mem.eql(u8, there.name, r.name)) r.key = there.key;
+                if (std.mem.eql(u8, there.name, r.name)) r.key = there.key orelse r.key;
             }
             var why: [issuez.filter.problem_max]u8 = undefined;
             if (r.shows.filterProblem(&why)) |msg|
@@ -1571,8 +1577,12 @@ pub fn App(comptime B: type) type {
                 error.InvalidValue => s.fail("that can't go into .gitissuez", .{}),
             };
             if (!self.editRepoConfig(ia, edits)) return;
-            self.openMirrorSetup(.{ .view = .{ .name = v.name, .slot = slot } });
-            s.info("view {s} is in .gitissuez: commit it to share it", .{v.name});
+            const name = s.fmtInput("{s}", .{v.name});
+            // Yours, as the file has it now, a copy: the file's takes its
+            // place, on the key the file pins.
+            self.loadTeamViews();
+            self.openMirrorSetup(.{ .view = .{ .name = name, .slot = null } });
+            s.info("view {s} is in .gitissuez: commit it to share it", .{name});
         }
 
         fn viewRemove(self: *Self, name_in: []const u8) void {

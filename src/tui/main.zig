@@ -1505,7 +1505,6 @@ fn run(
         .project = project,
     };
     views_file.load(&app.state);
-    app.loadTeamViews();
     app.views_store = .{
         .context = &views_file,
         .save = ViewsFile.save,
@@ -1513,6 +1512,8 @@ fn run(
         .set_template = ViewsFile.setTemplate,
     };
     defer app.views_store = null;
+    // After the store: copies of shared views it drops are written so.
+    app.loadTeamViews();
     // Now and then, a star on GitHub.
     const timing: star.Timing = .fromEnv(environ_map);
     app.state.star.timing = timing;
