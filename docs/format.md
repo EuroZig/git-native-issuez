@@ -903,8 +903,11 @@ commits they say nothing, and an `X-Revision` there records no revision.
   `X-Review-Path`; without `X-Review-Lines` they are on the whole file. The
   anchor is the SHA-256 of the lines, each without its line ending (LF or
   CR LF) and with one LF after it. It finds the same lines in another
-  revision or in a work tree. A comment whose anchor is missing is shown at
-  its own revision only.
+  revision or in a work tree: as many lines with that hash, those nearest
+  to where they were, before rather than after, in the same file or, when
+  that is gone, the one it was renamed to. Where there are none the comment
+  is outdated, and one whose anchor is missing is shown at its own revision
+  only.
 - **Reviews.** A commit with `X-Review` and `X-Review-Revision` is a review
   of that revision, its message the summary. A reviewer, named by email
   ignoring case, stands by their last review (§4) that isn't a `comment`.

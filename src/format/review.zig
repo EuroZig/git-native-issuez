@@ -131,7 +131,54 @@ pub fn anchorOf(lines: []const []const u8) Sha256 {
     return .{ .hex = std.fmt.bytesToHex(h.finalResult(), .lower) };
 }
 
+/// `relocate` hashes no more than this for one comment.
+const max_search_bytes = 32 << 20;
+
+/// Where the lines `was`, whose `anchorOf` is `hash`, are in another
+/// version of the file: as many lines with that hash, those nearest to
+/// where they were, before rather than after. Null when they aren't there
+/// any more (or not within `max_search_bytes`).
+pub fn relocate(lines: []const []const u8, was: Lines, hash: Sha256) ?Lines {
+    const n = was.count();
+    if (n > lines.len) return null;
+    const last_start = lines.len - n; // from 0
+    const start = @min(was.first - 1, last_start);
+    var budget: usize = max_search_bytes;
+    for (0..@max(start, last_start - start) + 1) |away| {
+        const at = [2]?usize{
+            if (away <= start) start - away else null,
+            if (away > 0 and start + away <= last_start) start + away else null,
+        };
+        for (at) |first| {
+            const window = lines[first orelse continue ..][0..n];
+            for (window) |line| {
+                if (line.len >= budget) return null;
+                budget -= line.len + 1;
+            }
+            if (!std.mem.eql(u8, anchorOf(window).slice(), hash.slice())) continue;
+            const from: u32 = @intCast(first.? + 1);
+            return .{ .first = from, .last = from + n - 1 };
+        }
+    }
+    return null;
+}
+
 const testing = std.testing;
+
+test relocate {
+    const lines = [_][]const u8{ "a", "x", "b", "x", "c", "x\r" };
+    const x = anchorOf(&.{"x"});
+    for ([_][2]u32{ .{ 1, 2 }, .{ 2, 2 }, .{ 3, 2 }, .{ 4, 4 }, .{ 6, 6 }, .{ 99, 6 } }) |c| {
+        const at = relocate(&lines, .{ .first = c[0], .last = c[0] }, x).?;
+        try testing.expectEqual(Lines{ .first = c[1], .last = c[1] }, at);
+    }
+    const two = anchorOf(&.{ "b", "x" });
+    const pair: Lines = .{ .first = 1, .last = 2 };
+    try testing.expectEqual(Lines{ .first = 3, .last = 4 }, relocate(&lines, pair, two).?);
+    try testing.expect(relocate(lines[0..3], pair, two) == null);
+    try testing.expect(relocate(&.{}, pair, two) == null);
+    try testing.expect(relocate(&lines, pair, x) == null);
+}
 
 test Kind {
     try testing.expectEqual(Kind.issue, Kind.parse(null));

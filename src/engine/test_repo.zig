@@ -10,7 +10,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const GitSim = @import("../backend/GitSim.zig");
-const Oid = @import("../backend/object.zig").Oid;
+const object = @import("../backend/object.zig");
+const Oid = object.Oid;
 const repo_mod = @import("repo.zig");
 const pins = @import("pins.zig");
 const Repo = repo_mod.Repo(GitSim);
@@ -18,6 +19,43 @@ const Repo = repo_mod.Repo(GitSim);
 /// A commit of the code, not an issue's.
 pub fn code(repo: Repo, arena: Allocator, parents: []const Oid, message: []const u8) !Oid {
     return repo.writeCommit(arena, parents, try repo.identity(arena, null), message);
+}
+
+/// A commit of the code with these files, at any depth.
+pub fn codeWith(
+    repo: Repo,
+    arena: Allocator,
+    parents: []const Oid,
+    message: []const u8,
+    files: []const [2][]const u8,
+) !Oid {
+    const who = try repo.identity(arena, null);
+    const commit: object.Commit = .{
+        .tree = try treeOf(repo.backend, arena, files, ""),
+        .parents = parents,
+        .author = who.author,
+        .committer = who.committer,
+        .message = message,
+    };
+    return repo.backend.writeObject(.commit, try commit.serializeAlloc(arena));
+}
+
+fn treeOf(sim: *GitSim, arena: Allocator, files: []const [2][]const u8, dir: []const u8) !Oid {
+    var entries: std.ArrayList(object.Tree.Entry) = .empty;
+    for (files) |f| {
+        if (!std.mem.startsWith(u8, f[0], dir)) continue;
+        const rest = f[0][dir.len..];
+        const slash = std.mem.findScalar(u8, rest, '/');
+        const name = rest[0 .. slash orelse rest.len];
+        for (entries.items) |e| {
+            if (std.mem.eql(u8, e.name, name)) break;
+        } else try entries.append(arena, if (slash != null) .{
+            .name = name,
+            .oid = try treeOf(sim, arena, files, f[0][0 .. dir.len + name.len + 1]),
+            .mode = object.Tree.Entry.dir_mode,
+        } else .{ .name = name, .oid = try sim.writeObject(.blob, f[1]) });
+    }
+    return sim.writeObject(.tree, try object.Tree.serializeAlloc(arena, entries.items));
 }
 
 /// A patch as any tool may write one: its root with the revision `head`,

@@ -28,6 +28,14 @@ versions may change the library API; the on-disk format only ever grows (see
   push check takes only refs that name a revision of their patch
   (`not_a_revision`), a purge of the patch removes them, and `fsck` notes
   a revision without one and a ref without a revision (#69).
+- The library reads and compares code, for patches (#70): the backends
+  `GitProcess` and `GitSim` have `revList`, `diffCommits` (typed files,
+  hunks and lines, `backend.diff`, which can write them as `git diff`
+  does), `rangeDiff` and `mergeCommits` (the merged tree or the files in
+  conflict, no work tree touched; needs git 2.40), optional for other
+  backends (`contract.hasCode`). `issuez.code` reads a commit's files,
+  anchors a comment to lines and finds them in another revision or the
+  work tree. Trees keep their entries' modes (`object.Tree.Entry.mode`).
 - The library: `issuez.pins`, `MergeReport.revisions` and
   `PushReport.revisions`. The C API: `ISSUEZ_KIND_REVISION`,
   `ISSUEZ_PROBLEM_NOT_A_REVISION`, `ISSUEZ_FSCK_REVISION_UNPINNED` and

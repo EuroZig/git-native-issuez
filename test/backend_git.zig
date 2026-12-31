@@ -752,6 +752,19 @@ test "the code: diffs, ranges and merges, GitSim as git" {
         try testing.expect(changed.pairs[0].change == .changed);
         try testing.expect(changed.pairs[0].diff.len > 0);
 
+        // A comment's line, found again over real git and on disk.
+        var code: issuez.code.Code(GitProcess) = .init(arena, &git);
+        const at: issuez.format.review.Lines = .{ .first = 4, .last = 5 };
+        const anchor = try code.anchor(next, root, .{ .path = "src/main.zig", .lines = at });
+        const target: issuez.code.Target = .{ .revision = .{ .head = other, .base = fine } };
+        try testing.expectEqual(at, (try code.place(anchor, root, target)).at.lines.?);
+        try testing.expect(try code.place(anchor, root, .work_tree) == .outdated);
+        try repo.tmp.dir.createDirPath(io, "src");
+        try repo.tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "4\r\n5\r\n" });
+        code = .init(arena, &git);
+        const on_disk = try code.place(anchor, root, .work_tree);
+        try testing.expectEqual(@as(u32, 1), on_disk.at.lines.?.first);
+
         // Merges need a newer git than the rest.
         const Merge = issuez.backend.contract.Merge;
         const ours: Merge = .{ .ours = next, .theirs = fine };
