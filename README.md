@@ -13,6 +13,8 @@ It reads and writes the format of
 - **More than format 1:** parent issues, blockers, dates, estimates,
   workflow states, milestones and image attachments, as extra trailers that
   upstream keeps and shows.
+- **Patches:** propose a branch, review it line by line and merge it, with
+  nothing but a git remote.
 - **GitHub, Gitea and Forgejo:** one `git issue sync` keeps mirrors on the
   forges the same, both ways, from a clone, cron or CI; import and export
   over HTTP, without `gh` or `gt`.
@@ -40,6 +42,7 @@ It reads and writes the format of
 - [Quick start](#quick-start)
 - [Features](#features)
   - [Planning and milestones](#planning-and-milestones)
+  - [Patches](#patches)
   - [History is never rewritten](#history-is-never-rewritten)
   - [Sync](#sync)
   - [Attachments](#attachments)
@@ -111,6 +114,31 @@ git issue milestone show v1.0          # its issues and progress
   of its issues are closed.
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
+
+### Patches
+
+```sh
+git issue patch create --closes a7f3   # propose the branch checked out
+git issue patch ls --review-requested me
+git issue patch diff c6b4
+git issue patch comment c6b4 --path src/login.zig --line 12-14 --draft -m "Why?"
+git issue patch review c6b4 --approve  # submits the drafts with the verdict
+git issue patch merge c6b4             # onto the remote's branch, and pushes it
+```
+
+- A patch is an issue with the commits to be merged: labels, comments,
+  blockers and `git issue sync` work on it, and every clone can review it
+  offline. New commits on its branch are recorded as revisions, all kept.
+- Comments on lines stay with them as the code moves, and are outdated once
+  the lines change.
+- `merge` needs no work tree. The branch and the closed patch are pushed
+  together or not at all, and `--squash`, `--rebase` and `--ff-only` do what
+  they say. `.gitissuez` sets how many approvals it takes
+  ([docs/config.md](docs/config.md)).
+- Patches stay in git: no mirror sends them to a forge, or brings in pull
+  requests.
+
+See the [guide](site/content/docs/guides/patches.smd).
 
 ### History is never rewritten
 
@@ -325,7 +353,7 @@ or `opencode`). See `git issue mcp --help` for shared project setup.
 ### Scripts and other tools
 
 - `--json` on `ls`, `show`, `tree`, `search`, `status`, `attach ls`,
-  `milestone ls` and `milestone show`; fields are only ever added
+  `milestone ls`, `milestone show` and `patch`; fields are only ever added
   ([docs/json.md](docs/json.md)).
 - The `git-issue-<command>` entry points are installed like upstream's, so
   scripts calling them keep working.
