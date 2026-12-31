@@ -123,6 +123,14 @@ pub const Obstacle = union(enum) {
     changes_requested: Review,
     /// An issue or patch it waits for that isn't done.
     blocked_by: []const u8,
+
+    /// Whether a merge may go ahead anyway when told to.
+    pub fn canForce(o: Obstacle) bool {
+        return switch (o) {
+            .done, .draft, .no_revision => false,
+            .approvals, .changes_requested, .blocked_by => true,
+        };
+    }
 };
 
 /// `Reason` of a merged patch.

@@ -963,6 +963,9 @@ pub fn Repo(comptime B: type) type {
             local_only: bool = false,
             /// Every check, guards too, and no ref update.
             dry_run: bool = false,
+            /// Like `dry_run`, but the commit is written: to be pushed
+            /// before it is the issue's.
+            detached: bool = false,
         };
 
         /// A command's: what `refs` and `loadAll` read, kept in the arena
@@ -3108,7 +3111,7 @@ pub fn Repo(comptime B: type) type {
                 try ops.appendSlice(arena, try guarded.ops(arena, oid));
                 // More refs in the same transaction, like the derived
                 // attachment ref.
-                if (self.call.dry_run) return oid;
+                if (self.call.dry_run or self.call.detached) return oid;
                 if (@hasDecl(@TypeOf(builder), "after"))
                     try ops.appendSlice(arena, try builder.after(arena, current, oid));
                 self.forgetListing();

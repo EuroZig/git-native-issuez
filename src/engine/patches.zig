@@ -531,7 +531,7 @@ pub fn Patches(comptime B: type) type {
         /// The commit on the branch at `tip` that brought `head` in, and
         /// what the branch was before; `head` itself when the branch was
         /// fast-forwarded.
-        fn mergedBy(
+        pub fn mergedBy(
             self: Self,
             arena: Allocator,
             head: Oid,
@@ -635,75 +635,7 @@ pub fn Patches(comptime B: type) type {
 const testing = std.testing;
 const GitSim = @import("../backend/GitSim.zig");
 const T = @import("test_repo.zig");
-const Sync = @import("sync.zig").Sync(GitSim);
-
-/// Two clones and the hub they share.
-const Hub = struct {
-    arena: Allocator,
-    world: GitSim.World,
-
-    fn init(arena: Allocator) Hub {
-        const origin: []const contract.ConfigEntry = &.{
-            .{ .key = "remote.origin.url", .value = "sim:hub" },
-        };
-        return .{ .arena = arena, .world = .{ .seed = 9, .clones = &.{
-            .{ .name = "alice", .config = origin },
-            .{ .name = "bob", .config = origin },
-            .{ .name = "hub" },
-        } } };
-    }
-
-    const Clone = struct {
-        sim: *GitSim,
-        sync: Sync,
-        patches: Patches(GitSim),
-        arena: Allocator,
-
-        fn set(c: Clone, ref: []const u8, to: Oid) !void {
-            const old = try c.sim.resolveRef(ref);
-            if (old == null or !old.?.eql(to))
-                try c.sim.updateRefs(&.{.{ .name = ref, .op = repo_mod.moveOp(old, to) }});
-        }
-
-        /// The hub's branch, moved there by force.
-        fn publish(c: Clone, branch: []const u8, to: Oid) !void {
-            const ref = try branchRef(c.arena, branch);
-            const hub = c.sim.world.cloneIndex("hub").?;
-            var there = try GitSim.init(c.arena, c.sim.world, hub);
-            const old = try there.resolveRef(ref);
-            const r = try c.sim.pushLeased(c.arena, "origin", &.{.{
-                .src = try to.hexAlloc(c.arena),
-                .dst = ref,
-                .expect = old,
-            }});
-            try testing.expect(!r.rejected());
-        }
-
-        fn code(c: Clone, parents: []const Oid, message: []const u8) !Oid {
-            return T.code(c.sync.repo, c.arena, parents, message);
-        }
-
-        fn patch(c: Clone, id: []const u8) !Issue {
-            return (try c.sync.repo.find(c.arena, id)).?;
-        }
-
-        fn done(c: Clone) !void {
-            try c.sim.commit();
-        }
-    };
-
-    fn on(h: *Hub, i: usize) !Clone {
-        const sim = try h.arena.create(GitSim);
-        sim.* = try GitSim.init(h.arena, &h.world, i);
-        const sync = Sync.init(sim);
-        return .{
-            .sim = sim,
-            .sync = sync,
-            .patches = .init(sync.repo, "origin"),
-            .arena = h.arena,
-        };
-    }
-};
+const Hub = T.Hub;
 
 test "propose: branches by name, their merge base, and what is no patch" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

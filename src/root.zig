@@ -75,6 +75,9 @@ pub const code = @import("engine/code.zig");
 /// Proposing branches as patches, and following them.
 pub const patches = @import("engine/patches.zig");
 pub const Patches = patches.Patches;
+/// Merging them into their base branch.
+pub const patch_merge = @import("engine/patch_merge.zig");
+pub const PatchMerge = patch_merge.PatchMerge;
 /// A patch's review as you write it: comments kept here until submitted.
 pub const drafts = @import("engine/drafts.zig");
 pub const Drafts = drafts.Drafts;
@@ -240,6 +243,7 @@ test {
     _ = code;
     _ = patches;
     _ = drafts;
+    _ = patch_merge;
     _ = remote;
     _ = fsck;
     _ = json;

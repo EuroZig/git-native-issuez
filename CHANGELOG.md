@@ -25,7 +25,12 @@ versions may change the library API; the on-disk format only ever grows (see
   through any of its comments. `issuez.Patches` proposes a branch
   (`propose`) and records its new commits (`update`). `issuez.Drafts`
   keeps a review's comments in this clone until they are submitted, all at
-  once with the verdict.
+  once with the verdict. `issuez.PatchMerge` merges a patch onto the
+  remote's base branch (merge commit, squash, rebase or fast-forward only)
+  and pushes it with the closed patch, all or nothing; it says which rules
+  or files are in the way, and closes the issues of `X-Closes`.
+- For embedders' backends: `deleteBranch`, optional with the other branch
+  operations. `Sync.PushOptions.only` pushes only some issues.
 - `git issue sync` and `merge` follow open patches' branches on the remote
   (#71): a head branch that moved there is a new revision, and a patch
   whose commits are in its base branch is closed as merged, with the

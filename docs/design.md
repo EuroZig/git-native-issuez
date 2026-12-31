@@ -260,6 +260,18 @@ closed as merged, with the issues it closes. They go to `seen/heads/`
 rather than `refs/remotes/`, whose values `git push --force-with-lease`
 trusts the user to have looked at.
 
+Merging a patch (`src/engine/patch_merge.zig`) needs no work tree either.
+It fetches, builds the merge on the base branch as the remote has it
+(`git merge-tree`; a rebase is one such merge per commit), sends what the
+patch still lacks there, and pushes the base branch and the patch, closed
+as merged, in one atomic push leased on what was fetched. A remote that
+moved meanwhile is fetched and merged again, one that refuses (a protected
+branch, a hook) has changed nothing, here neither. Only after that the
+refs here follow: the patch, the base branch when it can be fast-forwarded
+without losing anything, the issues the patch closes, and the branch it
+came from when that should go. The commits it writes aren't signed, and
+hooks of the clone don't run.
+
 The bookkeeping refs are a cache: they make rewound remotes detectable and
 `status` cheap, and losing them only costs a slower next sync. Nothing is
 force-pushed or deleted. Quarantine keeps the local issue, and resolving it

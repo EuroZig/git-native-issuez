@@ -114,6 +114,13 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.NothingToMerge => "the branch to merge into has these commits already",
         error.UnrelatedHistories => "the branch and the one to merge into have no commit " ++
             "in common",
+        error.MergeUnsupported => "merging needs git 2.40 or newer",
+        error.NotFastForward => "the branch to merge into has moved on, so it can't just be " ++
+            "fast-forwarded; merge it another way or rebase it",
+        error.PatchQuarantined => "the remote's copy of the patch is quarantined; see " ++
+            "`git issue status`",
+        error.BaseInUse => "changes in the work tree of the branch to merge into are in the way",
+        error.TooManyCommits => "the patch has too many commits to rebase",
         error.TooManyDrafts => "the review has too many drafts; submit it or drop some",
         error.DraftNotFound => "no such draft",
         error.CommentNotFound => "that isn't a comment of this issue",

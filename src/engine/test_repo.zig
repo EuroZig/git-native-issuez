@@ -15,6 +15,10 @@ const Oid = object.Oid;
 const repo_mod = @import("repo.zig");
 const pins = @import("pins.zig");
 const Repo = repo_mod.Repo(GitSim);
+const patches_mod = @import("patches.zig");
+const contract = @import("../backend/contract.zig");
+const issue_model = @import("../model/issue.zig");
+const Sync = @import("sync.zig").Sync(GitSim);
 
 /// A commit of the code, not an issue's.
 pub fn code(repo: Repo, arena: Allocator, parents: []const Oid, message: []const u8) !Oid {
@@ -121,5 +125,75 @@ pub const TestRepo = struct {
             .op = .{ .update = .{ .new = oid, .old = tip } },
         }});
         return oid;
+    }
+};
+
+const codeOf = code;
+
+/// Two clones and the hub they share.
+pub const Hub = struct {
+    arena: Allocator,
+    world: GitSim.World,
+
+    pub fn init(arena: Allocator) Hub {
+        const origin: []const contract.ConfigEntry = &.{
+            .{ .key = "remote.origin.url", .value = "sim:hub" },
+        };
+        return .{ .arena = arena, .world = .{ .seed = 9, .clones = &.{
+            .{ .name = "alice", .config = origin },
+            .{ .name = "bob", .config = origin },
+            .{ .name = "hub" },
+        } } };
+    }
+
+    pub const Clone = struct {
+        sim: *GitSim,
+        sync: Sync,
+        patches: patches_mod.Patches(GitSim),
+        arena: Allocator,
+
+        pub fn set(c: Clone, ref: []const u8, to: Oid) !void {
+            const old = try c.sim.resolveRef(ref);
+            if (old == null or !old.?.eql(to))
+                try c.sim.updateRefs(&.{.{ .name = ref, .op = repo_mod.moveOp(old, to) }});
+        }
+
+        /// The hub's branch, moved there by force.
+        pub fn publish(c: Clone, branch: []const u8, to: Oid) !void {
+            const ref = try patches_mod.branchRef(c.arena, branch);
+            const hub = c.sim.world.cloneIndex("hub").?;
+            var there = try GitSim.init(c.arena, c.sim.world, hub);
+            const old = try there.resolveRef(ref);
+            const r = try c.sim.pushLeased(c.arena, "origin", &.{.{
+                .src = try to.hexAlloc(c.arena),
+                .dst = ref,
+                .expect = old,
+            }});
+            try std.testing.expect(!r.rejected());
+        }
+
+        pub fn code(c: Clone, parents: []const Oid, message: []const u8) !Oid {
+            return codeOf(c.sync.repo, c.arena, parents, message);
+        }
+
+        pub fn patch(c: Clone, id: []const u8) !issue_model.Issue {
+            return (try c.sync.repo.find(c.arena, id)).?;
+        }
+
+        pub fn done(c: Clone) !void {
+            try c.sim.commit();
+        }
+    };
+
+    pub fn on(h: *Hub, i: usize) !Clone {
+        const sim = try h.arena.create(GitSim);
+        sim.* = try GitSim.init(h.arena, &h.world, i);
+        const sync = Sync.init(sim);
+        return .{
+            .sim = sim,
+            .sync = sync,
+            .patches = .init(sync.repo, "origin"),
+            .arena = h.arena,
+        };
     }
 };
