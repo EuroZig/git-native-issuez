@@ -76,14 +76,18 @@ Each clone then runs `mise install && mise run setup` once.
   under a second: when a mirror this clone trusts is the remote's own
   repository and a token reads it, the forge's API says whether anything
   moved, and there is no fetch.
-- Without a mirror in CI, each clone mirrors: run
-  `git issue sync --incremental || [ $? -eq 3 ]` instead, after
-  `git config issue.mirrorOnSync true`, `git issue mirror trust <name>`
-  and `git issue auth login`. `--incremental` leaves the daily listing of
-  every issue to a scheduled `git issue sync` (cron or CI), which would
-  otherwise make the day's first push wait a minute or more. Exit status
-  3 means only items a forge refused failed; they are sent again next
-  time, so the push goes ahead.
+- Without a mirror in CI, keep `--no-mirror` in the hook and mirror from
+  cron instead, in one clone with a bot's token (a mirror writes with the
+  token it finds, so not a developer's): `git issue sync --incremental`
+  every few minutes, a plain `git issue sync` once a day for the listing
+  of every issue, with `git config issue.mirrorOnSync true` and
+  `git config issue.mirror.<name>.tokenEnv` there
+  ([Tokens]($link.page('docs/guides/mirror').ref('tokens'))). A mirror in
+  the hook would post others' issues under the developer's account, and
+  stop the push whenever the forge is down or refuses something.
+- `--no-mirror` still sends your own new issues and comments to the
+  forge as you, with your token, before the push; without one, the
+  mirror posts them on its next run.
 - With other pre-push steps, `depends = List("lint", "test")` on this one
   syncs only once they pass.
 - A failed sync stops the push. `HK_SKIP_STEPS=issues git push` pushes
