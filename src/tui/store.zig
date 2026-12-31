@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const issuez = @import("issuez");
 const patch_detail = @import("patch_detail.zig");
+const diff_view = @import("diff_view.zig");
 
 const Issue = issuez.engine.Issue;
 const Oid = issuez.engine.Oid;
@@ -698,6 +699,47 @@ pub fn Store(comptime B: type) type {
             out.drafts = (try issuez.Drafts(B).init(self.repo()).list(a, id)).len;
             const pm = issuez.PatchMerge(B).init(self.repo(), self.patchRemote());
             out.merge = try pm.preview(a, id, rules);
+        }
+
+        /// What a patch changes, with its threads and your drafts.
+        pub fn readDiff(
+            self: *Self,
+            a: Allocator,
+            id: []const u8,
+            ask: diff_view.Ask,
+        ) !diff_view.Data {
+            const read = try issuez.Drafts(B).init(self.repo()).preview(a, id);
+            const p = &(read.issue.patch orelse return error.NotAPatch);
+            const revision = if (ask.revision) |r|
+                p.revision(r) orelse return error.NoSuchRevision
+            else
+                p.latest() orelse return error.NoSuchRevision;
+            var out: diff_view.Data = .{
+                .issue = read.issue,
+                .drafts = read.drafts,
+                .revision = revision,
+            };
+            const ps = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            if (try ps.commitAt(a, revision.head) == null) return error.NoSuchCommit;
+            if (ask.since) |s| {
+                const old = p.revision(s) orelse return error.NoSuchRevision;
+                if (try ps.commitAt(a, old.head) == null) return error.NoSuchCommit;
+                out.range = try self.backend.rangeDiff(a, .{
+                    .base = old.base orelse return error.UnrelatedHistories,
+                    .head = old.head,
+                }, .{
+                    .base = revision.base orelse return error.UnrelatedHistories,
+                    .head = revision.head,
+                });
+                return out;
+            }
+            out.diff = try self.backend.diffCommits(a, revision.base, revision.head, .{});
+            var code: issuez.code.Code(B) = .init(a, self.backend);
+            out.threads = try code.threads(&out.issue, .{ .revision = .{
+                .head = revision.head,
+                .base = revision.base,
+            } }, null);
+            return out;
         }
 
         /// What went wrong, for the status line, in `buf`.

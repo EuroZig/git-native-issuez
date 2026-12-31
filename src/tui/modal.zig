@@ -120,6 +120,8 @@ pub const Purpose = union(enum) {
     context: @import("context_menu.zig").At,
     /// The colors (P).
     theme,
+    /// Which revision of a patch the diff view shows.
+    diff_revision,
 
     pub const MilestonePart = struct { id: Id, tip: issuez.engine.Oid, what: enum { name, due } };
 
@@ -135,6 +137,7 @@ pub const Purpose = union(enum) {
             .milestone_block, .milestone_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
             .import_source, .import, .token, .mirror, .copy, .context, .theme => null,
+            .diff_revision => null,
         };
     }
 };
@@ -1330,6 +1333,7 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             return .none;
         },
         .copy => @import("copy.zig").chosen(s, o),
+        .diff_revision => @import("diff_view.zig").chooseRevision(s, o.value),
         .context => |at| @import("context_menu.zig").chosen(s, at, o),
         .theme => s.chooseTheme(std.meta.stringToEnum(user_state.Theme, o.value).?),
         .view_key => |name| return .{ .save_view = .{
@@ -2525,6 +2529,23 @@ const help_lines = [_]HelpLine{
     helpBinding("right click", "copy what is there: a line as written, its links, the"),
     helpBinding("", "ID, title, branch…; or select text from that line"),
     helpNote("Editor integration: flow in a Flow Control terminal."),
+    .gap,
+    helpSection("Patch"),
+    helpNote("An issue that proposes a change: the issue's keys, and"),
+    helpBinding("D", "what it changes (also in the list)"),
+    helpBinding("⏎", "on a comment: the lines it is on"),
+    helpBinding("T", "ready for review / a draft"),
+    .gap,
+    helpSection("A patch's diff (D)"),
+    helpBinding("↑↓  j k", "line by line, over comments' text"),
+    helpBinding("] [", "next / previous file"),
+    helpBinding("n N", "next / previous change"),
+    helpBinding("m M", "next / previous thread"),
+    helpBinding("⏎  space", "fold or unfold a file or thread"),
+    helpBinding("v  J K", "select lines (or drag over them)"),
+    helpBinding("s", "another revision, or what changed since one"),
+    helpBinding("← →", "scroll long lines"),
+    helpBinding("esc", "back"),
     .gap,
     helpSection("Repository (F)"),
     helpNote("Forges, people, settings, views (.gitissuez), this clone's Send as you."),

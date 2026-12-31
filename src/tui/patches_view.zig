@@ -33,6 +33,10 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
 pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
     // Patches have no sub-issues.
     if (k.matches('t', .{}) or k.matches('a', .{})) return .none;
+    if (k.matches('D', .{})) {
+        if (s.patches.selectedIssue()) |i| s.openDiff(s.snap.issues[i].id, null);
+        return .none;
+    }
     return list_view.tableKey(s, &s.patches, k) orelse .none;
 }
 

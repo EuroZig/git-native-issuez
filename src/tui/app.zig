@@ -191,6 +191,7 @@ pub fn App(comptime B: type) type {
         pub fn draw(self: *Self, win: ui.Window, now_s: i64) Allocator.Error!void {
             assert(self.state.snap == &self.store.snap);
             self.readPatch();
+            self.readDiff();
             try self.state.draw(win, now_s);
         }
 
@@ -216,6 +217,22 @@ pub fn App(comptime B: type) type {
                 info.problem = a.dupe(u8, self.store.describe(e, &buf)) catch "out of memory";
             };
             s.patch_info = info;
+        }
+
+        /// The change the diff view shows, unless it is here already.
+        fn readDiff(self: *Self) void {
+            const s = &self.state;
+            if (s.view != .diff) return;
+            const d = &s.diff;
+            const tip = s.tipOf(d.id.slice()) orelse return;
+            if (!d.wants(tip)) return;
+            var arena: std.heap.ArenaAllocator = .init(s.gpa);
+            const data = self.store.readDiff(arena.allocator(), d.id.slice(), d.ask) catch |e| {
+                arena.deinit();
+                var buf: [400]u8 = undefined;
+                return d.fail(tip, self.store.describe(e, &buf));
+            };
+            d.adopt(arena, data, tip);
         }
 
         /// False once the user quits.

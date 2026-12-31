@@ -1350,7 +1350,8 @@ fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
         .add_child => s.newIssue(i),
         .add_existing => openAdoptPicker(s, i),
         .toggle => return s.toggleAction(i),
-        .diff, .thread => {},
+        .diff => s.openDiff(s.snap.issues[i].id, null),
+        .thread => |n| s.openDiff(s.snap.issues[i].id, s.snap.issues[i].comments[n].oid),
         .ready => return .{ .draft = .{
             .id = .of(s.snap.issues[i].id),
             .draft = !patch.?.draft,

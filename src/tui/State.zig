@@ -28,6 +28,7 @@ const copy_mod = @import("copy.zig");
 const filter_completion = @import("filter_completion.zig");
 const patches_view = @import("patches_view.zig");
 const patch_detail = @import("patch_detail.zig");
+const diff_view = @import("diff_view.zig");
 const user_state = @import("user_state.zig");
 
 const State = @This();
@@ -234,6 +235,8 @@ pt_search: TextArea = .init(false),
 patch_config: issuez.repo_config.Patches = .{},
 /// Of the patch the detail view shows; `App` keeps it up to date.
 patch_info: patch_detail.Info = .{},
+/// What the patch it is of changes; `App` reads it.
+diff: diff_view.State = .{},
 /// The user's views, by key: 5 first, 0 last.
 views: [custom_view.max]?custom_view.View = @splat(null),
 /// Copies of the repository's views, hidden while those show; the gpa's.
@@ -340,6 +343,7 @@ pub fn deinit(s: *State) void {
     s.mv_search.deinit(s.gpa);
     s.tl_search.deinit(s.gpa);
     s.pt_search.deinit(s.gpa);
+    s.diff.deinit(s.gpa);
     s.timeline.deinit(s.gpa);
     s.milestone.deinit(s.gpa);
     s.hits.deinit(s.gpa);
@@ -660,6 +664,14 @@ pub fn openIssue(s: *State, id: []const u8) void {
     s.search_focused = false;
 }
 
+/// What a patch changes, at a comment of it.
+pub fn openDiff(s: *State, id: []const u8, comment: ?issuez.engine.Oid) void {
+    if (s.view != .diff) s.push(s.view);
+    s.diff.open(id, comment);
+    s.view = .diff;
+    s.search_focused = false;
+}
+
 /// One milestone's view, or the issues in none.
 pub fn openMilestone(s: *State, scope: filter.MilestoneScope) void {
     if (!timeline_view.edit.mayLeave(s, .{ .milestone = scope })) return;
@@ -685,6 +697,7 @@ pub fn back(s: *State) void {
     switch (s.view) {
         .detail => if (s.detail.pop()) return,
         .milestone => milestone_view.leave(s),
+        .diff => {},
         else => return,
     }
     s.view = s.pop() orelse fallback: {
@@ -726,7 +739,7 @@ pub fn goTo(s: *State, v: ui.View) void {
 
 /// To a tab: what was open behind it is forgotten.
 pub fn switchView(s: *State, v: ui.View) void {
-    assert(v != .detail and v != .milestone);
+    assert(v != .detail and v != .milestone and v != .diff);
     milestone_view.leave(s);
     custom_view.leave(s);
     s.view = v;
@@ -744,6 +757,7 @@ pub fn current(s: *const State) ?u32 {
         .timeline => s.timeline.selectedIssue(),
         .milestone => s.milestone.panes[s.milestone.pane].selectedIssue(),
         .detail => s.detail.issue(s.snap),
+        .diff => s.snap.find(s.diff.id.slice()),
     };
 }
 
@@ -903,7 +917,7 @@ fn sayFilterProblem(s: *State) void {
             s.currentQuery().text,
         ),
         .milestones => milestone_filter.problem(&buf, s.currentMilestoneQuery().text),
-        .detail => null,
+        .detail, .diff => null,
     };
     if (why) |msg| return s.fail("filter: {s}", .{msg});
     if (!done) return;
@@ -918,7 +932,7 @@ fn sayFilterProblem(s: *State) void {
             s.snap.milestones,
             s.currentMilestoneQuery().text,
         ),
-        .detail => null,
+        .detail, .diff => null,
     };
     if (hint) |msg| s.info("filter: {s}", .{msg});
 }
@@ -933,6 +947,7 @@ pub fn drawView(s: *State, f: ui.Frame, body: ui.Window) Allocator.Error!void {
         .patches => try patches_view.draw(s, f, body),
         .milestone => try milestone_view.draw(s, f, body),
         .detail => try detail_view.draw(s, f, body),
+        .diff => try diff_view.draw(s, f, body),
     }
 }
 
@@ -986,6 +1001,7 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             f.fmt("#{s}", .{issuez.format.uuid.shortId(s.snap.issues[i].id)})
         else
             null,
+        .diff => f.fmt("± #{s}", .{issuez.format.uuid.shortId(s.diff.id.slice())}),
         else => null,
     };
     const keep = right + 2 + if (back_label) |t| bar.gwidth(t) + 2 else 0;
@@ -1188,6 +1204,8 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         else
             "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++
                 "A add existing  x close/reopen  t title  r raw  v select text  esc back  ? help",
+        .diff => "↑↓ move  ] [ file  n N change  m M thread  ⏎ fold  v J K select lines  " ++
+            "s revision  ←→ scroll  esc back  ? help",
     };
     _ = ui.text(bar, 1, 0, hint, .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg });
     // Over the end of the hints, which are cut anyway on most terminals.
@@ -1302,7 +1320,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     // Selecting text: y copies it, not sync.
     if (s.view == .detail and s.detail.select != null) return detail_view.selectKey(s, k);
     if (k.matches('q', .{})) {
-        if (s.view == .detail or s.view == .milestone) {
+        if (s.view == .detail or s.view == .milestone or s.view == .diff) {
             s.back();
             return .none;
         }
@@ -1324,7 +1342,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         return .none;
     }
     // In an issue, P is its parent.
-    const colors = s.view != .detail and !(s.view == .timeline and s.timeline.editing);
+    const colors = s.view != .detail and s.view != .diff and
+        !(s.view == .timeline and s.timeline.editing);
     if (k.matches('P', .{}) and colors) {
         modal_mod.openTheme(s);
         return .none;
@@ -1343,7 +1362,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         return .none;
     };
     // In an issue p is its priority, in a milestone the other pane.
-    if (k.matches('p', .{}) and s.view != .detail and s.view != .milestone) {
+    if (k.matches('p', .{}) and s.view != .detail and s.view != .diff and s.view != .milestone) {
         s.goTo(.patches);
         return .none;
     }
@@ -1356,7 +1375,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         custom_view.open(s, slot);
         return .none;
     };
-    if (s.view != .detail) {
+    if (s.view != .detail and s.view != .diff) {
         if (k.matches('/', .{})) {
             s.search_focused = true;
             filter_completion.reset(s);
@@ -1440,6 +1459,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         .patches => patches_view.key(s, k),
         .milestone => milestone_view.key(s, k),
         .detail => detail_view.key(s, k),
+        .diff => diff_view.key(s, k),
     };
 }
 
@@ -1488,6 +1508,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
                 .timeline => {},
                 .milestone => milestone_view.wheel(s, found, delta),
                 .detail => s.detail.scrollBy(delta),
+                .diff => s.diff.scrollBy(delta),
             }
             return .none;
         },
@@ -1504,6 +1525,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
                 timeline_view.edit.dragTo(s, found);
                 return .none;
             }
+            if (s.view == .diff and m.type == .drag) diff_view.dragTo(s, found);
             if (s.drag) |*d| {
                 d.moved = true;
                 d.over = if (found) |h| switch (h.target) {
@@ -1604,6 +1626,9 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .tl_header => timeline_view.clickHeader(s, h.x),
         .tl_zoom => |z| timeline_view.setZoom(s, z),
         .tl_command => |c| timeline_view.command(s, c),
+        .diff_row => |r| return diff_view.click(s, r, double),
+        .diff_file => |x| diff_view.clickFile(s, x),
+        .diff_command => |c| return diff_view.command(s, c),
         .star => |c| return .{ .star = c },
         .copy => |c| copy_mod.clicked(s, c),
         .modal, .backdrop => {},

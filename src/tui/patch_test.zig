@@ -97,6 +97,49 @@ const Project = struct {
         try p.h.draw();
         return made.id;
     }
+
+    /// The patch's next revision.
+    fn revise(p: Project, id: []const u8, message: []const u8, files: Files) !void {
+        const issue = p.h.snap().issues[p.h.snap().find(id).?];
+        const now = issue.patch.?.latest().?;
+        const tip = try code(&p.h.sim, p.a, &.{now.head}, message, files);
+        const patches = issuez.Patches(GitSim).init(p.h.app.store.repo(), null);
+        _ = try patches.update(p.a, id, .{ .commit = tip }, .{});
+        try p.h.app.store.reload();
+        try p.h.draw();
+    }
+
+    fn person(p: Project, name: []const u8) !object.Signature {
+        var who = (try p.h.sim.identity(p.a)).author;
+        who.name = name;
+        who.email = try std.fmt.allocPrint(p.a, "{s}@example.invalid", .{name});
+        return who;
+    }
+
+    /// Someone's comment on a line of the current revision.
+    fn ask(
+        p: Project,
+        id: []const u8,
+        who: object.Signature,
+        path: []const u8,
+        line: u32,
+        text: []const u8,
+    ) !Oid {
+        const issue = p.h.snap().issues[p.h.snap().find(id).?];
+        const now = issue.patch.?.latest().?;
+        var files: issuez.code.Code(GitSim) = .init(p.a, &p.h.sim);
+        const receipt = try p.h.app.store.repo().update(p.a, id, .{ .edit = .{
+            .comment = text,
+            .author = who,
+            .about = .{ .anchor = try files.anchor(now.head, now.base, .{
+                .path = path,
+                .lines = .{ .first = line, .last = line },
+            }) },
+        } }, .{});
+        try p.h.app.store.reload();
+        try p.h.draw();
+        return receipt.tip;
+    }
 };
 
 const changed: Files = &.{
@@ -182,28 +225,15 @@ test "a patch shows its branches, reviews and whether it can be merged" {
 
     // Bob's verdict, a comment on a line and an answer to it.
     const repo = h.app.store.repo();
-    const bob = try person(project, "Bob");
+    const bob = try project.person("Bob");
     const now = h.snap().issues[h.snap().find(id).?].patch.?.latest().?;
-    var files: issuez.code.Code(GitSim) = .init(project.a, &h.sim);
-    const on = try files.anchor(now.head, now.base, .{
-        .path = "src/list.zig",
-        .lines = .{ .first = 3, .last = 3 },
-    });
-    _ = try repo.update(project.a, id, .{ .edit = .{
-        .comment = "Why shout?",
-        .author = bob,
-        .about = .{ .anchor = on },
-    } }, .{});
+    const question = try project.ask(id, bob, "src/list.zig", 3, "Why shout?");
     _ = try repo.update(project.a, id, .{ .edit = .{
         .comment = "Not like this.",
         .author = bob,
         .about = .{ .review = .{ .verdict = .request_changes, .revision = now.head } },
     } }, .{});
     try h.app.store.reload();
-    const comments = h.snap().issues[h.snap().find(id).?].comments;
-    const question = for (comments) |c| {
-        if (c.anchor != null) break c.oid;
-    } else unreachable;
     _ = try repo.update(project.a, id, .{ .edit = .{
         .comment = "It matters.",
         .about = .{ .reply_to = question },
@@ -218,9 +248,104 @@ test "a patch shows its branches, reviews and whether it can be merged" {
     try testing.expect(h.posOf("It matters.").?.y < h.posOf("Not like this.").?.y);
 }
 
-fn person(p: Project, name: []const u8) !object.Signature {
-    var who = (try p.h.sim.identity(p.a)).author;
-    who.name = name;
-    who.email = try std.fmt.allocPrint(p.a, "{s}@example.invalid", .{name});
-    return who;
+test "the diff: files, lines, threads where their lines are" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", &.{
+        .{ "README.md", "# Demo\n\tFast.\n" },
+        .{ "src/list.zig", "one\ntwo\nTHREE\nfour\nfive\nsix\n" },
+    }, .{});
+    const bob = try project.person("Bob");
+    _ = try project.ask(id, bob, "src/list.zig", 3, "Why shout?");
+    try h.press('p', .{});
+    try h.press('D', .{});
+    try testing.expectEqual(ui.View.diff, h.app.state.view);
+    try testing.expect(h.shows("2 files +3 −1 · 1 open thread"));
+    // Its files at the left, by directory.
+    try testing.expect(h.shows(" src/ "));
+    try testing.expect(h.shows("✉1 +2 −1"));
+    // Both numbers and the sign; a tab as spaces.
+    try testing.expect(h.shows("  3     − three"));
+    try testing.expect(h.shows("      3 + THREE"));
+    try testing.expect(h.shows("+     Fast."));
+    // Under the line it is on.
+    try testing.expectEqual(h.posOf("+ THREE").?.y + 1, h.posOf("▾ Bob").?.y);
+    try testing.expect(h.shows("Why shout?"));
+
+    // From file to file, folding one.
+    try h.press(']', .{});
+    try testing.expectEqual(1, h.app.state.diff.current().?.file);
+    try h.press(K.enter, .{});
+    try testing.expect(!h.shows("+ THREE"));
+    try testing.expect(h.shows("▸ src/list.zig"));
+    try h.press(']', .{});
+    try testing.expect(h.shows("that was the last file"));
+    try h.click(.{ .diff_file = 0 });
+    try testing.expectEqual(0, h.app.state.diff.current().?.file);
+
+    // Back, and from the thread to its line.
+    try h.press(K.escape, .{});
+    try testing.expectEqual(ui.View.patches, h.app.state.view);
+    try h.press(K.enter, .{});
+    try h.press('G', .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.diff, h.app.state.view);
+    try testing.expect(h.app.state.diff.current().? == .comment);
+    try h.press(K.escape, .{});
+    try testing.expectEqual(ui.View.detail, h.app.state.view);
+}
+
+test "the diff: the cursor stays on its line when the patch changes" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const bob = try project.person("Bob");
+    _ = try project.ask(id, bob, "src/list.zig", 3, "Why shout?");
+    h.app.state.openDiff(id, null);
+    try h.draw();
+    try h.press('G', .{});
+    const last = h.app.state.diff.current().?.line;
+    try testing.expectEqual(6, last.line);
+    // Two lines more above it, and the one asked about gone.
+    try project.revise(id, "Calm down\n", &.{
+        .{ "README.md", "# Demo\n" },
+        .{ "src/list.zig", "zero\none\ntwo\nthree!\nfour\nfive\nsix\n" },
+    });
+    try testing.expect(h.shows("revision 2 of 2"));
+    try testing.expect(h.shows("outdated src/list.zig:3 in revision 1"));
+    const now = h.app.state.diff.current().?.line;
+    const d = h.app.state.diff.data.?.diff;
+    const line = d.files[now.file].hunks[now.hunk].lines[now.line];
+    try testing.expectEqual(7, line.new);
+    try testing.expectEqualStrings("six", line.text);
+
+    // The older one, where the thread is on its line; and between them.
+    try h.press('s', .{});
+    try h.press('j', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("not the current revision"));
+    try testing.expect(!h.shows("outdated"));
+    try h.press('s', .{});
+    try h.press('j', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("since revision 1"));
+    try testing.expect(h.shows("Calm down new"));
+    // Selecting lines stays within a change.
+    try h.press('s', .{});
+    try h.press('g', .{});
+    for (0..5) |_| if (h.app.state.modal.?.menu.selected != 0) try h.press('k', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("revision 2 of 2"));
+    try h.press('n', .{});
+    try h.press('j', .{});
+    try h.press('v', .{});
+    for (0..20) |_| try h.press('j', .{});
+    const end = h.app.state.diff.current().?;
+    try testing.expect(end == .line);
+    try testing.expect(h.app.state.diff.anchor != null);
+    try h.press(K.escape, .{});
+    try testing.expect(h.app.state.diff.anchor == null);
+    try testing.expectEqual(ui.View.diff, h.app.state.view);
 }

@@ -29,7 +29,7 @@ const min_width = 40;
 pub fn update(s: *AppState, f: ui.Frame) Allocator.Error!void {
     s.completion = .{};
     s.completion_drawn = false;
-    if (!s.search_focused or s.modal != null or s.view == .detail) return;
+    if (!s.search_focused or s.modal != null or s.view == .detail or s.view == .diff) return;
     const box = s.searchBox();
     s.completion = switch (s.view) {
         .milestones => try milestone_filter.complete(

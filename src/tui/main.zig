@@ -1746,6 +1746,7 @@ test {
     _ = @import("context_menu.zig");
     _ = @import("list_view.zig");
     _ = @import("ui.zig");
+    _ = @import("diff_view.zig");
     _ = @import("store.zig");
     _ = @import("timeline_view.zig");
     _ = @import("timeline_draft.zig");
