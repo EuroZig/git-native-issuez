@@ -379,7 +379,8 @@ fn valuesAt(c: Clone, tips: []const []const u8) RuleError!Values {
 
 /// The merge rule stated differently from the engine, which merges
 /// per-parent states pairwise. Here a field's setters are the commits in
-/// the history whose trailers set it. Of those, keep the ones that aren't
+/// the history whose trailers set it, but for a merge restating what its
+/// parents resolve to. Of those, keep the ones that aren't
 /// an ancestor of another setter. One left gives the value, several
 /// (concurrent ones) go by newest author time, then the greater OID.
 ///
@@ -463,7 +464,15 @@ const Dag = struct {
     fn scalar(d: Dag, key: []const u8) Allocator.Error!?[]const u8 {
         var setters: std.ArrayList(usize) = .empty;
         for (d.commits, 0..) |n, i| {
-            if (d.inHistory(i) and lastOf(n.block, key) != null) try setters.append(d.arena, i);
+            if (!d.inHistory(i)) continue;
+            const v = lastOf(n.block, key) orelse continue;
+            // A merge that restates what its parents resolve to sets
+            // nothing (format.md §4): asked of the parents' history alone.
+            if (n.parents.len > 1) {
+                const below: Dag = .{ .arena = d.arena, .commits = d.commits, .tips = n.parents };
+                if (try below.scalar(key)) |was| if (std.mem.eql(u8, was, v)) continue;
+            }
+            try setters.append(d.arena, i);
         }
         const top = try d.maximal(setters.items);
         if (top.len == 0) return null;

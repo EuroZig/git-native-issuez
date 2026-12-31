@@ -1321,11 +1321,16 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// What target `i` failed at, in `failures` with its words.
         fn failure(ctx: *Ctx, i: usize, number: ?u64, err: anyerror) Allocator.Error!void {
             const t = ctx.self.targets[i];
+            // The forge's words are of its own errors: one of this clone's
+            // (a ref that moved) would get an earlier, unrelated answer. A
+            // budget or a cancel can be the run's own: it says why itself.
+            const own = err == error.WriteBudget or err == error.Canceled;
+            const words = if (ic.isSourceError(err) and !own) t.forge.problem() else "";
             try ctx.failures.append(ctx.arena, .{
                 .target = t.name,
                 .number = number,
                 .err = err,
-                .problem = try ctx.arena.dupe(u8, t.forge.problem()),
+                .problem = try ctx.arena.dupe(u8, words),
             });
         }
 

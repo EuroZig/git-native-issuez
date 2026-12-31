@@ -912,6 +912,8 @@ test "prefetch: reads at once, each taken once; a write reads its issue again" {
         .{ .blocked_by = 4 }, // not found: kept, the same answer twice
         .{ .reactions = .{ .number = 1 } },
         .{ .reactions = .{ .number = 1, .comment = 7 } },
+        // Asked for twice (two reactions on the comment): read once.
+        .{ .reactions = .{ .number = 1, .comment = 7 } },
     });
     try testing.expectEqual(@as(usize, 6), server.seen.items.len);
     for ([_]u64{ 1, 2, 3 }) |n| {

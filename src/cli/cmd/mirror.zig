@@ -390,11 +390,19 @@ pub fn openRemoteMirror(
         if (!std.ascii.eqlIgnoreCase(r.host, there.host) or
             !std.ascii.eqlIgnoreCase(r.owner, there.owner) or
             !std.ascii.eqlIgnoreCase(r.name, there.name)) continue;
-        var conn = forge_mod.open(B, ctx, r, .{
+        // Quietly: a setup that warns (a token store others may read, a
+        // bad issue.transport) gets no probe, and says so once, when the
+        // mirror or the sender opens it.
+        var said: std.Io.Writer.Discarding = .init(&.{});
+        const err = ctx.err;
+        ctx.err = &said.writer;
+        const opened = forge_mod.open(B, ctx, r, .{
             .mirror = m.name,
             .transport = transport,
-        }) orelse return null;
-        if (!conn.forge.readsAtOnce()) {
+        });
+        ctx.err = err;
+        var conn = opened orelse return null;
+        if (said.fullCount() > 0 or !conn.forge.readsAtOnce()) {
             conn.deinit();
             return null;
         }
@@ -433,6 +441,9 @@ pub fn remoteUnchanged(
     /// The run's, for its first listing's `since` (`run.listingSince`);
     /// null when no mirror runs.
     options: ?issuez.mirror.run.Options,
+    /// The run lists the forge's issues: not with `--issue` or `--event`,
+    /// which read theirs by number.
+    lists: bool,
     now: i64,
 ) bool {
     const arena = ctx.arena;
@@ -456,14 +467,14 @@ pub fn remoteUnchanged(
         n_reads += 2;
         // The first page of issues, as the run will list them if the state
         // here is the remote's.
-        if (issuez.mirror.state.Store(B).init(backend, rm.name)) |store_v| {
+        if (lists) if (issuez.mirror.state.Store(B).init(backend, rm.name)) |store_v| {
             var store = store_v;
             if (store.load(arena, null) catch null) |st| {
                 const r = forge.repository();
                 reads[n_reads] = .{ .issues = issuez.mirror.run.listingSince(&st, o, now, r) };
                 n_reads += 1;
             }
-        } else |_| {}
+        } else |_| {};
     }
     const Reads = struct {
         fn run(f: @TypeOf(forge), a: std.mem.Allocator, r: []const contract.Read) bool {

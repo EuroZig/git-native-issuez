@@ -11,16 +11,32 @@ const Value = std.json.Value;
 
 pub const Dialect = enum { github, gitea };
 
-/// The issue or comment a target is about: `issues/12`,
-/// `issues/comments/7`; null for the rest.
+/// The issue or comment a target (`repos/<owner>/<name>/...`) is about:
+/// `issues/12`, `issues/comments/7`; null for the rest. Read after the
+/// repository: an owner or a repository named `issues` is neither.
 fn resourceOf(target: []const u8) ?[]const u8 {
-    const at = std.mem.find(u8, target, "issues/") orelse return null;
+    if (!std.mem.startsWith(u8, target, "repos/")) return null;
+    const owner_end = std.mem.findScalarPos(u8, target, "repos/".len, '/') orelse return null;
+    const name_end = std.mem.findScalarPos(u8, target, owner_end + 1, '/') orelse return null;
+    const at = name_end + 1;
+    if (!std.mem.startsWith(u8, target[at..], "issues/")) return null;
     var end = at + "issues/".len;
     if (std.mem.startsWith(u8, target[end..], "comments/")) end += "comments/".len;
     const digits = end;
     while (end < target.len and std.ascii.isDigit(target[end])) end += 1;
     if (end == digits) return null;
     return target[at..end];
+}
+
+test resourceOf {
+    try std.testing.expectEqualStrings("issues/41", resourceOf("repos/o/r/issues/41/reactions").?);
+    const comment = resourceOf("repos/o/r/issues/comments/7/reactions").?;
+    try std.testing.expectEqualStrings("issues/comments/7", comment);
+    try std.testing.expectEqualStrings("issues/41", resourceOf("repos/issues/issues/issues/41").?);
+    try std.testing.expectEqualStrings("issues/3", resourceOf("repos/o/issues/issues/3").?);
+    try std.testing.expect(resourceOf("repos/o/issues/labels") == null);
+    try std.testing.expect(resourceOf("repos/o/r/issues?state=all") == null);
+    try std.testing.expect(resourceOf("user") == null);
 }
 
 /// Where a URL's `page=` number is (the parameter, not `per_page=`).
@@ -109,12 +125,16 @@ pub fn Rest(comptime T: type) type {
         pub fn prefetch(self: *Self, arena: Allocator, reads: []const contract.Read) !void {
             if (!@hasDecl(T, "getMany") or reads.len == 0) return;
             var list: std.ArrayList([]const u8) = .empty;
+            // A read asked for twice (a comment with several reactions): once.
+            var asked: std.StringHashMapUnmanaged(void) = .empty;
             for (reads) |r| {
                 // Read already, and kept: not again.
                 if (r == .repo and self.repo_json != null) continue;
                 if (r == .user and self.account != null) continue;
                 const t = try self.readTarget(arena, r);
-                if (!self.prefetched.contains(t)) try list.append(arena, t);
+                if (self.prefetched.contains(t)) continue;
+                if ((try asked.getOrPut(arena, t)).found_existing) continue;
+                try list.append(arena, t);
             }
             try self.prefetchTargets(arena, list.items);
         }

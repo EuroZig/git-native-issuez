@@ -16,6 +16,19 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.10.2]($section.id('v0.10.2').data('date','2026-12-31'))
+
+- **No more issues imported twice:** with 0.10.1, a sync whose mirror is
+  the git remote's own repository, in a fresh clone (CI's), imported the
+  forge's issues again under new IDs, and `sync --issue` there failed
+  with "'origin' kept changing while pushing". Upgrade from 0.10.1.
+- **No conflict nobody made:** a merge that restates a field no longer
+  counts as an edit of it, so an issue closed again on one side, while
+  the other only commented, no longer shows a conflict on every sync.
+- **Quieter, fewer reads:** `sync --no-mirror` no longer warns about the
+  forge's setup, `--issue` reads no page of the listing, and a failed
+  search for copies made before runs once a run.
+
 # [v0.10.1]($section.id('v0.10.1').data('date','2026-12-31'))
 
 - **A sync with nothing to do in under a second:** when a mirror's

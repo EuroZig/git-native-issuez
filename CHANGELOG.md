@@ -8,6 +8,59 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-31
+
+Fixes a regression of 0.10.1: a sync whose mirror is the git remote's
+own repository, in a fresh clone (CI's), imported the forge's issues
+again under new IDs. Upgrade from 0.10.1.
+
+### Fixed
+
+- A merge commit that restates a field as its parents resolve it no
+  longer counts as an edit of it (format.md §4: restating changes
+  nothing). It did, so a later change on a side the merge didn't have
+  showed as a conflict that nobody made, and every sync printed it
+  again: an issue closed, reopened and closed on one side, while the
+  other side only commented, said "State was edited concurrently". The
+  value was right all along.
+
+- `git issue sync` with a mirror of the remote's own repository (CI's,
+  say) no longer imports the forge's issues again as new ones. The API
+  check before the merge listed this clone's issues, and the mirror kept
+  that listing after the merge: in a fresh clone none, so issues opened
+  on the forge came in a second time, under new IDs. 0.10.1 only. The
+  same stale listing made `sync --issue` there fail with "'origin' kept
+  changing while pushing".
+- The mirror: a failed search for copies made before (the repair of a
+  create whose answer was lost) runs once a run, not once for each new
+  issue, and its 404 no longer asks for a listing of every issue.
+- The mirror's reads at once: one asked for twice (a comment's
+  reactions) is read once, and a write to an issue drops what was read
+  of it also in a repository or under an owner named `issues`.
+- `sync --no-mirror` says nothing about the forge's setup (a token store
+  others may read, say): the API check opens it quietly, and a sync
+  that mirrors says it once, not twice.
+- `sync --issue` and `--event` no longer read a page of the forge's
+  issue listing they don't use.
+- A mirror's failure of this clone's (a ref that moved meanwhile) no
+  longer comes with an earlier, unrelated answer of the forge.
+
+### Changed
+
+- The library: `Repo.loadAll` keeps what it loaded in `call.listing`
+  (`Repo.Listing.issues`), where 0.10.1 kept it in the backend by the
+  arena's address, which a reset arena could reuse. `GitProcess.Memo`,
+  `memoGet` and `memoPut` are deprecated and do nothing; they go in
+  0.11. A listing is of one backend, and `GitProcess.readGeneration`
+  counts its changes also without `cache_reads`, so a listing sees the
+  refs a merge wrote there in the library too.
+- The release workflow points `.github/workflows/issuez.yml` at the
+  release once it is published (its `pin` job, `tools/pin-workflow.sh`),
+  not the release commit before it: a run in between found no release to
+  install (0.10.0's issue events, 0.10.1's hourly run). `tools/check-release.sh` checks that README.md,
+  `install.sh` and the Go binding's README name the version: README.md's
+  install examples still named 0.8.0.
+
 ## [0.10.1] - 2026-12-31
 
 `git issue sync` with nothing to do takes well under a second, fit for a

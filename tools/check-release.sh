@@ -1,6 +1,7 @@
 #!/bin/sh
 # Checks that HEAD is ready to be tagged vVERSION: build.zig.zon has the
-# version, and CHANGELOG.md and the site's release log have an entry for it
+# version, the install examples name it, and CHANGELOG.md and the site's
+# release log have an entry for it
 # dated the day HEAD was committed (in some time zone, so a commit late in
 # the evening may carry the next day). release.yml runs it on the tag; run
 # it before tagging: sh tools/check-release.sh X.Y.Z
@@ -36,5 +37,10 @@ check_date CHANGELOG.md \
     "$(sed -n "s/^## \[$re\] - \([0-9-]*\)\$/\1/p" CHANGELOG.md)"
 check_date site/content/log.smd \
     "$(sed -n "s/^# \[v$re\].*data('date', *'\([0-9-]*\)').*/\1/p" site/content/log.smd)"
+
+# The install examples name it (README.md's stayed at 0.8.0 for a while).
+for f in README.md install.sh bindings/go/README.md; do
+    grep -q "$re" "$f" || error "$f" "its examples don't name $version"
+done
 
 exit "$fail"

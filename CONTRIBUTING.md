@@ -107,13 +107,10 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    `## [X.Y.Z] - YYYY-MM-DD` section, set `.version = "X.Y.Z"` in
    `build.zig.zon`, and run `zig build capi-header`: the committed C header
    and API description carry the version. Point the examples in `README.md`,
-   `bindings/go/README.md` and `install.sh` at it, and `version` in
-   `.github/workflows/issuez.yml` (this repository's own issues, mirrored
-   by issuez-sync); when issuez-sync has a newer release, its tag there
-   too (`EuroZig/issuez-sync@vX.Y.Z`). `docs/mirror.md` and the site's
-   mirroring guide show that workflow and `.gitissuez` word for word:
-   copy them there too (`sh tools/check-reference-setup.sh`, run by CI,
-   says where they differ). Add the release to the site's log,
+   `bindings/go/README.md` and `install.sh` at it. Leave
+   `.github/workflows/issuez.yml` as it is: its runs install the version
+   it names, which isn't there before the release is, and the release
+   workflow moves it (step 3). Add the release to the site's log,
    `site/content/log.smd`, with the same date. The site's front page and
    its `zig fetch` example follow the latest release by themselves:
    `pages.yml` rebuilds the site after every release run.
@@ -158,6 +155,18 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    release is out and rerunning that job is enough. `go-module` also works
    on an empty `EuroZig/git-native-issuez-go`, so the first release
    creates its `main`.
+3. Once the release is out, its `pin` job points `version` in
+   `.github/workflows/issuez.yml` (this repository's own issues, mirrored
+   by issuez-sync) at it, with the copies in `docs/mirror.md` and the
+   site's mirroring guide, which show that workflow and `.gitissuez` word
+   for word (`sh tools/pin-workflow.sh X.Y.Z`, then
+   `tools/check-reference-setup.sh`), and pushes that to `main`. It
+   pushes with the deploy key in the secret `SELF_DEPLOY_KEY`, which only
+   the `release` environment has and only `v*` tags reach: the job's own
+   token may not change a workflow. If it fails, rerun it, or run the
+   script and push by hand. When issuez-sync has a newer release, move
+   its tag (`EuroZig/issuez-sync@vX.Y.Z`) by hand, in the workflow and
+   both copies.
 
 `zig build release` cross-compiles both flavors for every platform and
 writes the archives and their `SHA256SUMS` to `zig-out/release/`; run it

@@ -836,6 +836,19 @@ test "sync --no-mirror: the forge's API says the remote's refs are as fetched, n
     routes[0].body = "[{\"ref\":\"refs/issues/x\",\"object\":{\"sha\":\"0\"}}]";
     try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
     try testing.expect(try has(&sb, exe, "Fourth"));
+
+    // A token store others may read: the probe says nothing of it (no
+    // probe then), the mirror once.
+    const creds = try std.fmt.allocPrint(a, "{s}/credentials.zon", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = creds, .data = ".{}\n" });
+    try Sandbox.expectSuccess(try sb.run(&.{ "chmod", "644", creds }));
+    try sb.env.put("GIT_ISSUE_CREDENTIALS", creds);
+    var out = try sb.run(&.{ exe, "sync", "origin", "--no-mirror" });
+    try Sandbox.expectSuccess(out);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.stderr, "warning: not using"));
+    try sb.git(&.{ "config", "issue.mirror.github.allowPublic", "true" });
+    out = try sb.run(&.{ exe, "sync", "origin", "--mirror", "github" });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: not using"));
 }
 
 test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {
@@ -948,6 +961,11 @@ test "sync --issue with --event: what the mirror saw is not read; an ID the merg
     try sb.env.put("GH_TOKEN", "tok");
     const exe = try sb.exe(paths.git_issue_exe);
     const hub = try sb.originHub();
+    // origin names the mirror's repository (the probe asks its API); git
+    // reaches it in the hub.
+    const github = "https://github.com/octo/demo.git";
+    try sb.git(&.{ "remote", "set-url", "origin", github });
+    try sb.git(&.{ "config", try std.fmt.allocPrint(a, "url.{s}.insteadOf", .{hub}), github });
     const gitissuez = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n" ++
         "\turl = github:octo/demo\n";
     try std.Io.Dir.cwd().writeFile(testing.io, .{
@@ -975,8 +993,11 @@ test "sync --issue with --event: what the mirror saw is not read; an ID the merg
     try Sandbox.expectSuccess(out);
     const done = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
     try testing.expectEqual(@as(i64, 1), done.object.get("current").?.integer);
-    for (server.seen.items[reads..]) |s|
+    // Nor a page of the listing with the probe: the refs only.
+    for (server.seen.items[reads..]) |s| {
+        if (std.mem.startsWith(u8, s.target, "/repos/octo/demo/git/matching-refs/")) continue;
         try testing.expect(std.mem.find(u8, s.target, "/issues") == null);
+    }
     // --event alone names no issue.
     out = try sb.run(&.{ exe, "sync", "--mirror", "github", "--event", event });
     try testing.expectEqual(@as(u8, 1), out.code);

@@ -392,6 +392,7 @@ fn syncWith(
             rm,
             target.?,
             if (mirrors.len > 0) .{ .full = f.full, .incremental = f.incremental } else null,
+            f.issue_texts.items.len == 0 and f.event == null,
             if (repo.identity(arena, null)) |id| id.committer.time else |_| 0,
         ) else false;
         // The mirror states with the issues: one connection, not two.

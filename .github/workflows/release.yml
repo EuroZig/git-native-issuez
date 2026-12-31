@@ -3,8 +3,9 @@
 # `zig build release` cross-compile both flavors (full and minimal) and
 # libissuez for every target, signs them for mise (packslip) and publishes
 # the GitHub release with the CHANGELOG.md entry as its notes. After that it
-# installs the release with mise, and updates the Homebrew tap, the Nix
-# flake, the Go module and the Codeberg copy. See CONTRIBUTING.md, "Releasing".
+# installs the release with mise, updates the Homebrew tap, the Nix flake,
+# the Go module and the Codeberg copy, and points this repository's issuez
+# workflow at it. See CONTRIBUTING.md, "Releasing".
 
 name: release
 
@@ -419,6 +420,46 @@ jobs:
           fi
           git tag -f "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+  # Points this repository's issuez workflow, and the docs' copies of it,
+  # at the release once it is out (tools/pin-workflow.sh): before, its runs
+  # found no release to install. Pushes to main with a deploy key from the
+  # release environment, which only v* tags reach: GITHUB_TOKEN may not
+  # change a workflow, and its pushes start no ci or pages run. A rerun, or
+  # an older release's, finds the pin at that version or past it and
+  # pushes nothing.
+  pin:
+    needs: [check, release]
+    if: ${{ !contains(needs.check.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          ssh-key: ${{ secrets.SELF_DEPLOY_KEY }}
+
+      - name: Pin and push
+        run: |
+          for attempt in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            pinned=$(sed -nE "s/^ +version: '([0-9.]+)'\$/\1/p" .github/workflows/issuez.yml | head -1)
+            newest=$(printf '%s\n%s\n' "$pinned" "$VERSION" | sort -V | tail -1)
+            if [ "$pinned" = "$VERSION" ] || [ "$newest" != "$VERSION" ]; then
+              echo "The workflow runs $pinned already: nothing to pin"
+              exit 0
+            fi
+            sh tools/pin-workflow.sh "$VERSION"
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+              commit -qam "(ci) issuez: the workflow runs git-native-issuez $VERSION"
+            git push origin HEAD:refs/heads/main && exit 0
+            echo "::warning::main moved meanwhile (attempt $attempt)"
+          done
+          exit 1
 
   # mise as users run it, on what was published: it verifies the packslip
   # bundle (signed by this workflow, on this tag) and installs both flavors,
