@@ -8,6 +8,14 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Fixed
+
+- `git issue sync` with a mirror of the remote's own repository (CI's,
+  say) no longer imports the forge's issues again as new ones. The API
+  check before the merge listed this clone's issues, and the mirror kept
+  that listing after the merge: in a fresh clone none, so issues opened
+  on the forge came in a second time, under new IDs. 0.10.1 only.
+
 ## [0.10.1] - 2026-12-31
 
 `git issue sync` with nothing to do takes well under a second, fit for a

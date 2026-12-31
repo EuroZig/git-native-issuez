@@ -810,7 +810,12 @@ pub fn Repo(comptime B: type) type {
             dry_run: bool = false,
         };
 
-        pub const Listing = struct { refs: ?[]const IssueRef = null };
+        pub const Listing = struct {
+            refs: ?[]const IssueRef = null,
+            /// The backend's `readGeneration` at the listing: one that
+            /// moved since (a merge's or a fetch's refs) lists again.
+            generation: ?u64 = null,
+        };
 
         /// Internal: the library's own plumbing, not API; it may change.
         /// This repo with `options` for its next write, on top of what it
@@ -1012,11 +1017,15 @@ pub fn Repo(comptime B: type) type {
 
         /// Sorted by name, so by UUID.
         pub fn refs(self: Self, arena: Allocator) LoadError![]const IssueRef {
-            if (self.call.listing) |l| if (l.refs) |r| return r;
+            const generation = if (comptime @hasDecl(B, "readGeneration"))
+                self.backend.readGeneration()
+            else
+                null;
+            if (self.call.listing) |l| if (l.refs) |r| if (l.generation == generation) return r;
             const entries = try self.backend.listRefs(arena, issue_ref_prefix);
             const out = try arena.alloc(IssueRef, entries.len);
             for (entries, out) |e, *r| r.* = .{ .name = e.name, .tip = e.oid };
-            if (self.call.listing) |l| l.refs = out;
+            if (self.call.listing) |l| l.* = .{ .refs = out, .generation = generation };
             return out;
         }
 
