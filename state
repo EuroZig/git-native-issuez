@@ -3,8 +3,8 @@ url github:EuroZig/git-native-issuez
 host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
-cursor 1798740680
-lastrun 1798740839
+cursor 1798740864
+lastrun 1798740863
 listed 1798740668
 full 1798740668
 issue 187dbaa9-37bf-440e-8011-022434405f46 16 6692049432
@@ -1061,6 +1061,16 @@ issue ee2bbaac-bd2b-4017-89ae-46ebdcc962b1 122 7414327467
  rtotal 0
  hubreact e3b0c44298fc1c149afbf4c8996fb924
  seen 1798735430 0
+issue 087faffd-c54d-4af8-8610-95e3f9fd86e0 123 7415873738
+ title 6bf194e4b84c744e717174c1c33e2a40
+ body db19d35a49a1b20ed990187d73df7eca
+ state open
+ labels mirror priority:medium review
+ assignees
+ header e3b0c44298fc1c149afbf4c8996fb924
+ rtotal 0
+ hubreact e3b0c44298fc1c149afbf4c8996fb924
+ seen 1798740837 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
 person brodo julian.dax@posteo.de
@@ -1156,3 +1166,4 @@ rel 118 1798735128 0 - -
 rel 119 1798735126 0 - -
 rel 121 1798735429 0 - -
 rel 122 1798735430 0 - -
+rel 123 1798740837 0 - -
