@@ -296,7 +296,12 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     try s.endObject();
 }
 
-fn oid(s: *Stringify, key: []const u8, value: ?issuez.backend.object.Oid) Error!void {
+/// The full ID, or null.
+pub fn oid(
+    s: *Stringify,
+    key: []const u8,
+    value: ?issuez.backend.object.Oid,
+) Error!void {
     if (value) |v| {
         const hex = v.hex();
         try field(s, key, hex.slice());

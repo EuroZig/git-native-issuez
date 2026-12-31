@@ -33,6 +33,7 @@ pub const text =
     \\   restore     Restore a deleted issue
     \\   tree        Show the parent/child tree with progress and blockers
     \\   milestone   Create, list and manage milestones
+    \\   patch       Propose, review and merge changes
     \\   attach      Attach images to an issue (add, ls, cat, rename, rm)
     \\   react       React to an issue or a comment
     \\   purge       Remove an issue or a comment from history for good

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
 const fields_fmt = @import("../format/fields.zig");
+const trailers = @import("../format/trailers.zig");
 const issue_model = @import("../model/issue.zig");
 const patch_model = @import("../model/patch.zig");
 const projection_mod = @import("projection.zig");
@@ -293,6 +294,32 @@ pub fn Patches(comptime B: type) type {
             return .{ .head = commit, .base = bases[0] };
         }
 
+        pub const Text = struct { title: []const u8, body: []const u8 };
+
+        /// What a patch says that is one commit, for a new one without a
+        /// title: the commit's subject and body, without its trailers.
+        /// Null for several commits, or one without a subject.
+        pub fn describe(self: Self, arena: Allocator, revision: NewRevision) Error!?Text {
+            const list = try self.b().revList(arena, revision.base, revision.head, 2);
+            if (list.len != 1) return null;
+            const c = (try self.commitAt(arena, list[0])) orelse return null;
+            const parsed = try trailers.parse(arena, c.message, .{});
+            const message = repo_mod.splitMessage(textAbove(c.message, parsed.first_line));
+            if (message.subject.len == 0) return null;
+            // git reads a first paragraph of several lines as one.
+            const title = try arena.dupe(u8, message.subject);
+            std.mem.replaceScalar(u8, title, '\n', ' ');
+            return .{ .title = title, .body = std.mem.trimEnd(u8, message.body, "\n") };
+        }
+
+        fn textAbove(message: []const u8, first_line: ?usize) []const u8 {
+            const n = first_line orelse return message;
+            var at: usize = 0;
+            for (0..n) |_| at = (std.mem.findScalarPos(u8, message, at, '\n') orelse
+                return message) + 1;
+            return message[0..at];
+        }
+
         pub const UpdateSpec = struct {
             /// Null: what the branch it comes from is here, else on the
             /// remote.
@@ -321,9 +348,14 @@ pub fn Patches(comptime B: type) type {
             const p = &(issue.patch orelse return error.NotAPatch);
             const base = spec.base orelse p.base orelse return error.NoSuchBase;
             const commit = spec.commit orelse blk: {
-                const head = p.head orelse return error.NoSuchCommit;
-                if (try self.b().commitOf(arena, try branchRef(arena, head))) |tip| break :blk tip;
-                break :blk (try self.tipOf(arena, head)) orelse return error.NoSuchCommit;
+                if (p.head) |head| {
+                    const here = try self.b().commitOf(arena, try branchRef(arena, head));
+                    if (here orelse try self.tipOf(arena, head)) |tip| break :blk tip;
+                }
+                // Without its branch the rest can still change.
+                if (spec.base == null and spec.add_closes.len == 0 and
+                    spec.remove_closes.len == 0) return error.NoSuchCommit;
+                break :blk (p.latest() orelse return error.NoSuchCommit).head;
             };
             return self.repo.update(arena, id, .{ .edit = .{
                 .patch = .{
@@ -741,6 +773,15 @@ test "propose: branches by name, their merge base, and what is no patch" {
     try testing.expectError(error.NothingToMerge, a.patches.propose(arena, "main", "old"));
     try testing.expectError(error.UnrelatedHistories, a.patches.propose(arena, "main", "alone"));
     try testing.expectError(error.NoSuchCommit, a.patches.propose(arena, "main", "nope"));
+
+    // What it says by itself: one commit's message, not its trailers.
+    const signed = "Faster ls\nand tree\n\nTwo\nlines.\n\nSigned-off-by: A <a@e.x>\n";
+    p.revision = .{ .base = one, .head = try a.code(&.{one}, signed) };
+    const says = (try a.patches.describe(arena, p.revision)).?;
+    try testing.expectEqualStrings("Faster ls and tree", says.title);
+    try testing.expectEqualStrings("Two\nlines.", says.body);
+    p.revision.head = try a.code(&.{p.revision.head}, "two\n");
+    try testing.expect(try a.patches.describe(arena, p.revision) == null);
 
     // Its revisions: from the local branch, written once.
     const new = try a.sync.repo.create(arena, .{

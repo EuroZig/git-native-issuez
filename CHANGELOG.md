@@ -10,6 +10,13 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
+- `git issue patch` (#72): `create` proposes the branch checked out, with a
+  single commit's own message unless you give a title; `ls`, `show`,
+  `update` (record new commits as a revision), `checkout`, `reviewers`,
+  `ready`, `draft`, `close` and `reopen`. `<patch>` may be left out on the
+  patch's branch. `git issue show` shows a patch the same way: its
+  branches, revision, reviews and whether it can be merged. In the
+  library: `Patches.describe`, `model.patch.statusOf`, `Patch.named`.
 - Patches, issues that propose a change, in the format and the library
   (docs/format.md §12): `Issue.kind` and `Issue.patch` have the
   revisions, reviews, reviewers and the issues a merge closes, a comment

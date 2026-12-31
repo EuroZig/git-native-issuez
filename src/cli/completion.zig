@@ -113,6 +113,7 @@ const command_helps = [_]struct { []const u8, []const u8 }{
     .{ "delete", @import("cmd/delete.zig").delete_help },
     .{ "restore", @import("cmd/delete.zig").restore_help },
     .{ "milestone", @import("cmd/milestone.zig").help },
+    .{ "patch", @import("cmd/patch.zig").help },
     .{ "attach", @import("cmd/attach.zig").help },
     .{ "quarantine", @import("cmd/quarantine.zig").help },
     .{ "react", @import("cmd/react.zig").help },
@@ -237,6 +238,12 @@ fn subcommandsOf(arena: Allocator, text: []const u8) Allocator.Error![]const Sub
     while (lines.next()) |line| {
         if (line.len == 0) break;
         const body = std.mem.trimStart(u8, line, " ");
+        // The rest of the description above.
+        if (line.len - body.len > 3 and out.items.len > 0) {
+            const last = &out.items[out.items.len - 1];
+            last.desc = try std.mem.concat(arena, u8, &.{ last.desc, " ", body });
+            continue;
+        }
         const name = body[0 .. std.mem.findScalar(u8, body, ' ') orelse body.len];
         const gap = std.mem.find(u8, body, "  ") orelse body.len;
         try out.append(arena, .{
@@ -290,6 +297,7 @@ fn options(arena: Allocator, text: []const u8) Allocator.Error![]const Option {
 const Kind = union(enum) {
     none,
     issue,
+    patch,
     remote,
     file,
     /// The repository's, from `git issue completion --workflow-states`.
@@ -311,6 +319,8 @@ fn optionKind(command: []const u8, o: Option) Kind {
     // What edit sets: `all` only lists.
     if (std.mem.eql(u8, long, "--state") and std.mem.eql(u8, command, "edit"))
         return .{ .words = "open closed" };
+    if (std.mem.eql(u8, long, "--state") and std.mem.eql(u8, command, "patch"))
+        return .{ .words = "open merged closed all" };
     return kindOf(command, o.value);
 }
 
@@ -318,6 +328,7 @@ fn kindOf(command: []const u8, placeholder: ?[]const u8) Kind {
     const p = placeholder orelse return .none;
     const eql = std.mem.eql;
     if (eql(u8, p, "issue-id")) return .issue;
+    if (eql(u8, p, "patch")) return .patch;
     if (eql(u8, p, "remote")) return .remote;
     if (eql(u8, p, "file")) return .file;
     if (eql(u8, p, "level")) return .{ .words = "low medium high critical" };
@@ -354,8 +365,8 @@ fn writeBash(arena: Allocator, w: *Writer, spec: Spec) Error!void {
     try writeHeader(w, .bash);
     try w.writeAll(
         \\
-        \\__git_issue_ids() {
-        \\    git issue ls --all --format oneline 2>/dev/null | cut -d' ' -f1
+        \\__git_issue_ids() { # [<kind>]
+        \\    git issue ls --all --kind "${1:-all}" --format oneline 2>/dev/null | cut -d' ' -f1
         \\}
         \\
         \\# Not `compgen -W`: it expands `$(...)` in the words, and they come from
@@ -523,6 +534,7 @@ fn bashKind(w: *Writer, kind: Kind) Writer.Error!void {
     switch (kind) {
         .none => try w.writeAll("COMPREPLY=()"),
         .issue => try w.writeAll("__git_issue_reply \"$(__git_issue_ids)\""),
+        .patch => try w.writeAll("__git_issue_reply \"$(__git_issue_ids patch)\""),
         .remote => try w.writeAll("__git_issue_reply \"$(git remote 2>/dev/null)\""),
         .workflow => try w.writeAll(
             "__git_issue_reply \"$(git issue completion --workflow-states 2>/dev/null)\"",
@@ -547,10 +559,20 @@ fn writeZsh(w: *Writer, spec: Spec) Writer.Error!void {
         \\__git_issue_ids() {
         \\    local -a ids
         \\    local line
-        \\    for line in ${(f)"$(git issue ls --all --format oneline 2>/dev/null)"}; do
+        \\    for line in ${(f)"$(git issue ls --all --kind all --format oneline 2>/dev/null)"}; do
         \\        ids+=("${line%% *}:${${line#* }#* }")
         \\    done
         \\    _describe -t issues 'issue' ids
+        \\}
+        \\
+        \\__git_issue_patches() {
+        \\    local -a ids
+        \\    local line
+        \\    local list="$(git issue ls --all --kind patch --format oneline 2>/dev/null)"
+        \\    for line in ${(f)list}; do
+        \\        ids+=("${line%% *}:${${line#* }#* }")
+        \\    done
+        \\    _describe -t patches 'patch' ids
         \\}
         \\
         \\__git_issue_remotes() {
@@ -679,6 +701,7 @@ fn zshAction(w: *Writer, kind: Kind) Writer.Error!void {
     switch (kind) {
         .none => try w.writeAll(" "),
         .issue => try w.writeAll("__git_issue_ids"),
+        .patch => try w.writeAll("__git_issue_patches"),
         .remote => try w.writeAll("__git_issue_remotes"),
         .workflow => try w.writeAll("__git_issue_workflow_states"),
         .mirror => try w.writeAll("__git_issue_mirrors"),
@@ -707,8 +730,9 @@ fn writeFish(arena: Allocator, w: *Writer, spec: Spec) Error!void {
         \\# Also completes `git issue ...`: fish's git completion runs
         \\# `complete -C "git-issue ..."` for git-<cmd> programs on PATH.
         \\
-        \\function __git_issue_ids
-        \\    command git issue ls --all --format oneline 2>/dev/null |
+        \\function __git_issue_ids -a kind
+        \\    test -n "$kind"; or set kind all
+        \\    command git issue ls --all --kind $kind --format oneline 2>/dev/null |
         \\        string replace -r '^(\S+) (\S+) (.*)$' '$1\t$3 ($2)'
         \\end
         \\
@@ -832,6 +856,7 @@ fn fishArgs(w: *Writer, kind: Kind) Writer.Error!void {
         .none => {},
         .file => try w.writeAll(" -F"),
         .issue => try w.writeAll(" -a '(__git_issue_ids)'"),
+        .patch => try w.writeAll(" -a '(__git_issue_ids patch)'"),
         .remote => try w.writeAll(" -a '(command git remote 2>/dev/null)'"),
         .workflow => try w.writeAll(
             " -a '(command git issue completion --workflow-states 2>/dev/null)'",
@@ -983,6 +1008,28 @@ test "scripts generate for every shell" {
     };
     const forge = optionKind("auth", find.opt(spec, "auth", "--forge"));
     try testing.expectEqualStrings("github gitea forgejo", forge.words);
+}
+
+test "patch: its subcommands, patches where one goes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const spec = try parse(arena_state.allocator());
+    const patch = for (spec.commands) |c| {
+        if (std.mem.eql(u8, c.name, "patch")) break c;
+    } else unreachable;
+    const Sub = @import("cmd/patch.zig").Sub;
+    const names = std.enums.values(Sub);
+    try testing.expectEqual(names.len, patch.subcommands.len);
+    for (patch.subcommands) |s| {
+        try testing.expect(std.meta.stringToEnum(Sub, s.name) != null);
+        try testing.expect(s.desc.len > 0);
+        for (s.positionals) |p| {
+            const kind = kindOf("patch", p.name);
+            try testing.expectEqual(std.mem.eql(u8, p.name, "patch"), kind == .patch);
+        }
+    }
+    for (patch.options) |o| if (o.long) |l| if (std.mem.eql(u8, l, "--state"))
+        try testing.expectEqualStrings("open merged closed all", optionKind("patch", o).words);
 }
 
 test "mirror and auth: their subcommands, a mirror's name where one goes" {

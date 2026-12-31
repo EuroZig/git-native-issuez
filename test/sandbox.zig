@@ -119,6 +119,12 @@ pub fn run(sb: *Sandbox, argv: []const []const u8) !Output {
     return sb.runIn(null, argv);
 }
 
+/// A file of the repository's work tree.
+pub fn write(sb: *Sandbox, name: []const u8, data: []const u8) !void {
+    const path = try std.fs.path.join(sb.arena(), &.{ sb.repo, name });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+}
+
 /// Runs `git args...` in the repo. Fails the test if git fails.
 pub fn git(sb: *Sandbox, args: []const []const u8) !void {
     var argv: std.ArrayList([]const u8) = .empty;

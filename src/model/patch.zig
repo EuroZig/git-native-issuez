@@ -89,6 +89,42 @@ pub const Patch = struct {
         return null;
     }
 
+    /// The revision people mean by `text`: its number, or the beginning of
+    /// its commit's ID (at least 4 characters). Null when none or several
+    /// are meant.
+    pub fn named(p: *const Patch, text: []const u8) ?Revision {
+        if (std.fmt.parseInt(u32, text, 10)) |n| {
+            if (n > 0 and n <= p.revisions.len) return p.revisions[n - 1];
+        } else |_| {}
+        if (text.len < 4) return null;
+        var found: ?Revision = null;
+        for (p.revisions) |r| {
+            const hex = r.head.hex();
+            if (!std.ascii.startsWithIgnoreCase(hex.slice(), text)) continue;
+            if (found != null) return null;
+            found = r;
+        }
+        return found;
+    }
+
+    /// The verdict comment `commit` gave.
+    pub fn reviewIn(p: *const Patch, commit: Oid) ?Review {
+        for (p.reviews) |r| if (r.commit.eql(commit)) return r;
+        return null;
+    }
+
+    /// Whether `email` was asked for a review and has given none of the
+    /// current revision yet.
+    pub fn awaitsReviewOf(p: *const Patch, email: []const u8) bool {
+        const asked = for (p.reviewers) |a| {
+            if (std.ascii.eqlIgnoreCase(a.email, email)) break true;
+        } else false;
+        const now = p.latest() orelse return false;
+        for (p.reviews) |r| if (r.revision.eql(now.head) and
+            std.ascii.eqlIgnoreCase(r.author.email, email)) return false;
+        return asked;
+    }
+
     /// Whether `r` counts as an approval now: standing, on the current
     /// revision, and not the author's own.
     pub fn isApproval(p: *const Patch, r: Review) bool {
@@ -150,6 +186,22 @@ pub const Obstacle = union(enum) {
         }
     }
 };
+
+/// Where a patch is, as people say it.
+pub const Status = enum {
+    open,
+    /// Open, and not ready for review.
+    draft,
+    merged,
+    /// Without being merged.
+    closed,
+};
+
+pub fn statusOf(issue: *const Issue, done_states: []const []const u8) Status {
+    if (isMerged(issue)) return .merged;
+    if (issue.state.isDone(done_states)) return .closed;
+    return if (issue.patch) |p| (if (p.draft) .draft else .open) else .open;
+}
 
 /// `Reason` of a merged patch.
 pub const merged_reason = "merged";

@@ -110,6 +110,9 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.NoSuchRevision => "that commit is no revision of the patch",
         error.ClosesPatch => "merging a patch closes issues, not patches",
         error.NoSuchCommit => "no such branch or commit here",
+        error.NoSuchFile => "the revision has no such file",
+        error.NoSuchLines => "the file isn't that long",
+        error.CorruptCode => "the code's commits or trees are damaged (run `git fsck`)",
         error.NoSuchBase => "the branch to merge into is neither here nor on the remote",
         error.NothingToMerge => "the branch to merge into has these commits already",
         error.UnrelatedHistories => "the branch and the one to merge into have no commit " ++

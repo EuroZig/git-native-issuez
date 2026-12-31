@@ -272,6 +272,18 @@ With `show --json`, the issue also has:
   merging closes: `result` `closed`, `done` (closed already), `missing`
   or `refused` with the `problem`.
 
+The subcommands that write print, with `--json`, what the patch is after:
+
+```json
+{ "id": "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c", "wrote": true,
+  "revision": 2, "commit": "1c0e39…", "comment": null }
+```
+
+- `wrote` is false when nothing had to change. `revision` and `commit` are
+  the current ones, `comment` the ID of the comment written.
+- `patch checkout --json` prints `{ "id", "commit", "branch", "created" }`:
+  `branch` null when on none, `created` when it wasn't here before.
+
 `git issue patch comments --json` prints the threads where they are now:
 
 ```json
