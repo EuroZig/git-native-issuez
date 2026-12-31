@@ -28,6 +28,67 @@ the forge as you.
 >to the repository's forge as you instead, and the forge's mirror brings
 >them in: see [Without push access]($link.page('docs/guides/mirror').ref('without-push-access')).
 
+# [On every push]($heading.id('pre-push-hook'))
+
+A pre-push hook syncs the issues before each `git push`, so nobody has to
+remember to. With [hk](https://hk.jdx.dev) and [mise](https://mise.jdx.dev),
+pinned in `mise.toml` for everyone who clones the repository:
+
+```toml
+[env]
+HK_MISE = 1
+
+[tools]
+hk = "2.19.0"
+pkl = "0.33.2"
+"packslip:EuroZig/git-native-issuez" = "0.10.1"
+
+[tasks.setup]
+description = "Set up this clone: git hooks and issue sync"
+run = ["hk install --mise", "git issue init"]
+```
+
+and the hook in `hk.pkl`, with the same hk version in both places of the
+URL:
+
+```
+amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
+
+hooks {
+  ["pre-push"] {
+    steps {
+      ["issues"] {
+        // The sync pushes refs/issues/* itself, and that push runs this
+        // hook again: skipped there.
+        env { ["HK_SKIP_HOOK"] = "pre-push" }
+        check = "git issue sync --no-mirror"
+      }
+    }
+  }
+}
+```
+
+Each clone then runs `mise install && mise run setup` once.
+
+- `--no-mirror` syncs with the git remote only, and leaves the forges to
+  CI ([In CI]($link.page('docs/guides/mirror').ref('in-ci')); the
+  reference setup lists what changed every hour, every issue every day). With nothing to sync it takes
+  under a second: when a mirror this clone trusts is the remote's own
+  repository and a token reads it, the forge's API says whether anything
+  moved, and there is no fetch.
+- Without a mirror in CI, each clone mirrors: run
+  `git issue sync --incremental || [ $? -eq 3 ]` instead, after
+  `git config issue.mirrorOnSync true`, `git issue mirror trust <name>`
+  and `git issue auth login`. `--incremental` leaves the daily listing of
+  every issue to a scheduled `git issue sync` (cron or CI), which would
+  otherwise make the day's first push wait a minute or more. Exit status
+  3 means only items a forge refused failed; they are sent again next
+  time, so the push goes ahead.
+- With other pre-push steps, `depends = List("lint", "test")` on this one
+  syncs only once they pass.
+- A failed sync stops the push. `HK_SKIP_STEPS=issues git push` pushes
+  without it once.
+
 # [Concurrent edits]($heading.id('concurrent-edits'))
 
 When two clones edit the same issue, the merge writes a merge commit, and
