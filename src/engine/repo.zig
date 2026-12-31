@@ -325,8 +325,9 @@ pub const About = struct {
         return a.reply_to == null and a.anchor == null and a.review == null;
     }
 
+    /// Internal: the library's own plumbing, not API; it may change.
     /// Against the issue as the write finds it.
-    fn check(a: About, current: Issue) error{
+    pub fn check(a: About, current: Issue) error{
         CommentNotFound,
         NotAPatch,
         NoSuchRevision,
@@ -920,8 +921,9 @@ pub fn Repo(comptime B: type) type {
         /// why, in words for the user.
         pub const Refusal = struct { key: []const u8, why: []const u8 };
 
+        /// Internal: the library's own plumbing, not API; it may change.
         /// `checkPolicy` for a write to the issue `ref_or_id` names.
-        fn checkPolicyOf(
+        pub fn checkPolicyOf(
             self: Self,
             arena: Allocator,
             ref_or_id: []const u8,
@@ -1836,6 +1838,15 @@ pub fn Repo(comptime B: type) type {
         ) Error!Oid {
             const ref_name = try refFor(arena, issue_ref_prefix, ref_or_id);
             try self.checkLimits();
+            return self.appendCommit(arena, ref_name, spec.author, spec.expect, CommentBuilder{
+                .text = try self.commentMessage(arena, spec),
+                .about = spec.about,
+            });
+        }
+
+        /// Internal: the library's own plumbing, not API; it may change.
+        /// The commit message of `spec`'s comment alone.
+        pub fn commentMessage(self: Self, arena: Allocator, spec: EditSpec) Error![]const u8 {
             const text = try commentText(spec);
             if (text.len > self.limits.max_body_bytes) return error.TooLong;
             try checkNotBlank(text);
@@ -1848,11 +1859,7 @@ pub fn Repo(comptime B: type) type {
             if (!spec.about.isEmpty() or spec.original.sent_commit != null or self.call.local_only)
                 try list.append(arena, .{ .key = message_key, .value = message_comment });
             const split = splitMessage(text);
-            const message = try trailers.build(arena, split.subject, split.body, list.items);
-            return self.appendCommit(arena, ref_name, spec.author, spec.expect, CommentBuilder{
-                .text = message,
-                .about = spec.about,
-            });
+            return trailers.build(arena, split.subject, split.body, list.items);
         }
 
         /// The comment's text; a verdict without one says itself.
@@ -3175,6 +3182,57 @@ pub fn Repo(comptime B: type) type {
             const ref_name = try refFor(arena, issue_ref_prefix, ref_or_id);
             try self.checkLimits();
             return self.appendCommit(arena, ref_name, author, expect, builder);
+        }
+
+        pub const Series = struct {
+            /// The commits', at least one.
+            messages: []const []const u8,
+            ops: []const contract.RefUpdate = &.{},
+        };
+
+        /// Internal: the library's own plumbing, not API; it may change.
+        /// Several commits on an issue, one on the other, in one ref
+        /// transaction: `builder.series(arena, current)`, asked afresh on
+        /// every attempt, is a `Series`. Returns the new tip.
+        pub fn appendSeries(
+            self: Self,
+            arena: Allocator,
+            ref_or_id: []const u8,
+            author: ?Signature,
+            expect: ?Oid,
+            builder: anytype,
+        ) Error!Oid {
+            try self.checkLimits();
+            const ref_name = try refFor(arena, issue_ref_prefix, ref_or_id);
+            for (0..self.limits.cas_retries) |attempt| {
+                const tip = (try self.backend.resolveRef(ref_name)) orelse
+                    return error.IssueDisappeared;
+                if (expect) |want| if (!want.eql(tip)) return error.VersionMismatch;
+                const current = try self.load(arena, .{ .name = ref_name, .tip = tip });
+                const who = try self.identity(arena, author);
+                var at = tip;
+                const series: Series = try builder.series(arena, current);
+                for (series.messages) |text| {
+                    const message = try self.stampAuthor(arena, text);
+                    at = try self.writeCommit(arena, &.{at}, who, message);
+                }
+                std.debug.assert(!at.eql(tip));
+                if (self.call.retries) |r| r.* = @intCast(attempt);
+                if (self.call.dry_run) return at;
+                var ops: std.ArrayList(contract.RefUpdate) = .empty;
+                try ops.append(arena, .{
+                    .name = ref_name,
+                    .op = .{ .update = .{ .new = at, .old = tip } },
+                });
+                try ops.appendSlice(arena, series.ops);
+                self.forgetListing();
+                self.backend.updateRefs(ops.items) catch |err| switch (err) {
+                    error.RefConflict => continue,
+                    else => |e| return e,
+                };
+                return at;
+            }
+            return error.ConcurrentModification;
         }
 
         /// Internal: the library's own plumbing, not API; it may change.

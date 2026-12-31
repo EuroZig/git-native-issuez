@@ -114,6 +114,8 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.NothingToMerge => "the branch to merge into has these commits already",
         error.UnrelatedHistories => "the branch and the one to merge into have no commit " ++
             "in common",
+        error.TooManyDrafts => "the review has too many drafts; submit it or drop some",
+        error.DraftNotFound => "no such draft",
         error.CommentNotFound => "that isn't a comment of this issue",
         error.DuplicateEdit => "the same issue or milestone is edited twice in one batch",
         // Milestones.

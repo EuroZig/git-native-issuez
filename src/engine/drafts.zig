@@ -1,0 +1,420 @@
+//! A review not submitted yet (format.md §12): comments on a patch kept in
+//! `refs/issuez-drafts/<uuid>`, in this clone only. The ref is a commit
+//! whose parents are the drafts, in the order they were written. Each is a
+//! commit without parents that has the message the comment will have, so a
+//! draft keeps its ID while others come and go. Submitting writes them all
+//! and the verdict at once.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const contract = @import("../backend/contract.zig");
+const object = @import("../backend/object.zig");
+const review_fmt = @import("../format/review.zig");
+const issue_model = @import("../model/issue.zig");
+const patch_model = @import("../model/patch.zig");
+const pins_mod = @import("pins.zig");
+const repo_mod = @import("repo.zig");
+
+const Oid = object.Oid;
+const Comment = issue_model.Comment;
+
+/// What one patch may have.
+pub const max_drafts = 1000;
+
+pub fn Drafts(comptime B: type) type {
+    const R = repo_mod.Repo(B);
+    return struct {
+        const Self = @This();
+
+        repo: R,
+
+        pub const Error = R.Error || error{
+            /// `max_drafts` reached.
+            TooManyDrafts,
+            /// No draft of that ID, or none at all.
+            DraftNotFound,
+        };
+
+        pub fn init(repo: R) Self {
+            return .{ .repo = repo };
+        }
+
+        /// The patch's drafts as the comments they'd be, oldest first, each
+        /// `oid` the draft's ID.
+        pub fn list(self: Self, arena: Allocator, id: []const u8) Error![]const Comment {
+            const issue = try self.patch(arena, id);
+            const ref = try pins_mod.draftRefName(arena, issue.id);
+            const oids = (try self.read(arena, ref)).oids;
+            if (oids.len == 0) return &.{};
+            // Read as if they were on the patch already.
+            var commits: std.ArrayList(issue_model.CommitInput) = .empty;
+            try commits.appendSlice(arena, try self.repo.loadCommits(arena, issue.tip));
+            var at = issue.tip;
+            for (oids) |oid| {
+                const c = try self.commit(arena, oid);
+                try commits.append(arena, .{
+                    .oid = oid,
+                    .parents = try arena.dupe(Oid, &.{at}),
+                    .author = c.author,
+                    .committer = c.committer,
+                    .message = c.message,
+                });
+                at = oid;
+            }
+            const read_as = try issue_model.materialize(arena, issue.id, at, commits.items);
+            const out = try arena.alloc(Comment, oids.len);
+            for (oids, out) |oid, *d| {
+                d.* = for (read_as.comments) |c| {
+                    if (c.oid.eql(oid)) break c;
+                } else return error.CorruptIssue;
+            }
+            return out;
+        }
+
+        pub const Draft = struct {
+            text: []const u8,
+            reply_to: ?Oid = null,
+            anchor: ?patch_model.Anchor = null,
+        };
+
+        /// Its ID. A draft that says the same in the same place is that one.
+        pub fn add(self: Self, arena: Allocator, id: []const u8, draft: Draft) Error!Oid {
+            return self.change(arena, id, null, draft);
+        }
+
+        /// A new text for a draft, in its place; its ID changes with it.
+        pub fn edit(
+            self: Self,
+            arena: Allocator,
+            id: []const u8,
+            draft: Oid,
+            text: []const u8,
+        ) Error!Oid {
+            const now = for (try self.list(arena, id)) |c| {
+                if (c.oid.eql(draft)) break c;
+            } else return error.DraftNotFound;
+            return self.change(arena, id, draft, .{
+                .text = text,
+                .reply_to = now.reply_to,
+                .anchor = now.anchor,
+            });
+        }
+
+        fn change(
+            self: Self,
+            arena: Allocator,
+            id: []const u8,
+            replaces: ?Oid,
+            draft: Draft,
+        ) Error!Oid {
+            const issue = try self.patch(arena, id);
+            const spec: repo_mod.EditSpec = .{
+                .comment = draft.text,
+                .about = .{ .reply_to = draft.reply_to, .anchor = draft.anchor },
+            };
+            try spec.about.check(issue);
+            // What can't be sent from here is said now, not on submit.
+            try self.repo.checkPolicyOf(arena, issue.id, .{ .edit = spec });
+            const message = try self.repo.commentMessage(arena, spec);
+            const ref = try pins_mod.draftRefName(arena, issue.id);
+            for (0..self.repo.limits.cas_retries) |_| {
+                const now = try self.read(arena, ref);
+                const same: ?Oid = for (now.oids) |oid| {
+                    if (std.mem.eql(u8, (try self.commit(arena, oid)).message, message)) break oid;
+                } else null;
+                if (same) |oid| if (replaces == null or replaces.?.eql(oid)) return oid;
+                const oid = same orelse try self.writeLoose(arena, &.{}, message);
+                var next: std.ArrayList(Oid) = .empty;
+                var found = false;
+                for (now.oids) |o| {
+                    const here = if (replaces) |r| r.eql(o) else false;
+                    if (here) found = true;
+                    if (!here) try next.append(arena, o) else if (same == null)
+                        try next.append(arena, oid);
+                }
+                if (replaces == null) try next.append(arena, oid) else if (!found)
+                    return error.DraftNotFound;
+                if (next.items.len > max_drafts) return error.TooManyDrafts;
+                if (try self.write(arena, ref, now.tip, next.items)) return oid;
+            }
+            return error.ConcurrentModification;
+        }
+
+        /// Drops a draft, or all of them (null).
+        pub fn remove(self: Self, arena: Allocator, id: []const u8, draft: ?Oid) Error!void {
+            const issue = try self.patch(arena, id);
+            const ref = try pins_mod.draftRefName(arena, issue.id);
+            for (0..self.repo.limits.cas_retries) |_| {
+                const now = try self.read(arena, ref);
+                var next: std.ArrayList(Oid) = .empty;
+                if (draft) |d| for (now.oids) |oid| {
+                    if (!oid.eql(d)) try next.append(arena, oid);
+                };
+                if (now.oids.len == 0 or next.items.len == now.oids.len)
+                    return error.DraftNotFound;
+                if (try self.write(arena, ref, now.tip, next.items)) return;
+            }
+            return error.ConcurrentModification;
+        }
+
+        pub const Submit = struct {
+            verdict: review_fmt.Verdict,
+            /// The revision it judges; null: the current one.
+            revision: ?Oid = null,
+            /// The summary. A verdict needs none, and neither does a plain
+            /// `comment` with drafts: those are all it says then.
+            text: ?[]const u8 = null,
+            author: ?object.Signature = null,
+            expect: ?Oid = null,
+        };
+
+        /// The patch's drafts as its comments, then the review, all of it
+        /// or nothing; the drafts are gone after. Works without drafts too.
+        pub fn submit(
+            self: Self,
+            arena: Allocator,
+            id: []const u8,
+            spec: Submit,
+            options: repo_mod.WriteOptions,
+        ) Error!repo_mod.Receipt {
+            var me = self.repo.withOptions(options);
+            var retries: u32 = 0;
+            me.call.retries = &retries;
+            const issue = try self.patch(arena, id);
+            const says = spec.text != null and
+                std.mem.trim(u8, spec.text.?, " \t\r\n").len > 0;
+            const reviews = says or spec.verdict != .comment;
+            const judged = spec.revision orelse
+                (issue.patch.?.latest() orelse return error.NoSuchRevision).head;
+            const review: repo_mod.EditSpec = .{
+                .comment = spec.text,
+                .about = .{ .review = .{ .verdict = spec.verdict, .revision = judged } },
+            };
+            try me.checkPolicyOf(arena, issue.id, .{ .edit = review });
+            const tip = try me.appendSeries(arena, issue.id, spec.author, spec.expect, Submitted{
+                .drafts = self,
+                .ref = try pins_mod.draftRefName(arena, issue.id),
+                .about = review.about,
+                .review = if (reviews) try me.commentMessage(arena, review) else null,
+            });
+            return .{
+                .tip = tip,
+                .wrote = true,
+                .retries = retries,
+                .kind = if (reviews) .review else .comment,
+            };
+        }
+
+        const Submitted = struct {
+            drafts: Self,
+            ref: []const u8,
+            about: repo_mod.About,
+            review: ?[]const u8,
+
+            pub fn series(
+                s: Submitted,
+                arena: Allocator,
+                current: issue_model.Issue,
+            ) R.Error!R.Series {
+                try s.about.check(current);
+                const now = try s.drafts.read(arena, s.ref);
+                var out: std.ArrayList([]const u8) = .empty;
+                for (now.oids) |oid|
+                    try out.append(arena, (try s.drafts.commit(arena, oid)).message);
+                if (s.review) |text| try out.append(arena, text);
+                if (out.items.len == 0) return error.EmptyText;
+                const tip = now.tip orelse return .{ .messages = out.items };
+                return .{
+                    .messages = out.items,
+                    .ops = try arena.dupe(contract.RefUpdate, &.{
+                        .{ .name = s.ref, .op = .{ .delete = tip } },
+                    }),
+                };
+            }
+        };
+
+        fn patch(self: Self, arena: Allocator, id: []const u8) R.Error!issue_model.Issue {
+            const issue = (try self.repo.find(arena, id)) orelse return error.IssueDisappeared;
+            return if (issue.patch == null) error.NotAPatch else issue;
+        }
+
+        const Now = struct { tip: ?Oid, oids: []const Oid };
+
+        fn read(self: Self, arena: Allocator, ref: []const u8) R.Error!Now {
+            const tip = (try self.repo.backend.resolveRef(ref)) orelse
+                return .{ .tip = null, .oids = &.{} };
+            return .{ .tip = tip, .oids = (try self.commit(arena, tip)).parents };
+        }
+
+        fn commit(self: Self, arena: Allocator, oid: Oid) R.Error!object.Commit {
+            const b = self.repo.backend;
+            const o = (try b.readObject(arena, oid)) orelse return error.CorruptIssue;
+            if (o.kind != .commit) return error.CorruptIssue;
+            return object.Commit.parse(arena, b.objectFormat(), o.data) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidCommit => error.CorruptIssue,
+            };
+        }
+
+        /// False when someone else changed the drafts meanwhile.
+        fn write(
+            self: Self,
+            arena: Allocator,
+            ref: []const u8,
+            old: ?Oid,
+            oids: []const Oid,
+        ) R.Error!bool {
+            const op: contract.RefUpdate.Op = if (oids.len == 0)
+                .{ .delete = old.? }
+            else
+                repo_mod.moveOp(old, try self.writeLoose(arena, oids, "Review drafts\n"));
+            self.repo.backend.updateRefs(&.{.{ .name = ref, .op = op }}) catch |e| switch (e) {
+                error.RefConflict => return false,
+                else => |x| return x,
+            };
+            return true;
+        }
+
+        fn writeLoose(
+            self: Self,
+            arena: Allocator,
+            parents: []const Oid,
+            message: []const u8,
+        ) R.Error!Oid {
+            var me = self.repo;
+            // Said on submit, about the comment.
+            me.call.local_only = false;
+            return me.writeCommit(arena, parents, try me.identity(arena, null), message);
+        }
+    };
+}
+
+const testing = std.testing;
+const GitSim = @import("../backend/GitSim.zig");
+const RacingSim = @import("racing_sim.zig").RacingSim;
+const T = @import("test_repo.zig");
+
+test "drafts: kept here, with IDs that last, submitted at once" {
+    var fx: T.TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(77);
+    const head = try T.code(repo, arena, &.{}, "head\n");
+    const p = try repo.create(arena, .{
+        .title = "Fix",
+        .patch = .{ .base = "main", .revision = .{ .head = head, .base = head } },
+    }, .{});
+    const asked = try repo.comment(arena, p.id, .{ .text = "Why?" }, .{});
+    const drafts: Drafts(GitSim) = .init(repo);
+    try testing.expectEqual(@as(usize, 0), (try drafts.list(arena, p.id)).len);
+    try testing.expectError(error.DraftNotFound, drafts.remove(arena, p.id, null));
+
+    const anchor: patch_model.Anchor = .{
+        .revision = head,
+        .path = "src/a.zig",
+        .lines = .{ .first = 3, .last = 4 },
+        .hash = .of("teh\n"),
+    };
+    const one = try drafts.add(arena, p.id, .{ .text = "Typo", .anchor = anchor });
+    const two = try drafts.add(arena, p.id, .{
+        .text = "Because\n\nof this",
+        .reply_to = asked.tip,
+    });
+    const three = try drafts.add(arena, p.id, .{ .text = "Never mind" });
+    try testing.expect((try drafts.add(arena, p.id, .{ .text = "Never mind" })).eql(three));
+    // Elsewhere it is another one.
+    var other_place = anchor;
+    other_place.lines = .{ .first = 9, .last = 9 };
+    const four = try drafts.add(arena, p.id, .{ .text = "Typo", .anchor = other_place });
+    try testing.expect(!four.eql(one));
+
+    try drafts.remove(arena, p.id, three);
+    const fixed = try drafts.edit(arena, p.id, one, "Typo: teh");
+    try testing.expectError(error.DraftNotFound, drafts.edit(arena, p.id, one, "Again"));
+    var got = try drafts.list(arena, p.id);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for ([_]Oid{ fixed, two, four }, got) |oid, c| try testing.expect(c.oid.eql(oid));
+    try testing.expectEqualStrings("Typo: teh", try got[0].currentText(arena));
+    try testing.expectEqualDeep(@as(?patch_model.Anchor, anchor), got[0].anchor);
+    try testing.expect(got[1].reply_to.?.eql(asked.tip));
+    try testing.expectEqualStrings("Because\n\nof this", try got[1].currentText(arena));
+    // An edit that says what another draft does there leaves one.
+    const moved = try drafts.add(arena, p.id, .{ .text = "Typo: teh", .anchor = other_place });
+    try testing.expect((try drafts.edit(arena, p.id, four, "Typo: teh")).eql(moved));
+    got = try drafts.list(arena, p.id);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expect(got[2].oid.eql(moved));
+
+    try testing.expectError(error.CommentNotFound, drafts.add(arena, p.id, .{
+        .text = "x",
+        .reply_to = head,
+    }));
+    try testing.expectError(error.EmptyText, drafts.add(arena, p.id, .{ .text = " \n" }));
+    // None of it is on the patch.
+    var issue = (try repo.find(arena, p.id)).?;
+    try testing.expectEqual(@as(usize, 1), issue.comments.len);
+
+    // Submitted against an old tip, and checked only: nothing.
+    try testing.expectError(error.VersionMismatch, drafts.submit(arena, p.id, .{
+        .verdict = .approve,
+        .expect = p.tip,
+    }, .{}));
+    try testing.expectError(error.NoSuchRevision, drafts.submit(arena, p.id, .{
+        .verdict = .approve,
+        .revision = asked.tip,
+    }, .{}));
+    _ = try drafts.submit(arena, p.id, .{ .verdict = .approve }, .{ .dry_run = true });
+    try testing.expectEqual(@as(usize, 3), (try drafts.list(arena, p.id)).len);
+
+    const r = try drafts.submit(arena, p.id, .{
+        .verdict = .request_changes,
+        .text = "Some typos",
+    }, .{});
+    try testing.expectEqual(repo_mod.Receipt.Kind.review, r.kind);
+    issue = (try repo.find(arena, p.id)).?;
+    try testing.expect(issue.tip.eql(r.tip));
+    try testing.expectEqual(@as(usize, 5), issue.comments.len);
+    try testing.expectEqualDeep(@as(?patch_model.Anchor, anchor), issue.comments[1].anchor);
+    try testing.expect(issue.comments[2].reply_to.?.eql(asked.tip));
+    try testing.expectEqualStrings("Some typos", issue.comments[4].subject);
+    const review = issue.patch.?.reviews[0];
+    try testing.expect(review.commit.eql(r.tip) and review.revision.eql(head));
+    const ref = try pins_mod.draftRefName(arena, p.id);
+    try testing.expect(try sim.resolveRef(ref) == null);
+
+    // Drafts alone, no verdict; then nothing to say at all.
+    _ = try drafts.add(arena, p.id, .{ .text = "One more" });
+    const plain = try drafts.submit(arena, p.id, .{ .verdict = .comment }, .{});
+    try testing.expectEqual(repo_mod.Receipt.Kind.comment, plain.kind);
+    issue = (try repo.find(arena, p.id)).?;
+    try testing.expectEqual(@as(usize, 1), issue.patch.?.reviews.len);
+    try testing.expectError(
+        error.EmptyText,
+        drafts.submit(arena, p.id, .{ .verdict = .comment }, .{}),
+    );
+
+    const bug = try repo.create(arena, .{ .title = "Bug" }, .{});
+    try testing.expectError(error.NotAPatch, drafts.add(arena, bug.id, .{ .text = "x" }));
+}
+
+test "submit: a comment meanwhile is kept, before the review" {
+    var fx: T.TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const calm = try fx.open(5);
+    const head = try T.code(calm, arena, &.{}, "head\n");
+    const p = try calm.create(arena, .{
+        .title = "Fix",
+        .patch = .{ .base = "main", .revision = .{ .head = head, .base = head } },
+    }, .{});
+    _ = try Drafts(GitSim).init(calm).add(arena, p.id, .{ .text = "Mine" });
+    var racing: RacingSim = .{
+        .sim = sim,
+        .race = .{ .ref = try repo_mod.refNameOf(arena, p.id), .message = "Theirs" },
+    };
+    const drafts: Drafts(RacingSim) = .init(.init(&racing));
+    const r = try drafts.submit(arena, p.id, .{ .verdict = .approve }, .{});
+    try testing.expectEqual(@as(u32, 1), r.retries);
+    const issue = (try calm.find(arena, p.id)).?;
+    try testing.expectEqual(@as(usize, 3), issue.comments.len);
+    for ([_][]const u8{ "Theirs", "Mine", "Approve" }, issue.comments) |text, c|
+        try testing.expectEqualStrings(text, c.subject);
+}

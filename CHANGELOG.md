@@ -23,7 +23,9 @@ versions may change the library API; the on-disk format only ever grows (see
   gives a comment what it answers, the lines it is on or a review's
   verdict. `CommentEvent` has `resolve` and `unresolve`, on a thread
   through any of its comments. `issuez.Patches` proposes a branch
-  (`propose`) and records its new commits (`update`).
+  (`propose`) and records its new commits (`update`). `issuez.Drafts`
+  keeps a review's comments in this clone until they are submitted, all at
+  once with the verdict.
 - `git issue sync` and `merge` follow open patches' branches on the remote
   (#71): a head branch that moved there is a new revision, and a patch
   whose commits are in its base branch is closed as merged, with the

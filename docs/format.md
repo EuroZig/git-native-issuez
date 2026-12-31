@@ -23,7 +23,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
 | `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
 | `refs/patches/<uuid>/<oid>` | the commit `<oid>`, a revision of patch `<uuid>` (§12, Pins) |
-| `refs/issuez-drafts/<uuid>` | reserved for patches: a review not submitted yet, local only |
+| `refs/issuez-drafts/<uuid>` | a review of a patch not submitted yet (§12), local only |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -930,6 +930,12 @@ commits they say nothing, and an `X-Revision` there records no revision.
   - A change request stands until its reviewer's next verdict. A new
     revision doesn't clear it.
   - Hiding a review's text (§5) or purging it takes no verdict back.
+- **Drafts.** A review can be written over time before anyone sees it:
+  `refs/issuez-drafts/<uuid>` is a commit whose parents are the drafts,
+  oldest first, each a commit without parents that has the message, trailers
+  too, of the comment it will be. Submitting writes them as the patch's
+  newest commits with the review last, and deletes the ref in the same
+  transaction. The ref never leaves the clone.
 - **Merged** is `State: closed` with `Reason: merged`, `Fixed-By` the
   commit that merged it and `X-Merged-Revision`.
 - **Planning.** A patch is work on other issues, not work of its own: it
