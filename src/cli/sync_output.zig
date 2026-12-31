@@ -69,6 +69,10 @@ pub fn printMerge(
             .{ short, c.target, c.value, c.lost },
         ) catch {};
     }
+    if (report.revisions > 0) out.print(
+        "Fetched the commits of {d} patch revision(s)\n",
+        .{report.revisions},
+    ) catch {};
     const up_to_date = report.count(.up_to_date) + report.count(.local_ahead);
     const counts = .{
         report.count(.created),
@@ -109,10 +113,15 @@ pub fn printPush(
         out.print("The remote had new issue changes; merged them first:\n", .{}) catch {};
         printMerge(out, err, remote, m, false);
     }
-    if (report.pushed == 0 and report.attachment_refs == 0) {
+    if (report.pushed == 0 and report.attachment_refs == 0 and report.revisions == 0) {
         out.writeAll("Everything up-to-date\n") catch {};
     } else if (report.pushed > 0) {
         out.print("Pushed {d} issue(s) to {s}.\n", .{ report.pushed, remote }) catch {};
+    } else if (report.revisions > 0) {
+        out.print(
+            "Pushed the commits of {d} patch revision(s) to {s}.\n",
+            .{ report.revisions, remote },
+        ) catch {};
     } else {
         out.print(
             "Pushed {d} attachment ref(s) to {s}.\n",

@@ -362,7 +362,7 @@ pub fn beginSyncPreview(
     for ([_][]const u8{
         "refs/issues/",        "refs/milestones/",  "refs/attachments/",
         "refs/issuez-mirror/", "refs/issuez-sync/", "refs/issuez-purged/",
-        "refs/issuez-sent/",
+        "refs/issuez-sent/",   "refs/patches/",
     }) |prefix| try copyPreviewRefs(gp, &stage.git, arena, prefix);
     return stage;
 }

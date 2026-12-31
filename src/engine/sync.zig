@@ -23,6 +23,7 @@ const issue_model = @import("../model/issue.zig");
 const repo_mod = @import("repo.zig");
 const attachments_mod = @import("attachments.zig");
 const purge_mod = @import("purge.zig");
+const pins_mod = @import("pins.zig");
 
 const Oid = object.Oid;
 
@@ -107,12 +108,15 @@ pub const DeliveryCheck = struct {
 
 /// `attachments` is fetched and pushed but never merged: the derived refs
 /// are rebuilt from the merged issues. `purged` holds the tombstones,
-/// merged before the issues and applied to them.
+/// merged before the issues and applied to them. `patches` holds the pins
+/// of patches' revisions, whose `id` is `<uuid>/<oid>`: they never move, so
+/// they are only added, those the merged issue names.
 pub const Namespace = enum {
     issues,
     milestones,
     attachments,
     purged,
+    patches,
 
     pub fn refPrefix(ns: Namespace) []const u8 {
         return switch (ns) {
@@ -120,6 +124,7 @@ pub const Namespace = enum {
             .milestones => "refs/milestones/",
             .attachments => "refs/attachments/",
             .purged => purge_mod.ref_prefix,
+            .patches => pins_mod.ref_prefix,
         };
     }
 };
@@ -142,7 +147,9 @@ pub const Record = enum {
 };
 
 pub const namespaces = [_]Namespace{ .issues, .milestones };
-pub const fetched_namespaces = [_]Namespace{ .issues, .milestones, .attachments, .purged };
+pub const fetched_namespaces = [_]Namespace{
+    .issues, .milestones, .attachments, .purged, .patches,
+};
 
 /// `before_push` gets the LFS objects that the pushed attachment refs
 /// point at and the remote doesn't have yet, before any ref is pushed, so
@@ -268,6 +275,8 @@ pub const MergeOptions = struct {
 pub const MergeReport = struct {
     entries: []const Entry,
     attachment_refs: usize = 0,
+    /// Revisions of patches that came in: their pins.
+    revisions: usize = 0,
 
     pub fn count(r: MergeReport, tag: std.meta.Tag(Outcome)) usize {
         var n: usize = 0;
@@ -288,6 +297,9 @@ pub const PushReport = struct {
     tombstones: usize = 0,
     /// Remote copies of purged issues deleted, counted in `pushed`.
     deleted: usize = 0,
+    /// Revisions of patches sent, with their commits: not counted in
+    /// `pushed`.
+    revisions: usize = 0,
     pushed: usize,
     up_to_date: usize,
     skipped_quarantined: usize,
@@ -452,7 +464,61 @@ pub fn Sync(comptime B: type) type {
             return .{
                 .entries = entries.items,
                 .attachment_refs = try self.reconcileAttachments(arena, remote, options, records),
+                .revisions = try self.takePins(arena, remote, options, records),
             };
+        }
+
+        /// The remote's pins this clone lacks, of revisions its patches
+        /// have. Others are left alone: a quarantined issue's, or anything
+        /// else pushed there.
+        fn takePins(
+            self: Self,
+            arena: Allocator,
+            remote: []const u8,
+            options: MergeOptions,
+            /// From the start of the merge, which writes no pin records.
+            records: []const contract.RefEntry,
+        ) Error!usize {
+            const prefix = try sourcePrefix(arena, remote, .patches, options.fetch);
+            const theirs = if (options.fetch)
+                try entriesUnder(arena, records, prefix)
+            else
+                try self.b().listRefs(arena, prefix);
+            if (theirs.len == 0) return 0;
+            const local = try self.refsUnder(arena, pins_mod.ref_prefix);
+            const pushed = try mapUnder(
+                arena,
+                records,
+                try recordRef(arena, remote, .pushed, .patches, ""),
+            );
+            var batch: Batch = .{};
+            var taken: usize = 0;
+            // Sorted, so a patch's pins come together and it loads once.
+            var patch: ?issue_model.Issue = null;
+            var loaded: []const u8 = "";
+            for (theirs) |r| {
+                const rest = r.name[prefix.len..];
+                const pin = pins_mod.Pin.parse(r.oid.object_format, rest) orelse continue;
+                if (!pin.revision.eql(r.oid)) continue;
+                if (!local.contains(rest)) {
+                    if (!std.mem.eql(u8, loaded, pin.id)) {
+                        loaded = pin.id;
+                        patch = self.repo.find(arena, pin.id) catch null;
+                    }
+                    const p = &(patch orelse continue);
+                    if (!pins_mod.isRevision(p, pin.revision)) continue;
+                    // Anyone can push anything there.
+                    const o = (try self.b().readObject(arena, r.oid)) orelse continue;
+                    if (o.kind != .commit) continue;
+                    const name = try localRef(arena, .patches, rest);
+                    try batch.set(arena, name, null, r.oid);
+                    taken += 1;
+                }
+                const record = try recordRef(arena, remote, .pushed, .patches, rest);
+                try batch.set(arena, record, pushed.get(rest), r.oid);
+            }
+            try self.apply(arena, &batch);
+            return taken;
         }
 
         fn reconcileAttachments(
@@ -1269,7 +1335,7 @@ pub fn Sync(comptime B: type) type {
         fn unpushedIn(arena: Allocator, pending: []const Pending) Error![]const Unpushed {
             var out: std.ArrayList(Unpushed) = .empty;
             for (pending) |p| {
-                if (p.ns == .attachments) continue;
+                if (p.ns == .attachments or p.ns == .patches) continue;
                 try out.append(
                     arena,
                     .{ .namespace = p.ns, .id = p.id, .tip = p.tip, .new = p.record == null },
@@ -1642,6 +1708,9 @@ pub fn Sync(comptime B: type) type {
                             .purged => {
                                 if (ok) report.tombstones += 1;
                             },
+                            .patches => {
+                                if (ok and pushed.tip != null) report.revisions += 1;
+                            },
                             .issues, .milestones => if (ok) {
                                 report.pushed += 1;
                                 if (pushed.tip == null) report.deleted += 1;
@@ -1977,6 +2046,25 @@ pub fn Sync(comptime B: type) type {
             for (report.entries) |e| if (e.outcome == .waiting) try waiting.put(arena, e.id, {});
         }
 
+        /// The `pins` of revisions the issue has. Any other stays here: a push
+        /// check refuses it, and the issue in the same push with it. A patch
+        /// that gave way to the remote's version leaves some behind.
+        fn revisionsOnly(
+            self: Self,
+            arena: Allocator,
+            issue: contract.RefEntry,
+            pins: []Pending,
+        ) Error![]Pending {
+            const ref: repo_mod.IssueRef = .{ .name = issue.name, .tip = issue.oid };
+            const loaded = self.repo.load(arena, ref) catch |err| switch (err) {
+                error.CorruptIssue, error.HistoryTooLong => return &.{},
+                else => |x| return x,
+            };
+            var out: std.ArrayList(Pending) = .empty;
+            for (pins) |p| if (pins_mod.isRevision(&loaded, p.tip.?)) try out.append(arena, p);
+            return out.items;
+        }
+
         fn pendingIn(
             self: Self,
             arena: Allocator,
@@ -1984,7 +2072,6 @@ pub fn Sync(comptime B: type) type {
             view: *const PushView,
             waiting: *const std.StringHashMapUnmanaged(void),
         ) Error![]Pending {
-            _ = self;
             const Extra = std.array_hash_map.String(Pending);
             // Derived refs and tombstones that differ from the records.
             var extras: [2]Extra = .{ .empty, .empty };
@@ -2006,6 +2093,23 @@ pub fn Sync(comptime B: type) type {
                     });
                 }
             }
+            // By patch: the pins the remote lacks.
+            var pins: std.StringHashMapUnmanaged(std.ArrayList(Pending)) = .empty;
+            for (view.local(.patches)) |r| {
+                const rest = r.name[pins_mod.ref_prefix.len..];
+                const pin = pins_mod.Pin.parse(r.oid.object_format, rest) orelse continue;
+                if (!pin.revision.eql(r.oid)) continue;
+                const pushed = view.pushed[@backingInt(Namespace.patches)].get(rest);
+                if (pushed != null and pushed.?.eql(r.oid)) continue;
+                const list = try pins.getOrPutValue(arena, pin.id, .empty);
+                try list.value_ptr.append(arena, .{
+                    .name = r.name,
+                    .tip = r.oid,
+                    .ns = .patches,
+                    .id = rest,
+                    .record = pushed,
+                });
+            }
             var out: std.ArrayList(Pending) = .empty;
             var group: usize = 0;
             for (namespaces) |ns| {
@@ -2019,7 +2123,20 @@ pub fn Sync(comptime B: type) type {
                     }
                     if (ns == .issues and waiting.contains(id)) continue;
                     const pushed = records.get(id);
-                    if (pushed != null and pushed.?.eql(r.oid)) continue;
+                    // The revision goes in the push that records it.
+                    const own_pins: []Pending = if (ns != .issues)
+                        &.{}
+                    else if (pins.get(id)) |list|
+                        try self.revisionsOnly(arena, r, list.items)
+                    else
+                        &.{};
+                    for (own_pins) |*p| p.group = group + 1;
+                    if (pushed != null and pushed.?.eql(r.oid)) {
+                        if (own_pins.len == 0) continue;
+                        group += 1;
+                        try out.appendSlice(arena, own_pins);
+                        continue;
+                    }
                     // A rewrite replaces the remote's history.
                     const purged = ns == .issues and view.tombs.contains(id);
                     group += 1;
@@ -2033,6 +2150,9 @@ pub fn Sync(comptime B: type) type {
                         .leased = purged,
                     });
                     if (ns != .issues) continue;
+                    // In one push with the issue.
+                    for (own_pins) |*p| p.leased = purged;
+                    try out.appendSlice(arena, own_pins);
                     for (&extras) |*extra| if (extra.fetchSwapRemove(id)) |d| {
                         var x = d.value;
                         x.group = group;
@@ -2056,6 +2176,21 @@ pub fn Sync(comptime B: type) type {
                         .ns = ns,
                         .id = id,
                         .record = view.pushed[@backingInt(ns)].get(id),
+                        .group = group,
+                        .leased = true,
+                    });
+                }
+                var theirs = view.seen[@backingInt(Namespace.patches)].keyIterator();
+                while (theirs.next()) |key| {
+                    if (!std.mem.startsWith(u8, key.*, id)) continue;
+                    if (key.len <= id.len or key.*[id.len] != '/') continue;
+                    if (before == out.items.len) group += 1;
+                    try out.append(arena, .{
+                        .name = try localRef(arena, .patches, key.*),
+                        .tip = null,
+                        .ns = .patches,
+                        .id = key.*,
+                        .record = view.pushed[@backingInt(Namespace.patches)].get(key.*),
                         .group = group,
                         .leased = true,
                     });
@@ -2203,7 +2338,7 @@ fn rootKeys(ns: Namespace) []const []const u8 {
     return switch (ns) {
         .issues => &.{ "State", "Format-Version" },
         .milestones => &.{ "Name", "Format-Version" },
-        .attachments, .purged => &.{},
+        .attachments, .purged, .patches => &.{},
     };
 }
 
@@ -2375,6 +2510,81 @@ test "push and merge converge" {
     try testing.expectEqual(@as(usize, 0), p3.pushed);
     try testing.expectEqual(@as(usize, 0), (try bob.sim.listRefs(arena, "refs/remotes/")).len);
     try bob.sim.commit();
+}
+
+test "patches sync: a revision's commits travel with it, a purge takes them back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var world = testWorld();
+    const T = @import("test_repo.zig");
+
+    var a = try onClone(arena, &world, 0);
+    const base = try T.code(a.sync.repo, arena, &.{}, "base\n");
+    const parent = try T.code(a.sync.repo, arena, &.{base}, "one\n");
+    const head = try T.code(a.sync.repo, arena, &.{parent}, "two\n");
+    const p = try T.rawPatch(a.sync.repo, arena, head, base, true);
+    const pin = try pins_mod.refName(arena, p.id, head);
+    // Pins that name no revision of a patch here stay here, or are left there.
+    const stray = try pins_mod.refName(arena, "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c", base);
+    const drafts = try pins_mod.draftRefName(arena, p.id);
+    try a.sim.updateRefs(&.{
+        .{ .name = stray, .op = .{ .create = base } },
+        .{ .name = drafts, .op = .{ .create = p.tip } },
+    });
+    try testing.expectEqual(@as(usize, 1), (try a.sync.unpushed(arena, "origin")).len);
+    const first = try a.sync.sync(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 1), first.push.pushed);
+    try testing.expectEqual(@as(usize, 1), first.push.revisions);
+    const again = try a.sync.sync(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 0), again.push.revisions + again.push.pushed);
+    try a.sim.commit();
+
+    var hub = try GitSim.init(arena, &world, 2);
+    try testing.expect((try hub.resolveRef(pin)).?.eql(head));
+    try testing.expect(try hub.resolveRef(stray) == null);
+    try testing.expect(try hub.resolveRef(drafts) == null);
+    const noise = try pins_mod.refName(arena, p.id, base);
+    const wrong = try pins_mod.refName(arena, p.id, parent);
+    try hub.updateRefs(&.{
+        .{ .name = noise, .op = .{ .create = base } },
+        .{ .name = wrong, .op = .{ .create = base } },
+    });
+    try hub.commit();
+
+    var bob = try onClone(arena, &world, 1);
+    const m = try bob.sync.merge(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 1), m.revisions);
+    try testing.expect((try bob.sim.resolveRef(pin)).?.eql(head));
+    try testing.expect(try bob.sim.isAncestor(base, head));
+    try testing.expectEqual(@as(usize, 1), (try bob.sim.listRefs(arena, pins_mod.ref_prefix)).len);
+    const quiet = try bob.sync.sync(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 0), quiet.merge.revisions + quiet.push.revisions);
+    try testing.expectEqual(@as(usize, 0), (try bob.sync.unpushed(arena, "origin")).len);
+    // A pin lost on the remote alone is sent again.
+    try bob.sim.commit();
+    hub = try GitSim.init(arena, &world, 2);
+    try hub.updateRefs(&.{.{ .name = pin, .op = .{ .delete = head } }});
+    try hub.commit();
+    bob = try onClone(arena, &world, 1);
+    const back = try bob.sync.push(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 1), back.revisions);
+    try testing.expectEqual(@as(usize, 0), back.pushed);
+    try bob.sim.commit();
+
+    a = try onClone(arena, &world, 0);
+    const purger = purge_mod.Purge(GitSim).fromRepo(a.sync.repo);
+    _ = try purger.issue(arena, p.ref, .{}, .{});
+    try testing.expect(try a.sim.resolveRef(pin) == null);
+    try testing.expect(try a.sim.resolveRef(drafts) == null);
+    const gone = try a.sync.sync(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 1), gone.push.deleted);
+    try a.sim.commit();
+    hub = try GitSim.init(arena, &world, 2);
+    try testing.expectEqual(@as(usize, 0), (try hub.listRefs(arena, pins_mod.ref_prefix)).len);
+    bob = try onClone(arena, &world, 1);
+    _ = try bob.sync.sync(arena, "origin", .{});
+    try testing.expect(try bob.sim.resolveRef(pin) == null);
 }
 
 test "purges sync: tombstones travel, remote copies are replaced and deleted" {

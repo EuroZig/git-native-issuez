@@ -555,12 +555,12 @@ fn mergeMoved(report: issuez.sync.MergeReport) bool {
         .up_to_date, .local_ahead => if (e.conflicts.len > 0) return true,
         else => return true,
     };
-    return false;
+    return report.revisions > 0;
 }
 
 fn pushMoved(report: issuez.sync.PushReport) bool {
     return report.pushed > 0 or report.attachment_refs > 0 or report.merges.len > 0 or
-        report.skipped_quarantined > 0 or report.lfs_uploaded > 0;
+        report.revisions > 0 or report.skipped_quarantined > 0 or report.lfs_uploaded > 0;
 }
 
 /// The mirrors' result (`cmd_mirror.resultFields`), and the

@@ -47,16 +47,22 @@ pub const owned_prefixes = [_][]const u8{
     "refs/issuez-guard/",
     "refs/issuez-cache/",
     "refs/issuez-purged/",
+    pin_prefix,
+    draft_prefix,
 };
+
+/// A patch's revisions, `refs/patches/<uuid>/<oid>` (format.md §12).
+const pin_prefix = "refs/patches/";
+const draft_prefix = "refs/issuez-drafts/";
 
 pub fn isOwnedRef(name: []const u8) bool {
     for (owned_prefixes) |p| if (std.mem.startsWith(u8, name, p)) return true;
-    // Fetch staging: refs/remotes/<remote>/{issues,milestones,attachments}/
+    // Fetch staging: refs/remotes/<remote>/{issues,milestones,attachments,patches}/
     if (std.mem.startsWith(u8, name, "refs/remotes/")) {
         const rest = name["refs/remotes/".len..];
         const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
         const ns = rest[slash + 1 ..];
-        for ([_][]const u8{ "issues/", "milestones/", "attachments/" }) |p|
+        for ([_][]const u8{ "issues/", "milestones/", "attachments/", "patches/" }) |p|
             if (std.mem.startsWith(u8, ns, p)) return true;
     }
     return false;
@@ -231,6 +237,8 @@ fn checkPurgedStay(
         if (only) |o| if (!std.mem.eql(u8, o, id)) continue;
         const t = try purge.read(c, r.oid);
         const issue = try std.fmt.allocPrint(c.arena, "refs/issues/{s}", .{id});
+        if (t.issue) for (c.clone.refs) |x| if (pinOfPatch(x.name, id))
+            try report.fail("{s} has {s} of a purged patch", .{ what, x.name });
         const tip = c.ref(issue) orelse continue;
         if (t.issue) {
             try report.fail("{s} has purged issue {s}", .{ what, id });
@@ -240,9 +248,19 @@ fn checkPurgedStay(
     }
 }
 
+/// Patch `id`'s own pins, and its drafts.
+fn pinOfPatch(name: []const u8, id: []const u8) bool {
+    if (std.mem.startsWith(u8, name, draft_prefix))
+        return std.mem.eql(u8, name[draft_prefix.len..], id);
+    return std.mem.startsWith(u8, name, pin_prefix) and
+        std.mem.startsWith(u8, name[pin_prefix.len..], id);
+}
+
 /// `refs/remotes/.../issues/<id>`, `.../attachments/<id>`, or sync's
-/// records of it, but not `seen/`.
-fn namesPurged(name: []const u8, id: []const u8) bool {
+/// records of it, but not `seen/`. For the `whole` issue a patch's
+/// revisions too, wherever they are pinned.
+fn namesPurged(name: []const u8, id: []const u8, whole: bool) bool {
+    if (whole and pinOfPatch(name, id)) return true;
     if (!std.mem.startsWith(u8, name, "refs/remotes/") and
         !std.mem.startsWith(u8, name, "refs/issuez-sync/")) return false;
     if (std.mem.startsWith(u8, name, "refs/issuez-sync/")) {
@@ -254,7 +272,8 @@ fn namesPurged(name: []const u8, id: []const u8) bool {
     var prev: []const u8 = "";
     while (parts.next()) |p| {
         if (std.mem.eql(u8, p, id) and
-            (std.mem.eql(u8, prev, "issues") or std.mem.eql(u8, prev, "attachments"))) return true;
+            (std.mem.eql(u8, prev, "issues") or std.mem.eql(u8, prev, "attachments") or
+                (whole and std.mem.eql(u8, prev, "patches")))) return true;
         prev = p;
     }
     return false;
@@ -358,7 +377,7 @@ fn checkPurge(
             if (dc.parents.len != 0) try report.fail("purge kept the history of {s}", .{derived});
             continue;
         }
-        if (ch.new == null and namesPurged(ch.name, id)) continue;
+        if (ch.new == null and namesPurged(ch.name, id, first == null)) continue;
         try report.fail("purge changed {s}", .{ch.name});
     }
     if (first != null) {
@@ -370,7 +389,7 @@ fn checkPurge(
             );
         }
     }
-    for (a.clone.refs) |r| if (namesPurged(r.name, id))
+    for (a.clone.refs) |r| if (namesPurged(r.name, id, first == null))
         try report.fail("purge kept {s}", .{r.name});
     // Only merge and push apply every tombstone again (§10): upstream may
     // have brought other purged issues back meanwhile.
@@ -710,6 +729,13 @@ fn checkSync(
         }
     }
 
+    try checkPins(arena, lb, la, rb, ra, .{
+        .cmd = cmd,
+        .remote = name,
+        .takes = merges_everything and !no_fetch,
+        .sends = pushing,
+    }, report);
+
     // New merge commits have the deterministic shape and restate our own
     // resolution of their parents.
     for (la.clone.refs) |r| {
@@ -784,6 +810,102 @@ fn checkSync(
                 try report.fail("{s}: remote lacks local tip of {s}", .{ cmd, id });
         }
     }
+}
+
+/// Whether pin `name` is on `oid`, the commit it names, and the patch in
+/// `c` records that as a revision.
+fn isPinned(c: commands.Clone, name: []const u8, oid: []const u8) Allocator.Error!bool {
+    const rest = name[pin_prefix.len..];
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    if (!std.mem.eql(u8, rest[slash + 1 ..], oid) or c.commit(oid) == null) return false;
+    const issue = try std.fmt.allocPrint(c.arena, "refs/issues/{s}", .{rest[0..slash]});
+    const n = c.naive(c.ref(issue) orelse return false) catch return false;
+    if (!n.isPatch()) return false;
+    for (n.revisions) |r| {
+        if (std.mem.eql(u8, std.mem.sliceTo(r, ' '), oid)) return true;
+    } else return false;
+}
+
+/// The pins in effect: those `c`'s patches record, by name.
+pub fn pinsOf(arena: Allocator, c: commands.Clone) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (c.clone.refs) |r| if (std.mem.startsWith(u8, r.name, pin_prefix) and
+        try isPinned(c, r.name, r.oid)) try out.append(arena, r.name);
+    return out.items;
+}
+
+const PinRules = struct {
+    cmd: []const u8,
+    remote: []const u8,
+    /// Merges what the remote has now, and pushes what is here.
+    takes: bool,
+    sends: bool,
+};
+
+/// Pins never move and go only with a purge (format.md §12). A sync adds
+/// those of revisions the patches have, on either side, and nothing else.
+fn checkPins(
+    arena: Allocator,
+    lb: commands.Clone,
+    la: commands.Clone,
+    rb: ?commands.Clone,
+    ra: ?commands.Clone,
+    rules: PinRules,
+    report: *Report,
+) Allocator.Error!void {
+    const sides = [_]struct { ?commands.Clone, ?commands.Clone, []const u8 }{
+        .{ lb, la, "local" }, .{ rb, ra, "remote" },
+    };
+    for (sides) |side| {
+        const b = side[0] orelse continue;
+        const a = side[1].?;
+        for (try refChanges(arena, b, a)) |ch| {
+            if (std.mem.startsWith(u8, ch.name, draft_prefix) and ch.new != null)
+                try report.fail("{s} wrote {s} {s}", .{ rules.cmd, side[2], ch.name });
+            if (!std.mem.startsWith(u8, ch.name, pin_prefix) and
+                !std.mem.startsWith(u8, ch.name, draft_prefix)) continue;
+            const new = ch.new orelse {
+                var id = std.mem.splitScalar(u8, ch.name, '/');
+                for (0..2) |_| _ = id.next();
+                const t = try purge.of(a, id.next().?);
+                if (t == null or !t.?.issue)
+                    try report.fail("{s} deleted {s} {s}", .{ rules.cmd, side[2], ch.name });
+                continue;
+            };
+            if (ch.old != null) {
+                try report.fail("{s} moved {s} {s}", .{ rules.cmd, side[2], ch.name });
+            } else if (std.mem.startsWith(u8, ch.name, pin_prefix) and
+                !try isPinned(a, ch.name, new) and !try isPinned(la, ch.name, new))
+            {
+                try report.fail("{s} added {s} {s}, no revision", .{
+                    rules.cmd, side[2], ch.name,
+                });
+            }
+        }
+    }
+    if (rules.takes) for (rb.?.clone.refs) |r| {
+        if (!std.mem.startsWith(u8, r.name, pin_prefix)) continue;
+        if (rb.?.commit(r.oid) == null) continue;
+        if (la.ref(r.name) != null) continue;
+        // `la` may lack the commit: that is the point.
+        const rest = r.name[pin_prefix.len..];
+        const id = std.mem.sliceTo(rest, '/');
+        const issue = try std.fmt.allocPrint(arena, "refs/issues/{s}", .{id});
+        const n = la.naive(la.ref(issue) orelse continue) catch continue;
+        if (!n.isPatch() or !std.mem.endsWith(u8, r.name, r.oid)) continue;
+        for (n.revisions) |x| if (std.mem.startsWith(u8, x, r.oid))
+            try report.fail("{s} left the remote's {s} there", .{ rules.cmd, r.name });
+    };
+    if (rules.sends) for (try pinsOf(arena, la)) |pin| {
+        const id = std.mem.sliceTo(pin[pin_prefix.len..], '/');
+        const marker = try std.fmt.allocPrint(
+            arena,
+            "refs/issuez-sync/{s}/quarantined/issues/{s}",
+            .{ rules.remote, id },
+        );
+        if (la.ref(marker) != null) continue;
+        if (ra.?.ref(pin) == null) try report.fail("{s}: remote lacks {s}", .{ rules.cmd, pin });
+    };
 }
 
 /// Checks every merge commit added on top of `old`, or in the whole
@@ -1166,7 +1288,7 @@ fn checkInit(
         // And only the staging refspecs may be added.
         const remote = e.key["remote.".len .. e.key.len - ".fetch".len];
         var ok = false;
-        for ([_][]const u8{ "issues", "milestones", "attachments" }) |ns| {
+        for ([_][]const u8{ "issues", "milestones", "attachments", "patches" }) |ns| {
             const expected = try std.fmt.allocPrint(
                 arena,
                 "+refs/{s}/*:refs/remotes/{s}/{s}/*",

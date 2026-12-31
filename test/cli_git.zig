@@ -465,6 +465,68 @@ test "sync fetches once" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "built-in: git remote\n"));
 }
 
+test "a patch's commits sync with it, and go with a purge" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    const hub = try sb.originHub();
+    const other = try sb.clone("other", hub);
+    // A commit on no branch, and the patch as another tool may write it.
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Base" });
+    const base = std.mem.trim(u8, (try sb.run(&.{ "git", "rev-parse", "HEAD" })).stdout, "\n");
+    const head = std.mem.trim(u8, (try sb.run(&.{
+        "git", "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Faster",
+    })).stdout, "\n");
+    const empty = std.mem.trim(u8, (try sb.run(&.{
+        "git", "hash-object", "-w", "-t", "tree", "/dev/null",
+    })).stdout, "\n");
+    const text = try std.fmt.allocPrint(
+        arena,
+        "Faster ls\n\nState: open\nX-Kind: patch\nX-Base: main\nX-Revision: {s}\n" ++
+            "X-Revision-Base: {s}\nFormat-Version: 1\n",
+        .{ head, base },
+    );
+    const root = std.mem.trim(u8, (try sb.run(&.{
+        "git", "commit-tree", empty, "-m", text,
+    })).stdout, "\n");
+    const id = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
+    const pin = try std.fmt.allocPrint(arena, "refs/patches/{s}/{s}", .{ id, head });
+    try sb.git(&.{ "update-ref", "refs/issues/" ++ id, root });
+    const unpinned = try gitIssue(&sb, &.{"fsck"});
+    try expectSuccess(unpinned);
+    try testing.expect(std.mem.find(u8, unpinned.stderr, " has no ref in refs/patches/") != null);
+    try sb.git(&.{ "update-ref", pin, head });
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+
+    const got = try gitIssueIn(&sb, other, &.{ "sync", "origin" });
+    try expectSuccess(got);
+    const line = "Fetched the commits of 1 patch revision(s)\n";
+    try testing.expect(std.mem.find(u8, got.stdout, line) != null);
+    const parent = try std.fmt.allocPrint(arena, "{s}^", .{pin});
+    const there = try sb.run(&.{ "git", "-C", other, "rev-parse", pin, parent });
+    const want = try std.fmt.allocPrint(arena, "{s}\n{s}\n", .{ head, base });
+    try testing.expectEqualStrings(want, there.stdout);
+    const quiet = try gitIssueIn(&sb, other, &.{ "fsck", "--quiet" });
+    try expectSuccess(quiet);
+
+    // Lost on the hub: the next sync brings it back.
+    try sb.git(&.{ "--git-dir", hub, "update-ref", "-d", pin });
+    const again = try gitIssueIn(&sb, other, &.{ "push", "origin" });
+    try expectSuccess(again);
+    try testing.expectEqualStrings(
+        "Pushed the commits of 1 patch revision(s) to origin.\n",
+        again.stdout,
+    );
+
+    try expectSuccess(try gitIssueIn(&sb, other, &.{ "purge", id, "--yes" }));
+    try expectSuccess(try gitIssueIn(&sb, other, &.{ "sync", "origin" }));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    for ([_][]const []const u8{
+        &.{ "git", "--git-dir", hub, "for-each-ref", "refs/patches/" },
+        &.{ "git", "for-each-ref", "refs/patches/", "refs/issuez-sync/origin/pushed/patches/" },
+    }) |refs| try testing.expectEqualStrings("", (try sb.run(refs)).stdout);
+}
+
 test "remote branches named issues/ are not issues" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

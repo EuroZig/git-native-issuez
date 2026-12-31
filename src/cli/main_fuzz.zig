@@ -846,7 +846,7 @@ fn fuzzCommands(
             countOutcome("(merge commits)", true);
     }
     for (world.clones[0..work_count]) |c| {
-        if (!sameIssueRefs(hub, c)) {
+        if (!try sameSyncedRefs(arena, world.format, hub, c)) {
             std.debug.print("  clone {s} differs from hub after full sync\n", .{c.name});
             return error.NotConverged;
         }
@@ -1087,6 +1087,49 @@ const patch_pools = [_]struct { []const u8, []const []const u8 }{
     .{ "X-Review-Lines", &.{ "3", "12-14", "14-12", "0" } },
 };
 
+/// Three commits of a branch, oldest first.
+fn codeCommits(arena: Allocator, sim: *GitSim) CaseError![3]Oid {
+    const sig: object.Signature = .{
+        .name = "Dev",
+        .email = "dev@e.x",
+        .time = 1_600_000_000,
+        .tz_offset_minutes = 0,
+    };
+    var out: [3]Oid = undefined;
+    for (&out, 0..) |*oid, i| oid.* = try writeEmptyCommit(
+        arena,
+        sim,
+        .{ .author = sig, .committer = sig },
+        if (i == 0) &.{} else out[i - 1 ..][0..1],
+        &.{ 'a' + @as(u8, @intCast(i)), '\n' },
+    );
+    return out;
+}
+
+/// The pin that goes with a revision in `list`, as the format asks, or
+/// now and then one on another commit than it names.
+fn pinFor(
+    arena: Allocator,
+    rand: std.Random,
+    sim: *GitSim,
+    id: []const u8,
+    list: []const issuez.format.trailers.Trailer,
+) CaseError!?contract.RefUpdate {
+    const hex = for (list) |t| {
+        if (std.mem.eql(u8, t.key, "X-Revision")) break t.value;
+    } else return null;
+    if (oneIn(rand, 5)) return null;
+    const head = Oid.parseHex(sim.objectFormat(), hex) catch return null;
+    if (try sim.readObject(arena, head) == null) return null;
+    const commits = try codeCommits(arena, sim);
+    var pin = (try issuez.pins.pinOf(arena, sim, id, head)) orelse return null;
+    if (oneIn(rand, 8)) {
+        pin.op.create = commits[rand.uintLessThan(usize, commits.len)];
+        countOutcome("(foreign pin, any commit)", true);
+    } else countOutcome("(foreign pin)", true);
+    return pin;
+}
+
 /// Writes on `name` what another tool working on patches might: fields, a
 /// revision, a review, a reply or a resolved thread, invalid ones too.
 fn patchTrailers(
@@ -1096,18 +1139,18 @@ fn patchTrailers(
     name: []const u8,
 ) CaseError![]const issuez.format.trailers.Trailer {
     var list: std.ArrayList(issuez.format.trailers.Trailer) = .empty;
+    // Else it is a patch only now and then.
+    if (rand.boolean()) try list.append(arena, .{ .key = "X-Kind", .value = "patch" });
     for (patch_pools) |f| if (oneIn(rand, 4)) try list.append(
         arena,
         .{ .key = f[0], .value = pick(rand, f[1]) },
     );
-    // Any object ID does: this step's patches are read, not merged.
-    const heads = try arena.alloc([]const u8, 4);
-    for (heads, 0..) |*h, i| h.* = try object.hashObject(
-        sim.objectFormat(),
-        .blob,
-        &.{@as(u8, @intCast(i))},
-    ).hexAlloc(arena);
-    heads[3] = "abc123";
+    // Commits of the code, the same in every clone, one no clone has, and
+    // what isn't an object ID.
+    const heads = try arena.alloc([]const u8, 5);
+    for (try codeCommits(arena, sim), heads[0..3]) |oid, *h| h.* = try oid.hexAlloc(arena);
+    heads[3] = try object.hashObject(sim.objectFormat(), .blob, "elsewhere").hexAlloc(arena);
+    heads[4] = "abc123";
     if (oneIn(rand, 2)) try list.append(
         arena,
         .{ .key = "X-Revision", .value = pick(rand, heads) },
@@ -1173,8 +1216,14 @@ fn foreignStep(
     // More than one reviewer, and one who changes their address's case.
     if (oneIn(rand, 2)) who.author.email = pick(rand, &.{ "rev@e.x", "Rev@E.x", "bo@e.x" });
     const oid = try writeEmptyCommit(arena, &sim, who, &.{tip}, message);
-    sim.updateRefs(&.{.{ .name = name, .op = .{ .update = .{ .new = oid, .old = tip } } }}) catch
-        return;
+    var updates: std.ArrayList(contract.RefUpdate) = .empty;
+    try updates.append(arena, .{
+        .name = name,
+        .op = .{ .update = .{ .new = oid, .old = tip } },
+    });
+    const id = name["refs/issues/".len..];
+    if (try pinFor(arena, rand, &sim, id, list.items)) |pin| try updates.append(arena, pin);
+    sim.updateRefs(updates.items) catch return;
     try sim.commit();
     countOutcome("(foreign fields)", true);
 
@@ -1462,13 +1511,31 @@ fn isSynced(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "refs/issues/") or
         std.mem.startsWith(u8, name, "refs/milestones/") or
         std.mem.startsWith(u8, name, "refs/attachments/") or
+        std.mem.startsWith(u8, name, "refs/patches/") or
         std.mem.startsWith(u8, name, "refs/issuez-purged/");
+}
+
+fn isIssueRef(name: []const u8) bool {
+    return isSynced(name) and !std.mem.startsWith(u8, name, "refs/patches/");
+}
+
+/// Of pins only those the patches record: others stay where they are.
+fn sameSyncedRefs(
+    arena: Allocator,
+    format: object.ObjectFormat,
+    a: World.Clone,
+    b: World.Clone,
+) Allocator.Error!bool {
+    const pins_a = try oracle.pinsOf(arena, try commands.Clone.init(arena, format, a));
+    const pins_b = try oracle.pinsOf(arena, try commands.Clone.init(arena, format, b));
+    for (pins_a) |_| countOutcome("(pins in sync)", true);
+    return commands.sameSet(pins_a, pins_b) and sameIssueRefs(a, b);
 }
 
 fn sameIssueRefs(a: World.Clone, b: World.Clone) bool {
     var na: usize = 0;
     for (a.refs) |r| {
-        if (!isSynced(r.name)) continue;
+        if (!isIssueRef(r.name)) continue;
         na += 1;
         var found = false;
         for (b.refs) |o| if (std.mem.eql(u8, o.name, r.name) and std.mem.eql(u8, o.oid, r.oid)) {
@@ -1477,7 +1544,7 @@ fn sameIssueRefs(a: World.Clone, b: World.Clone) bool {
         if (!found) return false;
     }
     var nb: usize = 0;
-    for (b.refs) |r| if (isSynced(r.name)) {
+    for (b.refs) |r| if (isIssueRef(r.name)) {
         nb += 1;
     };
     return na == nb;
@@ -2578,7 +2645,7 @@ const PushChecker = struct {
         for (g.problems) |p| {
             const name = @tagName(p.kind);
             const per_commit = switch (p.kind) {
-                .not_derived, .not_a_purge, .author_mismatch, .number_set => true,
+                .not_derived, .not_a_purge, .author_mismatch, .number_set, .not_a_revision => true,
                 else => false,
             };
             if (per_commit) if (p.commit) |cm| {
@@ -2714,6 +2781,9 @@ fn pushCheckStep(
         const junk = [_][]const u8{
             "refs/issuez-guard/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
             "refs/issues/not-a-uuid",
+            "refs/issuez-drafts/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+            "refs/patches/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+            "refs/patches/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c/abc123",
             "refs/heads/main",
         };
         const name = pick(rand, &junk);
@@ -2778,7 +2848,7 @@ fn forge(
         try issues.append(arena, r);
     };
     const empty = object.emptyTree(world.format);
-    const kind = rand.uintLessThan(u8, 9);
+    const kind = rand.uintLessThan(u8, 10);
     if (kind == 2 or issues.items.len == 0) {
         countOutcome("(push check forged: new format)", true);
         const oid = try f.commit(empty, &.{}, try std.fmt.allocPrint(
@@ -2793,6 +2863,7 @@ fn forge(
     const tip = Oid.parseHex(world.format, target.oid) catch return;
     switch (kind) {
         4 => return forgeDerived(f, rand, clone, target, tip),
+        9 => return forgePins(f, rand, target, tip),
         8 => {
             // A comment by a host user, maybe not the pusher, maybe no
             // UUID at all.
@@ -2863,6 +2934,29 @@ fn forge(
             _ = try f.update(target.name, oid);
         },
         else => return forgeTombstone(f, rand, target, tip),
+    }
+}
+
+/// Pins good and bad on one issue: with the revision in the same push or
+/// not, on what it names or not, on what isn't a commit.
+fn forgePins(f: Forger, rand: std.Random, target: World.Ref, tip: Oid) CaseError!void {
+    const arena = f.arena;
+    countOutcome("(push check forged: pins)", true);
+    const empty = object.emptyTree(f.q.objectFormat());
+    const id = target.name["refs/issues/".len..];
+    const commits = try codeCommits(arena, f.q);
+    const blob = try f.q.writeObject(.blob, "not a commit\n");
+    const heads = commits ++ [_]Oid{blob};
+    const head = pickOid(rand, &heads);
+    if (!oneIn(rand, 4)) {
+        const text = "Revise\n\nX-Kind: patch\nX-Base: main\nX-Revision: {f}\n";
+        const oid = try f.commit(empty, &.{tip}, try std.fmt.allocPrint(arena, text, .{head}));
+        _ = try f.update(target.name, oid);
+    }
+    for (0..2) |_| {
+        const named = if (oneIn(rand, 3)) pickOid(rand, &heads) else head;
+        const on = if (oneIn(rand, 4)) pickOid(rand, &heads) else named;
+        _ = try f.update(try issuez.pins.refName(arena, id, named), on);
     }
 }
 

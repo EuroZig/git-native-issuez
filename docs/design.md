@@ -241,6 +241,11 @@ changed, like an HTTP ETag.
    the attachments' records go on their own), and report every issue's
    outcome.
 
+The pins of patches' revisions (`src/engine/pins.zig`, format.md §12) are
+only ever added: after the merge those the merged patches name, in a push
+with the patch that records them. Their commits are the code's, so a push
+of a patch sends as much as a push of its branch.
+
 The bookkeeping refs are a cache: they make rewound remotes detectable and
 `status` cheap, and losing them only costs a slower next sync. Nothing is
 force-pushed or deleted. Quarantine keeps the local issue, and resolving it

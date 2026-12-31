@@ -17,6 +17,7 @@ const trailers = @import("../format/trailers.zig");
 const uuid_fmt = @import("../format/uuid.zig");
 const repo_mod = @import("repo.zig");
 const issue_model = @import("../model/issue.zig");
+const pins_mod = @import("pins.zig");
 
 const Oid = object.Oid;
 const Signature = object.Signature;
@@ -751,7 +752,7 @@ pub fn Purge(comptime B: type) type {
                     }
                 }
                 // Every other local ref that still reaches the old history.
-                for (try self.staleRefs(arena, id)) |r|
+                for (try self.staleRefs(arena, id, whole)) |r|
                     try ops.append(arena, .{ .name = r.name, .op = .{ .delete = r.oid } });
 
                 const who = try self.repo.identity(arena, spec.author);
@@ -794,10 +795,13 @@ pub fn Purge(comptime B: type) type {
         /// rebuilt from scratch, so its history forgets the images too.
         /// Sync's `seen/` refs stay: they are the remote's refs, which the
         /// next push replaces leased on them, and the next fetch updates.
+        /// With the `whole` issue go a patch's pins and drafts: a comment's
+        /// purge leaves the revisions as they are.
         fn staleRefs(
             self: Self,
             arena: Allocator,
             id: []const u8,
+            whole: bool,
         ) Error![]const contract.RefEntry {
             const backend = self.repo.backend;
             var out: std.ArrayList(contract.RefEntry) = .empty;
@@ -808,9 +812,17 @@ pub fn Purge(comptime B: type) type {
             );
             for ([_][]const u8{ "refs/remotes/", "refs/issuez-sync/" }) |p| {
                 for (try backend.listRefs(arena, p)) |r| {
-                    if (namesIssue(r.name, id) and !isSeen(r.name)) try out.append(arena, r);
+                    if (isSeen(r.name)) continue;
+                    if (names(r.name, "/issues/", id) or names(r.name, "/attachments/", id) or
+                        (whole and names(r.name, "/patches/", id))) try out.append(arena, r);
                 }
             }
+            if (!whole) return out.items;
+            const pins = try std.fmt.allocPrint(arena, "{s}{s}/", .{ pins_mod.ref_prefix, id });
+            try out.appendSlice(arena, try backend.listRefs(arena, pins));
+            const drafts = try pins_mod.draftRefName(arena, id);
+            if (try backend.resolveRef(drafts)) |oid|
+                try out.append(arena, .{ .name = drafts, .oid = oid });
             return out.items;
         }
 
@@ -865,7 +877,7 @@ pub fn Purge(comptime B: type) type {
                     }
                 }
                 const whole_or_moved = t.issue or new_tip != null;
-                if (whole_or_moved) for (try self.staleRefs(arena, id)) |r|
+                if (whole_or_moved) for (try self.staleRefs(arena, id, t.issue)) |r|
                     try ops.append(arena, .{ .name = r.name, .op = .{ .delete = r.oid } });
                 if (ops.items.len == 0) return false;
                 backend.updateRefs(ops.items) catch |err| switch (err) {
@@ -915,16 +927,14 @@ pub fn unionOf(arena: Allocator, a: Tombstone, b: Tombstone) Allocator.Error!Tom
     };
 }
 
-/// `.../issues/<id>`, `.../attachments/<id>`, or one of sync's
-/// `.../issues/<id>/<tip>` refs.
-fn namesIssue(name: []const u8, id: []const u8) bool {
-    for ([_][]const u8{ "/issues/", "/attachments/" }) |ns| {
-        var at: usize = 0;
-        while (std.mem.findPos(u8, name, at, ns)) |i| : (at = i + 1) {
-            const rest = name[i + ns.len ..];
-            if (!std.mem.startsWith(u8, rest, id)) continue;
-            if (rest.len == id.len or rest[id.len] == '/') return true;
-        }
+/// `...<ns><id>`, or a ref under it: sync's `.../issues/<id>/<tip>`, a
+/// patch's `.../patches/<id>/<revision>`.
+fn names(name: []const u8, ns: []const u8, id: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, name, at, ns)) |i| : (at = i + 1) {
+        const rest = name[i + ns.len ..];
+        if (!std.mem.startsWith(u8, rest, id)) continue;
+        if (rest.len == id.len or rest[id.len] == '/') return true;
     }
     return false;
 }

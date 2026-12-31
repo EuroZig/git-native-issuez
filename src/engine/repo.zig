@@ -22,6 +22,7 @@ const repo_config = @import("repo_config.zig");
 const ic = @import("../import/contract.zig");
 const forge_ids = @import("forge_ids.zig");
 const errors_mod = @import("errors.zig");
+const pins_mod = @import("pins.zig");
 const issue_model = @import("../model/issue.zig");
 
 pub const Issue = issue_model.Issue;
@@ -100,17 +101,20 @@ fn sameTip(a: ?Oid, b: ?Oid) bool {
 }
 
 /// Every namespace of the library's refs, shared and local, as `dropAll`
-/// empties them; the first four are the shared ones, as `adoptFrom` takes
-/// them. Remote-tracking copies (`refs/remotes/`) aren't ours.
+/// empties them; the first `shared_ref_prefixes` are the shared ones, as
+/// `adoptFrom` takes them. Remote-tracking copies (`refs/remotes/`) aren't ours.
 pub const all_ref_prefixes = [_][]const u8{
     issue_ref_prefix,
     milestone_ref_prefix,
     attachment_ref_prefix,
     "refs/issuez-purged/",
+    pins_mod.ref_prefix,
+    pins_mod.draft_ref_prefix,
     guard_ref_prefix,
     "refs/issuez-cache/",
     "refs/issuez-sync/",
 };
+const shared_ref_prefixes = 5;
 /// Version 2 adds each issue's number, 3 its `Provider-ID`s; older caches
 /// are rebuilt.
 const parent_cache_header = "issuez-parents 3\n";
@@ -1709,8 +1713,8 @@ pub fn Repo(comptime B: type) type {
             return deletes.items.len;
         }
 
-        /// Creates in this repository every issue, milestone, attachment and
-        /// tombstone ref `from` has, in one transaction, and returns how
+        /// Creates in this repository every issue, milestone, attachment,
+        /// tombstone and patch ref `from` has, in one transaction, and returns how
         /// many: an import written into a scratch repository that shares
         /// this one's objects lands at once or not at all. RefConflict when
         /// this repository has one of them; CorruptIssue when a tip's
@@ -1721,7 +1725,7 @@ pub fn Repo(comptime B: type) type {
             from: Self,
         ) (Error || error{RefConflict})!usize {
             var creates: std.ArrayList(contract.RefUpdate) = .empty;
-            for (all_ref_prefixes[0..4]) |prefix| {
+            for (all_ref_prefixes[0..shared_ref_prefixes]) |prefix| {
                 for (try from.backend.listRefs(arena, prefix)) |e| {
                     const blob = try self.backend.readObject(arena, e.oid);
                     if (blob == null) return error.CorruptIssue;
@@ -5513,8 +5517,15 @@ test "dropAll: every ref of the library's goes, the rest stays" {
     _ = try repo.create(arena, .{ .title = "Two" }, .{});
     const blob = try sim.writeObject(.blob, "x");
     try sim.updateRefs(&.{.{ .name = "refs/heads/main", .op = .{ .create = blob } }});
-    try testing.expect(try repo.dropAll(arena) >= 2);
+    const T = @import("test_repo.zig");
+    const head = try T.code(repo, arena, &.{}, "head\n");
+    const p = try T.rawPatch(repo, arena, head, head, true);
+    const drafts = try pins_mod.draftRefName(arena, p.id);
+    try sim.updateRefs(&.{.{ .name = drafts, .op = .{ .create = p.tip } }});
+    try testing.expect(try repo.dropAll(arena) >= 5);
     try testing.expectEqual(@as(usize, 0), (try repo.refs(arena)).len);
+    for ([_][]const u8{ pins_mod.ref_prefix, pins_mod.draft_ref_prefix }) |prefix|
+        try testing.expectEqual(@as(usize, 0), (try sim.listRefs(arena, prefix)).len);
     try testing.expect(try sim.resolveRef("refs/heads/main") != null);
     try testing.expectEqual(@as(usize, 0), try repo.dropAll(arena));
 }
@@ -5549,6 +5560,22 @@ test "adoptFrom: another repository's refs, at once, never over ours" {
     try testing.expectEqual(@as(usize, 2), (try main.refs(arena)).len);
     // Again: the refs are there, so nothing is taken.
     try testing.expectError(error.RefConflict, main.adoptFrom(arena, scratch));
+
+    // A patch comes with its pin, not with the drafts.
+    _ = try scratch.dropAll(arena);
+    const T = @import("test_repo.zig");
+    const head = try T.code(scratch, arena, &.{}, "head\n");
+    const p = try T.rawPatch(scratch, arena, head, head, true);
+    const drafts = try pins_mod.draftRefName(arena, p.id);
+    try scratch_sim.updateRefs(&.{.{ .name = drafts, .op = .{ .create = p.tip } }});
+    for ([_]Oid{ head, p.tip }) |oid| {
+        const o = (try scratch_sim.readObject(arena, oid)).?;
+        _ = try main_sim.writeObject(o.kind, o.data);
+    }
+    try testing.expectEqual(@as(usize, 2), try main.adoptFrom(arena, scratch));
+    const pin = try pins_mod.refName(arena, p.id, head);
+    try testing.expect((try main_sim.resolveRef(pin)).?.eql(head));
+    try testing.expect(try main_sim.resolveRef(drafts) == null);
 }
 
 test "open: git config's settings applied, invalid done states refused" {

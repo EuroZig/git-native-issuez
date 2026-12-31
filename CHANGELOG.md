@@ -22,6 +22,16 @@ versions may change the library API; the on-disk format only ever grows (see
   `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,
   `ISSUEZ_ENTRY_THREAD_UNRESOLVE`). A purge keeps replies on the comment
   they answer.
+- The commits of patches' revisions sync with the issues: a ref
+  `refs/patches/<uuid>/<commit>` keeps each, `git issue init` adds the
+  refspec that fetches them (run it again on a remote set up before), the
+  push check takes only refs that name a revision of their patch
+  (`not_a_revision`), a purge of the patch removes them, and `fsck` notes
+  a revision without one and a ref without a revision (#69).
+- The library: `issuez.pins`, `MergeReport.revisions` and
+  `PushReport.revisions`. The C API: `ISSUEZ_KIND_REVISION`,
+  `ISSUEZ_PROBLEM_NOT_A_REVISION`, `ISSUEZ_FSCK_REVISION_UNPINNED` and
+  `ISSUEZ_FSCK_STRAY_PIN`.
 
 ### Fixed
 
