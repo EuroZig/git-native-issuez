@@ -55,6 +55,8 @@ func (v CompletionKind) String() string {
 		return "field"
 	case CompletionDue:
 		return "due"
+	case CompletionReview:
+		return "review"
 	}
 	return "CompletionKind(" + strconv.Itoa(int(v)) + ")"
 }

@@ -2635,6 +2635,8 @@ const help_lines = [_]HelpLine{
     helpBinding("parent:ID", "the issue's sub-issues"),
     helpBinding("is:", "blocked child root parent unassigned"),
     helpBinding("", "conflict problem unpushed quarantined"),
+    helpBinding("", "patch draft merged (patches show only then)"),
+    helpBinding("review:", "patches waiting for this person's review"),
     helpBinding("-", "negates: -label:wontfix"),
     helpBinding("\"…\"", "a value with spaces: m:\"v1.0 Launch\""),
     helpBinding("↓↑  ctrl+n p", "while typing: pick what the list offers"),

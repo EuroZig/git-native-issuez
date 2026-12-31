@@ -56,6 +56,9 @@ versions may change the library API; the on-disk format only ever grows (see
   whose commits are in its base branch is closed as merged, with the
   issues it closes; one that can't be closed is named with the reason.
   `MergeReport.patches` and `sync --json` (`remote.patches`) have them.
+- Filters (`/` in the terminal UI, the views of `.gitissuez`, `filter.zig`)
+  leave patches out unless a term asks for them: `is:patch`, `is:draft`,
+  `is:merged`, or `review:ada`, those that wait for Ada's review (#73).
 - `--json` has patches (docs/json.md, #72): an issue's `kind` and `patch`,
   a comment's `reply_to`, `resolved`, `anchor` and `review`; in the library
   `issuez.json.threads`, `diff` and `rangeDiff`. `Code.threads` places a

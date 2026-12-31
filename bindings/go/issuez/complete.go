@@ -25,6 +25,8 @@ const (
 	CompletionField CompletionKind = C.ISSUEZ_COMPLETION_FIELD
 	// CompletionDue is a milestones filter's due: date.
 	CompletionDue CompletionKind = C.ISSUEZ_COMPLETION_DUE
+	// CompletionReview is whose review a patch waits for.
+	CompletionReview CompletionKind = C.ISSUEZ_COMPLETION_REVIEW
 )
 
 // Completion is what may come in place of a filter's term at the cursor,

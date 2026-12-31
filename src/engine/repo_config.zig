@@ -2117,7 +2117,8 @@ test "parse: a view's bad values are problems, the view's defaults in their plac
         .{ 15, "view.tree is not for a milestones view" },
         .{ 19, "a view's name is one line of at most 32 bytes" },
         .{ 21, "view.filter is wrong: unknown is:overdue, try blocked, child, root, parent, " ++
-            "unassigned, conflict, problem, unpushed, quarantined, open, done, closed" },
+            "unassigned, conflict, problem, unpushed, quarantined, patch, draft, merged, " ++
+            "open, done, closed" },
     };
     try testing.expectEqual(want.len, c.problems.len);
     for (want, c.problems) |w, p| {

@@ -15,9 +15,13 @@
 //! Plain words match the title (ignoring ASCII case), an ID prefix or a
 //! label. Keys: `label:`/`l:`, `assignee:`/`a:`/`@`, `priority:`/`p:`,
 //! `state:`/`s:`, `workflow:`/`w:`, `milestone:`/`m:` (part of the name;
-//! `milestone:=` the whole name), `parent:` (ID prefix), and `is:` with
+//! `milestone:=` the whole name), `parent:` (ID prefix), `review:` (part
+//! of the email of someone whose review a patch waits for), and `is:` with
 //! `blocked`, `child`, `root`, `parent`, `unassigned`, `conflict`,
-//! `problem`, `unpushed`, `quarantined`, `open` and `done` (or `closed`).
+//! `problem`, `unpushed`, `quarantined`, `patch`, `draft`, `merged`, `open`
+//! and `done` (or `closed`).
+//! Patches are left out unless a term asks for them: `review:`, `is:patch`,
+//! `is:draft` or `is:merged`.
 //! A term with a value it doesn't know is false, and `problem` says so.
 //! `complete` offers what may come in place of the term at the cursor,
 //! the values issues have.
@@ -30,6 +34,9 @@ const fields_fmt = @import("../format/fields.zig");
 const order_mod = @import("order.zig");
 const Priority = @import("../format/core.zig").Priority;
 const Issue = @import("../model/issue.zig").Issue;
+const patch_model = @import("../model/patch.zig");
+const Oid = @import("../backend/object.zig").Oid;
+const Signature = @import("../backend/object.zig").Signature;
 const Projection = @import("projection.zig").Projection;
 const Id = @import("store.zig").Id;
 const fuzzy = @import("fuzzy.zig");
@@ -43,6 +50,8 @@ pub const Source = struct {
     /// (`Sync.heldBack`); null: they match nothing.
     unpushed: ?*const std.StringHashMapUnmanaged(bool) = null,
     quarantined: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// Only patches, whatever the filter asks for.
+    patches: bool = false,
 
     fn isUnpushed(s: Source, id: []const u8) bool {
         return if (s.unpushed) |m| m.contains(id) else false;
@@ -161,8 +170,28 @@ pub fn inherits(snap: Source, i: u32) bool {
 }
 
 fn shown(snap: Source, i: u32, q: Query, terms: []const Term) bool {
+    if (!isListed(snap, i, asksPatches(terms))) return false;
     if (q.milestone) |m| if (!m.holdsIn(q.effective orelse snap.proj.milestone, i)) return false;
     return matches(snap, i, q.scope, terms);
+}
+
+/// Whether issue `i` is of the kind that is listed: issues, or patches
+/// when the terms ask for them.
+fn isListed(snap: Source, i: u32, asked: bool) bool {
+    return (snap.proj.issues[i].kind == .patch) == (snap.patches or asked);
+}
+
+/// Whether a term only patches meet is among them.
+fn asksPatches(terms: []const Term) bool {
+    for (terms) |t| if (!t.negate) switch (t.key) {
+        .review => return true,
+        .is => switch (known(Is, t.value) orelse continue) {
+            .patch, .draft, .merged => return true,
+            else => {},
+        },
+        else => {},
+    };
+    return false;
 }
 
 /// A list row. `context` rows don't match but have a descendant that does.
@@ -186,7 +215,18 @@ const Term = struct {
     /// `milestone:=`: the whole name, not part of it.
     exact: bool = false,
 
-    const Key = enum { word, label, assignee, priority, state, workflow, milestone, parent, is };
+    const Key = enum {
+        word,
+        label,
+        assignee,
+        priority,
+        state,
+        workflow,
+        milestone,
+        parent,
+        review,
+        is,
+    };
 };
 
 /// What `is:` takes.
@@ -200,6 +240,9 @@ const Is = enum {
     problem,
     unpushed,
     quarantined,
+    patch,
+    draft,
+    merged,
     open,
     done,
     closed,
@@ -442,7 +485,8 @@ const key_names = [_]struct { []const u8, Term.Key }{
     .{ "state", .state },         .{ "s", .state },
     .{ "workflow", .workflow },   .{ "w", .workflow },
     .{ "milestone", .milestone }, .{ "m", .milestone },
-    .{ "parent", .parent },       .{ "is", .is },
+    .{ "parent", .parent },       .{ "review", .review },
+    .{ "is", .is },
 };
 
 /// The key a term's text before its colon names, in any case.
@@ -648,8 +692,21 @@ fn termMatches(snap: Source, i: u32, t: Term) bool {
         .milestone => milestoneMatches(snap.proj.milestoneName(i) orelse "", t),
         .parent => snap.proj.parent[i] != none and
             std.mem.startsWith(u8, snap.proj.issues[snap.proj.parent[i]].id, v),
+        .review => reviewAwaited(issue, v),
         .is => isMatches(snap, i, v),
     };
+}
+
+/// Whether an open patch waits for the review of someone with `who` in
+/// their email; empty: of nobody.
+fn reviewAwaited(issue: Issue, who: []const u8) bool {
+    const p = &(issue.patch orelse return false);
+    for (p.reviewers) |a| {
+        if (!p.awaitsReviewOf(a.email)) continue;
+        if (who.len == 0) return false;
+        if (containsIgnoreCase(a.email, who)) return true;
+    }
+    return who.len == 0;
 }
 
 /// The milestone of that name: empty for none.
@@ -672,6 +729,9 @@ fn isMatches(snap: Source, i: u32, v: []const u8) bool {
         .problem => proj.problemsOf(i).len > 0,
         .unpushed => snap.isUnpushed(issue.id),
         .quarantined => snap.isQuarantined(issue.id),
+        .patch => issue.kind == .patch,
+        .draft => patch_model.statusOf(&issue, proj.options.done_states) == .draft,
+        .merged => patch_model.isMerged(&issue),
         .open => !proj.isDone(i),
         .done, .closed => proj.isDone(i),
     };
@@ -1046,6 +1106,8 @@ pub const Completion = struct {
         workflow,
         is,
         parent,
+        /// Whose review a patch waits for.
+        review,
         /// The milestones view's `has:` and `no:`.
         field,
         /// The milestones view's `due:`.
@@ -1298,14 +1360,16 @@ pub fn complete(
     if (exact) value = value[1..];
     var o: Offers = .{ .arena = arena };
     var same = tok;
+    var parsed: Parsed = .{};
+    const asked = asksPatches(parseTerms(text, &parsed));
     if (key) |k| {
-        try offerValues(&o, snap, k, exact);
+        try offerValues(&o, snap, k, exact, asked);
         same = try std.mem.concat(arena, u8, &.{ prefixOf(k), if (exact) "=" else "", value });
     } else {
         try offerKeys(&o);
         if (value.len > 0) {
-            try offerValues(&o, snap, .label, false);
-            try offerValues(&o, snap, .milestone, false);
+            try offerValues(&o, snap, .label, false, asked);
+            try offerValues(&o, snap, .milestone, false, asked);
         }
     }
     const u = unquote(value);
@@ -1324,6 +1388,7 @@ fn prefixOf(key: Term.Key) []const u8 {
         .workflow => "workflow:",
         .is => "is:",
         .parent => "parent:",
+        .review => "review:",
         .word => unreachable,
     };
 }
@@ -1338,6 +1403,7 @@ fn offerKeys(o: *Offers) Allocator.Error!void {
         .{ "workflow:", "or w:" },
         .{ "is:", "" },
         .{ "parent:", "" },
+        .{ "review:", "patches" },
     };
     for (keys, 0..) |k, n| try o.add(k[0], @intCast(keys.len - n), .{
         .kind = .key,
@@ -1346,8 +1412,15 @@ fn offerKeys(o: *Offers) Allocator.Error!void {
     });
 }
 
-/// `key`'s values, as whole terms; `exact`: `milestone:=`.
-fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.Error!void {
+/// `key`'s values, as whole terms; `exact`: `milestone:=`. Counted over the
+/// issues listed, `asked` with patches.
+fn offerValues(
+    o: *Offers,
+    snap: Source,
+    key: Term.Key,
+    exact: bool,
+    asked: bool,
+) Allocator.Error!void {
     const a = o.arena;
     const proj = snap.proj;
     const print = std.fmt.allocPrint;
@@ -1364,8 +1437,13 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
                 // `closed` is `done`'s other name: one of them offered.
                 if (is == .closed) continue;
                 var n: u32 = 0;
+                const patches = asked or switch (is) {
+                    .patch, .draft, .merged => true,
+                    else => false,
+                };
                 for (proj.issues, 0..) |issue, i| {
-                    if (!issue.deleted and isMatches(snap, @intCast(i), @tagName(is))) n += 1;
+                    if (issue.deleted or !isListed(snap, @intCast(i), patches)) continue;
+                    if (isMatches(snap, @intCast(i), @tagName(is))) n += 1;
                 }
                 try o.add(@tagName(is), n, .{
                     .kind = .is,
@@ -1377,8 +1455,8 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
         },
         .priority => {
             var by_priority: [std.enums.values(Priority).len]u32 = @splat(0);
-            for (proj.issues) |issue| {
-                if (issue.deleted) continue;
+            for (proj.issues, 0..) |issue, i| {
+                if (issue.deleted or !isListed(snap, @intCast(i), asked)) continue;
                 const p = known(Priority, issue.field("Priority") orelse continue) orelse continue;
                 by_priority[@backingInt(p)] += 1;
             }
@@ -1410,7 +1488,7 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
             for (base_states) |x| _ = try tally.add(a, x, 0);
             for (proj.options.done_states) |x| _ = try tally.add(a, x, 0);
             for (proj.issues, 0..) |issue, i| {
-                if (issue.deleted) continue;
+                if (issue.deleted or !isListed(snap, @intCast(i), asked)) continue;
                 const state = issue.state.text();
                 _ = try tally.add(a, state, 1);
                 // `state:done` matches every done one; counted above if so named.
@@ -1421,20 +1499,27 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
         .workflow => {
             for (proj.options.workflow) |w| _ = try tally.add(a, w, 0);
             for (proj.issues, 0..) |issue, i| {
-                if (issue.deleted) continue;
+                if (issue.deleted or !isListed(snap, @intCast(i), asked)) continue;
                 _ = try tally.add(a, proj.workflow(@intCast(i)) orelse continue, 1);
             }
         },
-        .label => for (proj.issues) |issue| {
-            if (issue.deleted) continue;
+        .label => for (proj.issues, 0..) |issue, i| {
+            if (issue.deleted or !isListed(snap, @intCast(i), asked)) continue;
             for (issue.labels) |l| _ = try tally.add(a, l, 1);
         },
-        .assignee => for (proj.issues) |issue| {
-            if (issue.deleted) continue;
+        .assignee => for (proj.issues, 0..) |issue, i| {
+            if (issue.deleted or !isListed(snap, @intCast(i), asked)) continue;
             // `<uuid> <email>`: the email, which may have a blank.
             const field = issue.field("Assignee") orelse continue;
             const email = (fields_fmt.Assignee.parse(field) orelse continue).email;
             _ = try tally.add(a, email, 1);
+        },
+        .review => for (proj.issues) |issue| {
+            if (issue.deleted) continue;
+            const p = &(issue.patch orelse continue);
+            for (p.reviewers) |r| {
+                if (p.awaitsReviewOf(r.email)) _ = try tally.add(a, r.email, 1);
+            }
         },
         .milestone => {
             for ([_]fields_fmt.MilestoneStatus{ .open, .completed, .retired }) |status| {
@@ -1445,7 +1530,7 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
                 }
             }
             for (proj.issues, 0..) |issue, i| {
-                if (issue.deleted) continue;
+                if (issue.deleted or !isListed(snap, @intCast(i), asked)) continue;
                 _ = try tally.add(a, proj.milestoneName(@intCast(i)) orelse continue, 1);
             }
         },
@@ -1453,7 +1538,8 @@ fn offerValues(o: *Offers, snap: Source, key: Term.Key, exact: bool) Allocator.E
     const names = try tally.names(a);
     for (names, tally.map.values()) |name, e| {
         if (e.status == .retired and e.count == 0) continue;
-        const part = (key == .milestone and !exact) or key == .assignee;
+        const part = (key == .milestone and !exact) or key == .assignee or
+            key == .review;
         const typed = try writable(a, prefix, name, part, names);
         const rank_of: u32 = if (e.status) |st| switch (st) {
             .open => 2,
@@ -1494,7 +1580,7 @@ test problem {
     try testing.expect(problem(&buf, fine) == null);
     try testing.expectEqualStrings(
         "unknown is:overdue, try blocked, child, root, parent, unassigned, conflict, problem, " ++
-            "unpushed, quarantined, open, done, closed",
+            "unpushed, quarantined, patch, draft, merged, open, done, closed",
         problem(&buf, "label:ui is:overdue").?,
     );
     try testing.expectEqualStrings(
@@ -1719,6 +1805,58 @@ test "rows: milestone:= is the whole name, milestone: part of it" {
     try testing.expectEqual(@as(usize, 0), try count(a, src, "m:=\"2026\""));
     try testing.expectEqual(@as(usize, 1), try count(a, src, "m:\"2026\""));
     try testing.expectEqual(@as(usize, 1), try count(a, src, "-m:=v1.0"));
+}
+
+test "rows: patches only where asked for" {
+    var fx: CompleteFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = fx.arena_state.allocator();
+    const issues = try a.dupe(Issue, fx.proj.issues);
+    const ada: Signature = .{
+        .name = "Ada",
+        .email = "ada@x.y",
+        .time = 1,
+        .tz_offset_minutes = 0,
+    };
+    const head: Oid = try .parseHex(.sha1, &@as([40]u8, @splat('1')));
+    issues[1].kind = .patch;
+    issues[1].patch = .{
+        .author = ada,
+        .draft = true,
+        .revisions = &.{.{ .head = head, .base = null, .recorded_in = head, .author = ada }},
+        .current = 0,
+        .reviewers = &.{.byEmail("bob@x.y")},
+    };
+    fx.proj.issues = issues;
+    const src: Source = .{ .proj = &fx.proj };
+    const ids = struct {
+        fn of(arena: Allocator, s: Source, text: []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (try rows(arena, s, .{ .scope = .all, .key = .id, .text = text })) |r|
+                try out.append(arena, s.proj.issues[r.issue].id[0]);
+            return out.items;
+        }
+    }.of;
+    try testing.expectEqualStrings("ac", try ids(a, src, ""));
+    try testing.expectEqualStrings("ac", try ids(a, src, "-is:draft"));
+    try testing.expectEqualStrings("b", try ids(a, src, "is:patch"));
+    try testing.expectEqualStrings("b", try ids(a, src, "is:draft"));
+    try testing.expectEqualStrings("b", try ids(a, src, "review:BOB"));
+    for ([_][]const u8{ "review:ada", "review:", "is:merged", "is:patch label:bug" }) |none_has|
+        try testing.expectEqualStrings("", try ids(a, src, none_has));
+    try testing.expectEqual(@as(u32, 1), counts(src, .{}).open);
+    try testing.expectEqualStrings("review:bob@x.y", try fx.texts("review:"));
+    // Not among the labels, unless patches are asked for.
+    try testing.expectEqualStrings("label:bug label:ui", try fx.texts("l:"));
+    try testing.expectEqualStrings(
+        "label:\"needs review\" label:rebuild",
+        try fx.texts("is:patch l:"),
+    );
+    // A view of patches.
+    const only: Source = .{ .proj = &fx.proj, .patches = true };
+    try testing.expectEqualStrings("b", try ids(a, only, ""));
+    try testing.expectEqualStrings("", try ids(a, only, "-is:draft"));
 }
 
 test "counts: open and done as the scopes' rows, whatever the query's scope" {

@@ -784,6 +784,8 @@ pub const CompletionKind = enum(u32) {
     field,
     /// the milestones filter's due:
     due,
+    /// whose review a patch waits for
+    review,
     _,
 
     pub const c_name = "issuez_completion_kind";

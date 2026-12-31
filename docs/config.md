@@ -145,7 +145,8 @@ file's shows, on its key or else in the copy's place. It waits while the
 file has a view by its name, changed since or not; without one (another
 branch, the share undone), yours is back, on its key or else a free one.
 A value that isn't one of these is reported, and the default used; a view whose `view` is another one is
-left out. A `filter` with a term that can match nothing (`is:late`,
+left out. Issue views leave patches out unless the filter asks for them
+(`is:patch`, `is:draft`, `is:merged`, `review:ada`). A `filter` with a term that can match nothing (`is:late`,
 `p:hgih`) is reported and kept. By hand, a filter with double quotes goes
 in quotes itself, each of its own escaped, as in any git config file:
 `filter = "milestone:\"v1.0 Launch\""`; else git's syntax takes them off,

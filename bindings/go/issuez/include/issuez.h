@@ -1530,6 +1530,7 @@ typedef enum issuez_completion_kind {
     ISSUEZ_COMPLETION_PARENT = 9,
     ISSUEZ_COMPLETION_FIELD = 10, /* the milestones filter's has: and no: */
     ISSUEZ_COMPLETION_DUE = 11, /* the milestones filter's due: */
+    ISSUEZ_COMPLETION_REVIEW = 12, /* whose review a patch waits for */
 } issuez_completion_kind;
 
 typedef struct issuez_completion_item {

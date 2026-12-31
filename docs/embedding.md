@@ -196,7 +196,9 @@ for (cfg.views) |v| switch (v.shows) {
 
 `filter.board` gives the same issues in the board's columns, and
 `milestone_filter.rows` a milestones view's. With `Sync.heldBack`'s maps in
-the `Source`, `is:unpushed` and `is:quarantined` know the remote. The query
+the `Source`, `is:unpushed` and `is:quarantined` know the remote. Patches
+are left out unless a term asks for them (`is:patch`, `is:draft`,
+`is:merged`, `review:ada`), or `patches` in the `Source` does. The query
 takes days as UTC's unless its `utc_offset_s` says otherwise.
 
 A filter term with a value there isn't (`is:overdue` for issues, `p:hgih`)
