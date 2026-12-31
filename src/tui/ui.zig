@@ -656,8 +656,12 @@ pub const Line = struct {
     win: Window,
     x: u16 = 0,
     y: u16 = 0,
+    /// Behind pieces whose style has none.
+    bg: vaxis.Color = .default,
 
-    pub fn text(l: *Line, s: []const u8, style: Style) void {
+    pub fn text(l: *Line, s: []const u8, style_in: Style) void {
+        var style = style_in;
+        if (style.bg == .default) style.bg = l.bg;
         l.x += ui.text(l.win, l.x, l.y, s, style);
     }
 

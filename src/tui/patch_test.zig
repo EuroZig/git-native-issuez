@@ -157,3 +157,70 @@ test "the patches tab says how many wait for your review" {
     try h.press('p', .{});
     try testing.expect(h.shows("● your review"));
 }
+
+test "a patch shows its branches, reviews and whether it can be merged" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{
+        .draft = true,
+        .reviewers = &.{"bob@example.invalid"},
+    });
+    h.app.state.openIssue(id);
+    try h.draw();
+    try testing.expect(h.shows(" draft "));
+    try testing.expect(h.shows("fast → main revision 1 of 1"));
+    try testing.expect(h.shows("waiting for bob@example.invalid"));
+    try testing.expect(h.shows("⊘ not to be merged: it is a draft"));
+    // Neither a parent nor sub-issues.
+    try testing.expect(!h.shows("Sub-issues"));
+    try testing.expect(!h.shows("Parent"));
+
+    try h.press('T', .{});
+    try testing.expect(h.shows("ready for review"));
+    try testing.expect(h.shows("✓ can be merged"));
+
+    // Bob's verdict, a comment on a line and an answer to it.
+    const repo = h.app.store.repo();
+    const bob = try person(project, "Bob");
+    const now = h.snap().issues[h.snap().find(id).?].patch.?.latest().?;
+    var files: issuez.code.Code(GitSim) = .init(project.a, &h.sim);
+    const on = try files.anchor(now.head, now.base, .{
+        .path = "src/list.zig",
+        .lines = .{ .first = 3, .last = 3 },
+    });
+    _ = try repo.update(project.a, id, .{ .edit = .{
+        .comment = "Why shout?",
+        .author = bob,
+        .about = .{ .anchor = on },
+    } }, .{});
+    _ = try repo.update(project.a, id, .{ .edit = .{
+        .comment = "Not like this.",
+        .author = bob,
+        .about = .{ .review = .{ .verdict = .request_changes, .revision = now.head } },
+    } }, .{});
+    try h.app.store.reload();
+    const comments = h.snap().issues[h.snap().find(id).?].comments;
+    const question = for (comments) |c| {
+        if (c.anchor != null) break c.oid;
+    } else unreachable;
+    _ = try repo.update(project.a, id, .{ .edit = .{
+        .comment = "It matters.",
+        .about = .{ .reply_to = question },
+    } }, .{});
+    try h.app.store.reload();
+    try h.draw();
+    try testing.expect(h.shows("✗ Bob requested changes on revision 1"));
+    try testing.expect(h.shows("⊘ not to be merged: Bob requested changes"));
+    try h.press('G', .{});
+    try testing.expect(h.shows("src/list.zig:3"));
+    // The answer right under the question, not after the review.
+    try testing.expect(h.posOf("It matters.").?.y < h.posOf("Not like this.").?.y);
+}
+
+fn person(p: Project, name: []const u8) !object.Signature {
+    var who = (try p.h.sim.identity(p.a)).author;
+    who.name = name;
+    who.email = try std.fmt.allocPrint(p.a, "{s}@example.invalid", .{name});
+    return who;
+}

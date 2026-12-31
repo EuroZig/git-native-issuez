@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const issuez = @import("issuez");
+const patch_detail = @import("patch_detail.zig");
 
 const Issue = issuez.engine.Issue;
 const Oid = issuez.engine.Oid;
@@ -678,6 +679,25 @@ pub fn Store(comptime B: type) type {
 
         pub fn comment(self: *Self, id: []const u8, text: []const u8) !void {
             _ = try self.update(id, .{ .edit = .{ .comment = text } });
+        }
+
+        fn patchRemote(self: *Self) ?[]const u8 {
+            return self.snap.remote.name;
+        }
+
+        /// What the snapshot doesn't have of an open patch, into `out`.
+        pub fn readPatch(
+            self: *Self,
+            a: Allocator,
+            id: []const u8,
+            rules: issuez.model.patch.Rules,
+            out: *patch_detail.Info,
+        ) !void {
+            const i = self.snap.find(id) orelse return error.IssueDisappeared;
+            if (self.snap.isDone(i)) return;
+            out.drafts = (try issuez.Drafts(B).init(self.repo()).list(a, id)).len;
+            const pm = issuez.PatchMerge(B).init(self.repo(), self.patchRemote());
+            out.merge = try pm.preview(a, id, rules);
         }
 
         /// What went wrong, for the status line, in `buf`.

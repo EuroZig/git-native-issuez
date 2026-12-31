@@ -42,6 +42,8 @@ pub fn App(comptime B: type) type {
         /// it, so it lives as long as the app and is never reset. It
         /// grows with each sync, which only tests run.
         inline_arena: std.heap.ArenaAllocator,
+        /// `state.patch_info`'s.
+        patch_arena: std.heap.ArenaAllocator,
         /// Writes the user's views to the state file; null keeps them for
         /// the session, as in the tests.
         views_store: ?ViewsStore = null,
@@ -175,10 +177,12 @@ pub fn App(comptime B: type) type {
             self.sign_in = .{};
             self.asked_as_you = false;
             self.inline_arena = .init(gpa);
+            self.patch_arena = .init(gpa);
         }
 
         pub fn deinit(self: *Self) void {
             self.inline_arena.deinit();
+            self.patch_arena.deinit();
             self.state.deinit();
             self.store.deinit();
             self.* = undefined;
@@ -186,7 +190,32 @@ pub fn App(comptime B: type) type {
 
         pub fn draw(self: *Self, win: ui.Window, now_s: i64) Allocator.Error!void {
             assert(self.state.snap == &self.store.snap);
+            self.readPatch();
             try self.state.draw(win, now_s);
+        }
+
+        /// What the snapshot doesn't have of the patch shown, unless it is
+        /// here already.
+        fn readPatch(self: *Self) void {
+            const s = &self.state;
+            if (s.view != .detail) return;
+            const issue = &s.snap.issues[s.detail.issue(s.snap) orelse return];
+            if (issue.patch == null) return;
+            const rules = s.patch_config.rules();
+            const generation = self.store.generation;
+            if (s.patch_info.isOf(issue.id, generation, rules)) return;
+            _ = self.patch_arena.reset(.retain_capacity);
+            const a = self.patch_arena.allocator();
+            var info: @TypeOf(s.patch_info) = .{
+                .id = .of(issue.id),
+                .generation = generation,
+                .rules = rules,
+            };
+            self.store.readPatch(a, issue.id, rules, &info) catch |e| {
+                var buf: [400]u8 = undefined;
+                info.problem = a.dupe(u8, self.store.describe(e, &buf)) catch "out of memory";
+            };
+            s.patch_info = info;
         }
 
         /// False once the user quits.
@@ -342,6 +371,14 @@ pub fn App(comptime B: type) type {
                         "{s} #{s}",
                         .{ if (done) "reopened" else "closed", shortId(id.slice()) },
                     );
+                },
+                .draft => |d| {
+                    st.edit(d.id.slice(), .{ .patch = .{ .draft = d.draft } }) catch |err|
+                        return self.failed(err);
+                    s.info("#{s} is {s}", .{
+                        shortId(d.id.slice()),
+                        if (d.draft) "a draft now" else "ready for review",
+                    });
                 },
                 .move => |m| self.move(m.id, m.column, m.done),
                 .reorder => |r| self.reorder(r.id, r.others, r.at, r.column),

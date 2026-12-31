@@ -27,6 +27,7 @@ const custom_view = @import("custom_view.zig");
 const copy_mod = @import("copy.zig");
 const filter_completion = @import("filter_completion.zig");
 const patches_view = @import("patches_view.zig");
+const patch_detail = @import("patch_detail.zig");
 const user_state = @import("user_state.zig");
 
 const State = @This();
@@ -67,6 +68,8 @@ pub const Action = union(enum) {
     cancel_external_edit,
     /// Close an open issue, reopen a done one.
     toggle: Id,
+    /// A patch made a draft, or ready for review.
+    draft: struct { id: Id, draft: bool },
     /// To a board column: a workflow state, or done.
     move: struct { id: Id, column: []const u8, done: bool },
     /// To `at` among `others`, its column's other cards in your order as
@@ -229,6 +232,8 @@ pt_search: TextArea = .init(false),
 /// `[patches]` of `.gitissuez`; set when it is read. Its name is the forge
 /// arena's.
 patch_config: issuez.repo_config.Patches = .{},
+/// Of the patch the detail view shows; `App` keeps it up to date.
+patch_info: patch_detail.Info = .{},
 /// The user's views, by key: 5 first, 0 last.
 views: [custom_view.max]?custom_view.View = @splat(null),
 /// Copies of the repository's views, hidden while those show; the gpa's.
@@ -1177,6 +1182,9 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
                 "n new  N quick add  v split  ⏎ open  esc back",
         .detail => if (s.detail.select != null)
             "↑↓ j k extend  g G to the start / end  o other end  y ⏎ copy  esc cancel"
+        else if (s.detail.isPatch(s.snap))
+            "↑↓ select  ⏎ edit/open  D diff  e description  c comment  T ready/draft  " ++
+                "x close/reopen  t title  r raw  v select text  esc back  ? help"
         else
             "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++
                 "A add existing  x close/reopen  t title  r raw  v select text  esc back  ? help",
