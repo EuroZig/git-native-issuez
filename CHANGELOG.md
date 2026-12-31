@@ -54,9 +54,10 @@ again under new IDs. Upgrade from 0.10.1.
   0.11. A listing is of one backend, and `GitProcess.readGeneration`
   counts its changes also without `cache_reads`, so a listing sees the
   refs a merge wrote there in the library too.
-- CONTRIBUTING: `.github/workflows/issuez.yml` moves to a release once
-  it is published, not before: a scheduled run in between found no
-  release to install. `tools/check-release.sh` checks that README.md,
+- The release workflow points `.github/workflows/issuez.yml` at the
+  release once it is published (its `pin` job, `tools/pin-workflow.sh`),
+  not the release commit before it: a run in between found no release to
+  install (0.10.0's issue events, 0.10.1's hourly run). `tools/check-release.sh` checks that README.md,
   `install.sh` and the Go binding's README name the version: README.md's
   install examples still named 0.8.0.
 
