@@ -15,6 +15,7 @@ const Oid = object.Oid;
 pub const command = @import("command.zig");
 pub const Command = command.Command;
 pub const purge = @import("purge.zig");
+pub const patch = @import("patch.zig");
 pub const push_check = @import("push_check.zig");
 
 /// Reasons a transition was rejected, and checks left out.
@@ -52,8 +53,8 @@ pub const owned_prefixes = [_][]const u8{
 };
 
 /// A patch's revisions, `refs/patches/<uuid>/<oid>` (format.md §12).
-const pin_prefix = "refs/patches/";
-const draft_prefix = "refs/issuez-drafts/";
+pub const pin_prefix = "refs/patches/";
+pub const draft_prefix = "refs/issuez-drafts/";
 
 pub fn isOwnedRef(name: []const u8) bool {
     for (owned_prefixes) |p| if (std.mem.startsWith(u8, name, p)) return true;
@@ -83,6 +84,17 @@ pub fn checkInvariants(
     after: World,
     report: *Report,
 ) Allocator.Error!void {
+    return invariants(arena, before, after, true, report);
+}
+
+fn invariants(
+    arena: Allocator,
+    before: World,
+    after: World,
+    /// No branch may move.
+    foreign: bool,
+    report: *Report,
+) Allocator.Error!void {
     if (before.format != after.format) try report.fail("object format changed", .{});
     if (!std.mem.eql(u8, before.identity.name, after.identity.name) or
         !std.mem.eql(u8, before.identity.email, after.identity.email))
@@ -101,7 +113,19 @@ pub fn checkInvariants(
             continue;
         }
         try checkClone(arena, before.format, b, a, report);
+        if (foreign) try checkForeign(b, a, report);
     }
+}
+
+/// Refs outside our namespaces never change.
+fn checkForeign(b: World.Clone, a: World.Clone, report: *Report) Allocator.Error!void {
+    for (b.refs) |r| if (!isOwnedRef(r.name)) {
+        const now = findRef(a, r.name);
+        if (now == null or !std.mem.eql(u8, now.?, r.oid))
+            try report.fail("clone '{s}': foreign ref {s} was changed", .{ a.name, r.name });
+    };
+    for (a.refs) |r| if (!isOwnedRef(r.name) and findRef(b, r.name) == null)
+        try report.fail("clone '{s}': foreign ref {s} was created", .{ a.name, r.name });
 }
 
 fn checkClone(
@@ -184,15 +208,6 @@ fn checkClone(
     }
 
     try checkParentCache(arena, format, a, report);
-
-    // Refs outside our namespaces never change.
-    for (b.refs) |r| if (!isOwnedRef(r.name)) {
-        const now = findRef(a, r.name);
-        if (now == null or !std.mem.eql(u8, now.?, r.oid))
-            try report.fail("clone '{s}': foreign ref {s} was changed", .{ a.name, r.name });
-    };
-    for (a.refs) |r| if (!isOwnedRef(r.name) and findRef(b, r.name) == null)
-        try report.fail("clone '{s}': foreign ref {s} was created", .{ a.name, r.name });
 }
 
 /// A guard of an issue this step purged: `<uuid>` with an issue tombstone
@@ -516,7 +531,9 @@ pub fn checkTransition(
     exit_code: u8,
     report: *Report,
 ) (Allocator.Error || error{NoRule})!void {
-    try checkInvariants(arena, before, after, report);
+    // patch.checkMerge says which branches a merge may move.
+    const merges_code = cmd == .patch and cmd.patch.sub == .merge;
+    try invariants(arena, before, after, !merges_code, report);
     if (before.clones.len != after.clones.len) return;
     const target = if (clone_name) |n| (before.cloneIndex(n) orelse return error.NoRule) else 0;
 
@@ -529,6 +546,7 @@ pub fn checkTransition(
     const b = before.clones[target];
     const a = after.clones[target];
 
+    if (merges_code) return checkPatchMerge(arena, before, after, target, cmd, exit_code, report);
     if (exit_code != 0) {
         // format.md §6: a retired one's name, or a new one, is free.
         if (cmd == .milestone and cmd.milestone.sub == .create) {
@@ -548,7 +566,10 @@ pub fn checkTransition(
     // Fetching bytes may write a derived commit as loose objects, never refs.
     if (attaches and cmd == .read)
         return expectCloneUnchanged(arena, before.format, b, a, report, false);
-    if (cmd == .read) return expectCloneUnchanged(arena, before.format, b, a, report, true);
+    // Whether a patch can be merged is asked of git, which writes the trees.
+    const merges = cmd == .read and
+        (commands.containsText(cmd.read, "show") or commands.containsText(cmd.read, "patch"));
+    if (cmd == .read) return expectCloneUnchanged(arena, before.format, b, a, report, !merges);
     const cb = try commands.Clone.init(arena, before.format, b);
     const ca = try commands.Clone.init(arena, after.format, a);
     switch (cmd) {
@@ -562,7 +583,7 @@ pub fn checkTransition(
         else
             return checkEdit(arena, after, cb, ca, x, report),
         .merge, .push, .sync => |x| {
-            try checkSync(arena, before, after, target, cmd, x, report);
+            try checkSync(arena, before, after, target, cmd, x, true, null, report);
             if (!x.check) try checkDerivedAfterSync(arena, before, after, target, report);
         },
         .quarantine => |x| return checkResolve(arena, cb, ca, x, report),
@@ -579,8 +600,61 @@ pub fn checkTransition(
         .attach => |x| return checkAttach(arena, after, cb, ca, x, report),
         .react => |x| return checkReact(arena, after, cb, ca, x, report),
         .purge => |x| return checkPurge(arena, after, cb, ca, x, report),
+        .patch => |x| return patch.check(.{
+            .arena = arena,
+            .world = after,
+            .b = cb,
+            .a = ca,
+            .x = x,
+            .report = report,
+        }),
         .repair => return checkRepair(arena, cb, ca, report),
     }
+}
+
+/// `patch merge`: with a remote it is a merge from there, a push of what
+/// the patch needs, and the merge of the code.
+fn checkPatchMerge(
+    arena: Allocator,
+    before: World,
+    after: World,
+    target: usize,
+    cmd: Command,
+    exit_code: u8,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    const x = cmd.patch;
+    const lb = try commands.Clone.init(arena, before.format, before.clones[target]);
+    const la = try commands.Clone.init(arena, after.format, after.clones[target]);
+    const found = try lb.matching(x.id);
+    const n = if (found.len == 1) try lb.naive(lb.ref(found[0]).?) else null;
+    if (n == null or !n.?.isPatch()) {
+        if (exit_code == 0) try report.fail("merged '{s}', which is no patch", .{x.id});
+        return expectCloneUnchanged(arena, before.format, lb.clone, la.clone, report, false);
+    }
+    var step: patch.Step = .{
+        .arena = arena,
+        .world = after,
+        .cmd = cmd.verb(),
+        .lb = lb,
+        .la = la,
+        .rb = null,
+        .ra = null,
+        .follows = !x.no_remote,
+        .complete = exit_code == 0,
+        .merge = .{ .id = found[0]["refs/issues/".len..], .x = x },
+        .report = report,
+    };
+    if (x.no_remote) {
+        try patch.checkFollowed(step);
+    } else {
+        const at = syncRemoteIndex(before, target, cmd) orelse return error.NoRule;
+        step.rb = try commands.Clone.init(arena, before.format, before.clones[at]);
+        step.ra = try commands.Clone.init(arena, after.format, after.clones[at]);
+        const sync: command.Sync = .{ .remote = "origin" };
+        try checkSync(arena, before, after, target, cmd, sync, step.complete, step, report);
+    }
+    return patch.checkMerge(step, exit_code);
 }
 
 /// The remote is another clone of the world (`remote.<name>.url = sim:<clone>`).
@@ -591,6 +665,10 @@ fn checkSync(
     target: usize,
     which: Command,
     x: command.Sync,
+    /// It succeeded: nothing is left undone.
+    complete: bool,
+    /// Of a `patch merge`.
+    merging: ?patch.Step,
     report: *Report,
 ) (Allocator.Error || error{NoRule})!void {
     const cmd = which.verb();
@@ -598,6 +676,7 @@ fn checkSync(
     const check_only = x.check;
     const no_fetch = x.no_fetch;
     const pushing = which != .merge;
+    const sends = which == .push or which == .sync;
     const lb = try commands.Clone.init(arena, before.format, before.clones[target]);
     const la = try commands.Clone.init(arena, after.format, after.clones[target]);
 
@@ -681,7 +760,7 @@ fn checkSync(
 
     // Push only merges when rejected, so only merge and sync promise to
     // take what the remote has.
-    const merges_everything = which != .push;
+    const merges_everything = which != .push and complete;
 
     // Tombstones are never deleted or rewound, merge and sync take the
     // remote's, and push sends them.
@@ -718,8 +797,8 @@ fn checkSync(
         );
     };
     if (check_only) return;
-    try checkPurgedStay(arena, la, cmd, null, report);
-    if (pushing) {
+    if (complete) try checkPurgedStay(arena, la, cmd, null, report);
+    if (sends) {
         try checkPurgedStay(arena, ra.?, "the remote", null, report);
         for (la.clone.refs) |r| {
             if (!std.mem.startsWith(u8, r.name, purge.prefix)) continue;
@@ -733,8 +812,21 @@ fn checkSync(
         .cmd = cmd,
         .remote = name,
         .takes = merges_everything and !no_fetch,
-        .sends = pushing,
+        .sends = sends,
     }, report);
+    // What it wrote to patches whose branches moved.
+    try patch.checkFollowed(merging orelse .{
+        .arena = arena,
+        .world = after,
+        .cmd = cmd,
+        .lb = lb,
+        .la = la,
+        .rb = rb,
+        .ra = ra,
+        .follows = !no_fetch,
+        .complete = which != .push,
+        .report = report,
+    });
 
     // New merge commits have the deterministic shape and restate our own
     // resolution of their parents.
@@ -797,7 +889,7 @@ fn checkSync(
             try report.fail("{s}: merging {s} lost the remote's number {s}", .{ cmd, id, theirs });
     };
 
-    if (pushing) {
+    if (sends) {
         // After a successful push the remote has every non-quarantined local
         // tip.
         for (la.clone.refs) |r| {
@@ -1036,7 +1128,7 @@ fn sameNaive(a: commands.NaiveIssue, b: commands.NaiveIssue) bool {
 }
 
 /// Same members, in any order. Members are unique.
-fn sameMembers(a: []const []const u8, b: []const []const u8) bool {
+pub fn sameMembers(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     outer: for (a) |x| {
         for (b) |y| if (std.mem.eql(u8, x, y)) continue :outer;
@@ -1045,7 +1137,7 @@ fn sameMembers(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
-fn splitSet(arena: Allocator, value: []const u8) Allocator.Error![]const []const u8 {
+pub fn splitSet(arena: Allocator, value: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, value, ',');
     while (it.next()) |m| {
@@ -1095,7 +1187,7 @@ fn purgedInto(
     return isAncestorIn(c, want, now);
 }
 
-fn isAncestorIn(
+pub fn isAncestorIn(
     c: commands.Clone,
     ancestor: []const u8,
     descendant: []const u8,
@@ -1109,6 +1201,7 @@ fn isAncestorIn(
 fn syncRemoteIndex(world: World, target: usize, cmd: Command) ?usize {
     const name = switch (cmd) {
         .push, .sync => |x| x.remote,
+        .patch => |x| if (x.sub == .merge and !x.no_remote) "origin" else return null,
         else => return null,
     };
     var key_buf: [300]u8 = undefined;
@@ -1120,9 +1213,9 @@ fn syncRemoteIndex(world: World, target: usize, cmd: Command) ?usize {
     return null;
 }
 
-const RefChange = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
+pub const RefChange = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
 
-fn refChanges(
+pub fn refChanges(
     arena: Allocator,
     b: commands.Clone,
     a: commands.Clone,
@@ -1264,7 +1357,7 @@ fn issueIdOf(name: []const u8, remote: []const u8) ?SyncedId {
     return null;
 }
 
-fn configEqual(b: World.Clone, a: World.Clone) bool {
+pub fn configEqual(b: World.Clone, a: World.Clone) bool {
     if (b.config.len != a.config.len) return false;
     for (b.config, a.config) |x, y| {
         if (!std.mem.eql(u8, x.key, y.key) or !std.mem.eql(u8, x.value, y.value)) return false;
@@ -1367,7 +1460,7 @@ fn checkCreate(
 }
 
 /// A set's separator (format.md §3): an assignee or a ref can't have one.
-fn hasComma(v: []const u8) bool {
+pub fn hasComma(v: []const u8) bool {
     return std.mem.findScalar(u8, v, ',') != null;
 }
 
@@ -1461,7 +1554,7 @@ fn checkComment(
     if (!sameLines(want, got)) try report.fail("comment text differs:\n{s}", .{c.message});
 }
 
-fn checkState(
+pub fn checkState(
     arena: Allocator,
     world: World,
     b: commands.Clone,
@@ -1557,7 +1650,7 @@ fn checkEdit(
 
 /// Subjects the CLI picks itself ("Close issue") are its own business. A
 /// message the user gave has to be the subject.
-fn expectSubject(
+pub fn expectSubject(
     arena: Allocator,
     report: *Report,
     cmd: []const u8,
@@ -1572,7 +1665,7 @@ fn expectSubject(
 }
 
 /// What follows the subject: the body and the trailers.
-fn afterSubject(message: []const u8) []const u8 {
+pub fn afterSubject(message: []const u8) []const u8 {
     const at = std.mem.find(u8, message, "\n\n") orelse return "";
     return message[at + 2 ..];
 }
@@ -1883,7 +1976,7 @@ fn checkDeleted(
 }
 
 /// Non-root, single-parent commits without `X-Event`.
-fn commentCommits(
+pub fn commentCommits(
     arena: Allocator,
     c: commands.Clone,
     tip: []const u8,
@@ -2029,7 +2122,7 @@ fn eventBody(
     return w.written();
 }
 
-fn expectBlock(
+pub fn expectBlock(
     report: *Report,
     cmd: []const u8,
     block: commands.Block,
@@ -2069,13 +2162,13 @@ fn sameLabelSet(a: []const u8, b: []const u8) bool {
     return commands.sameSet(la, lb);
 }
 
-fn sameLines(a: []const []const u8, b: []const []const u8) bool {
+pub fn sameLines(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
     return true;
 }
 
-fn checkIdentity(world: World, c: object.Commit, report: *Report) Allocator.Error!void {
+pub fn checkIdentity(world: World, c: object.Commit, report: *Report) Allocator.Error!void {
     if (!std.mem.eql(u8, c.author.name, world.identity.name) or !std.mem.eql(
         u8,
         c.author.email,
@@ -2084,7 +2177,7 @@ fn checkIdentity(world: World, c: object.Commit, report: *Report) Allocator.Erro
         try report.fail("commit author is not the world identity", .{});
 }
 
-fn isV4Uuid(id: []const u8) bool {
+pub fn isV4Uuid(id: []const u8) bool {
     if (id.len != 36) return false;
     for (id, 0..) |ch, i| {
         const hyphen = i == 8 or i == 13 or i == 18 or i == 23;
@@ -2176,6 +2269,7 @@ test "foreign refs and lost objects" {
 
 test {
     _ = command;
+    _ = patch;
     _ = upstream;
 }
 
@@ -2220,7 +2314,7 @@ fn worldFile(world: World, path: []const u8) ?[]const u8 {
     return null;
 }
 
-fn sha256Hex(data: []const u8) [64]u8 {
+pub fn sha256Hex(data: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);

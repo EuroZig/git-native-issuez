@@ -1344,7 +1344,7 @@ fn extTrailers(
     return list.items;
 }
 
-fn isUuidShape(s: []const u8) bool {
+pub fn isUuidShape(s: []const u8) bool {
     if (s.len != 36) return false;
     for (s, 0..) |ch, i| switch (i) {
         8, 13, 18, 23 => if (ch != '-') return false,
@@ -1452,7 +1452,7 @@ pub fn expectedEditTrailers(
 }
 
 /// Without duplicates and the ones removed, by value or email.
-fn assigneeSet(
+pub fn assigneeSet(
     arena: Allocator,
     members: []const []const u8,
     remove: []const []const u8,

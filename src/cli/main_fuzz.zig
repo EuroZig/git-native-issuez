@@ -20,6 +20,7 @@ const issuez = @import("issuez");
 const oracle = @import("oracle");
 const fatal = @import("fatal.zig");
 const simulate = @import("simulate.zig");
+const fuzz_code = @import("fuzz_code.zig");
 
 const object = issuez.backend.object;
 const contract = issuez.backend.contract;
@@ -32,10 +33,11 @@ const commands = oracle.commands;
 const contains = issuez.format.labels.contains;
 
 const help =
-    \\usage: git-issue-fuzz [--seed N] [--iterations N]
+    \\usage: git-issue-fuzz [--seed N] [--iterations N] [--trace]
     \\
     \\Runs seeded fuzz cases against the simulator. Defaults: random seed,
     \\1000 iterations. Prints the seed of the first failing case and exits 1.
+    \\--trace prints every command, to follow one case.
     \\
 ;
 
@@ -64,6 +66,8 @@ pub fn main(init: std.process.Init) u8 {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             std.debug.print("{s}", .{help});
             return 0;
+        } else if (std.mem.eql(u8, arg, "--trace")) {
+            trace = true;
         } else if (std.mem.eql(u8, arg, "--seed") and i + 1 < args.len) {
             i += 1;
             seed = std.fmt.parseInt(u64, args[i], 10) catch fatal.msg(
@@ -168,6 +172,8 @@ fn runCase(
 
 /// Printed at the end, to see that success paths get exercised and not just
 /// rejections.
+/// `--trace`: print every command.
+var trace = false;
 var stats: std.array_hash_map.String([2]u64) = .empty;
 var stats_gpa: ?Allocator = null;
 
@@ -813,11 +819,24 @@ fn fuzzCommands(
     }
 
     const milestone_focus = oneIn(rand, 3);
-    for (0..rand.intRangeAtMost(usize, 5, 40)) |_| {
+    // Branches and patches from them, in a part of the cases.
+    const patch_focus = oneIn(rand, 3);
+    // A patch takes a few steps before anything can happen to it.
+    const extra: usize = if (patch_focus) 25 else 0;
+    for (0..extra + rand.intRangeAtMost(usize, 5, 40)) |_| {
         const clone_index = rand.uintLessThan(usize, work_count);
         // So most generated prefixes resolve.
         const ids = try idsUnder(arena, world.clones[clone_index], "refs/issues/");
-        if (oneIn(rand, 5)) {
+        if (patch_focus and oneIn(rand, 4)) {
+            // Someone works on the code.
+            const did = try fuzz_code.step(arena, rand, &world, clone_index, work_count);
+            countOutcome(did, true);
+            if (trace) std.debug.print("> {s}: {s}\n", .{ world.clones[clone_index].name, did });
+        } else if (patch_focus and oneIn(rand, 2)) {
+            const next = try fuzz_code.command(arena, rand, world, clone_index, ids);
+            const cmd = try withJson(arena, rand, next);
+            try step(io, gpa, arena, environ_map, &world, clone_index, cmd, false);
+        } else if (oneIn(rand, 5)) {
             // Someone using upstream on this clone.
             try upstreamStep(arena, &world, clone_index);
         } else if (ids.len > 0 and oneIn(rand, 10)) {
@@ -848,6 +867,7 @@ fn fuzzCommands(
     for (world.clones[0..work_count]) |c| {
         if (!try sameSyncedRefs(arena, world.format, hub, c)) {
             std.debug.print("  clone {s} differs from hub after full sync\n", .{c.name});
+            printDifferent(hub, c);
             return error.NotConverged;
         }
     }
@@ -1329,10 +1349,13 @@ fn step(
     const writes = cmd.writes();
     const violations_before = if (writes) try guardViolations(arena, world, clone_index) else &.{};
     const argv = try cmd.argv(arena);
-    var discard_buf: [256]u8 = undefined;
-    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    if (trace) std.debug.print("> {s}: {s}\n", .{
+        world.clones[clone_index].name, try std.mem.join(arena, " ", argv),
+    });
     const json = cmd == .read and contains(argv, "--json");
     var captured: std.Io.Writer.Allocating = .init(arena);
+    // What it said, for when it did wrong.
+    var said: std.Io.Writer.Allocating = .init(arena);
     if (push_checker) |c| c.honest = cmd == .push or cmd == .sync;
     defer if (push_checker) |c| {
         c.honest = false;
@@ -1345,8 +1368,8 @@ fn step(
         world,
         clone_index,
         argv,
-        if (json) &captured.writer else &discarding.writer,
-        &discarding.writer,
+        if (json) &captured.writer else &said.writer,
+        &said.writer,
     );
     countOutcome(cmd.verb(), code == 0);
     const shown = try std.mem.join(arena, " ", argv);
@@ -1357,7 +1380,9 @@ fn step(
     };
 
     if (must_succeed and code != 0) {
-        std.debug.print("  valid command failed ({d}): {s}\n", .{ code, shown });
+        std.debug.print("  valid command failed ({d}): {s}\n{s}", .{
+            code, shown, said.written(),
+        });
         return error.ModelMismatch;
     }
     var report: oracle.Report = .{ .arena = arena };
@@ -1374,7 +1399,9 @@ fn step(
         };
     for (report.skipped.items) |reason| countSkip(reason);
     if (!report.ok()) {
-        std.debug.print("  command: {s} on {s} (exit {d})\n", .{ shown, clone, code });
+        std.debug.print("  command: {s} on {s} (exit {d})\n{s}", .{
+            shown, clone, code, said.written(),
+        });
         return reject(report);
     }
     try crossCheckModel(arena, world, clone_index);
@@ -1529,7 +1556,25 @@ fn sameSyncedRefs(
     const pins_a = try oracle.pinsOf(arena, try commands.Clone.init(arena, format, a));
     const pins_b = try oracle.pinsOf(arena, try commands.Clone.init(arena, format, b));
     for (pins_a) |_| countOutcome("(pins in sync)", true);
-    return commands.sameSet(pins_a, pins_b) and sameIssueRefs(a, b);
+    // Another tool's pin may be on another commit than it names: it stays,
+    // as pins never move.
+    for (pins_a) |p| if (!contains(pins_b, p) and !hasRef(b, p)) return false;
+    for (pins_b) |p| if (!contains(pins_a, p) and !hasRef(a, p)) return false;
+    return sameIssueRefs(a, b);
+}
+
+fn hasRef(c: World.Clone, name: []const u8) bool {
+    for (c.refs) |r| if (std.mem.eql(u8, r.name, name)) return true;
+    return false;
+}
+
+fn printDifferent(a: World.Clone, b: World.Clone) void {
+    for ([_][2]World.Clone{ .{ a, b }, .{ b, a } }) |side| for (side[0].refs) |r| {
+        if (!isSynced(r.name)) continue;
+        for (side[1].refs) |o| {
+            if (std.mem.eql(u8, o.name, r.name) and std.mem.eql(u8, o.oid, r.oid)) break;
+        } else std.debug.print("    {s}: {s} {s}\n", .{ side[0].name, r.name, r.oid });
+    };
 }
 
 fn sameIssueRefs(a: World.Clone, b: World.Clone) bool {
@@ -1610,8 +1655,9 @@ fn crossCheckModel(arena: Allocator, world: *World, clone_index: usize) CaseErro
 
 /// Read commands that take `--json`, as their first words.
 const json_reads = [_][]const []const u8{
-    &.{"ls"},     &.{"show"},           &.{"tree"},              &.{"search"},
-    &.{"status"}, &.{ "attach", "ls" }, &.{ "milestone", "ls" }, &.{ "milestone", "show" },
+    &.{"ls"},            &.{"show"},            &.{"tree"},              &.{"search"},
+    &.{"status"},        &.{ "attach", "ls" },  &.{ "milestone", "ls" }, &.{ "milestone", "show" },
+    &.{ "patch", "ls" }, &.{ "patch", "show" }, &.{ "patch", "diff" },   &.{ "patch", "comments" },
 };
 
 /// Adds `--json` to half the reads that take it.
@@ -1648,7 +1694,8 @@ fn checkJson(
         return error.ModelMismatch;
     };
     var issues: std.ArrayList(std.json.ObjectMap) = .empty;
-    const verb = argv[0];
+    const of_patches = std.mem.eql(u8, argv[0], "patch");
+    const verb = if (of_patches) argv[1] else argv[0];
     const ok = if (std.mem.eql(u8, verb, "ls"))
         try collect(arena, &issues, value, .list)
     else if (std.mem.eql(u8, verb, "show"))
