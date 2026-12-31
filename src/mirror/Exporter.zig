@@ -260,6 +260,12 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             held_closes: ?std.StringHashMapUnmanaged(void) = null,
             /// `madeBeforeOnce`'s.
             made_before: ?std.StringHashMapUnmanaged(ic.Issue) = null,
+            /// `madeBefore`'s failure, the run's: each issue that needs it
+            /// fails with it, and the search isn't run again.
+            made_before_failed: ?struct { err: Error, problem: []const u8 } = null,
+            /// The issue's failure is the search's (`madeBeforeOnce`): its
+            /// 404 says nothing of an issue gone there.
+            search_failed: bool = false,
             /// Catalog milestones' names by ID: an issue linked to one has
             /// its name now, renamed or not; one paired there, the title
             /// it has there (`v2 (2)` for a second `v2`, milestones.zig).
@@ -364,8 +370,24 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             /// `madeBefore`, read when an issue with no copy there first
             /// needs it: a run that makes none asks the forge nothing.
             fn madeBeforeOnce(ctx: *Run) Error!std.StringHashMapUnmanaged(ic.Issue) {
-                if (ctx.made_before == null) ctx.made_before = try ctx.madeBefore();
-                return ctx.made_before.?;
+                if (ctx.made_before) |m| return m;
+                if (ctx.made_before_failed == null) {
+                    if (ctx.madeBefore()) |m| {
+                        ctx.made_before = m;
+                        return m;
+                    } else |err| {
+                        if (err == error.OutOfMemory) return err;
+                        ctx.made_before_failed = .{ .err = err, .problem = try std.fmt.allocPrint(
+                            ctx.arena,
+                            "searching for copies made before: {s}",
+                            .{ctx.self.forge.problem()},
+                        ) };
+                    }
+                }
+                const failed = ctx.made_before_failed.?;
+                ctx.note = failed.problem;
+                ctx.search_failed = true;
+                return failed.err;
             }
 
             fn exportIssue(ctx: *Run, issue: HubIssue) Error!?Done {
@@ -1465,7 +1487,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     // Deleted or transferred there since the last full
                     // listing, which is what sees it: the next run lists all.
-                    if (err == error.NotFound) ctx.state.relistAll();
+                    const searched = ctx.search_failed;
+                    ctx.search_failed = false;
+                    if (err == error.NotFound and !searched) ctx.state.relistAll();
                     const problem = try arena.dupe(u8, ctx.note orelse self.forge.problem());
                     ctx.note = null;
                     const waits = ctx.waits;
@@ -2025,6 +2049,32 @@ test "export: a crash after the forge made the issue, or a comment" {
     const ra = try t.remoteOf(a.id);
     try testing.expectEqual(@as(usize, 2), ra.comments.items.len);
     try testing.expectEqual(@as(u32, 0), (try t.run(.{})).writes);
+}
+
+test "export: a failed search for copies made before is searched once, and lists nothing again" {
+    var t: Fixture = .{};
+    defer t.fx.deinit();
+    try t.setUp(49);
+    _ = try t.repo.create(t.arena, .{ .title = "One" }, .{});
+    _ = try t.repo.create(t.arena, .{ .title = "Two" }, .{});
+    // check, me, createdBy: the search is call 2.
+    t.forge.fail_at = .{ .call = 2, .err = error.NotFound };
+    const r = try t.run(.{});
+    try testing.expectEqual(@as(usize, 2), r.failures.len);
+    for (r.failures) |f| {
+        try testing.expectEqual(error.NotFound, f.err);
+        try testing.expect(std.mem.startsWith(u8, f.problem, "searching for copies made before"));
+    }
+    try testing.expectEqual(@as(u32, 3), t.forge.calls);
+    try testing.expectEqual(@as(usize, 0), t.forge.count());
+    // The search's 404 isn't an issue gone there: no listing of every one.
+    var store = try state_mod.Store(GitSim).init(t.repo.backend, "codeberg");
+    const st = (try store.load(t.arena, null)).?;
+    try testing.expect(!st.relist);
+    t.forge.fail_at = null;
+    const r2 = try t.run(.{});
+    try testing.expectEqual(@as(usize, 0), r2.failures.len);
+    try testing.expectEqual(@as(usize, 2), t.forge.count());
 }
 
 test "export: a done state without a Reason closes with what its name says" {

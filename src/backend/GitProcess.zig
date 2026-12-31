@@ -576,12 +576,7 @@ const ReadCache = struct {
     identity: ?contract.Identity = null,
     /// Moves on with each change this backend makes (`readGeneration`).
     generation: u64 = 0,
-    memo: ?Memo = null,
 };
-
-/// A caller's result over what was read, kept while nothing changed: the
-/// issues `Repo.loadAll` loaded, in the arena `key` names.
-pub const Memo = struct { generation: u64, key: usize, ptr: *const anyopaque, len: usize };
 
 /// With `cache_reads`: a number that changes whenever the refs or the
 /// config may have; null without it.
@@ -589,17 +584,6 @@ pub fn readGeneration(gp: *const GitProcess) ?u64 {
     if (!gp.cache_reads) return null;
     const c = gp.read_cache orelse return 0;
     return c.generation;
-}
-
-pub fn memoGet(gp: *const GitProcess) ?Memo {
-    const c = gp.read_cache orelse return null;
-    const m = c.memo orelse return null;
-    return if (m.generation == c.generation) m else null;
-}
-
-pub fn memoPut(gp: *GitProcess, m: Memo) Error!void {
-    const c = (try gp.readCache()) orelse return;
-    if (m.generation == c.generation) c.memo = m;
 }
 
 fn readCache(gp: *GitProcess) Error!?*ReadCache {
@@ -619,7 +603,6 @@ fn readCache(gp: *GitProcess) Error!?*ReadCache {
 fn dropRefs(gp: *GitProcess) void {
     const c = gp.read_cache orelse return;
     c.generation += 1;
-    c.memo = null;
     c.refs = null;
     _ = c.refs_arena.reset(.retain_capacity);
 }
@@ -627,7 +610,6 @@ fn dropRefs(gp: *GitProcess) void {
 fn dropConfig(gp: *GitProcess) void {
     const c = gp.read_cache orelse return;
     c.generation += 1;
-    c.memo = null;
     c.config = null;
     c.identity = null;
     _ = c.config_arena.reset(.retain_capacity);

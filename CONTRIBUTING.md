@@ -107,13 +107,10 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    `## [X.Y.Z] - YYYY-MM-DD` section, set `.version = "X.Y.Z"` in
    `build.zig.zon`, and run `zig build capi-header`: the committed C header
    and API description carry the version. Point the examples in `README.md`,
-   `bindings/go/README.md` and `install.sh` at it, and `version` in
-   `.github/workflows/issuez.yml` (this repository's own issues, mirrored
-   by issuez-sync); when issuez-sync has a newer release, its tag there
-   too (`EuroZig/issuez-sync@vX.Y.Z`). `docs/mirror.md` and the site's
-   mirroring guide show that workflow and `.gitissuez` word for word:
-   copy them there too (`sh tools/check-reference-setup.sh`, run by CI,
-   says where they differ). Add the release to the site's log,
+   `bindings/go/README.md` and `install.sh` at it. Leave
+   `.github/workflows/issuez.yml` as it is until step 3: its runs install
+   the version it names, which isn't there before the release is. Add the
+   release to the site's log,
    `site/content/log.smd`, with the same date. The site's front page and
    its `zig fetch` example follow the latest release by themselves:
    `pages.yml` rebuilds the site after every release run.
@@ -158,6 +155,14 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    release is out and rerunning that job is enough. `go-module` also works
    on an empty `EuroZig/git-native-issuez-go`, so the first release
    creates its `main`.
+3. Once the release is out, point `version` in
+   `.github/workflows/issuez.yml` (this repository's own issues, mirrored
+   by issuez-sync) at it, in a commit to `main`; when issuez-sync has a
+   newer release, its tag there too (`EuroZig/issuez-sync@vX.Y.Z`).
+   `docs/mirror.md` and the site's mirroring guide show that workflow and
+   `.gitissuez` word for word: copy them there too
+   (`sh tools/check-reference-setup.sh`, run by CI, says where they
+   differ).
 
 `zig build release` cross-compiles both flavors for every platform and
 writes the archives and their `SHA256SUMS` to `zig-out/release/`; run it

@@ -14,7 +14,32 @@ versions may change the library API; the on-disk format only ever grows (see
   say) no longer imports the forge's issues again as new ones. The API
   check before the merge listed this clone's issues, and the mirror kept
   that listing after the merge: in a fresh clone none, so issues opened
-  on the forge came in a second time, under new IDs. 0.10.1 only.
+  on the forge came in a second time, under new IDs. 0.10.1 only. The
+  same stale listing made `sync --issue` there fail with "'origin' kept
+  changing while pushing".
+- The mirror: a failed search for copies made before (the repair of a
+  create whose answer was lost) runs once a run, not once for each new
+  issue, and its 404 no longer asks for a listing of every issue.
+- The mirror's reads at once: one asked for twice (a comment's
+  reactions) is read once, and a write to an issue drops what was read
+  of it also in a repository or under an owner named `issues`.
+- `sync --no-mirror` says nothing about the forge's setup (a token store
+  others may read, say): the API check opens it quietly, and a sync
+  that mirrors says it once, not twice.
+- `sync --issue` and `--event` no longer read a page of the forge's
+  issue listing they don't use.
+- A mirror's failure of this clone's (a ref that moved meanwhile) no
+  longer comes with an earlier, unrelated answer of the forge.
+
+### Changed
+
+- The library: `Repo.loadAll` keeps what it loaded in `call.listing`
+  (`Repo.Listing.issues`), where 0.10.1 kept it in the backend by the
+  arena's address, which a reset arena could reuse. `GitProcess.Memo`,
+  `memoGet` and `memoPut` are gone.
+- CONTRIBUTING: `.github/workflows/issuez.yml` moves to a release once
+  it is published, not before: a scheduled run in between found no
+  release to install.
 
 ## [0.10.1] - 2026-12-31
 

@@ -810,8 +810,12 @@ pub fn Repo(comptime B: type) type {
             dry_run: bool = false,
         };
 
+        /// A command's, in the arena it loads into: what `refs` and
+        /// `loadAll` read there.
         pub const Listing = struct {
             refs: ?[]const IssueRef = null,
+            /// `loadAll`'s, kept while the backend's generation stays.
+            issues: ?[]const Issue = null,
             /// The backend's `readGeneration` at the listing: one that
             /// moved since (a merge's or a fetch's refs) lists again.
             generation: ?u64 = null,
@@ -1030,7 +1034,7 @@ pub fn Repo(comptime B: type) type {
         }
 
         fn forgetListing(self: Self) void {
-            if (self.call.listing) |l| l.refs = null;
+            if (self.call.listing) |l| l.* = .{};
         }
 
         /// Like upstream's `refs/issues/<prefix>*`. A full UUID is looked up
@@ -1121,24 +1125,20 @@ pub fn Repo(comptime B: type) type {
             try self.checkLimits();
             const all = try self.refs(arena);
             if (all.len > self.limits.max_issues) return error.TooManyIssues;
-            // Loaded already, and nothing moved since: a copy (callers set
-            // fields of their own). `arena` keys it: the issues live there.
-            const memo = comptime @hasDecl(B, "readGeneration");
-            const generation = if (memo) self.backend.readGeneration() else null;
-            if (generation != null) if (self.backend.memoGet()) |m| {
-                if (m.key == @intFromPtr(arena.ptr) and m.len == all.len) {
-                    const kept: [*]const Issue = @ptrCast(@alignCast(m.ptr));
-                    return arena.dupe(Issue, kept[0..m.len]);
-                }
+            // Loaded already this command, and nothing moved since (`refs`
+            // lists again then, and forgets them): a copy, callers set
+            // fields of their own. Only where the backend tells moves.
+            const tells = comptime @hasDecl(B, "readGeneration");
+            const listing = if (tells and self.backend.readGeneration() != null)
+                self.call.listing
+            else
+                null;
+            if (listing) |l| if (l.issues) |kept| if (kept.len == all.len) {
+                return arena.dupe(Issue, kept);
             };
             const issues = try arena.alloc(Issue, all.len);
             for (all, issues) |r, *i| i.* = try self.load(arena, r);
-            if (generation) |g| try self.backend.memoPut(.{
-                .generation = g,
-                .key = @intFromPtr(arena.ptr),
-                .ptr = (try arena.dupe(Issue, issues)).ptr,
-                .len = issues.len,
-            });
+            if (listing) |l| l.issues = try arena.dupe(Issue, issues);
             return issues;
         }
 

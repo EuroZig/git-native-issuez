@@ -1123,7 +1123,6 @@ fn setRef(comptime B: type, backend: *B, name: []const u8, old: ?Oid, new: Oid) 
 }
 
 /// Where `fetchAside` puts the remote's states.
-/// Where the remote's states are fetched to.
 pub fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
     const sync = @import("../engine/sync.zig");
     const named = contract_b.isValidRemoteName(remote);
