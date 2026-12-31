@@ -109,7 +109,7 @@ pub const Preview = struct {
     /// The base branch has it already.
     contained: bool,
     /// Null when it can't be told: no such base branch, commits that
-    /// aren't here, a git too old.
+    /// aren't here or have nothing in common with it, a git too old.
     conflicts: ?[]const []const u8,
     closes: []const Closing,
 };
@@ -177,6 +177,7 @@ pub fn PatchMerge(comptime B: type) type {
             const tip = (try self.patches().tipOf(arena, base)) orelse return out;
             if (try self.patches().commitAt(arena, now.head) == null) return out;
             out.contained = try self.b().isAncestor(now.head, tip);
+            if ((try self.b().mergeBases(arena, tip, now.head)).len == 0) return out;
             out.conflicts = if (out.contained) &.{} else switch (self.b().mergeCommits(arena, .{
                 .ours = tip,
                 .theirs = now.head,
@@ -210,16 +211,23 @@ pub fn PatchMerge(comptime B: type) type {
             const sync = S.fromRepo(self.repo);
             const remote = self.remote.?;
             for (0..max_rounds) |_| {
-                const got = try sync.merge(arena, remote, .{ .progress = spec.progress });
+                // Its branches in any case: a sync asks for those of the
+                // patches it knew as open.
+                const asked = try self.patch(arena, before.id);
+                const got = try sync.merge(arena, remote, .{
+                    .progress = spec.progress,
+                    .also_fetch = try P.refspecsOf(arena, try self.remoteKey(arena), asked),
+                });
                 for (got.patches) |f| if (std.mem.eql(u8, f.id, before.id)) switch (f.what) {
                     .revision => {},
                     .merged => |m| {
-                        // It was closed by the sync, asked or not.
-                        const base = (try self.patch(arena, f.id)).patch.?.base.?;
+                        // It was closed by the sync, asked or not, with what
+                        // its branch had then.
+                        const p = (try self.patch(arena, f.id)).patch.?;
                         const done: Merged = .{
                             .by = m.by,
-                            .revision = want,
-                            .base = base,
+                            .revision = p.merged_revision orelse want,
+                            .base = p.base.?,
                             .found = true,
                             .closes = m.closed,
                         };
@@ -229,6 +237,8 @@ pub fn PatchMerge(comptime B: type) type {
                 };
                 const issue = try self.patch(arena, before.id);
                 const base = issue.patch.?.base orelse return error.NoSuchBase;
+                // Another base came with the sync: ask for that one.
+                if (!std.mem.eql(u8, base, asked.patch.?.base orelse "")) continue;
                 const base_ref = try patches_mod.branchRef(arena, base);
                 const tip = (try self.theirTip(arena, base)) orelse return error.NoSuchBase;
                 const by = switch (try self.build(arena, issue, want, tip, spec)) {
@@ -436,6 +446,9 @@ pub fn PatchMerge(comptime B: type) type {
             if (try self.patches().commitAt(arena, want) == null) return error.NoSuchCommit;
             if (try self.b().isAncestor(want, tip)) return error.NothingToMerge;
             const clean = try self.b().isAncestor(tip, want);
+            // git merges those too when told to, but not by accident.
+            if (!clean and (try self.b().mergeBases(arena, tip, want)).len == 0)
+                return error.UnrelatedHistories;
             return switch (spec.strategy) {
                 .ff_only => if (clean) .{ .commit = want } else error.NotFastForward,
                 .merge, .squash => self.combine(arena, issue, want, tip, clean, spec),
@@ -779,6 +792,30 @@ test "merge: on the remote's base, with the closed patch, then here" {
 
     const again = try m.merge(arena, s.id, .{}, .{});
     try testing.expect(again.refused[0] == .done);
+}
+
+test "merge: into the base it has on the remote, though no sync asked for it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var s: Setup = try .init(arena);
+    const a = try s.hub.on(0);
+    _ = try a.sync.sync(arena, "origin", .{});
+    try a.publish("v1", s.main);
+    try a.done();
+    // Bob takes it to another branch, and alice doesn't know.
+    const b = try s.hub.on(1);
+    _ = try b.sync.sync(arena, "origin", .{});
+    _ = try b.sync.repo.edit(arena, s.id, .{ .patch = .{ .base = "v1" } }, .{});
+    _ = try b.sync.sync(arena, "origin", .{});
+    try b.done();
+
+    const again = try s.hub.on(0);
+    const m: Merge = .init(again.sync.repo, "origin");
+    const got = (try m.merge(arena, s.id, .{}, .{})).merged;
+    try testing.expectEqualStrings("v1", got.base);
+    try testing.expect((try s.there("refs/heads/v1")).?.eql(got.by));
+    try testing.expect((try s.there("refs/heads/main")).?.eql(s.main));
 }
 
 test "merge: squash, rebase and ff-only" {
