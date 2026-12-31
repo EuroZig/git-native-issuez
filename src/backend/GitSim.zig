@@ -122,6 +122,8 @@ refs: std.array_hash_map.String(Oid),
 config: std.ArrayList(World.ConfigEntry),
 lfs: std.ArrayList(World.LfsObject),
 prng: std.Random.DefaultPrng,
+/// Moves on with each change to the refs (`readGeneration`).
+generation: u64 = 0,
 
 pub const Error = error{OutOfMemory};
 
@@ -255,6 +257,11 @@ pub fn writeObject(sim: *GitSim, kind: ObjectKind, data: []const u8) Error!Oid {
     return oid;
 }
 
+/// As `GitProcess.readGeneration`.
+pub fn readGeneration(sim: *const GitSim) ?u64 {
+    return sim.generation;
+}
+
 pub fn resolveRef(sim: *GitSim, name: []const u8) Error!?Oid {
     if (!contract.isValidRefName(name)) protocolViolation("invalid ref name '{s}'", .{name});
     return sim.refs.get(name);
@@ -299,6 +306,7 @@ pub fn updateRefs(
         if (new) |n| if (!sim.objects.contains(n))
             protocolViolation("ref '{s}' would point at missing object {f}", .{ u.name, n });
     }
+    sim.generation += 1;
     for (updates) |u| switch (u.op) {
         .create => |n| try sim.refs.put(sim.arena, try sim.arena.dupe(u8, u.name), n),
         .update => |x| sim.refs.getPtr(u.name).?.* = x.new,
@@ -694,6 +702,7 @@ pub fn fastForward(
     if (try sim.isAncestor(to, old)) return .current;
     if (!try sim.isAncestor(old, to)) return .diverged;
     try sim.refs.put(sim.arena, branch_ref, to);
+    sim.generation += 1;
     return .moved;
 }
 
@@ -708,6 +717,7 @@ pub fn deleteBranch(
     const head = (try sim.symbolicRef(arena, "HEAD")) orelse "";
     if (std.mem.eql(u8, head, branch_ref)) return .in_use;
     _ = sim.refs.orderedRemove(branch_ref);
+    sim.generation += 1;
     return .deleted;
 }
 
@@ -727,6 +737,7 @@ pub fn configGetAll(sim: *GitSim, arena: Allocator, key: []const u8) Error![]con
 }
 
 pub fn configAdd(sim: *GitSim, key: []const u8, value: []const u8) Error!void {
+    sim.generation += 1;
     try sim.config.append(sim.arena, .{
         .key = try sim.arena.dupe(u8, key),
         .value = try sim.arena.dupe(u8, value),
@@ -734,6 +745,7 @@ pub fn configAdd(sim: *GitSim, key: []const u8, value: []const u8) Error!void {
 }
 
 pub fn configUnsetValue(sim: *GitSim, key: []const u8, value: []const u8) Error!void {
+    sim.generation += 1;
     var i: usize = 0;
     while (i < sim.config.items.len) {
         const e = sim.config.items[i];
@@ -1071,6 +1083,7 @@ pub fn fetch(
     const remote_clone = sim.world.clones[idx];
     const format = sim.world.format;
     const remote_objects = try objectsOf(arena, format, remote_clone);
+    sim.generation += 1;
     // Like `git fetch --prune`: a ref under a glob destination goes when no
     // refspec maps a remote ref to it any more (all refspecs together).
     if (options.prune) {

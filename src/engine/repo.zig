@@ -1212,7 +1212,9 @@ pub fn Repo(comptime B: type) type {
             return out;
         }
 
-        fn forgetListing(self: Self) void {
+        /// Internal: the library's own plumbing, not API; it may change.
+        /// For whoever moves issues without `Repo`.
+        pub fn forgetListing(self: Self) void {
             if (self.call.listing) |l| l.* = .{};
         }
 

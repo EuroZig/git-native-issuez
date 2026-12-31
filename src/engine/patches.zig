@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
 const fields_fmt = @import("../format/fields.zig");
+const labels_fmt = @import("../format/labels.zig");
 const trailers = @import("../format/trailers.zig");
 const issue_model = @import("../model/issue.zig");
 const patch_model = @import("../model/patch.zig");
@@ -480,33 +481,48 @@ pub fn Patches(comptime B: type) type {
             remote_key: []const u8,
         ) R.Error![]const []const u8 {
             var out: std.array_hash_map.String(void) = .empty;
-            for (try self.open(arena)) |issue| {
-                const p = &issue.patch.?;
-                for ([_]?[]const u8{ p.base, p.head }) |branch| {
-                    const name = branchName(branch orelse continue) orelse continue;
-                    const ref = (try seenBranchRef(arena, remote_key, name)) orelse continue;
-                    const spec = try std.fmt.allocPrint(
-                        arena,
-                        "+{s}{s}*:{s}*",
-                        .{ heads_prefix, name, ref },
-                    );
-                    try out.put(arena, spec, {});
-                }
-            }
+            for (try self.open(arena)) |issue| for (try refspecsOf(arena, remote_key, issue)) |s|
+                try out.put(arena, s, {});
             return out.keys();
         }
 
+        /// Those of one patch.
+        pub fn refspecsOf(
+            arena: Allocator,
+            remote_key: []const u8,
+            issue: Issue,
+        ) Allocator.Error![]const []const u8 {
+            const p = &issue.patch.?;
+            var out: std.ArrayList([]const u8) = .empty;
+            for ([_]?[]const u8{ p.base, p.head }) |branch| {
+                const name = branchName(branch orelse continue) orelse continue;
+                const ref = (try seenBranchRef(arena, remote_key, name)) orelse continue;
+                try out.append(
+                    arena,
+                    try std.fmt.allocPrint(arena, "+{s}{s}*:{s}*", .{ heads_prefix, name, ref }),
+                );
+            }
+            return out.items;
+        }
+
         /// Brings the open patches in line with their branches on the
-        /// remote, as `refspecs` fetched them: a branch that moved is a new
-        /// revision, and a patch whose commits are in its base is merged.
-        /// Never from a local branch: that isn't published yet.
+        /// remote: a branch that moved is a new revision, and a patch whose
+        /// commits are in its base is merged. `fetched` are the `refspecs`
+        /// just fetched: another branch may be known from long ago, that of
+        /// a patch that only came with this sync, say; the next one asks
+        /// for it. Never from a local branch: that isn't published yet.
         pub fn follow(
             self: Self,
             arena: Allocator,
             remote_key: []const u8,
+            fetched: []const []const u8,
         ) R.Error![]const Followed {
             var out: std.ArrayList(Followed) = .empty;
             for (try self.open(arena)) |issue| {
+                const all = for (try refspecsOf(arena, remote_key, issue)) |s| {
+                    if (!labels_fmt.contains(fetched, s)) break false;
+                } else true;
+                if (!all) continue;
                 self.followOne(arena, remote_key, issue, &out) catch |e| switch (e) {
                     // One patch's problem isn't the sync's: the next one
                     // tries again.
@@ -568,6 +584,7 @@ pub fn Patches(comptime B: type) type {
                     else => |x| return x,
                 };
             }
+            if (try self.commitAt(arena, now.head) == null) return;
             if (!try self.b().isAncestor(now.head, base)) return;
             const by = try self.mergedBy(arena, now.head, base);
             _ = try self.markMerged(arena, issue.id, now.head, by.commit, .{});
@@ -606,11 +623,14 @@ pub fn Patches(comptime B: type) type {
             base: Oid,
         ) Error!?NewRevision {
             if (head.eql(now.head)) return null;
-            const continues = try self.b().isAncestor(now.head, head);
+            // Without its commits here it can't be compared.
+            const here = try self.commitAt(arena, now.head) != null;
+            const continues = here and try self.b().isAncestor(now.head, head);
             const was = last orelse if (continues) now.head else return null;
             if (was.eql(head)) return null;
             if (!was.eql(now.head) and
-                (p.revision(head) != null or try self.b().isAncestor(head, now.head))) return null;
+                (p.revision(head) != null or
+                    (here and try self.b().isAncestor(head, now.head)))) return null;
             if (!try self.b().isAncestor(head, base)) return try self.revisionOn(arena, head, base);
             // Pushed and merged since the last sync. Not when the branch
             // was only set to its base's commits.
@@ -872,6 +892,40 @@ test "follow: a branch that moved on the remote is a revision, never a local one
     try testing.expectEqual(@as(usize, 0), r.merge.patches.len);
     now = (try a.patch(p.id)).patch.?;
     try testing.expect(now.latest().?.head.eql(one) and now.revisions.len == 3);
+}
+
+test "follow: a patch whose commits aren't here stops no sync" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var hub: Hub = .init(arena);
+    const a = try hub.on(0);
+    const repo = a.sync.repo;
+    const main = try a.code(&.{}, "main\n");
+    const one = try a.code(&.{main}, "one\n");
+    const two = try a.code(&.{one}, "two\n");
+    try a.publish("main", main);
+    try a.publish("fix", one);
+    try a.set("refs/remotes/origin/main", main);
+    try a.set("refs/heads/fix", one);
+    const p = try repo.create(arena, .{
+        .title = "Fix",
+        .patch = (try a.patches.propose(arena, "main", "fix")).spec(),
+    }, .{});
+    _ = try a.sync.sync(arena, "origin", .{});
+    // A tool that knows no pins recorded what it never sent.
+    const lost = "1111111111111111111111111111111111111111";
+    const name = try repo_mod.refNameOf(arena, p.id);
+    const message = "Rebase\n\nX-Revision: " ++ lost ++ "\nX-Revision-Base: " ++ lost ++ "\n";
+    const who = try a.sim.identity(arena);
+    try a.set(name, try repo.writeCommit(arena, &.{p.tip}, who, message));
+    var r = try a.sync.sync(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 0), r.merge.patches.len);
+    try testing.expectEqualStrings(lost, (try a.patch(p.id)).patch.?.latest().?.head.hex().slice());
+    // The next push is a revision again.
+    try a.publish("fix", two);
+    r = try a.sync.sync(arena, "origin", .{});
+    try testing.expect(r.merge.patches[0].what.revision.eql(two));
 }
 
 test "follow: a patch whose commits are in its base is merged, and closes its issues" {

@@ -417,15 +417,19 @@ pub fn Sync(comptime B: type) type {
                 options.fetch = true;
                 options.seen_current = false;
             }
+            // The branches the patches here follow, as far as they are asked
+            // for now.
+            var branches: []const []const u8 = &.{};
             if (options.fetch and !options.seen_current) {
                 try self.ensureRemote(arena, remote);
                 Progress.report(options.progress, .fetching);
-                const branches = if ((comptime patches_mod.supported(B)) and options.follow)
-                    try patches_mod.Patches(B).init(self.repo, null).refspecs(arena, remote)
-                else
-                    &.{};
-                const also = &.{ options.also_fetch, branches };
-                try self.fetchSeen(arena, remote, try std.mem.concat(arena, []const u8, also));
+                if ((comptime patches_mod.supported(B)) and options.follow)
+                    branches =
+                        try patches_mod.Patches(B).init(self.repo, null).refspecs(arena, remote);
+                branches = try std.mem.concat(arena, []const u8, &.{
+                    options.also_fetch, branches,
+                });
+                try self.fetchSeen(arena, remote, branches);
             }
             Progress.report(options.progress, .merging);
             // Before the records are read: applying a tombstone drops
@@ -475,13 +479,15 @@ pub fn Sync(comptime B: type) type {
             if (options.check) return .{ .entries = entries.items };
             try self.applyLocal(arena, remote, options, local.items, entries.items, &batch);
             try self.apply(arena, &batch);
+            self.repo.forgetListing();
             return .{
                 .entries = entries.items,
                 .attachment_refs = try self.reconcileAttachments(arena, remote, options, records),
                 .revisions = try self.takePins(arena, remote, options, records),
                 .patches = if (comptime patches_mod.supported(B))
                     if (options.fetch and options.follow)
-                        try patches_mod.Patches(B).init(self.repo, null).follow(arena, remote)
+                        try patches_mod.Patches(B).init(self.repo, null)
+                            .follow(arena, remote, branches)
                     else
                         &.{}
                 else
