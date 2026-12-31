@@ -187,6 +187,74 @@ pub const RevisionName = struct {
     }
 };
 
+// ─── Threads ───────────────────────────────────────────────────────────
+
+/// Each thread under a line that says where it is.
+pub fn threads(
+    arena: std.mem.Allocator,
+    w: *Writer,
+    t: issuez.json.Threads,
+) (Writer.Error || std.mem.Allocator.Error)!void {
+    const all = t.issue.comments;
+    var first = true;
+    for (t.threads) |x| {
+        const root = all[x.thread.root];
+        const shown = !root.deleted or for (x.thread.replies) |r| {
+            if (!all[r].deleted) break true;
+        } else false;
+        if (!shown) continue;
+        if (!first) try w.writeByte('\n');
+        first = false;
+        const hex = root.oid.hex();
+        try w.writeAll(hex.short());
+        if (x.place) |place| switch (place) {
+            .at => |at| try w.print(" {f}", .{where(at.path, at.side, at.lines)}),
+            .outdated => {
+                const a = root.anchor.?;
+                try w.print(" {f} in {f}, outdated", .{
+                    where(a.path, a.side, a.lines),
+                    revision(&t.issue.patch.?, a.revision),
+                });
+            },
+        };
+        if (x.thread.resolved) try w.writeAll(" (resolved)");
+        try w.writeByte('\n');
+        try threadComment(arena, w, t, root, false);
+        for (x.thread.replies) |r| try threadComment(arena, w, t, all[r], true);
+    }
+}
+
+fn threadComment(
+    arena: std.mem.Allocator,
+    w: *Writer,
+    t: issuez.json.Threads,
+    c: Comment,
+    reply: bool,
+) (Writer.Error || std.mem.Allocator.Error)!void {
+    if (c.deleted) return;
+    const indent = if (reply) "    " else "  ";
+    const draft = for (t.drafts) |d| {
+        if (d.eql(c.oid)) break true;
+    } else false;
+    const hex = c.oid.hex();
+    try w.print("{s}{s} ({f}){s}{s}{s}", .{
+        indent,
+        c.author.name,
+        issuez.format.time.IsoDate{ .time = c.author.time, .tz = c.author.tz_offset_minutes },
+        if (draft) " (draft)" else "",
+        if (c.edited) " (edited)" else "",
+        if (reply) " " else "",
+    });
+    if (reply) try w.writeAll(hex.short());
+    if (t.issue.patch.?.reviewIn(c.oid)) |r|
+        try w.print(" {s} {f}", .{ said(r.verdict), revision(&t.issue.patch.?, r.revision) });
+    try w.writeAll(":\n");
+    var lines = std.mem.splitScalar(u8, try c.currentText(arena), '\n');
+    while (lines.next()) |l| if (l.len > 0) try w.print("{s}{s}\n", .{ indent, l }) else {
+        try w.writeByte('\n');
+    };
+}
+
 // ─── Code ──────────────────────────────────────────────────────────────
 
 const Paint = enum {

@@ -727,7 +727,7 @@ test "patch: propose, list, show, update, check out, close" {
     for ([_]struct { []const []const u8, []const u8 }{
         .{ &.{}, "subcommand is required" },
         .{ &.{"nope"}, "unknown patch subcommand 'nope'" },
-        .{ &.{ "ready", "--draft" }, "--draft goes with create and ls" },
+        .{ &.{ "ready", "--draft" }, "--draft goes with create, ls and comment" },
         .{ &.{ "show", bug }, "that is an issue, not a patch" },
         .{ &.{ "checkout", id, "--revision", "9" }, "no revision '9' (it has 3)" },
         .{ &.{ "create", "--base", "nope" }, "the branch to merge into is neither here" },
@@ -786,6 +786,158 @@ test "patch diff: a revision as git shows it, and what changed between two" {
         &.{ "diff", "--range", "1" },              &.{ "diff", "--range", "1..3" },
         &.{ "diff", "--range", "1..2", "--stat" }, &.{ "diff", "--color", "x" },
     }) |args| try testing.expectEqual(@as(u8, 1), (try patchCmd(&sb, args)).code);
+}
+
+/// Who runs what comes next.
+fn become(sb: *Sandbox, name: []const u8) !void {
+    const email = try std.fmt.allocPrint(sb.arena(), "{s}@example.com", .{name});
+    for ([_][]const u8{ "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME" }) |k| try sb.env.put(k, name);
+    for ([_][]const u8{ "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL" }) |k|
+        try sb.env.put(k, email);
+}
+
+/// The word after `prefix` in what a command printed.
+fn wordAfter(out: Sandbox.Output, prefix: []const u8) ![]const u8 {
+    try expectSuccess(out);
+    try expectHas(out.stdout, prefix);
+    const rest = out.stdout[std.mem.find(u8, out.stdout, prefix).? + prefix.len ..];
+    return rest[0 .. std.mem.findAny(u8, rest, " :\n") orelse rest.len];
+}
+
+test "patch: comments on lines, drafts, a review, and where they are later" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    try withBranch(&sb);
+    try become(&sb, "ada");
+    const id = try wordAfter(try patchCmd(&sb, &.{"create"}), "Created patch ");
+    try become(&sb, "bob");
+    const on_line = try wordAfter(try patchCmd(&sb, &.{
+        "comment", "--path", "a.txt", "--line", "4", "-m", "Why four?",
+    }), "Added comment ");
+    const draft = try wordAfter(try patchCmd(&sb, &.{
+        "comment", id,    "--path",  "./a.txt", "--lines", "1-2",
+        "--side",  "old", "--draft", "-m",      "Hm",
+    }), "Drafted comment ");
+    const answer = try wordAfter(try patchCmd(&sb, &.{
+        "comment", "--reply-to", on_line, "--draft", "-m", "Because",
+    }), "Drafted comment ");
+    const listed = try std.fmt.allocPrint(
+        arena,
+        "{s} a.txt:1-2 (old): Hm\n{s} Because\n",
+        .{ draft, answer },
+    );
+    try expectOut(listed, try patchCmd(&sb, &.{"drafts"}));
+    const edited = try patchCmd(&sb, &.{ "drafts", "--edit", draft, "-m", "Really?" });
+    try expectSuccess(edited);
+    // Only here until the review.
+    try testing.expect(
+        std.mem.find(u8, (try patchCmd(&sb, &.{"show"})).stdout, "Really?") == null,
+    );
+    const with_drafts = try patchCmd(&sb, &.{"comments"});
+    try expectHas(with_drafts.stdout, " (draft):\n  Really?\n");
+    try expectOut(
+        try std.fmt.allocPrint(arena, "Requested changes on revision 1 of patch {s} " ++
+            "(2 comments)\n", .{id}),
+        try patchCmd(&sb, &.{ "review", "--request-changes", "-m", "Not yet" }),
+    );
+    try expectOut("", try patchCmd(&sb, &.{"drafts"}));
+    const shown = try patchCmd(&sb, &.{"show"});
+    for ([_][]const u8{
+        "\nReviews: bob requested changes on revision 1\n",
+        "  [On a.txt:4 in revision 1]\n  Why four?\n",
+        "  [On a.txt:1-2 (old) in revision 1]\n  Really?\n",
+        "  [Requested changes on revision 1]\n  Not yet\n",
+    }) |part| try expectHas(shown.stdout, part);
+    try expectHas((try patchCmd(&sb, &.{"ls"})).stdout, "; changes requested by bob)");
+
+    // The next revision has the line further down, and others in its place.
+    try become(&sb, "ada");
+    try addLine(&sb, "three and a half\nfour\n", "Between");
+    try expectSuccess(try patchCmd(&sb, &.{"update"}));
+    const now = try patchCmd(&sb, &.{ "comments", "--path", "a.txt" });
+    try expectHas(now.stdout, try std.fmt.allocPrint(
+        arena,
+        "{s} a.txt:5\n  bob (",
+        .{on_line},
+    ));
+    try expectHas(now.stdout, "\n    Because\n");
+    try expectHas(now.stdout, " a.txt:1-2 (old)\n");
+    const before = try patchCmd(&sb, &.{ "comments", "--at", "1" });
+    try expectHas(before.stdout, " a.txt:4\n");
+    // As the files are on disk, for an editor.
+    try sb.write("a.txt", "zero\none\ntwo\nthree\nthree and a half\nfour\n");
+    const on_disk = try patchCmd(&sb, &.{
+        "comments", "--at", "worktree", "--path", "a.txt", "--json",
+    });
+    try expectSuccess(on_disk);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, on_disk.stdout, .{});
+    try testing.expectEqualStrings("worktree", v.object.get("at").?.string);
+    const thread = v.object.get("threads").?.array.items[0].object;
+    const place = thread.get("place").?.object.get("lines").?.object;
+    try testing.expectEqual(@as(i64, 6), place.get("first").?.integer);
+    try sb.write("a.txt", "one\n");
+    const gone = try patchCmd(&sb, &.{ "comments", "--at", "worktree" });
+    try expectHas(gone.stdout, " a.txt:4 in revision 1, outdated\n");
+    try sb.git(&.{ "checkout", "-q", "a.txt" });
+
+    // Through any comment of it.
+    try expectOut(
+        try std.fmt.allocPrint(arena, "Thread {s} is resolved\n", .{on_line}),
+        try patchCmd(&sb, &.{ "resolve", on_line }),
+    );
+    try expectHas((try patchCmd(&sb, &.{"comments"})).stdout, "a.txt:5 (resolved)\n");
+    try expectHas(
+        (try patchCmd(&sb, &.{ "resolve", id, on_line })).stdout,
+        "already resolved",
+    );
+    try expectSuccess(try patchCmd(&sb, &.{ "unresolve", id, on_line }));
+
+    const own = try patchCmd(&sb, &.{ "review", "--approve" });
+    try expectSuccess(own);
+    try expectHas(own.stderr, "it is your own patch");
+    try become(&sb, "bob");
+    const yes = try patchCmd(&sb, &.{ "review", "--approve", "--json" });
+    try expectSuccess(yes);
+    const said = try std.json.parseFromSliceLeaky(std.json.Value, arena, yes.stdout, .{});
+    try testing.expect(said.object.get("comment").? == .string);
+    try expectHas((try patchCmd(&sb, &.{"ls"})).stdout, "(fix into main; 1 approval)");
+    const approved = try patchCmd(&sb, &.{"show"});
+    try expectHas(approved.stdout, "ada approved revision 2 (their own, it doesn't count)\n");
+    try expectHas(approved.stdout, "bob approved revision 2\n");
+
+    try expectSuccess(try patchCmd(&sb, &.{ "comment", "--draft", "-m", "One" }));
+    try expectSuccess(try patchCmd(&sb, &.{ "comment", "--draft", "-m", "Two" }));
+    const one = try wordAfter(try patchCmd(&sb, &.{"drafts"}), "");
+    try expectHas(
+        (try patchCmd(&sb, &.{ "drafts", "--delete", one })).stdout,
+        "Dropped 1 draft on patch ",
+    );
+    try expectHas((try patchCmd(&sb, &.{ "drafts", "--clear" })).stdout, "Dropped 1 draft on ");
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{"comment"}, "a text is required (-m)" },
+        .{ &.{ "comment", "-m", " " }, "the text is empty" },
+        .{ &.{ "comment", "-m", "x", "--line", "1" }, "--line needs --path" },
+        .{ &.{ "comment", "-m", "x", "--path", "no" }, "the revision has no such file" },
+        .{
+            &.{ "comment", "-m", "x", "--path", "a.txt", "--line", "9" },
+            "the file isn't that long",
+        },
+        .{ &.{ "comment", "-m", "x", "--path", "a.txt", "--line", "0" }, "--line takes a line" },
+        .{ &.{ "comment", "-m", "x", "--reply-to", "0000000" }, "no such comment" },
+        .{ &.{ "comments", "--at", "nope" }, "--at takes worktree, a revision or a commit" },
+        .{ &.{"review"}, "say --approve" },
+        .{ &.{ "review", "--comment" }, "nothing to say" },
+        .{ &.{ "review", "--comment", "--approve" }, "say --approve" },
+        .{ &.{ "drafts", "--clear" }, "no such draft" },
+        .{ &.{"resolve"}, "which comment?" },
+        .{ &.{ "show", "--approve" }, "--approve goes with review" },
+        .{ &.{ "show", "--line", "1" }, "--line goes with comment" },
+    }) |c| {
+        const out = try patchCmd(&sb, c[0]);
+        try testing.expectEqual(@as(u8, 1), out.code);
+        try expectHas(out.stderr, c[1]);
+    }
 }
 
 test "remote branches named issues/ are not issues" {

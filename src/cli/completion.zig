@@ -271,7 +271,8 @@ fn options(arena: Allocator, text: []const u8) Allocator.Error![]const Option {
             continue;
         }
         desc_column = 0;
-        if (indent == 0 or body.len < 2 or body[0] != '-' or body[1] == ' ') continue;
+        // Deeper than an option: the description of something else.
+        if (indent == 0 or indent > 3 or body.len < 2 or body[0] != '-' or body[1] == ' ') continue;
         const gap = std.mem.find(u8, body, "  ") orelse body.len;
         var opt: Option = .{ .short = null, .long = null, .value = null, .desc = "" };
         var parts = std.mem.tokenizeAny(u8, body[0..gap], ", ");

@@ -16,7 +16,14 @@ versions may change the library API; the on-disk format only ever grows (see
   `ready`, `draft`, `close` and `reopen`. `<patch>` may be left out on the
   patch's branch. `diff` prints a revision's change, or only files of it
   or how much changed (`--path`, `--stat`), and with `--range 1..2` what
-  changed between two revisions, commit by commit. `git issue show` shows a patch the same way: its
+  changed between two revisions, commit by commit. `comment` comments on
+  the patch, on lines of it (`--path src/a.zig --line 12-14`) or answers a
+  comment, `comments` prints the threads where their lines are now, in
+  another revision or the work tree (`--at worktree`, for editors),
+  `resolve` and `unresolve` settle one. `comment --draft` keeps comments
+  here until `review --approve`, `--request-changes` or `--comment`
+  submits them with the verdict; `drafts` lists them. `git issue show`
+  shows a patch the same way: its
   branches, revision, reviews and whether it can be merged. In the
   library: `Patches.describe`, `model.patch.statusOf`, `Patch.named`.
 - Patches, issues that propose a change, in the format and the library

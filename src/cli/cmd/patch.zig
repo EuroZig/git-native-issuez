@@ -21,7 +21,7 @@ pub const help =
     \\comments and reactions work on it as on any issue. <patch> may be left
     \\out for the open patch that comes from the branch checked out. Each new
     \\version of the commits is a revision, counted from 1; <revision> is that
-    \\number or a commit's ID.
+    \\number or a commit's ID. Files are named from the top of the repository.
     \\
     \\Subcommands:
     \\   create [<title>]    Propose the branch checked out, or --head
@@ -34,6 +34,16 @@ pub const help =
     \\   diff [<patch>]      What it changes, or with --range what changed between two
     \\                       revisions, commit by commit
     \\   checkout [<patch>]  Switch to its branch, made or moved forward if needed
+    \\   comment [<patch>]   Comment on it, on lines of it (--path, --line), or answer
+    \\                       a comment (--reply-to); with --draft kept here until the
+    \\                       review
+    \\   comments [<patch>]  Its threads, where their lines are now, or in another
+    \\                       revision or the work tree (--at)
+    \\   resolve [<patch>] <comment-id>  Settle the thread the comment is in
+    \\   unresolve [<patch>] <comment-id>  Open it again
+    \\   review [<patch>]    Submit your drafts with a verdict: --approve,
+    \\                       --request-changes or --comment
+    \\   drafts [<patch>]    Your comments not submitted yet (--edit, --delete, --clear)
     \\   reviewers [<patch>]  Who is to review it (--add, --remove)
     \\   ready [<patch>]     Ready for review: no draft any more
     \\   draft [<patch>]     A draft again: it can't be merged
@@ -42,13 +52,15 @@ pub const help =
     \\
     \\Options:
     \\   -t, --title <text>    The title (create); without one, one commit's message
-    \\   -m, --message <text>  The description (create), what is new (update), or why
-    \\                         (close, reopen); repeat for more paragraphs
+    \\   -m, --message <text>  The description (create), what is new (update), the
+    \\                         comment (comment, drafts --edit), the summary (review),
+    \\                         or why (close, reopen); repeat for more paragraphs
     \\   --base <branch>       The branch to merge into (create, update); default
     \\                         .gitissuez's defaultBase or the remote's. ls: only those
     \\   --head <branch>       The branch or commit to propose (create); the commit to
     \\                         record (update)
-    \\   --draft               Not ready for review yet (create); only drafts (ls)
+    \\   --draft               Not ready for review yet (create); only drafts (ls);
+    \\                         only here until the review (comment)
     \\   --closes <issue-id>   An issue merging it closes (create, update; repeatable)
     \\   --no-closes <issue-id>  No longer closes it (update; repeatable)
     \\   --reviewer <email>    Ask for a review (create; repeatable)
@@ -58,9 +70,24 @@ pub const help =
     \\   -a, --all             The same as --state all (ls)
     \\   --review-requested <who>  Only those that wait for this email's review, or
     \\                         me (ls)
-    \\   --revision <revision>  Another than the current one (diff, checkout)
+    \\   --revision <revision>  Another than the current one (diff, checkout, comment,
+    \\                         review)
     \\   --range <n>..<m>      From one revision to another (diff)
-    \\   --path <file>         Only this file (diff; repeatable)
+    \\   --path <file>         Only this file (diff, comments); the one to comment on
+    \\                         (comment)
+    \\   --line <n>            The line to comment on, or lines like 12-14; --lines is
+    \\                         the same (comment)
+    \\   --side <side>         new (default), or old: the file before the change
+    \\                         (comment)
+    \\   --reply-to <comment-id>  The comment it answers (comment)
+    \\   --at <revision>       A revision, any commit, or worktree: the files as they
+    \\                         are on disk (comments)
+    \\   --approve             It can be merged (review)
+    \\   --request-changes     It can't be merged like this (review)
+    \\   --comment             Neither (review)
+    \\   --edit <comment-id>   Another text, from -m, for a draft (drafts)
+    \\   --delete <comment-id>  Drop a draft (drafts)
+    \\   --clear               Drop them all (drafts)
     \\   --stat                Only the files and how much changed (diff)
     \\   --detach              On no branch (checkout)
     \\   --add <email>         Ask for a review (reviewers; repeatable)
@@ -81,6 +108,12 @@ pub const Sub = enum {
     update,
     diff,
     checkout,
+    comment,
+    comments,
+    resolve,
+    unresolve,
+    review,
+    drafts,
     reviewers,
     ready,
     draft,
@@ -89,7 +122,7 @@ pub const Sub = enum {
 
     fn writes(s: Sub) bool {
         return switch (s) {
-            .ls, .show, .diff, .checkout => false,
+            .ls, .show, .diff, .checkout, .comments => false,
             else => true,
         };
     }
@@ -117,6 +150,16 @@ const Given = struct {
     paths: List = .empty,
     stat: bool = false,
     detach: bool = false,
+    line: ?[]const u8 = null,
+    side: ?[]const u8 = null,
+    reply_to: ?[]const u8 = null,
+    at: ?[]const u8 = null,
+    approve: bool = false,
+    request_changes: bool = false,
+    comment: bool = false,
+    edit: ?[]const u8 = null,
+    delete: ?[]const u8 = null,
+    clear: bool = false,
     add: List = .empty,
     remove: List = .empty,
     ids: bool = false,
@@ -126,17 +169,17 @@ const Given = struct {
     const Use = struct { []const u8, common.FlagAction, []const Sub };
 
     /// Each flag with the subcommands it goes with.
-    fn uses(g: *Given) [22]Use {
+    fn uses(g: *Given) [32]Use {
         return .{
             .{ "-t --title", .{ .line = .{ &g.title, "title" } }, &.{.create} },
             .{
                 "-m --message",
                 .{ .list = &g.message },
-                &.{ .create, .update, .close, .reopen },
+                &.{ .create, .update, .comment, .review, .drafts, .close, .reopen },
             },
             .{ "--base", .{ .text = &g.base }, &.{ .create, .update, .ls } },
             .{ "--head", .{ .text = &g.head }, &.{ .create, .update } },
-            .{ "--draft", .{ .on = &g.draft }, &.{ .create, .ls } },
+            .{ "--draft", .{ .on = &g.draft }, &.{ .create, .ls, .comment } },
             .{ "--closes", .{ .list = &g.closes }, &.{ .create, .update } },
             .{ "--no-closes", .{ .list = &g.no_closes }, &.{.update} },
             .{ "--reviewer", .{ .list = &g.reviewers }, &.{.create} },
@@ -145,9 +188,23 @@ const Given = struct {
             .{ "-s --state", .{ .text = &g.state }, &.{.ls} },
             .{ "-a --all", .{ .constant = .{ &g.state, "all" } }, &.{.ls} },
             .{ "--review-requested", .{ .text = &g.review_requested }, &.{.ls} },
-            .{ "--revision", .{ .text = &g.revision }, &.{ .diff, .checkout } },
+            .{
+                "--revision",
+                .{ .text = &g.revision },
+                &.{ .diff, .checkout, .comment, .review },
+            },
             .{ "--range", .{ .text = &g.range }, &.{.diff} },
-            .{ "--path", .{ .list = &g.paths }, &.{.diff} },
+            .{ "--path", .{ .list = &g.paths }, &.{ .diff, .comment, .comments } },
+            .{ "--line --lines", .{ .text = &g.line }, &.{.comment} },
+            .{ "--side", .{ .text = &g.side }, &.{.comment} },
+            .{ "--reply-to", .{ .text = &g.reply_to }, &.{.comment} },
+            .{ "--at", .{ .text = &g.at }, &.{.comments} },
+            .{ "--approve", .{ .on = &g.approve }, &.{.review} },
+            .{ "--request-changes", .{ .on = &g.request_changes }, &.{.review} },
+            .{ "--comment", .{ .on = &g.comment }, &.{.review} },
+            .{ "--edit", .{ .text = &g.edit }, &.{.drafts} },
+            .{ "--delete", .{ .text = &g.delete }, &.{.drafts} },
+            .{ "--clear", .{ .on = &g.clear }, &.{.drafts} },
             .{ "--stat", .{ .on = &g.stat }, &.{.diff} },
             .{ "--detach", .{ .on = &g.detach }, &.{.checkout} },
             .{ "--add", .{ .list = &g.add }, &.{.reviewers} },
@@ -200,7 +257,10 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     })) |exit| return exit;
     for (uses) |u| {
         if (!isGiven(u[1]) or std.mem.findScalar(Sub, u[2], sub) != null) continue;
-        const flag = u[0][if (std.mem.find(u8, u[0], " ")) |i| i + 1 else 0..];
+        // The long name.
+        var names = std.mem.splitScalar(u8, u[0], ' ');
+        var flag = names.first();
+        if (flag.len == 2) flag = names.next() orelse flag;
         var with: std.Io.Writer.Allocating = .init(arena);
         for (u[2], 0..) |s, i| with.writer.print("{s}{t}", .{
             if (i == 0) "" else if (i + 1 == u[2].len) " and " else ", ",
@@ -222,6 +282,11 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .update => run.update(),
         .diff => run.diff(),
         .checkout => run.checkout(),
+        .comment => run.comment(),
+        .comments => run.comments(),
+        .resolve, .unresolve => run.resolve(sub == .resolve),
+        .review => run.review(),
+        .drafts => run.drafts(),
         .reviewers => run.reviewers(),
         .ready, .draft => run.setDraft(sub == .draft),
         .close, .reopen => run.setClosed(sub == .close),
@@ -233,6 +298,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
 
 fn Run(comptime B: type) type {
     const P = issuez.Patches(B);
+    const Drafts = issuez.Drafts(B);
     return struct {
         const Self = @This();
 
@@ -351,7 +417,7 @@ fn Run(comptime B: type) type {
 
         /// After a write, for `--json`: `{ "id", "wrote", "revision",
         /// "commit", "comment" }`.
-        fn wrote(r: Self, id: []const u8, did: bool, comment: ?Oid) !u8 {
+        fn wrote(r: Self, id: []const u8, did: bool, written: ?Oid) !u8 {
             const issue = (try r.repo.find(r.ctx.arena, id)) orelse return error.IssueDisappeared;
             const p = &issue.patch.?;
             var s = json.begin(r.ctx.out);
@@ -361,7 +427,7 @@ fn Run(comptime B: type) type {
             try s.objectField("revision");
             try s.write(if (p.current) |c| c + 1 else null);
             try json.oid(&s, "commit", if (p.latest()) |now| now.head else null);
-            try json.oid(&s, "comment", comment);
+            try json.oid(&s, "comment", written);
             try s.endObject();
             try json.end(&s);
             return common.exit_ok;
@@ -609,6 +675,253 @@ fn Run(comptime B: type) type {
                 ", with commits the patch hasn't yet (see 'git issue patch update')\n",
             );
             return common.exit_ok;
+        }
+
+        /// `-m`'s text, which must say something.
+        fn needText(r: Self) ![]const u8 {
+            const text = (try r.given.text(r.ctx.arena)) orelse
+                return r.usage("a text is required (-m)");
+            if (std.mem.trim(u8, text, " \t\r\n").len == 0) return r.usage("the text is empty");
+            return text;
+        }
+
+        /// The one `--path`, from the top of the repository.
+        fn path(r: Self) !?[]const u8 {
+            const all = r.given.paths.items;
+            if (all.len > 1) return r.usage("only one --path");
+            if (all.len == 0) return null;
+            return if (std.mem.startsWith(u8, all[0], "./")) all[0][2..] else all[0];
+        }
+
+        fn comment(r: Self) !u8 {
+            const arena = r.ctx.arena;
+            const g = r.given;
+            const text = try r.needText();
+            const file = try r.path();
+            if (file == null) for ([_]struct { bool, []const u8 }{
+                .{ g.line != null, "--line needs --path" },
+                .{ g.side != null, "--side needs --path" },
+                .{ g.revision != null, "--revision needs --path" },
+            }) |x| if (x[0]) return r.usage(x[1]);
+            if (file != null and g.reply_to != null)
+                return r.usage("an answer is where the comment is: --reply-to goes without --path");
+            const issue = try r.only();
+            const p = &issue.patch.?;
+            var about: issuez.engine.About = .{};
+            if (g.reply_to) |to|
+                about.reply_to = common.findCommentOid(r.ctx.err, issue, to) orelse
+                    return error.Said;
+            if (file) |name| {
+                const revision = try r.revisionOf(p) orelse p.latest() orelse
+                    return error.NoSuchRevision;
+                const range = try r.commitsOf(p, revision);
+                var code: issuez.code.Code(B) = .init(arena, r.repo.backend);
+                const Side = issuez.format.review.Side;
+                const Lines = issuez.format.review.Lines;
+                about.anchor = try code.anchor(revision.head, range.base, .{
+                    .path = name,
+                    .side = Side.parse(g.side orelse "new") orelse
+                        return r.usage("--side takes new or old"),
+                    .lines = if (g.line) |l| Lines.parse(l) orelse
+                        return r.usage("--line takes a line or lines, like 12 or 12-14") else null,
+                });
+            }
+            const short = uuid.shortId(issue.id);
+            if (g.draft) {
+                const oid = try Drafts.init(r.repo).add(arena, issue.id, .{
+                    .text = text,
+                    .reply_to = about.reply_to,
+                    .anchor = about.anchor,
+                });
+                if (g.json) return r.wrote(issue.id, true, oid);
+                const hex = oid.hex();
+                try r.ctx.out.print(
+                    "Drafted comment {s} on patch {s}; 'git issue patch review' submits it\n",
+                    .{ hex.short(), short },
+                );
+                return common.exit_ok;
+            }
+            const did = try r.repo.comment(
+                arena,
+                issue.id,
+                .{ .text = text, .about = about },
+                .{},
+            );
+            if (g.json) return r.wrote(issue.id, did.wrote, did.tip);
+            const hex = did.tip.hex();
+            try r.ctx.out.print("Added comment {s} to patch {s}\n", .{ hex.short(), short });
+            return common.exit_ok;
+        }
+
+        fn comments(r: Self) !u8 {
+            const arena = r.ctx.arena;
+            const g = r.given;
+            const file = try r.path();
+            const id = (try r.only()).id;
+            const read = try Drafts.init(r.repo).preview(arena, id);
+            const p = &read.issue.patch.?;
+            const target: issuez.code.Target = blk: {
+                const text = g.at orelse {
+                    const now = p.latest() orelse return error.NoSuchRevision;
+                    break :blk .{ .revision = .{ .head = now.head, .base = now.base } };
+                };
+                if (std.mem.eql(u8, text, "worktree")) break :blk .work_tree;
+                if (p.named(text)) |x|
+                    break :blk .{ .revision = .{ .head = x.head, .base = x.base } };
+                const other = (try r.repo.backend.commitOf(arena, text)) orelse
+                    return r.say("--at takes worktree, a revision or a commit, not '{s}'", .{text});
+                break :blk .{ .revision = .{ .head = other, .base = null } };
+            };
+            var code: issuez.code.Code(B) = .init(arena, r.repo.backend);
+            const threads = try code.threads(&read.issue, target, file);
+            const w = r.ctx.out;
+            if (!g.json) {
+                try output.threads(arena, w, .{
+                    .issue = &read.issue,
+                    .threads = threads,
+                    .drafts = read.drafts,
+                });
+                return common.exit_ok;
+            }
+            var s = json.begin(w);
+            try s.beginObject();
+            try json.field(&s, "id", id);
+            if (target == .work_tree) try json.field(&s, "at", "worktree") else {
+                try json.oid(&s, "at", target.revision.head);
+            }
+            try s.objectField("threads");
+            try json.threads(&s, arena, .{
+                .issue = &read.issue,
+                .threads = threads,
+                .drafts = read.drafts,
+            });
+            try s.endObject();
+            try json.end(&s);
+            return common.exit_ok;
+        }
+
+        fn resolve(r: Self, settled: bool) !u8 {
+            const words = r.given.words.items;
+            if (words.len == 0 or words.len > 2) return r.usage("which comment?");
+            const issue = try r.named(if (words.len == 2) words[0] else null);
+            const target = common.findCommentOid(r.ctx.err, issue, words[words.len - 1]) orelse
+                return error.Said;
+            const did = try r.repo.commentEvent(r.ctx.arena, issue.id, .{
+                .target = target,
+                .event = if (settled) .resolve else .unresolve,
+            }, .{});
+            const root = model.threadRoot(&issue, target);
+            if (r.given.json) return r.wrote(issue.id, did.wrote, root);
+            const hex = root.hex();
+            try r.ctx.out.print("Thread {s} is {s}{s}\n", .{
+                hex.short(),
+                if (did.wrote) "" else "already ",
+                if (settled) "resolved" else "open",
+            });
+            return common.exit_ok;
+        }
+
+        fn review(r: Self) !u8 {
+            const arena = r.ctx.arena;
+            const g = r.given;
+            const n = @as(u8, @intFromBool(g.approve)) + @intFromBool(g.request_changes) +
+                @intFromBool(g.comment);
+            if (n != 1) return r.usage("say --approve, --request-changes or --comment");
+            const issue = try r.only();
+            const p = &issue.patch.?;
+            const revision = try r.revisionOf(p) orelse p.latest() orelse
+                return error.NoSuchRevision;
+            const all: Drafts = .init(r.repo);
+            const drafted = (try all.list(arena, issue.id)).len;
+            const text = try g.text(arena);
+            if (g.comment and drafted == 0 and text == null)
+                return r.usage("nothing to say: no drafts, and no -m");
+            const did = all.submit(arena, issue.id, .{
+                .verdict = if (g.approve)
+                    .approve
+                else if (g.request_changes) .request_changes else .comment,
+                .revision = revision.head,
+                .text = text,
+            }, .{}) catch |e| switch (e) {
+                error.EmptyText => return r.usage("the text is empty"),
+                else => |x| return x,
+            };
+            const oid = if (did.kind == .review) did.tip else null;
+            if (g.json) return r.wrote(issue.id, did.wrote, oid);
+            const w = r.ctx.out;
+            try w.print("{s} {f} of patch {s}", .{
+                if (g.approve) "Approved" else if (g.request_changes)
+                    "Requested changes on"
+                else
+                    "Reviewed",
+                output.revision(p, revision.head),
+                uuid.shortId(issue.id),
+            });
+            if (drafted > 0) try w.print(" ({d} comment{s})", .{
+                drafted,
+                if (drafted == 1) "" else "s",
+            });
+            try w.writeByte('\n');
+            const me = (try r.repo.backend.identity(arena)).author.email;
+            if (g.approve and std.ascii.eqlIgnoreCase(me, p.author.email))
+                try r.ctx.err.writeAll("note: it is your own patch: the approval doesn't count\n");
+            return common.exit_ok;
+        }
+
+        fn drafts(r: Self) !u8 {
+            const arena = r.ctx.arena;
+            const g = r.given;
+            const n = @as(u8, @intFromBool(g.edit != null)) +
+                @intFromBool(g.delete != null) + @intFromBool(g.clear);
+            if (n > 1) return r.usage("only one of --edit, --delete and --clear");
+            if (g.edit == null and g.message.items.len > 0) return r.usage("-m goes with --edit");
+            const text = if (g.edit != null) try r.needText() else "";
+            const issue = try r.only();
+            const all: Drafts = .init(r.repo);
+            const read = try all.preview(arena, issue.id);
+            const short = uuid.shortId(issue.id);
+            const w = r.ctx.out;
+            if (n == 0) {
+                if (g.json) return r.usage("--json goes with --edit, --delete and --clear; see " ++
+                    "comments --json");
+                for (try all.list(arena, issue.id)) |c| {
+                    const hex = c.oid.hex();
+                    try w.print("{s} ", .{hex.short()});
+                    if (c.anchor) |a|
+                        try w.print("{f}: ", .{output.where(a.path, a.side, a.lines)});
+                    try w.print("{s}\n", .{c.subject});
+                }
+                return common.exit_ok;
+            }
+            const wanted = g.edit orelse g.delete;
+            const target = if (wanted) |prefix| try r.draftNamed(read.drafts, prefix) else null;
+            if (g.edit != null) {
+                const oid = try all.edit(arena, issue.id, target.?, text);
+                if (g.json) return r.wrote(issue.id, true, oid);
+                const hex = oid.hex();
+                try w.print("Draft {s} on patch {s} is rewritten\n", .{ hex.short(), short });
+                return common.exit_ok;
+            }
+            try all.remove(arena, issue.id, target);
+            if (g.json) return r.wrote(issue.id, true, null);
+            const count: usize = if (target == null) read.drafts.len else 1;
+            try w.print("Dropped {d} draft{s} on patch {s}\n", .{
+                count,
+                if (count == 1) "" else "s",
+                short,
+            });
+            return common.exit_ok;
+        }
+
+        fn draftNamed(r: Self, all: []const Oid, prefix: []const u8) !Oid {
+            var found: ?Oid = null;
+            for (all) |oid| {
+                const hex = oid.hex();
+                if (!std.mem.startsWith(u8, hex.slice(), prefix)) continue;
+                if (found != null) return r.say("ambiguous draft '{s}'", .{prefix});
+                found = oid;
+            }
+            return found orelse error.DraftNotFound;
         }
 
         fn reviewers(r: Self) !u8 {
