@@ -937,6 +937,70 @@ test "prefetch: reads at once, each taken once; a write reads its issue again" {
     try testing.expectEqual(before + 1, server.seen.items.len);
 }
 
+test "prefetch: a write drops the reads it changes, not only its target's" {
+    const rest = @import("rest.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var routes = [_]TestServer.Route{
+        .{ .method = .PATCH, .target = "/repos/o/r/issues/comments/7", .body = "{\"id\":7}" },
+        .{ .method = .DELETE, .target = "/repos/o/r/issues/comments/7", .status = 204 },
+        .{
+            .method = .POST,
+            .target = "/repos/o/r/issues/comments/7/reactions",
+            .status = 201,
+            .body = "{}",
+        },
+        .{
+            .method = .POST,
+            .target = "/repos/o/r/issues/5/sub_issues",
+            .status = 201,
+            .body = "{}",
+        },
+        .{ .target = "/repos/o/r/issues/", .prefix = true, .body = "[]" },
+    };
+    var server: TestServer = undefined;
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var t = try Http.init(testing.io, testing.allocator, &env, .{
+        .forge = .github,
+        .host = "github.com",
+        .api = try server.origin(arena),
+    });
+    defer t.deinit();
+    var src = rest.Rest(Http).init(&t, try contract.Repository.parse("github:o/r"));
+    defer src.forgetPrefetched();
+
+    // Comment 7 is one of issue 12's: that list is read again, 13's isn't.
+    const Write = enum { edit, delete, react };
+    for ([_]Write{ .edit, .delete, .react }) |w| {
+        try src.prefetch(arena, &.{ .{ .comments = 12 }, .{ .comments = 13 } });
+        switch (w) {
+            .edit => _ = try src.editComment(arena, 12, 7, "New"),
+            .delete => try src.deleteComment(arena, 12, 7),
+            .react => try src.react(arena, 12, 7, "+1"),
+        }
+        const before = server.seen.items.len;
+        _ = try src.comments(arena, 13);
+        try testing.expectEqual(before, server.seen.items.len);
+        _ = try src.comments(arena, 12);
+        try testing.expectEqual(before + 1, server.seen.items.len);
+    }
+
+    // 6 moves to parent 5: its old parent, whichever it is, is read again;
+    // blockers, which it doesn't change, aren't.
+    try src.prefetch(arena, &.{ .{ .children = 4 }, .{ .children = 5 }, .{ .blocked_by = 4 } });
+    try src.link(arena, .{ .kind = .child, .number = 5, .other = 6, .other_id = 600 }, true);
+    const before = server.seen.items.len;
+    _ = try src.blockedBy(arena, 4);
+    try testing.expectEqual(before, server.seen.items.len);
+    _ = try src.children(arena, 4);
+    _ = try src.children(arena, 5);
+    try testing.expectEqual(before + 2, server.seen.items.len);
+}
+
 test "a listing's pages at once, where the forge counts its issues" {
     const rest = @import("rest.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

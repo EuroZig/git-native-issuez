@@ -8,6 +8,13 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Fixed
+
+- The library: a write through `import.rest.Rest` drops every prefetched
+  read it changes, not only its own target's: a comment's edit, delete or
+  reaction its issue's comment list, and a sub-issue's move the lists of
+  the parents. No mirror run read one of these after such a write (#121).
+
 ## [0.10.2] - 2026-12-31
 
 Fixes a regression of 0.10.1: a sync whose mirror is the git remote's

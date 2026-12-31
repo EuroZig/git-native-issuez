@@ -87,7 +87,7 @@ pub fn Rest(comptime T: type) type {
         milestone_ids: ?std.StringHashMapUnmanaged(u64) = null,
         budget: ?*contract.WriteBudget = null,
         /// `prefetch`'s answers by target, each taken once by the read it
-        /// was for; a write drops its issue's. In the prefetch's arena,
+        /// was for; a write drops those it changes. In the prefetch's arena,
         /// until `forgetPrefetched`.
         prefetched: std.StringHashMapUnmanaged(contract.Response) = .empty,
         /// The account and the repository as the forge said, read once a
@@ -196,12 +196,28 @@ pub fn Rest(comptime T: type) type {
 
         /// A write's issue (or comment) is read afresh after it.
         fn dropPrefetched(self: *Self, target: []const u8) void {
+            self.dropWhere(resourceOf(target) orelse return, "");
+        }
+
+        /// Issue `number` is read afresh: a write whose own target doesn't
+        /// name it changes it too (a comment's, its list; a link's, the
+        /// other side).
+        fn dropIssue(self: *Self, number: u64) void {
+            var buf: [32]u8 = undefined;
+            const of = std.fmt.bufPrint(&buf, "issues/{d}", .{number}) catch unreachable;
+            self.dropWhere(of, "");
+        }
+
+        /// The prefetched reads of `resource` (null: any issue's) whose path
+        /// goes on with `under` ("": all of them).
+        fn dropWhere(self: *Self, resource: ?[]const u8, under: []const u8) void {
             if (self.prefetched.count() == 0) return;
-            const of = resourceOf(target) orelse return;
             var it = self.prefetched.keyIterator();
             while (it.next()) |k| {
                 const other = resourceOf(k.*) orelse continue;
-                if (!std.mem.eql(u8, other, of)) continue;
+                if (resource) |of| if (!std.mem.eql(u8, other, of)) continue;
+                const rest = k.*[@intFromPtr(other.ptr) - @intFromPtr(k.*.ptr) + other.len ..];
+                if (!std.mem.startsWith(u8, rest, under)) continue;
                 _ = self.prefetched.remove(k.*);
                 it = self.prefetched.keyIterator(); // removed under it: again
             }
@@ -1002,7 +1018,7 @@ pub fn Rest(comptime T: type) type {
             id: u64,
             body: []const u8,
         ) Error!contract.MadeComment {
-            _ = number;
+            self.dropIssue(number);
             const target = try self.path(arena, "/issues/comments/{d}", .{id});
             var obj: std.json.ObjectMap = .empty;
             try obj.put(arena, "body", .{ .string = body });
@@ -1011,7 +1027,7 @@ pub fn Rest(comptime T: type) type {
         }
 
         pub fn deleteComment(self: *Self, arena: Allocator, number: u64, id: u64) Error!void {
-            _ = number;
+            self.dropIssue(number);
             const target = try self.path(arena, "/issues/comments/{d}", .{id});
             _ = try self.send(arena, .DELETE, target, null);
         }
@@ -1098,6 +1114,8 @@ pub fn Rest(comptime T: type) type {
             comment: ?u64,
             content: []const u8,
         ) Error!void {
+            // A comment's: its issue's list counts them.
+            self.dropIssue(number);
             var obj: std.json.ObjectMap = .empty;
             try obj.put(arena, "content", .{ .string = content });
             _ = try self.send(arena, .POST, try self.reactionPath(arena, number, comment), .{
@@ -1112,6 +1130,7 @@ pub fn Rest(comptime T: type) type {
             comment: ?u64,
             content: []const u8,
         ) Error!void {
+            self.dropIssue(number);
             const base = try self.reactionPath(arena, number, comment);
             switch (self.dialect) {
                 .gitea => {
@@ -1173,6 +1192,9 @@ pub fn Rest(comptime T: type) type {
         }
 
         pub fn link(self: *Self, arena: Allocator, l: contract.Link, add: bool) Error!void {
+            self.dropIssue(l.other);
+            // `replace_parent` takes the child from whichever parent has it.
+            if (l.kind == .child and add) self.dropWhere(null, "/sub_issues");
             var obj: std.json.ObjectMap = .empty;
             switch (self.dialect) {
                 .github => {
