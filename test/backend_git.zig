@@ -1270,3 +1270,67 @@ test "GitProcess.open: cancellation during opening is not retained" {
     defer git.close();
     try testing.expect(git.cancel == null);
 }
+
+test "branches: names, HEAD, and fast-forwards that keep work, GitSim as git" {
+    const gpa = testing.allocator;
+    var repo = try Repo.init(gpa, &.{"--initial-branch=main"});
+    defer repo.deinit(gpa);
+    var git = try repo.open(gpa);
+    defer git.close();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var world: GitSim.World = .{ .clones = &.{.{ .name = "a" }} };
+    var sim = try GitSim.init(arena, &world, 0);
+
+    const a = [_]CodeFile{.{ .path = "f", .data = "1\n" }};
+    const b = [_]CodeFile{.{ .path = "f", .data = "2\n" }};
+    const side = "refs/heads/feature/x";
+    var tips: [3]Oid = undefined;
+    inline for (.{ &git, &sim }) |s| {
+        const one = try codeCommit(arena, s, &.{}, "one\n", &a);
+        const two = try codeCommit(arena, s, &.{one}, "two\n", &b);
+        const other = try codeCommit(arena, s, &.{one}, "other\n", &a);
+        tips = .{ one, two, other };
+        try s.updateRefs(&.{
+            .{ .name = "refs/heads/main", .op = .{ .create = one } },
+            .{ .name = side, .op = .{ .create = two } },
+            .{ .name = "refs/tags/v1", .op = .{ .create = other } },
+        });
+        const hex = one.hex();
+        for ([_]struct { []const u8, ?Oid }{
+            .{ "main", one },             .{ "refs/heads/main", one },
+            .{ "HEAD", one },             .{ "feature/x", two },
+            .{ "v1", other },             .{ hex.slice(), one },
+            .{ hex.slice()[0..12], one }, .{ "nope", null },
+            .{ "", null },                .{ "a\nb", null },
+        }) |c| {
+            const got = try s.commitOf(arena, c[0]);
+            try testing.expectEqual(c[1] == null, got == null);
+            if (c[1]) |want| try testing.expect(got.?.eql(want));
+        }
+        try testing.expectEqualStrings("refs/heads/main", (try s.symbolicRef(arena, "HEAD")).?);
+        try testing.expect(try s.symbolicRef(arena, "refs/remotes/origin/HEAD") == null);
+
+        try testing.expectEqual(.absent, try s.fastForward(arena, "refs/heads/no", two));
+        try testing.expectEqual(.diverged, try s.fastForward(arena, side, other));
+        try testing.expectEqual(.current, try s.fastForward(arena, side, one));
+        const three = try codeCommit(arena, s, &.{two}, "three\n", &a);
+        try testing.expectEqual(.moved, try s.fastForward(arena, side, three));
+        try testing.expect((try s.resolveRef(side)).?.eql(three));
+    }
+
+    // main is checked out here: its files come along, and what isn't
+    // committed stays, or keeps the branch where it is.
+    try runGit(gpa, &repo.env, repo.path, &.{ "git", "reset", "-q", "--hard" });
+    var dir = try std.Io.Dir.cwd().openDir(io, repo.path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "f", .data = "mine\n" });
+    try testing.expectEqual(.in_use, try git.fastForward(arena, "refs/heads/main", tips[1]));
+    try testing.expect((try git.resolveRef("refs/heads/main")).?.eql(tips[0]));
+    try dir.writeFile(io, .{ .sub_path = "f", .data = "1\n" });
+    try dir.writeFile(io, .{ .sub_path = "new", .data = "mine\n" });
+    try testing.expectEqual(.moved, try git.fastForward(arena, "refs/heads/main", tips[1]));
+    try testing.expectEqualStrings("2\n", try dir.readFileAlloc(io, "f", arena, .limited(64)));
+    try testing.expectEqualStrings("mine\n", try dir.readFileAlloc(io, "new", arena, .limited(64)));
+}

@@ -53,6 +53,8 @@ pub const World = struct {
         refs: []const Ref = &.{},
         objects: []const StoredObject = &.{},
         lfs: []const LfsObject = &.{},
+        /// The branch checked out, as its ref.
+        head: []const u8 = "refs/heads/main",
     };
 
     /// Like GitProcess: `issuez` is the store, `git_lfs` git-lfs's copy
@@ -632,6 +634,67 @@ fn writeFiles(sim: *GitSim, files: TreeFiles, dir: []const u8) Error!Oid {
     }
     if (entries.count() == 0) return object.emptyTree(sim.world.format);
     return sim.writeObject(.tree, try object.Tree.serializeAlloc(sim.arena, entries.values()));
+}
+
+/// The branches, tags and IDs git would find, `HEAD` with them; none of
+/// its operators (`~`, `^`, `@{}`).
+pub fn commitOf(sim: *GitSim, arena: Allocator, name: []const u8) Error!?Oid {
+    if (std.mem.eql(u8, name, "HEAD")) return sim.refs.get(sim.mine().head);
+    for ([_][]const u8{ "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/" }) |prefix| {
+        const ref = try std.mem.concat(arena, u8, &.{ prefix, name });
+        if (sim.refs.get(ref)) |oid| return sim.asCommit(oid);
+    }
+    if (name.len < 4) return null;
+    var found: ?Oid = null;
+    var it = sim.objects.keyIterator();
+    while (it.next()) |oid| {
+        const hex = oid.hex();
+        if (!std.ascii.startsWithIgnoreCase(hex.slice(), name)) continue;
+        if (sim.asCommit(oid.*) == null) continue;
+        if (found != null) return null;
+        found = oid.*;
+    }
+    return found;
+}
+
+fn asCommit(sim: *const GitSim, oid: Oid) ?Oid {
+    const o = sim.objects.get(oid) orelse return null;
+    return if (o.kind == .commit) oid else null;
+}
+
+fn mine(sim: *const GitSim) World.Clone {
+    return sim.world.clones[sim.clone_index];
+}
+
+/// `HEAD`, and a remote's: its clone's.
+pub fn symbolicRef(sim: *GitSim, arena: Allocator, ref: []const u8) Error!?[]const u8 {
+    if (std.mem.eql(u8, ref, "HEAD")) return sim.mine().head;
+    const prefix = "refs/remotes/";
+    if (!std.mem.startsWith(u8, ref, prefix) or !std.mem.endsWith(u8, ref, "/HEAD")) return null;
+    const remote = ref[prefix.len .. ref.len - "/HEAD".len];
+    const idx = (try sim.remoteClone(arena, remote)) orelse return null;
+    const head = sim.world.clones[idx].head;
+    if (!std.mem.startsWith(u8, head, "refs/heads/")) return null;
+    return try std.fmt.allocPrint(
+        arena,
+        "{s}{s}/{s}",
+        .{ prefix, remote, head["refs/heads/".len..] },
+    );
+}
+
+/// There is no work tree to keep.
+pub fn fastForward(
+    sim: *GitSim,
+    arena: Allocator,
+    branch_ref: []const u8,
+    to: Oid,
+) Error!contract.FastForward {
+    _ = arena;
+    const old = sim.refs.get(branch_ref) orelse return .absent;
+    if (try sim.isAncestor(to, old)) return .current;
+    if (!try sim.isAncestor(old, to)) return .diverged;
+    try sim.refs.put(sim.arena, branch_ref, to);
+    return .moved;
 }
 
 pub fn configGet(sim: *GitSim, arena: Allocator, key: []const u8) Error!?[]const u8 {

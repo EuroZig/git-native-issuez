@@ -42,6 +42,11 @@ versions may change the library API; the on-disk format only ever grows (see
   backends (`contract.hasCode`). `issuez.code` reads a commit's files,
   anchors a comment to lines and finds them in another revision or the
   work tree. Trees keep their entries' modes (`object.Tree.Entry.mode`).
+- The backends know the branches people work on, for patches (#71):
+  `commitOf` (what a name stands for), `symbolicRef` (`HEAD`, a remote's)
+  and `fastForward`, which moves a local branch and the work tree it is
+  checked out in only when nothing is lost. Optional
+  (`contract.hasBranches`).
 - `.gitissuez` takes `[patches]`: `requiredApprovals` and `defaultBase`
   (docs/config.md), in the library as `RepoConfig.patches` and
   `repo_config.patchSettingEdit` (#71).

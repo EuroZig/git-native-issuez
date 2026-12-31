@@ -897,6 +897,84 @@ pub fn mergeCommits(
     return .{ .conflicts = paths.items };
 }
 
+pub fn commitOf(gp: *GitProcess, arena: Allocator, name: []const u8) Error!?Oid {
+    if (name.len == 0 or std.mem.findAny(u8, name, "\x00\r\n") != null) return null;
+    const spec = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{name});
+    const result = try gp.run(
+        arena,
+        &.{ "git", "rev-parse", "-q", "--verify", "--end-of-options", spec },
+        null,
+    );
+    if (!result.ok()) return null;
+    return Oid.parseHex(gp.format, std.mem.trimEnd(u8, result.stdout, "\n")) catch
+        error.GitFailed;
+}
+
+pub fn symbolicRef(gp: *GitProcess, arena: Allocator, ref: []const u8) Error!?[]const u8 {
+    const result = try gp.run(arena, &.{ "git", "symbolic-ref", "-q", ref }, null);
+    if (!result.ok()) return null;
+    const target = std.mem.trimEnd(u8, result.stdout, "\n");
+    return if (target.len == 0) null else target;
+}
+
+/// Checked out in a work tree, `git merge --ff-only` moves it there, which
+/// keeps uncommitted changes and refuses when they are in the way. No
+/// hooks run.
+pub fn fastForward(
+    gp: *GitProcess,
+    arena: Allocator,
+    branch_ref: []const u8,
+    to: Oid,
+) Error!contract.FastForward {
+    const old = (try gp.resolveRef(branch_ref)) orelse return .absent;
+    if (try gp.isAncestor(to, old)) return .current;
+    if (!try gp.isAncestor(old, to)) return .diverged;
+    const list = try gp.runOk(arena, &.{ "git", "worktree", "list", "--porcelain" }, null);
+    const dir = worktreeOf(list, branch_ref) orelse {
+        gp.updateRefs(&.{.{
+            .name = branch_ref,
+            .op = .{ .update = .{ .new = to, .old = old } },
+        }}) catch |e| switch (e) {
+            error.RefConflict => return .diverged,
+            else => |x| return x,
+        };
+        return .moved;
+    };
+    // Another work tree than ours isn't found with these set.
+    for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE" }) |v| {
+        if (gp.env.get(v) != null and (gp.work_tree == null or
+            !std.mem.eql(u8, gp.work_tree.?, dir))) return .in_use;
+    }
+    defer gp.dropRefs();
+    const hex = to.hex();
+    const result = try gp.run(arena, &.{
+        "git",   "-C",        dir,              "-c",      "core.hooksPath=/dev/null",
+        "merge", "--ff-only", "--no-autostash", "--quiet", hex.slice(),
+    }, null);
+    return if (result.ok()) .moved else .in_use;
+}
+
+/// The work tree `ref` is checked out in, from `git worktree list
+/// --porcelain`.
+fn worktreeOf(list: []const u8, ref: []const u8) ?[]const u8 {
+    var dir: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "worktree ")) dir = line["worktree ".len..];
+        if (!std.mem.startsWith(u8, line, "branch ")) continue;
+        if (std.mem.eql(u8, line["branch ".len..], ref)) return dir;
+    }
+    return null;
+}
+
+test worktreeOf {
+    const list = "worktree /a b\nHEAD 1\nbranch refs/heads/main\n\n" ++
+        "worktree /c\nHEAD 2\ndetached\n\nworktree /d\nHEAD 3\nbranch refs/heads/x\n\n";
+    try std.testing.expectEqualStrings("/a b", worktreeOf(list, "refs/heads/main").?);
+    try std.testing.expectEqualStrings("/d", worktreeOf(list, "refs/heads/x").?);
+    try std.testing.expect(worktreeOf(list, "refs/heads/ma") == null);
+}
+
 /// `key` as `git config --list` prints it: section and name lowercase,
 /// a subsection as it is.
 fn listedKey(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {

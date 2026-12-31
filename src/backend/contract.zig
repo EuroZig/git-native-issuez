@@ -81,6 +81,20 @@
 //! one with nothing. `mergeCommits` writes the merged tree and touches no
 //! work tree and no ref; MergeUnsupported when the backend can't (a git
 //! before 2.40).
+//!
+//! Optional, the branches people work on, for the same:
+//!
+//! ```
+//! fn commitOf(self, arena, name) Error!?Oid
+//! fn symbolicRef(self, arena, ref) Error!?[]const u8
+//! fn fastForward(self, arena, branch_ref, to: Oid) Error!FastForward
+//! ```
+//!
+//! `commitOf` is the commit a name stands for as git reads it (a branch,
+//! a tag, `HEAD`, an abbreviated ID), null for none. `symbolicRef` is the
+//! ref `HEAD` or `refs/remotes/<remote>/HEAD` points at, null when it
+//! doesn't point at one. `fastForward` moves a local branch, and the work
+//! tree it is checked out in, only when nothing is lost.
 
 const std = @import("std");
 const object = @import("object.zig");
@@ -115,6 +129,25 @@ pub fn hasCode(comptime B: type) bool {
     return @hasDecl(B, "revList") and @hasDecl(B, "diffCommits") and
         @hasDecl(B, "rangeDiff") and @hasDecl(B, "mergeCommits");
 }
+
+/// Whether the backend knows the branches people work on.
+pub fn hasBranches(comptime B: type) bool {
+    return @hasDecl(B, "commitOf") and @hasDecl(B, "symbolicRef") and
+        @hasDecl(B, "fastForward");
+}
+
+/// What a backend's `fastForward` did.
+pub const FastForward = enum {
+    moved,
+    /// The branch has the commit already.
+    current,
+    /// No such branch here.
+    absent,
+    /// It has commits the other doesn't.
+    diverged,
+    /// Changes in the work tree it is checked out in are in the way.
+    in_use,
+};
 
 /// What a backend's `mergeCommits` takes: `theirs` into `ours`, as
 /// changes since `base`; null for their merge base. With a commit's
