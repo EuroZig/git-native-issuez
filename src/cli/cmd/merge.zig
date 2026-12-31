@@ -152,7 +152,7 @@ pub fn main(
     }
 
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
-    const s = issuez.Sync(B).init(repo.backend);
+    const s = issuez.Sync(B).fromRepo(repo);
     // A clone that can't push sends through the forge instead.
     const sending = issuez.mirror.sender.configured(B, repo.backend, ctx.arena, r) == true;
     // One that can sends its own new issues and comments as you first.
@@ -167,6 +167,7 @@ pub fn main(
         const report = s.merge(arena, r, .{
             .fetch = fetch,
             .check = check,
+            .follow = !sending,
             .delivery = delivery,
         }) catch |e| return syncError(B, ctx, e, r);
         output.printMerge(ctx.out, ctx.err, r, report, check);
@@ -403,6 +404,7 @@ fn syncWith(
         const report = s.merge(arena, target.?, .{
             .seen_current = unmoved,
             .check = f.dry_run and B != issuez.GitProcess,
+            .follow = !sending,
             .delivery = delivery,
             .progress = ctx.sync_progress,
             .also_fetch = states,
@@ -555,7 +557,7 @@ fn mergeMoved(report: issuez.sync.MergeReport) bool {
         .up_to_date, .local_ahead => if (e.conflicts.len > 0) return true,
         else => return true,
     };
-    return report.revisions > 0;
+    return report.revisions > 0 or report.patches.len > 0;
 }
 
 fn pushMoved(report: issuez.sync.PushReport) bool {
@@ -638,6 +640,12 @@ fn syncJson(
         try s.endObject();
         try s.objectField("pushed");
         try s.write(if (rep.pushed) |p| p.pushed else 0);
+        try s.objectField("patches");
+        try s.beginArray();
+        if (rep.merged) |m| for (m.patches) |p| try output.followedJson(s, p);
+        if (rep.pushed) |x| for (x.merges) |m| for (m.patches) |p|
+            try output.followedJson(s, p);
+        try s.endArray();
         try s.endObject();
     } else try s.write(null);
     try s.endObject();

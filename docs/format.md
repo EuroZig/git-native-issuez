@@ -18,6 +18,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-purged/<uuid>` | the tombstone of issue `<uuid>`: what was purged from it (§10) |
 | `refs/remotes/<remote>/{issues,milestones,attachments}/<uuid>` | refs a plain `git fetch` brought, read by `merge --no-fetch` |
 | `refs/issuez-sync/<remote>/<kind>/{issues,milestones,attachments,patches}/<uuid>` | sync bookkeeping, local only (§8) |
+| `refs/issuez-sync/<remote>/seen/heads/<branch>` | a branch of an open patch as the remote has it, local only (§8) |
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
 | `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
@@ -547,6 +548,15 @@ same atomic batch as its patch, and a pin only the remote lacks alone. A
 local pin that names no revision of the patch (one the remote's version of
 a quarantined patch doesn't have, say) is kept and never pushed.
 
+The branches of open patches are fetched too, their `X-Base` and `X-Head`
+in the remote's `refs/heads/`, into `.../seen/heads/<branch>`. After the
+merge, a patch whose head branch moved there gets a revision, and one whose
+current revision is reachable from its base branch is closed as merged
+(§12), by whoever syncs first. Local branches say nothing here: what they
+have isn't published. A branch seen for the first time counts as moved only
+when it continues the current revision, and one still behind a revision
+recorded here (`git issue patch update` before the push) doesn't.
+
 ### Bookkeeping refs
 
 These refs are local and never pushed. Losing them only costs extra work on
@@ -561,6 +571,8 @@ the next sync. Milestones have the same refs, with `milestones` in place of
   (`quarantine --keep-local`);
 - `.../replaced/issues/<uuid>/<tip>`: each local tip replaced by
   `quarantine --accept-remote`, so no version is ever dropped;
+- `.../followed/patches/<uuid>`: where the patch's head branch was on the
+  remote when a sync last compared it;
 - `.../seen/issues/<uuid>`: the remote's ref as of the last fetch by
   `merge`, `push` or `sync`. It stays between syncs, so a fetch only writes
   the refs that changed, and refs the remote no longer has are pruned.

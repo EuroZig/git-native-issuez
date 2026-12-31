@@ -73,6 +73,7 @@ pub fn printMerge(
         "Fetched the commits of {d} patch revision(s)\n",
         .{report.revisions},
     ) catch {};
+    for (report.patches) |p| printFollowed(out, err, p);
     const up_to_date = report.count(.up_to_date) + report.count(.local_ahead);
     const counts = .{
         report.count(.created),
@@ -101,6 +102,83 @@ pub fn printMerge(
             .{unacknowledged},
         ) catch {};
     }
+}
+
+/// What a sync did to a patch whose branches moved.
+fn printFollowed(out: *std.Io.Writer, err: *std.Io.Writer, p: issuez.patches.Followed) void {
+    const short = uuid.shortId(p.id);
+    switch (p.what) {
+        .revision => |head| out.print(
+            "Patch {s} has a new revision {s}: {s}\n",
+            .{ short, head.hex().short(), p.title },
+        ) catch {},
+        .merged => |m| {
+            out.print(
+                "Patch {s} is merged in {s}: {s}\n",
+                .{ short, m.by.hex().short(), p.title },
+            ) catch {};
+            printClosed(out, err, m.closed);
+        },
+    }
+}
+
+/// The issues a merged patch closed, and those it couldn't.
+pub fn printClosed(
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    closed: []const issuez.patches.Closing,
+) void {
+    for (closed) |c| {
+        const short = uuid.shortId(c.id);
+        switch (c.result) {
+            .closed => out.print("Closed {s}: {s}\n", .{ short, c.title }) catch {},
+            .done => {},
+            .missing => err.print("warning: issue {s}, which it closes, isn't here\n", .{
+                short,
+            }) catch {},
+            .refused => |e| err.print("warning: {s} stays open: {s}\n", .{
+                short, issuez.errors.describe(e) orelse @errorName(e),
+            }) catch {},
+        }
+    }
+}
+
+/// `{id, revision}`, or `{id, merged_by, closes: [{id, result, problem}]}`.
+pub fn followedJson(s: *std.json.Stringify, p: issuez.patches.Followed) !void {
+    try s.beginObject();
+    try s.objectField("id");
+    try s.write(p.id);
+    switch (p.what) {
+        .revision => |head| {
+            try s.objectField("revision");
+            try s.write(head.hex().slice());
+        },
+        .merged => |m| {
+            try s.objectField("merged_by");
+            try s.write(m.by.hex().slice());
+            try s.objectField("closes");
+            try closedJson(s, m.closed);
+        },
+    }
+    try s.endObject();
+}
+
+pub fn closedJson(s: *std.json.Stringify, closed: []const issuez.patches.Closing) !void {
+    try s.beginArray();
+    for (closed) |c| {
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(c.id);
+        try s.objectField("result");
+        try s.write(@tagName(c.result));
+        try s.objectField("problem");
+        try s.write(switch (c.result) {
+            .refused => |e| issuez.errors.describe(e) orelse @errorName(e),
+            else => null,
+        });
+        try s.endObject();
+    }
+    try s.endArray();
 }
 
 pub fn printPush(

@@ -527,6 +527,81 @@ test "a patch's commits sync with it, and go with a purge" {
     }) |refs| try testing.expectEqualStrings("", (try sb.run(refs)).stdout);
 }
 
+test "a patch follows its branch on the remote, and is merged by a plain git merge" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    _ = try sb.originHub();
+    const rev = struct {
+        fn of(s: *Sandbox, name: []const u8) ![]const u8 {
+            const out = try s.run(&.{ "git", "rev-parse", name });
+            try expectSuccess(out);
+            return std.mem.trim(u8, out.stdout, "\n");
+        }
+    }.of;
+    try sb.git(&.{ "checkout", "-q", "-B", "main" });
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Base" });
+    const base = try rev(&sb, "HEAD");
+    try sb.git(&.{ "checkout", "-q", "-b", "fix" });
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Fix" });
+    try sb.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+    const full = std.mem.trim(u8, (try sb.run(&.{
+        "git", "for-each-ref", "--format=%(refname:lstrip=2)", "refs/issues/",
+    })).stdout, "\n");
+    const empty = std.mem.trim(u8, (try sb.run(&.{
+        "git", "hash-object", "-w", "-t", "tree", "/dev/null",
+    })).stdout, "\n");
+    const head = try rev(&sb, "HEAD");
+    const root = std.mem.trim(u8, (try sb.run(&.{
+        "git", "commit-tree", empty, "-m",
+        try std.fmt.allocPrint(
+            arena,
+            "Fix it\n\nState: open\nX-Kind: patch\nX-Base: main\nX-Head: fix\n" ++
+                "X-Revision: {s}\nX-Revision-Base: {s}\nX-Closes: {s}\nFormat-Version: 1\n",
+            .{ head, base, full },
+        ),
+    })).stdout, "\n");
+    const id = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
+    try sb.git(&.{ "update-ref", "refs/issues/" ++ id, root });
+    const pin = try std.fmt.allocPrint(arena, "refs/patches/{s}/{s}", .{ id, head });
+    try sb.git(&.{ "update-ref", pin, head });
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+
+    // More commits: nothing while they are only here.
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Better" });
+    const quiet = try gitIssue(&sb, &.{ "sync", "origin", "--quiet" });
+    try expectSuccess(quiet);
+    try testing.expectEqualStrings("", quiet.stdout);
+    try sb.git(&.{ "push", "-q", "origin", "fix" });
+    const moved = try gitIssue(&sb, &.{ "sync", "origin" });
+    try expectSuccess(moved);
+    const second = try rev(&sb, "fix");
+    const line = try std.fmt.allocPrint(
+        arena,
+        "Patch 0b6c4f6 has a new revision {s}: Fix it\n",
+        .{second[0..7]},
+    );
+    try testing.expect(std.mem.find(u8, moved.stdout, line) != null);
+    _ = try rev(&sb, try std.fmt.allocPrint(arena, "refs/patches/{s}/{s}", .{ id, second }));
+
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try sb.git(&.{ "merge", "-q", "--no-ff", "-m", "Merge fix", "fix" });
+    try sb.git(&.{ "push", "-q", "origin", "main" });
+    const merged = try gitIssue(&sb, &.{ "sync", "origin", "--json" });
+    try expectSuccess(merged);
+    const want = try std.fmt.allocPrint(
+        arena,
+        "\"merged_by\":\"{s}\"",
+        .{try rev(&sb, "main")},
+    );
+    const squeezed = try std.mem.replaceOwned(u8, arena, merged.stdout, "\": ", "\":");
+    try testing.expect(std.mem.find(u8, squeezed, want) != null);
+    try testing.expect(std.mem.find(u8, squeezed, "\"result\":\"closed\"") != null);
+    const shown = try gitIssue(&sb, &.{ "show", bug });
+    try testing.expect(std.mem.find(u8, shown.stdout, "[closed]") != null);
+}
+
 test "remote branches named issues/ are not issues" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

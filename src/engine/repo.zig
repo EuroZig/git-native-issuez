@@ -3428,8 +3428,15 @@ pub fn Repo(comptime B: type) type {
                     return trailers.build(arena, split.subject, split.body, list.items);
                 }
                 const attachments_only = b.changes.len == 1 and b.changes[0] == .attachments;
+                const revision_only = b.changes.len == 1 and b.changes[0] == .revision;
                 const subject = givenMessage(spec.message) orelse if (attachments_only)
                     spec.attachments.subject()
+                else if (revision_only)
+                    try std.fmt.allocPrint(
+                        arena,
+                        "Record revision {s}",
+                        .{(try spec.patch.revision.?.head.hexAlloc(arena))[0..7]},
+                    )
                 else if (b.changes.len == 0 and records)
                     try recordSubject(arena, spec.original.provider_id.?)
                 else

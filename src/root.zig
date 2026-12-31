@@ -72,6 +72,9 @@ pub const purge = @import("engine/purge.zig");
 /// The refs that keep the commits of patches.
 pub const pins = @import("engine/pins.zig");
 pub const code = @import("engine/code.zig");
+/// Proposing branches as patches, and following them.
+pub const patches = @import("engine/patches.zig");
+pub const Patches = patches.Patches;
 pub const remote = @import("engine/remote.zig");
 pub const fsck = @import("engine/fsck.zig");
 pub const json = @import("engine/json.zig");
@@ -232,6 +235,7 @@ test {
     _ = sync;
     _ = purge;
     _ = code;
+    _ = patches;
     _ = remote;
     _ = fsck;
     _ = json;

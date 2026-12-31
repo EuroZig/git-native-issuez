@@ -109,6 +109,11 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.PatchClosed => "the patch is closed; reopen it first",
         error.NoSuchRevision => "that commit is no revision of the patch",
         error.ClosesPatch => "merging a patch closes issues, not patches",
+        error.NoSuchCommit => "no such branch or commit here",
+        error.NoSuchBase => "the branch to merge into is neither here nor on the remote",
+        error.NothingToMerge => "the branch to merge into has these commits already",
+        error.UnrelatedHistories => "the branch and the one to merge into have no commit " ++
+            "in common",
         error.CommentNotFound => "that isn't a comment of this issue",
         error.DuplicateEdit => "the same issue or milestone is edited twice in one batch",
         // Milestones.

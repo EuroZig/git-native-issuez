@@ -451,6 +451,12 @@ pub fn remoteUnchanged(
 ) bool {
     const arena = ctx.arena;
     const backend = repo.backend;
+    // The branches of open patches are followed too, and only a fetch says
+    // where they are.
+    if (comptime issuez.patches.supported(B)) {
+        const followed = issuez.Patches(B).init(repo, null).refspecs(arena, remote);
+        if ((followed catch return false).len > 0) return false;
+    }
     const forge = &rm.conn.forge;
     const sync = issuez.sync;
     const spaces = sync.fetched_namespaces;

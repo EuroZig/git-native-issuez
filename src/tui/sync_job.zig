@@ -287,7 +287,10 @@ pub fn run(
 ) Summary {
     var out: Summary = .{ .kind = kind, .auto = auto };
     out.setRemote(remote);
-    const s = issuez.Sync(B).init(backend);
+    // The settings say which states are done, for patches that merge.
+    const Repo = issuez.engine.Repo(B);
+    const repo = Repo.open(arena, backend) catch Repo.init(backend);
+    const s = issuez.Sync(B).fromRepo(repo);
     const sender = issuez.mirror.sender;
     const sending = sender.configured(B, backend, arena, remote);
     // What was sent through the forge comes back in the remote's copy.
@@ -306,6 +309,7 @@ pub fn run(
     const merge_options: sync.MergeOptions = .{
         .progress = progress,
         .delivery = if (checker.repository != null) checker.delivery() else null,
+        .follow = sending != true,
     };
     const err: anyerror = blk: {
         if (sending == true and kind != .merge) {

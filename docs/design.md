@@ -253,6 +253,13 @@ only ever added: after the merge those the merged patches name, in a push
 with the patch that records them. Their commits are the code's, so a push
 of a patch sends as much as a push of its branch.
 
+Open patches follow their branches on the remote (`src/engine/patches.zig`,
+`follow`): the merge's fetch brings those branches too, and after it a moved
+head branch is recorded as a revision and a patch its base branch has is
+closed as merged, with the issues it closes. They go to `seen/heads/`
+rather than `refs/remotes/`, whose values `git push --force-with-lease`
+trusts the user to have looked at.
+
 The bookkeeping refs are a cache: they make rewound remotes detectable and
 `status` cheap, and losing them only costs a slower next sync. Nothing is
 force-pushed or deleted. Quarantine keeps the local issue, and resolving it

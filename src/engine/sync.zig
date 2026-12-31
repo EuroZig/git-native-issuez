@@ -24,6 +24,7 @@ const repo_mod = @import("repo.zig");
 const attachments_mod = @import("attachments.zig");
 const purge_mod = @import("purge.zig");
 const pins_mod = @import("pins.zig");
+const patches_mod = @import("patches.zig");
 
 const Oid = object.Oid;
 
@@ -263,6 +264,9 @@ pub const MergeOptions = struct {
     seen_current: bool = false,
     /// Report only, change nothing.
     check: bool = false,
+    /// With `fetch`: open patches follow their branches on the remote
+    /// (`Patches.follow`). Not for a clone that can't push what it records.
+    follow: bool = true,
     progress: ?Progress = null,
     /// Issues that diverged from or are unrelated to the remote's copy
     /// are asked about first: see `Delivery`.
@@ -277,6 +281,8 @@ pub const MergeReport = struct {
     attachment_refs: usize = 0,
     /// Revisions of patches that came in: their pins.
     revisions: usize = 0,
+    /// Patches whose branches moved on the remote (`Patches.follow`).
+    patches: []const patches_mod.Followed = &.{},
 
     pub fn count(r: MergeReport, tag: std.meta.Tag(Outcome)) usize {
         var n: usize = 0;
@@ -411,7 +417,12 @@ pub fn Sync(comptime B: type) type {
             if (options.fetch and !options.seen_current) {
                 try self.ensureRemote(arena, remote);
                 Progress.report(options.progress, .fetching);
-                try self.fetchSeen(arena, remote, options.also_fetch);
+                const branches = if ((comptime patches_mod.supported(B)) and options.follow)
+                    try patches_mod.Patches(B).init(self.repo, null).refspecs(arena, remote)
+                else
+                    &.{};
+                const also = &.{ options.also_fetch, branches };
+                try self.fetchSeen(arena, remote, try std.mem.concat(arena, []const u8, also));
             }
             Progress.report(options.progress, .merging);
             // Before the records are read: applying a tombstone drops
@@ -465,6 +476,13 @@ pub fn Sync(comptime B: type) type {
                 .entries = entries.items,
                 .attachment_refs = try self.reconcileAttachments(arena, remote, options, records),
                 .revisions = try self.takePins(arena, remote, options, records),
+                .patches = if (comptime patches_mod.supported(B))
+                    if (options.fetch and options.follow)
+                        try patches_mod.Patches(B).init(self.repo, null).follow(arena, remote)
+                    else
+                        &.{}
+                else
+                    &.{},
             };
         }
 

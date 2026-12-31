@@ -22,7 +22,13 @@ versions may change the library API; the on-disk format only ever grows (see
   keeps its commits), reviewers and what it closes, and `EditSpec.about`
   gives a comment what it answers, the lines it is on or a review's
   verdict. `CommentEvent` has `resolve` and `unresolve`, on a thread
-  through any of its comments.
+  through any of its comments. `issuez.Patches` proposes a branch
+  (`propose`) and records its new commits (`update`).
+- `git issue sync` and `merge` follow open patches' branches on the remote
+  (#71): a head branch that moved there is a new revision, and a patch
+  whose commits are in its base branch is closed as merged, with the
+  issues it closes; one that can't be closed is named with the reason.
+  `MergeReport.patches` and `sync --json` (`remote.patches`) have them.
 - `X-Reply-To` and the events `thread-resolve` and `thread-unresolve`, for
   comments of any issue. The timeline has them as `thread_resolve` and
   `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,
