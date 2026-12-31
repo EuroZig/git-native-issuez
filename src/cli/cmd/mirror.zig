@@ -448,10 +448,12 @@ pub fn remoteUnchanged(
     // Without the mirror its states aren't fetched either.
     const checked = if (options == null) names[0..spaces.len] else names[0..];
     for (checked, 0..) |n, k| reads[k] = .{ .refs = n };
-    var n_reads = checked.len;
+    // The repository too: a 404 for refs says none only where it is seen.
+    reads[checked.len] = .repo;
+    var n_reads = checked.len + 1;
     if (options) |o| {
-        reads[n_reads..][0..3].* = .{ .repo, .user, .milestones };
-        n_reads += 3;
+        reads[n_reads..][0..2].* = .{ .user, .milestones };
+        n_reads += 2;
         // The first page of issues, as the run will list them if the state
         // here is the remote's.
         if (issuez.mirror.state.Store(B).init(backend, rm.name)) |store_v| {
@@ -476,6 +478,7 @@ pub fn remoteUnchanged(
     if (pending != null) _ = repo.loadAll(arena) catch {};
     const read = if (pending) |*p| p.await(ctx.io) else Reads.run(forge, arena, reads[0..n_reads]);
     if (!read) return false;
+    forge.check(arena) catch return false;
     for (checked, 0..) |n, k| {
         const mine = (if (k < spaces.len)
             sync.recordRef(arena, remote, .seen, spaces[k], "")

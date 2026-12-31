@@ -262,11 +262,13 @@ fn syncWith(
     rep: *SyncReport,
 ) u8 {
     const arena = ctx.arena;
+    // `--incremental` isn't: a hook's sync takes it whether this clone runs
+    // the mirrors or not.
     const forge_only = f.issue_texts.items.len > 0 or f.event != null or f.full or
-        f.incremental or f.confirm or f.max_text != null or f.transport != null;
+        f.confirm or f.max_text != null or f.transport != null;
     if (f.no_mirror and (f.mirror_names.items.len > 0 or forge_only))
         return common.fail(ctx.err, "error: --no-mirror runs no mirror: --mirror, --issue, " ++
-            "--event, --full, --incremental, --confirm, --max-writes and --transport " ++
+            "--event, --full, --confirm, --max-writes and --transport " ++
             "are for the mirrors\n");
     if (f.full and f.incremental)
         return common.fail(ctx.err, "error: --full lists every issue, --incremental what " ++
@@ -398,7 +400,7 @@ fn syncWith(
             &.{issuez.mirror.state.fetchSpec(arena, target.?) catch return common.oom(ctx.err)},
         ) catch return common.oom(ctx.err);
         const report = s.merge(arena, target.?, .{
-            .fetch = !unmoved,
+            .seen_current = unmoved,
             .check = f.dry_run and B != issuez.GitProcess,
             .delivery = delivery,
             .progress = ctx.sync_progress,

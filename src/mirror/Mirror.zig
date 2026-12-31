@@ -95,7 +95,7 @@ pub const listing_overlap: i64 = 10 * 60;
 /// first run, `full`, or `full_every` gone by). `now` is the hub's clock.
 pub fn listingSince(st: *const state_mod.State, options: Options, now: i64, r: ic.Repository) ?i64 {
     if (options.full or options.link or options.reject) return null;
-    if (st.listed == 0) return null;
+    if (st.listed == 0 or st.relist) return null;
     const due = st.full == 0 or now - st.full >= options.full_every;
     if (due and !options.incremental) return null;
     // Its url spelled otherwise since (`Acme/App` for `acme/app`):
@@ -826,7 +826,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     st.last_run = ctx.now;
                     if (ctx.scope == null and !ctx.unsettled[i]) {
                         st.listed = ctx.now;
-                        if (ctx.since[i] == null) st.full = ctx.now;
+                        if (ctx.since[i] == null) {
+                            st.full = ctx.now;
+                            st.relist = false;
+                        }
                     }
                     const r = t.forge.repository();
                     // As spelled now; a run that changed the spelling listed
@@ -1531,7 +1534,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         // the next run lists all, and takes the delete in.
                         if (there == .unread) break;
                         if (there == .gone or err == error.NotFound) {
-                            st.full = 0;
+                            st.relistAll();
                             moved = true;
                         }
                         continue;
@@ -3714,6 +3717,21 @@ test "mirror: incremental: the daily listing of every issue waits for a run with
     // The scheduled run lists every issue, and finds it.
     _ = try w.run(.{});
     try testing.expect((try w.repo.find(w.arena, id)).?.deleted);
+
+    // One asked for (a copy gone there, two hosts at once) isn't left to
+    // it: an incremental run lists every issue then, once.
+    const other = (try w.repo.create(w.arena, .{ .title = "Other" }, .{})).id;
+    _ = try w.run(.{});
+    try w.quiet();
+    (try w.copy(&w.cb, other)).deleted = true;
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    var st = (try store.load(w.arena, null)).?;
+    st.relistAll();
+    try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "relist\n");
+    later(&w, clock, 60);
+    _ = try w.run(.{ .incremental = true });
+    try testing.expect((try w.repo.find(w.arena, other)).?.deleted);
+    try testing.expect(!(try store.load(w.arena, null)).?.relist);
 }
 
 test "mirror: full scans see comment edits without an issue timestamp change" {

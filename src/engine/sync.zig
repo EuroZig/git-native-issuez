@@ -249,7 +249,11 @@ pub const Resolution = enum {
 };
 
 pub const MergeOptions = struct {
+    /// False merges what `refs/remotes/<remote>/` has (`--no-fetch`).
     fetch: bool = true,
+    /// With `fetch`: `seen/` already has what the remote has (its forge's
+    /// API said so), so no fetch, and the merge reads `seen/` as after one.
+    seen_current: bool = false,
     /// Report only, change nothing.
     check: bool = false,
     progress: ?Progress = null,
@@ -388,8 +392,11 @@ pub fn Sync(comptime B: type) type {
             const self, const remote = try self_in.at(arena, remote_in);
             var options = options_in;
             // A URL has no staging refs of the user's own fetch to read.
-            if (self.target != null) options.fetch = true;
-            if (options.fetch) {
+            if (self.target != null) {
+                options.fetch = true;
+                options.seen_current = false;
+            }
+            if (options.fetch and !options.seen_current) {
                 try self.ensureRemote(arena, remote);
                 Progress.report(options.progress, .fetching);
                 try self.fetchSeen(arena, remote, options.also_fetch);

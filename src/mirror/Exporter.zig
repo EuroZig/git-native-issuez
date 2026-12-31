@@ -1288,7 +1288,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             fn keepGoing(ctx: *Run, err: Error, failed: *Failed) Error!void {
                 if (err == error.OutOfMemory or stops(err)) return err;
                 // Gone there: the next run lists all, whatever else failed.
-                if (err == error.NotFound) ctx.state.full = 0;
+                if (err == error.NotFound) ctx.state.relistAll();
                 if (failed.err) |was|
                     if (was != error.Rejected or err == error.Rejected) return;
                 failed.err = err;
@@ -1465,7 +1465,7 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     // Deleted or transferred there since the last full
                     // listing, which is what sees it: the next run lists all.
-                    if (err == error.NotFound) ctx.state.full = 0;
+                    if (err == error.NotFound) ctx.state.relistAll();
                     const problem = try arena.dupe(u8, ctx.note orelse self.forge.problem());
                     ctx.note = null;
                     const waits = ctx.waits;
