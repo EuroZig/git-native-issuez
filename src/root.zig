@@ -41,6 +41,7 @@ pub const format = struct {
 
 pub const model = struct {
     pub const issue = @import("model/issue.zig");
+    pub const patch = @import("model/patch.zig");
 };
 
 pub const engine = @import("engine/repo.zig");

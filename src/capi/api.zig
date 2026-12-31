@@ -527,6 +527,10 @@ pub const EntryKind = enum(u32) {
     reaction,
     /// changes only where it resolved a conflict
     merge,
+    /// the thread comment starts is settled
+    thread_resolve,
+    /// the thread comment starts is open again
+    thread_unresolve,
     _,
 
     pub const c_name = "issuez_entry_kind";

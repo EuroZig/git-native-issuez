@@ -514,6 +514,9 @@ pub const Event = enum {
     /// `X-Reaction: +<emoji>` or `-<emoji>`, on the issue or, with
     /// `X-Comment`, on a comment.
     reaction,
+    /// The thread the comment starts is settled, or open again.
+    thread_resolve,
+    thread_unresolve,
 
     /// The tag names with `-` for `_`, so the two can't drift apart.
     const names = blk: {

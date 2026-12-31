@@ -176,6 +176,11 @@ pub fn judge(
                         reactions_checked = true;
                         if (!try reactionsBack(arena, me, local, remote)) waiting = true;
                     },
+                    // No forge takes these: they stay here.
+                    .thread_resolve, .thread_unresolve => {
+                        sendable -= 1;
+                        kept_here = true;
+                    },
                 }
             },
         }

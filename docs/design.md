@@ -45,8 +45,8 @@ tui, mcp ──► watch (live updates)
 
 | Layer     | Files                 | Does                                                                                                      |
 | --------- | --------------------- | --------------------------------------------------------------------------------------------------------- |
-| `format`  | `src/format/`         | trailers exactly as git parses them, labels, UUIDs, hex, upstream's value rules, extension field grammars, dates as typed (`dates`), attachment trailers and image types |
-| `model`   | `src/model/issue.zig` | one issue from its commit DAG: fields, comments, events, attachments, conflicts                           |
+| `format`  | `src/format/`         | trailers exactly as git parses them, labels, UUIDs, hex, upstream's value rules, extension field grammars, patches' (`review`), dates as typed (`dates`), attachment trailers and image types |
+| `model`   | `src/model/`          | one issue from its commit DAG (`issue.zig`): fields, comments, events, attachments, conflicts; what a patch adds (`patch.zig`): revisions, reviews, threads, what stands in a merge's way |
 | `engine`  | `src/engine/`         | `Repo` (read, create, comment, edit, state, delete, check, guards), `Catalog`, `Attachments`, `Sync`, `query`, `projection`, `schedule`, `settings`, `errors`, `local_time` |
 | `backend` | `src/backend/`        | the contract, `GitProcess`, `GitSim`, git objects                                                         |
 | `cli`     | `src/cli/`            | argument parsing, output, exit codes                                                                      |

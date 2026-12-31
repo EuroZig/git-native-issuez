@@ -101,6 +101,10 @@ func (v EntryKind) String() string {
 		return "reaction"
 	case EntryMerge:
 		return "merge"
+	case EntryThreadResolve:
+		return "thread_resolve"
+	case EntryThreadUnresolve:
+		return "thread_unresolve"
 	}
 	return "EntryKind(" + strconv.Itoa(int(v)) + ")"
 }

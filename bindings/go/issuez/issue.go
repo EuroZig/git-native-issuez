@@ -162,6 +162,8 @@ const (
 	EntryCommentRestore  EntryKind = C.ISSUEZ_ENTRY_COMMENT_RESTORE
 	EntryReaction        EntryKind = C.ISSUEZ_ENTRY_REACTION
 	EntryMerge           EntryKind = C.ISSUEZ_ENTRY_MERGE
+	EntryThreadResolve   EntryKind = C.ISSUEZ_ENTRY_THREAD_RESOLVE
+	EntryThreadUnresolve EntryKind = C.ISSUEZ_ENTRY_THREAD_UNRESOLVE
 )
 
 // Entry is one commit of the timeline.

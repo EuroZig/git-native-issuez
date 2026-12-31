@@ -945,6 +945,8 @@ typedef enum issuez_entry_kind {
     ISSUEZ_ENTRY_COMMENT_RESTORE = 7,
     ISSUEZ_ENTRY_REACTION = 8,
     ISSUEZ_ENTRY_MERGE = 9, /* changes only where it resolved a conflict */
+    ISSUEZ_ENTRY_THREAD_RESOLVE = 10, /* the thread comment starts is settled */
+    ISSUEZ_ENTRY_THREAD_UNRESOLVE = 11, /* the thread comment starts is open again */
 } issuez_entry_kind;
 
 typedef struct issuez_entry {

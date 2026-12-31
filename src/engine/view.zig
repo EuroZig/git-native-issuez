@@ -212,6 +212,8 @@ pub const Entry = struct {
         comment_restore,
         reaction,
         merge,
+        thread_resolve,
+        thread_unresolve,
     };
 };
 
@@ -254,6 +256,8 @@ pub fn entries(
                     .comment_delete => .comment_delete,
                     .comment_restore => .comment_restore,
                     .reaction => .reaction,
+                    .thread_resolve => .thread_resolve,
+                    .thread_unresolve => .thread_unresolve,
                 };
                 if (ev.target) |t| for (issue.comments, 0..) |c, k| {
                     if (c.oid.eql(t)) e.comment = k;
