@@ -313,6 +313,8 @@ test "cached reads: config and refs read once, again after this backend's own wr
     try testing.expect(try git.configGet(arena, "issue.remote") == null);
     try runGit(gpa, &repo.env, repo.path, &.{ "git", "config", "issue.remote", "origin" });
     try testing.expect(try git.configGet(arena, "issue.remote") == null);
+    // The whole list too, from the same read.
+    for (try git.configList(arena)) |e| try testing.expect(!std.mem.eql(u8, e.key, "issue.remote"));
     try git.configAdd("remote.Up.url", "u1");
     try git.configAdd("remote.Up.url", "u2");
     try testing.expectEqualStrings("origin", (try git.configGet(arena, "issue.remote")).?);

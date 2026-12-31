@@ -785,7 +785,7 @@ fn listedKey(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
 
 fn cachedConfig(gp: *GitProcess) Error!?[]const ConfigEntry {
     const c = (try gp.readCache()) orelse return null;
-    if (c.config == null) c.config = try gp.configList(c.config_arena.allocator());
+    if (c.config == null) c.config = try gp.configListRun(c.config_arena.allocator());
     return c.config;
 }
 
@@ -901,6 +901,17 @@ pub fn writeRepoFile(
 /// them (section and name lowercase): the contract's optional
 /// `configList`, which reads the settings in one git call.
 pub fn configList(gp: *GitProcess, arena: Allocator) Error![]const ConfigEntry {
+    const entries = (try gp.cachedConfig()) orelse return gp.configListRun(arena);
+    // Copies: a change empties the cache's arena.
+    const out = try arena.alloc(ConfigEntry, entries.len);
+    for (entries, out) |e, *o| o.* = .{
+        .key = try arena.dupe(u8, e.key),
+        .value = try arena.dupe(u8, e.value),
+    };
+    return out;
+}
+
+fn configListRun(gp: *GitProcess, arena: Allocator) Error![]const ConfigEntry {
     const out = try gp.runOk(arena, &.{ "git", "config", "--list", "-z" }, null);
     var entries: std.ArrayList(ConfigEntry) = .empty;
     var it = std.mem.tokenizeScalar(u8, out, 0);
