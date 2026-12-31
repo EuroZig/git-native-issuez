@@ -167,6 +167,11 @@ pub const EditSpec = engine.EditSpec;
 pub const Edit = engine.Edit;
 pub const MilestoneEdit = engine.MilestoneEdit;
 pub const CommentSpec = engine.CommentSpec;
+/// What a comment answers, or the code it is on; a review's verdict.
+pub const About = engine.About;
+/// What makes a new issue a patch, and what an edit changes of one.
+pub const PatchSpec = engine.PatchSpec;
+pub const PatchEdit = engine.PatchEdit;
 pub const StateSpec = engine.StateSpec;
 pub const ExportRecord = engine.ExportRecord;
 pub const ReactSpec = engine.ReactSpec;

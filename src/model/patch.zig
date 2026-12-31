@@ -177,3 +177,17 @@ pub fn threads(arena: Allocator, issue: *const Issue) Allocator.Error![]const Th
     }
     return out.items;
 }
+
+/// The comment that starts the thread `comment` is in: itself, unless it
+/// answers another.
+pub fn threadRoot(issue: *const Issue, comment: Oid) Oid {
+    var at = comment;
+    // Replies never loop; the count only bounds the walk.
+    for (0..issue.comments.len) |_| {
+        const up = for (issue.comments) |c| {
+            if (c.oid.eql(at)) break c.reply_to;
+        } else null;
+        at = up orelse return at;
+    }
+    return at;
+}

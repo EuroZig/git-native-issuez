@@ -908,6 +908,8 @@ commits they say nothing, and an `X-Revision` there records no revision.
   that is gone, the one it was renamed to. Where there are none the comment
   is outdated, and one whose anchor is missing is shown at its own revision
   only.
+- Writers mark a line comment, a review and a reply `X-Message: comment`
+  (§2), so that clients that don't know them show the text as a comment.
 - **Reviews.** A commit with `X-Review` and `X-Review-Revision` is a review
   of that revision, its message the summary. A reviewer, named by email
   ignoring case, stands by their last review (§4) that isn't a `comment`.

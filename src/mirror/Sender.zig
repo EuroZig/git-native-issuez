@@ -634,6 +634,7 @@ pub fn Policy(comptime B: type) type {
             const field = "the forge takes only a title and a description from you";
             switch (what) {
                 .create => |c| {
+                    if (c.patch != null) return no("X-Kind", no_patches);
                     if (c.labels.len > 0) return no("Labels", field);
                     if (c.assignees.len > 0) return no("Assignee", field);
                     if (c.priority != null) return no("Priority", field);
@@ -653,6 +654,7 @@ pub fn Policy(comptime B: type) type {
                 },
                 .update => |u| {
                     const issue = current orelse return null;
+                    if (issue.kind == .patch) return no("X-Kind", no_patches);
                     if (u.deleted != null)
                         return no("Issue", "only the forge's maintainers delete issues there");
                     if (u.reaction != null) return null;
@@ -693,6 +695,7 @@ pub fn Policy(comptime B: type) type {
 }
 
 const theirs_field = "the forge doesn't keep it";
+const no_patches = "patches go through the repository, not a forge: they need push access";
 const no_attachments = "the forge takes no attachments from here";
 
 /// The first field an edit changes, by its trailer key.
@@ -1660,6 +1663,18 @@ test "policy: what the forge wouldn't take from you fails at once" {
     try testing.expectError(
         error.NotAllowedHere,
         repo.comment(t.arena, theirs.id, .{ .text = "Again" }, .{}),
+    );
+    // Patches: neither made nor changed there.
+    const commit = try @import("../engine/test_repo.zig").code(t.repo, t.arena, &.{}, "c\n");
+    const patch: repo_mod.CreateSpec = .{ .title = "P", .patch = .{
+        .base = "main",
+        .revision = .{ .head = commit, .base = commit },
+    } };
+    try testing.expectError(error.NotAllowedHere, repo.create(t.arena, patch, .{}));
+    const proposed = try t.repo.create(t.arena, patch, .{});
+    try testing.expectError(
+        error.NotAllowedHere,
+        repo.comment(t.arena, proposed.id, .{ .text = "LGTM" }, .{}),
     );
     // Without the policy (`--local`): written here.
     _ = try t.repo.comment(t.arena, theirs.id, .{ .text = "Here only" }, .{});

@@ -15,8 +15,14 @@ versions may change the library API; the on-disk format only ever grows (see
   revisions, reviews, reviewers and the issues a merge closes, a comment
   its place in the code, what it answers and whether its thread is
   resolved, `patch.threads` the threads, and `Projection.patchObstacles`
-  what stands in a merge's way (approvals, change requests, blockers).
-  Nothing writes patches yet (#68).
+  what stands in a merge's way (approvals, change requests, blockers)
+  (#68).
+- The library writes them (#71): `CreateSpec.patch` makes a patch,
+  `EditSpec.patch` changes its branches, draft, revision (with the ref that
+  keeps its commits), reviewers and what it closes, and `EditSpec.about`
+  gives a comment what it answers, the lines it is on or a review's
+  verdict. `CommentEvent` has `resolve` and `unresolve`, on a thread
+  through any of its comments.
 - `X-Reply-To` and the events `thread-resolve` and `thread-unresolve`, for
   comments of any issue. The timeline has them as `thread_resolve` and
   `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,

@@ -105,6 +105,10 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.ParentDeleted => "that parent is deleted; restore it first",
         error.PatchInHierarchy => "a patch is no parent or sub-issue; a patch names the issues " ++
             "it closes",
+        error.NotAPatch => "that is an issue, not a patch",
+        error.PatchClosed => "the patch is closed; reopen it first",
+        error.NoSuchRevision => "that commit is no revision of the patch",
+        error.ClosesPatch => "merging a patch closes issues, not patches",
         error.CommentNotFound => "that isn't a comment of this issue",
         error.DuplicateEdit => "the same issue or milestone is edited twice in one batch",
         // Milestones.

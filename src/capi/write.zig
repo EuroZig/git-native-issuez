@@ -1151,7 +1151,9 @@ pub fn issuez_issue_update(
     c.retries = receipt.retries;
     c.skipped = !receipt.wrote;
     const entry_kind: api.EntryKind = switch (receipt.kind) {
-        .comment => .comment,
+        .comment, .review => .comment,
+        .thread_resolve => .thread_resolve,
+        .thread_unresolve => .thread_unresolve,
         .description_edit => .description_edit,
         .comment_edit => .comment_edit,
         .comment_delete => .comment_delete,
