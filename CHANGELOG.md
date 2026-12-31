@@ -30,7 +30,8 @@ versions may change the library API; the on-disk format only ever grows (see
   and pushes it with the closed patch, all or nothing; it says which rules
   or files are in the way, and closes the issues of `X-Closes`.
 - For embedders' backends: `deleteBranch`, optional with the other branch
-  operations. `Sync.PushOptions.only` pushes only some issues.
+  operations, and `checkout`, for those with a work tree
+  (`Patches.checkout`). `Sync.PushOptions.only` pushes only some issues.
 - `git issue sync` and `merge` follow open patches' branches on the remote
   (#71): a head branch that moved there is a new revision, and a patch
   whose commits are in its base branch is closed as merged, with the

@@ -1341,4 +1341,23 @@ test "branches: names, HEAD, and fast-forwards that keep work, GitSim as git" {
     try testing.expectEqual(.moved, try git.fastForward(arena, "refs/heads/main", tips[1]));
     try testing.expectEqualStrings("2\n", try dir.readFileAlloc(io, "f", arena, .limited(64)));
     try testing.expectEqualStrings("mine\n", try dir.readFileAlloc(io, "new", arena, .limited(64)));
+
+    // Into the work tree: a branch, a new one, or none; what isn't
+    // committed is never lost.
+    const main = "refs/heads/main";
+    try git.updateRefs(&.{.{ .name = side, .op = .{ .create = tips[0] } }});
+    try git.checkout(arena, .{ .branch = "feature/x" });
+    try testing.expectEqualStrings(side, (try git.symbolicRef(arena, "HEAD")).?);
+    try testing.expectEqualStrings("1\n", try dir.readFileAlloc(io, "f", arena, .limited(64)));
+    try git.checkout(arena, .{ .create = .{ .name = "y", .at = tips[1] } });
+    try testing.expectEqualStrings("refs/heads/y", (try git.symbolicRef(arena, "HEAD")).?);
+    try testing.expectEqualStrings("2\n", try dir.readFileAlloc(io, "f", arena, .limited(64)));
+    try dir.writeFile(io, .{ .sub_path = "f", .data = "mine\n" });
+    try testing.expectError(error.GitFailed, git.checkout(arena, .{ .branch = "feature/x" }));
+    try testing.expectError(error.GitFailed, git.checkout(arena, .{ .branch = "nope" }));
+    try testing.expectEqualStrings("mine\n", try dir.readFileAlloc(io, "f", arena, .limited(64)));
+    try dir.writeFile(io, .{ .sub_path = "f", .data = "2\n" });
+    try git.checkout(arena, .{ .detached = tips[0] });
+    try testing.expect(try git.symbolicRef(arena, "HEAD") == null);
+    try testing.expect((try git.resolveRef(main)).?.eql(tips[1]));
 }

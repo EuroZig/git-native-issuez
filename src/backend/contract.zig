@@ -97,6 +97,12 @@
 //! doesn't point at one. `fastForward` moves a local branch, and the work
 //! tree it is checked out in, only when nothing is lost. `deleteBranch`
 //! deletes a local branch that is at that commit, merged or not.
+//!
+//! Optional, for a backend with a work tree:
+//!
+//! ```
+//! fn checkout(self, arena, Checkout) Error!void
+//! ```
 
 const std = @import("std");
 const object = @import("object.zig");
@@ -137,6 +143,20 @@ pub fn hasBranches(comptime B: type) bool {
     return @hasDecl(B, "commitOf") and @hasDecl(B, "symbolicRef") and
         @hasDecl(B, "fastForward") and @hasDecl(B, "deleteBranch");
 }
+
+/// Whether the backend can put a commit into the work tree.
+pub fn hasCheckout(comptime B: type) bool {
+    return @hasDecl(B, "checkout");
+}
+
+/// What a backend's `checkout` takes, as `git switch` does it: with
+/// changes in the way it fails and nothing changes.
+pub const Checkout = union(enum) {
+    /// A local branch, without `refs/heads/`.
+    branch: []const u8,
+    create: struct { name: []const u8, at: Oid },
+    detached: Oid,
+};
 
 /// What a backend's `fastForward` did.
 pub const FastForward = enum {

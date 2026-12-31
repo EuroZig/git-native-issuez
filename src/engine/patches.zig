@@ -301,6 +301,9 @@ pub fn Patches(comptime B: type) type {
             base: ?[]const u8 = null,
             /// What is new, for the reviewers.
             note: ?[]const u8 = null,
+            /// Issues, by full ID, that merging it closes, or no longer.
+            add_closes: []const []const u8 = &.{},
+            remove_closes: []const []const u8 = &.{},
             author: ?object.Signature = null,
             expect: ?Oid = null,
         };
@@ -326,11 +329,72 @@ pub fn Patches(comptime B: type) type {
                 .patch = .{
                     .revision = try self.revisionOf(arena, commit, base),
                     .base = spec.base,
+                    .add_closes = spec.add_closes,
+                    .remove_closes = spec.remove_closes,
                 },
                 .message = spec.note,
                 .author = spec.author,
                 .expect = spec.expect,
             } }, options);
+        }
+
+        pub const CheckedOut = struct {
+            commit: Oid,
+            /// Null: detached.
+            branch: ?[]const u8,
+            /// The branch wasn't here before.
+            created: bool = false,
+        };
+
+        /// Puts a patch into the work tree: on its branch, made or moved
+        /// forward when needed, or detached. An older `revision` is always
+        /// detached; null is the current one.
+        pub fn checkout(
+            self: Self,
+            arena: Allocator,
+            id: []const u8,
+            revision: ?Oid,
+            detach: bool,
+        ) (Error || CheckoutError)!CheckedOut {
+            if (comptime !contract.hasCheckout(B)) return error.NoWorkTree;
+            const issue = (try self.repo.find(arena, id)) orelse return error.IssueDisappeared;
+            const p = &(issue.patch orelse return error.NotAPatch);
+            const now = (p.latest() orelse return error.NoSuchRevision).head;
+            const commit = revision orelse now;
+            if (try self.commitAt(arena, commit) == null) return error.NoSuchCommit;
+            if (detach or !commit.eql(now)) {
+                try self.b().checkout(arena, .{ .detached = commit });
+                return .{ .commit = commit, .branch = null };
+            }
+            const name = if (p.head) |h| branchName(h) orelse
+                try ownBranch(arena, issue.id) else try ownBranch(arena, issue.id);
+            const ref = try branchRef(arena, name);
+            const tip = (try self.b().commitOf(arena, ref)) orelse {
+                try self.b().checkout(arena, .{ .create = .{ .name = name, .at = commit } });
+                return .{ .commit = commit, .branch = name, .created = true };
+            };
+            switch (try self.b().fastForward(arena, ref, commit)) {
+                // `current`: with commits that aren't proposed yet, say.
+                .moved, .current => {},
+                .absent, .diverged => return error.BranchDiverged,
+                .in_use => return error.BranchInUse,
+            }
+            try self.b().checkout(arena, .{ .branch = name });
+            const at = if (try self.b().isAncestor(commit, tip)) tip else commit;
+            return .{ .commit = at, .branch = name };
+        }
+
+        pub const CheckoutError = error{
+            /// The backend has none.
+            NoWorkTree,
+            /// The branch of that name here has other commits.
+            BranchDiverged,
+            /// Changes in the work tree it is checked out in are in the way.
+            BranchInUse,
+        };
+
+        fn ownBranch(arena: Allocator, id: []const u8) Allocator.Error![]const u8 {
+            return std.fmt.allocPrint(arena, "patch/{s}", .{id[0..7]});
         }
 
         /// The commits of a revision, oldest first: at most the newest

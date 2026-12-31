@@ -954,6 +954,18 @@ pub fn fastForward(
     return if (result.ok()) .moved else .in_use;
 }
 
+pub fn checkout(gp: *GitProcess, arena: Allocator, what: contract.Checkout) Error!void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ "git", "switch", "-q", "--no-guess" });
+    switch (what) {
+        .branch => |name| try argv.appendSlice(arena, &.{ "--", name }),
+        .create => |c| try argv.appendSlice(arena, &.{ "-c", c.name, try c.at.hexAlloc(arena) }),
+        .detached => |oid| try argv.appendSlice(arena, &.{ "--detach", try oid.hexAlloc(arena) }),
+    }
+    defer gp.dropRefs();
+    _ = try gp.runOk(arena, argv.items, null);
+}
+
 pub fn deleteBranch(
     gp: *GitProcess,
     arena: Allocator,
