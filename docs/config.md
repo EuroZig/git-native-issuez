@@ -55,6 +55,17 @@ Only these, each overridden by the same key in git config:
 | `workDays` | every day | the days work happens on, for schedules |
 | `hoursPerDay` | `8` | the hours of a work day (1 to 24), for schedules |
 
+### `[patches]`
+
+What a patch, a proposed change ([format.md](format.md) §12), needs before
+it is merged. git issue keeps to it; a plain `git push` to the branch
+doesn't ask.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `requiredApprovals` | `0` | how many reviewers must approve the current revision, the author not counted |
+| `defaultBase` | the branch the remote's `HEAD` names | the branch a new patch is to be merged into |
+
 ### `[mirrors]`
 
 | Key | Default | What |
@@ -153,8 +164,8 @@ it can't run anything, can't hold tokens, and can't name programs.
 
 The library reads it with `repo_config.load` and edits it with
 `repo_config.editFile` and the helpers beside them (`addMirrorEdits`,
-`urlEdit`, `settingEdits`, `issueSettingEdit`, `addPerson`, `viewEdits`,
-...), keeping the file's comments and order. The C API has
+`urlEdit`, `settingEdits`, `issueSettingEdit`, `patchSettingEdit`,
+`addPerson`, `viewEdits`, ...), keeping the file's comments and order. The C API has
 `issuez_repo_config_load` and an `issuez_repo_config_*` write for each
 edit, and the Go binding `Repo.Config` and a method for each; both check
 what they write as `git issue` does. A program writes the work tree's

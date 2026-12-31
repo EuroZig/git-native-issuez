@@ -36,6 +36,9 @@ versions may change the library API; the on-disk format only ever grows (see
   backends (`contract.hasCode`). `issuez.code` reads a commit's files,
   anchors a comment to lines and finds them in another revision or the
   work tree. Trees keep their entries' modes (`object.Tree.Entry.mode`).
+- `.gitissuez` takes `[patches]`: `requiredApprovals` and `defaultBase`
+  (docs/config.md), in the library as `RepoConfig.patches` and
+  `repo_config.patchSettingEdit` (#71).
 - The library: `issuez.pins`, `MergeReport.revisions` and
   `PushReport.revisions`. The C API: `ISSUEZ_KIND_REVISION`,
   `ISSUEZ_PROBLEM_NOT_A_REVISION`, `ISSUEZ_FSCK_REVISION_UNPINNED` and
