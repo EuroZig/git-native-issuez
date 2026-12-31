@@ -103,6 +103,8 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.ActiveChildren => "the issue has sub-issues that aren't deleted; delete or move " ++
             "them first",
         error.ParentDeleted => "that parent is deleted; restore it first",
+        error.PatchInHierarchy => "a patch is no parent or sub-issue; a patch names the issues " ++
+            "it closes",
         error.CommentNotFound => "that isn't a comment of this issue",
         error.DuplicateEdit => "the same issue or milestone is edited twice in one batch",
         // Milestones.

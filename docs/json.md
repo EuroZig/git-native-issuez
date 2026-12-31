@@ -387,5 +387,6 @@ budget, 1 otherwise).
 after the ones that block it.
 
 `milestone show --json` adds `"progress": { "closed", "total" }` (the leaf
-issues) and `"issues"`, the IDs of every issue in the milestone. That
+issues) and `"issues"`, the IDs of every issue in the milestone (no patches,
+format.md §12). That
 includes inherited ones and excludes deleted ones.

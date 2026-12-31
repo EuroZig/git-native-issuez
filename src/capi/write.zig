@@ -872,6 +872,7 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.InvalidLabel, error.TooManyLabels => .labels,
         error.TooManyBlockers, error.BlocksItself, error.BlockerCycle => .blocked_by,
         error.ParentIsSelf, error.ParentCycle, error.TooDeep, error.ParentDeleted => .parent,
+        error.PatchInHierarchy => .parent,
         error.UnknownWorkflowState, error.InvalidWorkflowStates => .workflow_state,
         error.MilestoneCompleted,
         error.MilestoneRetired,

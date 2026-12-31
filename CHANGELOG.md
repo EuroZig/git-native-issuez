@@ -8,6 +8,21 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- Patches, issues that propose a change, in the format and the library
+  (docs/format.md §12): `Issue.kind` and `Issue.patch` have the
+  revisions, reviews, reviewers and the issues a merge closes, a comment
+  its place in the code, what it answers and whether its thread is
+  resolved, `patch.threads` the threads, and `Projection.patchObstacles`
+  what stands in a merge's way (approvals, change requests, blockers).
+  Nothing writes patches yet (#68).
+- `X-Reply-To` and the events `thread-resolve` and `thread-unresolve`, for
+  comments of any issue. The timeline has them as `thread_resolve` and
+  `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,
+  `ISSUEZ_ENTRY_THREAD_UNRESOLVE`). A purge keeps replies on the comment
+  they answer.
+
 ### Fixed
 
 - The mirror: an issue linked to a forge that the mirror hadn't seen there

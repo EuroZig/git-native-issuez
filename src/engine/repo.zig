@@ -919,6 +919,8 @@ pub fn Repo(comptime B: type) type {
             /// Creating or moving under a deleted parent. Restoring a child
             /// under one is allowed.
             ParentDeleted,
+            /// A patch as a parent, or given one.
+            PatchInHierarchy,
             /// Not a comment of this issue: the root, a merge, an event, or
             /// not in its history.
             CommentNotFound,
@@ -1679,6 +1681,7 @@ pub fn Repo(comptime B: type) type {
                 const was_closed = b.repo.isDone(current);
                 return b.repo.runGuards(arena, .{
                     .id = current.id,
+                    .is_patch = current.kind == .patch,
                     .parent = current.parent,
                     .closed = b.closed,
                     .state_changed = b.closed != was_closed,
@@ -1770,6 +1773,7 @@ pub fn Repo(comptime B: type) type {
             ) Error!Guarded {
                 if (!b.deleted and current.deleted) return b.repo.runGuards(arena, .{
                     .id = current.id,
+                    .is_patch = current.kind == .patch,
                     .parent = current.parent,
                     .closed = b.repo.isDone(current),
                     .was_closed = b.repo.isDone(current),
@@ -1781,6 +1785,8 @@ pub fn Repo(comptime B: type) type {
                 var g: Guard = .{ .repo = b.repo, .arena = arena, .self_id = current.id };
                 // Before reading the children, so a new one conflicts.
                 try g.bumpGuard(current.id);
+                // What names a patch as its parent is no sub-issue of it.
+                if (current.kind == .patch) return g.result();
                 for (try g.childrenOf(current.id)) |c| {
                     if (!c.deleted) return error.ActiveChildren;
                     try g.pin(try refNameOf(arena, c.id), c.id, c.tip);
@@ -3180,6 +3186,7 @@ pub fn Repo(comptime B: type) type {
                     was_closed;
                 return b.repo.runGuards(arena, .{
                     .id = current.id,
+                    .is_patch = current.kind == .patch,
                     .parent = parent,
                     .parent_changed = spec.parent != null and parent != null,
                     .blockers_added = added.items,
@@ -3198,6 +3205,8 @@ pub fn Repo(comptime B: type) type {
         const Proposal = struct {
             /// Null on create.
             id: ?[]const u8,
+            /// No parent, no sub-issues, and no work of a milestone.
+            is_patch: bool = false,
             parent: ?[]const u8,
             parent_changed: bool = false,
             blockers_added: []const []const u8 = &.{},
@@ -3306,6 +3315,7 @@ pub fn Repo(comptime B: type) type {
                     if (p.id) |id| if (std.mem.eql(u8, id, up)) return null;
                     if ((try seen.getOrPut(g.arena, up)).found_existing) return null;
                     const anc = (try g.get(up)) orelse return null;
+                    if (anc.kind == .patch) return null;
                     if (anc.deleted) {
                         next = anc.parent;
                         continue;
@@ -3633,8 +3643,10 @@ pub fn Repo(comptime B: type) type {
             const eql = std.mem.eql;
 
             if (p.parent_changed) if (p.parent) |parent| {
+                if (p.is_patch) return error.PatchInHierarchy;
                 if (p.id) |id| if (eql(u8, id, parent)) return error.ParentIsSelf;
                 var cur = (try g.get(parent)) orelse return error.ReferenceNotFound;
+                if (cur.kind == .patch) return error.PatchInHierarchy;
                 if (cur.deleted) return error.ParentDeleted;
                 // Finding our own ID above the new parent means a cycle.
                 var depth_of_parent: u32 = 0;
@@ -3646,6 +3658,7 @@ pub fn Repo(comptime B: type) type {
                     try g.bumpGuard(cur.id);
                     const up = cur.parent orelse break;
                     cur = (try g.get(up)) orelse break; // dangling: treated as a root
+                    if (cur.kind == .patch) break; // no parent: a root too
                     depth_of_parent += 1;
                 }
                 var height: u32 = 0;
@@ -3664,6 +3677,7 @@ pub fn Repo(comptime B: type) type {
                     if (p.id) |id| if (std.mem.eql(u8, up, id)) break;
                     if ((try seen.getOrPut(arena, up)).found_existing) break;
                     const anc = (try g.get(up)) orelse break;
+                    if (anc.kind == .patch) break;
                     // Deleted ancestors don't count.
                     if (self.isDone(anc) and !anc.deleted) return error.ClosedAncestor;
                     next = anc.parent;
@@ -3672,7 +3686,8 @@ pub fn Repo(comptime B: type) type {
 
             // A closed issue coming back may have gained open work while
             // deleted: deleted ancestors don't stop it.
-            if (p.closed and (p.state_changed or p.restored)) if (p.id) |id| {
+            const coming_to_rest = p.closed and (p.state_changed or p.restored);
+            if (coming_to_rest and !p.is_patch) if (p.id) |id| {
                 try g.bumpGuard(id);
                 var height: u32 = 0;
                 for (try g.descendants(id, &height)) |d| {
@@ -3692,7 +3707,7 @@ pub fn Repo(comptime B: type) type {
             // write move the milestone's guard ref, like completing it.
             const placing = placing_open or (!p.closed and p.milestone_changed);
             const moves = p.milestone_changed or p.parent_changed or p.restored;
-            if (placing or moves) if (try g.effectiveMilestone(p)) |mid| {
+            if ((placing or moves) and !p.is_patch) if (try g.effectiveMilestone(p)) |mid| {
                 if (try g.milestone(mid)) |info| {
                     try g.bumpGuard(mid);
                     if (info.status == .completed) {

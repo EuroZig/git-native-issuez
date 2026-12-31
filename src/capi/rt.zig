@@ -690,6 +690,7 @@ pub fn codeOf(e: anyerror) Code {
         error.ClosedAncestor,
         error.ActiveChildren,
         error.ParentDeleted,
+        error.PatchInHierarchy,
         error.MilestoneCompleted,
         error.MilestoneRetired,
         error.OpenWorkInMilestone,
@@ -718,7 +719,7 @@ pub fn codeOf(e: anyerror) Code {
 pub fn problemOf(e: anyerror, field: api.Field, op_index: i64) ProblemSpec {
     const kind: api.ProblemKind = switch (e) {
         error.InvalidText => .newline,
-        error.CommentNotAlone => .incompatible,
+        error.CommentNotAlone, error.PatchInHierarchy => .incompatible,
         error.BodyLooksLikeTrailers => .trailer_body,
         error.EmptyText => .empty,
         error.TooLong => .too_long,
