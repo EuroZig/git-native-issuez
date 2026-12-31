@@ -16,6 +16,14 @@ again under new IDs. Upgrade from 0.10.1.
 
 ### Fixed
 
+- A merge commit that restates a field as its parents resolve it no
+  longer counts as an edit of it (format.md §4: restating changes
+  nothing). It did, so a later change on a side the merge didn't have
+  showed as a conflict that nobody made, and every sync printed it
+  again: an issue closed, reopened and closed on one side, while the
+  other side only commented, said "State was edited concurrently". The
+  value was right all along.
+
 - `git issue sync` with a mirror of the remote's own repository (CI's,
   say) no longer imports the forge's issues again as new ones. The API
   check before the merge listed this clone's issues, and the mirror kept

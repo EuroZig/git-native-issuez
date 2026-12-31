@@ -1204,14 +1204,13 @@ fn applyTrailers(
         }
         const key = canonicalKey(t.key);
         const gop = try s.scalars.getOrPut(arena, key);
-        const lost = if (gop.found_existing and is_merge and
-            std.mem.eql(u8, gop.value_ptr.value, t.value))
-            // Restating the merge's own result keeps the conflict.
-            gop.value_ptr.lost
-        else
-            null;
+        // A merge restating what its parents resolve to sets nothing
+        // (format.md §4): its setters and a conflict stay. As a setter of
+        // its own, it would conflict with a later change on a side that
+        // the merge didn't have, though nobody else changed the field.
+        if (gop.found_existing and is_merge and std.mem.eql(u8, gop.value_ptr.value, t.value))
+            continue;
         gop.value_ptr.* = try .set(arena, t.value, setter);
-        gop.value_ptr.lost = lost;
     }
 }
 
@@ -2282,6 +2281,28 @@ test "restating merges" {
     try testing.expectEqualStrings("high", i.field("Priority").?);
     const later = try d.add(&.{restating}, 500, "Update priority\n\nPriority: low\n");
     try testing.expectEqual(@as(usize, 0), (try d.issue(later)).conflicts.len);
+}
+
+test "restating merges set nothing: a later change on a side the merge lacked wins" {
+    // kreate's c8b16ef: closed, reopened and closed on one side; on the
+    // other, a comment merged with the forge's record, restating `open`.
+    var d: TestDag = .{};
+    defer d.deinit();
+    const root = try d.add(&.{}, 100, "T\n\nState: open\nFormat-Version: 1\n");
+    const record = try d.add(&.{root}, 200, "Record export\n\nProvider-ID: github:o/r#1\n");
+    const closed = try d.add(&.{record}, 300, "Done\n\nState: closed\n");
+    const reopened = try d.add(&.{closed}, 500, "Again\n\nState: open\n");
+    const closed_again = try d.add(&.{reopened}, 600, "Done\n\nState: closed\n");
+    const comment = try d.add(&.{root}, 400, "More\n\nX-Message: comment\n");
+    const restating = try d.add(&.{ record, comment }, 400, "Merge issue\n\nState: open\n");
+    const merged = try d.add(&.{ closed_again, restating }, 600, "Merge issue\n\nState: closed\n");
+    const i = try d.issue(merged);
+    try testing.expectEqual(@as(usize, 0), i.conflicts.len);
+    try testing.expectEqualStrings("closed", i.state.text());
+    // A real edit on the other side still conflicts.
+    const edit = try d.add(&.{restating}, 450, "Reopen\n\nState: open\n");
+    const both = try d.add(&.{ closed_again, edit }, 600, "Merge issue\n\nState: closed\n");
+    try testing.expectEqual(@as(usize, 1), (try d.issue(both)).conflicts.len);
 }
 
 test "concurrent add vs remove of a label: add wins" {
