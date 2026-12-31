@@ -538,7 +538,7 @@ have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
 `push`, `mirror` or `as_you`; else null), and the git remote's part
 (`remote`: `name`, `merged` by outcome, `pushed`, and `patches` whose
 branches moved there, each its `id` with the new `revision`, or
-`merged_by` and what it `closes`: `id`, `result` `closed`, `done`,
+`merged_by` and what it `closes`: `id`, `title`, `result` `closed`, `done`,
 `missing` or `refused` with the `problem`; null with `--no-remote`).
 
 Codeberg allows few new issues in a short time (17 in 5 minutes): the

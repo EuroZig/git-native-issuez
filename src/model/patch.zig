@@ -78,6 +78,12 @@ pub const Patch = struct {
         return p.revisions[p.current orelse return null];
     }
 
+    /// Which revision `head` is, counted from 1 as people name them.
+    pub fn numberOf(p: *const Patch, head: Oid) ?u32 {
+        for (p.revisions, 1..) |r, n| if (r.head.eql(head)) return @intCast(n);
+        return null;
+    }
+
     pub fn revision(p: *const Patch, head: Oid) ?Revision {
         for (p.revisions) |r| if (r.head.eql(head)) return r;
         return null;
@@ -130,6 +136,18 @@ pub const Obstacle = union(enum) {
             .done, .draft, .no_revision => false,
             .approvals, .changes_requested, .blocked_by => true,
         };
+    }
+
+    /// In a few words, for a person: "1 of 2 approvals".
+    pub fn format(o: Obstacle, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (o) {
+            .done => try w.writeAll("it is closed"),
+            .draft => try w.writeAll("it is a draft"),
+            .no_revision => try w.writeAll("it has no commits"),
+            .approvals => |a| try w.print("it has {d} of {d} approvals", .{ a.have, a.need }),
+            .changes_requested => |r| try w.print("{s} requested changes", .{r.author.name}),
+            .blocked_by => |id| try w.print("it waits for {s}", .{id[0..@min(id.len, 7)]}),
+        }
     }
 };
 

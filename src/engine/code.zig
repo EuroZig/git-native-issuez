@@ -7,6 +7,7 @@ const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
 const diff = @import("../backend/diff.zig");
 const review_fmt = @import("../format/review.zig");
+const issue_model = @import("../model/issue.zig");
 const patch_model = @import("../model/patch.zig");
 
 const Oid = object.Oid;
@@ -41,6 +42,10 @@ pub const Place = union(enum) {
     /// Its lines changed or went: it is shown in its own revision.
     outdated,
 };
+
+/// A thread of a patch and where it is in a `Target`; null when it is on
+/// no file.
+pub const PlacedThread = struct { thread: patch_model.Thread, place: ?Place };
 
 /// Reads the code through a backend, each file once. Everything lives in
 /// `arena`.
@@ -199,6 +204,43 @@ pub fn Code(comptime B: type) type {
             const all = (try self.lines(to, path)) orelse return .outdated;
             const now = review_fmt.relocate(all, range, hash) orelse return .outdated;
             return .{ .at = .{ .path = path, .side = a.side, .lines = now } };
+        }
+
+        /// `place` for a comment of patch `p`.
+        pub fn placeOf(
+            self: *Self,
+            p: *const patch_model.Patch,
+            a: Anchor,
+            target: Target,
+        ) Error!Place {
+            const base = if (p.revision(a.revision)) |r| r.base else null;
+            return self.place(a, base, target);
+        }
+
+        /// The patch's threads, as `patch.threads` has them, with their
+        /// place in `target`. With `path` those on that file there, and the
+        /// outdated ones that were on it.
+        pub fn threads(
+            self: *Self,
+            issue: *const issue_model.Issue,
+            target: Target,
+            path: ?[]const u8,
+        ) Error![]const PlacedThread {
+            const p = &(issue.patch orelse return &.{});
+            var out: std.ArrayList(PlacedThread) = .empty;
+            for (try patch_model.threads(self.arena, issue)) |t| {
+                const a = issue.comments[t.root].anchor;
+                const at = if (a) |x| try self.placeOf(p, x, target) else null;
+                if (path) |wanted| {
+                    const on = switch (at orelse continue) {
+                        .at => |x| x.path,
+                        .outdated => a.?.path,
+                    };
+                    if (!std.mem.eql(u8, on, wanted)) continue;
+                }
+                try out.append(self.arena, .{ .thread = t, .place = at });
+            }
+            return out.items;
         }
 
         fn exists(self: *Self, commit: ?Oid, path: []const u8) Error!bool {

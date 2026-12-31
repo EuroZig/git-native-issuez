@@ -42,11 +42,31 @@ pub fn Drafts(comptime B: type) type {
         /// The patch's drafts as the comments they'd be, oldest first, each
         /// `oid` the draft's ID.
         pub fn list(self: Self, arena: Allocator, id: []const u8) Error![]const Comment {
+            const read_as = try self.preview(arena, id);
+            const out = try arena.alloc(Comment, read_as.drafts.len);
+            for (read_as.drafts, out) |oid, *d| {
+                d.* = for (read_as.issue.comments) |c| {
+                    if (c.oid.eql(oid)) break c;
+                } else return error.CorruptIssue;
+            }
+            return out;
+        }
+
+        pub const Preview = struct {
+            /// The patch as if the drafts were its newest comments. Its tip
+            /// is no version of the patch then.
+            issue: issue_model.Issue,
+            /// Those that are drafts.
+            drafts: []const Oid,
+        };
+
+        /// The patch with the drafts in their threads, for whoever writes
+        /// them.
+        pub fn preview(self: Self, arena: Allocator, id: []const u8) Error!Preview {
             const issue = try self.patch(arena, id);
             const ref = try pins_mod.draftRefName(arena, issue.id);
             const oids = (try self.read(arena, ref)).oids;
-            if (oids.len == 0) return &.{};
-            // Read as if they were on the patch already.
+            if (oids.len == 0) return .{ .issue = issue, .drafts = &.{} };
             var commits: std.ArrayList(issue_model.CommitInput) = .empty;
             try commits.appendSlice(arena, try self.repo.loadCommits(arena, issue.tip));
             var at = issue.tip;
@@ -61,14 +81,10 @@ pub fn Drafts(comptime B: type) type {
                 });
                 at = oid;
             }
-            const read_as = try issue_model.materialize(arena, issue.id, at, commits.items);
-            const out = try arena.alloc(Comment, oids.len);
-            for (oids, out) |oid, *d| {
-                d.* = for (read_as.comments) |c| {
-                    if (c.oid.eql(oid)) break c;
-                } else return error.CorruptIssue;
-            }
-            return out;
+            return .{
+                .issue = try issue_model.materialize(arena, issue.id, at, commits.items),
+                .drafts = oids,
+            };
         }
 
         pub const Draft = struct {

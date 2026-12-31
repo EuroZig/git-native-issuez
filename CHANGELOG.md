@@ -36,6 +36,10 @@ versions may change the library API; the on-disk format only ever grows (see
   whose commits are in its base branch is closed as merged, with the
   issues it closes; one that can't be closed is named with the reason.
   `MergeReport.patches` and `sync --json` (`remote.patches`) have them.
+- `--json` has patches (docs/json.md, #72): an issue's `kind` and `patch`,
+  a comment's `reply_to`, `resolved`, `anchor` and `review`; in the library
+  `issuez.json.threads`, `diff` and `rangeDiff`. `Code.threads` places a
+  patch's threads in another revision or the work tree.
 - `X-Reply-To` and the events `thread-resolve` and `thread-unresolve`, for
   comments of any issue. The timeline has them as `thread_resolve` and
   `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,

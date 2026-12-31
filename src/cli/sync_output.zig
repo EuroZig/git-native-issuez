@@ -143,7 +143,7 @@ pub fn printClosed(
     }
 }
 
-/// `{id, revision}`, or `{id, merged_by, closes: [{id, result, problem}]}`.
+/// `{id, revision}`, or `{id, merged_by, closes: [{id, title, result, problem}]}`.
 pub fn followedJson(s: *std.json.Stringify, p: issuez.patches.Followed) !void {
     try s.beginObject();
     try s.objectField("id");
@@ -151,34 +151,17 @@ pub fn followedJson(s: *std.json.Stringify, p: issuez.patches.Followed) !void {
     switch (p.what) {
         .revision => |head| {
             try s.objectField("revision");
-            try s.write(head.hex().slice());
+            const hex = head.hex();
+            try s.write(hex.slice());
         },
         .merged => |m| {
             try s.objectField("merged_by");
-            try s.write(m.by.hex().slice());
-            try s.objectField("closes");
-            try closedJson(s, m.closed);
+            const hex = m.by.hex();
+            try s.write(hex.slice());
+            try issuez.json.closes(s, m.closed);
         },
     }
     try s.endObject();
-}
-
-pub fn closedJson(s: *std.json.Stringify, closed: []const issuez.patches.Closing) !void {
-    try s.beginArray();
-    for (closed) |c| {
-        try s.beginObject();
-        try s.objectField("id");
-        try s.write(c.id);
-        try s.objectField("result");
-        try s.write(@tagName(c.result));
-        try s.objectField("problem");
-        try s.write(switch (c.result) {
-            .refused => |e| issuez.errors.describe(e) orelse @errorName(e),
-            else => null,
-        });
-        try s.endObject();
-    }
-    try s.endArray();
 }
 
 pub fn printPush(
