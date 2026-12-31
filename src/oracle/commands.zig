@@ -83,6 +83,34 @@ pub const NaiveIssue = struct {
     /// the original, then each event that targets it. Order isn't checked.
     description_history: []const NaiveRevision = &.{},
     comment_histories: []const NaiveHistory = &.{},
+    /// `patch_keys` as written, "" when unset.
+    patch: [patch_keys.len][]const u8 = @splat(""),
+    /// `X-Closes` and `X-Reviewers` as written.
+    closes: []const []const u8 = &.{},
+    reviewers: []const []const u8 = &.{},
+    /// Every recorded revision as `<head> <base>`, the base "-" when it is
+    /// none, by the oracle's own reading of format.md §12. In no order.
+    revisions: []const []const u8 = &.{},
+    /// Each reviewer's standing verdict as `<email> <verdict> <revision>`.
+    standing: []const []const u8 = &.{},
+    /// The comments whose thread is resolved.
+    resolved: []const []const u8 = &.{},
+    /// Every reply as `<comment> <what it answers>`.
+    replies: []const []const u8 = &.{},
+
+    pub fn isPatch(n: NaiveIssue) bool {
+        return std.ascii.eqlIgnoreCase(n.patch[0], "patch");
+    }
+
+    /// `X-Parent` where it counts: a patch has none.
+    pub fn parentInEffect(n: NaiveIssue) []const u8 {
+        return if (n.isPatch()) "" else n.parent;
+    }
+};
+
+/// The fields of a patch with one value, `X-Kind` first.
+pub const patch_keys = [_][]const u8{
+    "X-Kind", "X-Base", "X-Head", "X-Draft", "X-Revision", "X-Merged-Revision",
 };
 
 pub const NaiveRevision = struct { commit: []const u8, kind: []const u8 };
@@ -309,8 +337,10 @@ pub const change_scalars = [_][]const u8{
     "X-Workflow-State", "X-Milestone-Id", "X-Milestone-Mode", "X-Deleted",
     "X-Number",         "X-Locked",       "X-Lock-Reason",    "X-Ref",
     "X-Rank",
+} ++ patch_keys;
+pub const change_sets = [_][]const u8{
+    "Labels", "X-Blocked-By", "X-Assignees", "X-Refs", "X-Closes", "X-Reviewers",
 };
-pub const change_sets = [_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees", "X-Refs" };
 
 const Values = struct {
     scalars: [change_scalars.len]?[]const u8 = @splat(null),
@@ -698,7 +728,131 @@ const Dag = struct {
             .attachments = try d.attachments(),
             .description_history = try d.revisionsOf(r, null),
             .comment_histories = try d.histories(),
+            .patch = blk: {
+                var p: [patch_keys.len][]const u8 = undefined;
+                for (patch_keys, &p) |k, *v| v.* = (try d.scalar(k)) orelse "";
+                break :blk p;
+            },
+            .closes = try d.set("X-Closes"),
+            .reviewers = try d.set("X-Reviewers"),
+            .revisions = try d.revisions(),
+            .standing = try d.standing(),
+            .resolved = try d.resolvedThreads(),
+            .replies = try d.replies(),
         };
+    }
+
+    fn isObjectId(d: Dag, s: []const u8) bool {
+        return s.len == d.commits[0].hex.len and hex_fmt.isLower(s);
+    }
+
+    /// Of commits that each say something about one thing, the one that
+    /// counts: no other descends from it, then the newest, then the
+    /// greater ID.
+    fn last(d: Dag, all: []const usize) Allocator.Error!usize {
+        const top = try d.maximal(all);
+        var best = top[0];
+        for (top[1..]) |t| {
+            const x = d.commits[t];
+            const y = d.commits[best];
+            const a = x.commit.author.time;
+            const b = y.commit.author.time;
+            if (a > b or (a == b and std.mem.order(u8, x.hex, y.hex) == .gt)) best = t;
+        }
+        return best;
+    }
+
+    /// Per head, the base of the commit that recorded it last. Merges
+    /// record none.
+    fn revisions(d: Dag) Allocator.Error![]const []const u8 {
+        var per: std.array_hash_map.String(std.ArrayList(usize)) = .empty;
+        for (d.commits, 0..) |n, i| {
+            if (!d.inHistory(i) or n.parents.len > 1) continue;
+            const head = lastOf(n.block, "X-Revision") orelse continue;
+            if (!d.isObjectId(head)) continue;
+            const gop = try per.getOrPut(d.arena, head);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(d.arena, i);
+        }
+        var out: std.ArrayList([]const u8) = .empty;
+        for (per.keys(), per.values()) |head, by| {
+            const block = d.commits[try d.last(by.items)].block;
+            const base = lastOf(block, "X-Revision-Base") orelse "";
+            try out.append(d.arena, try std.fmt.allocPrint(
+                d.arena,
+                "{s} {s}",
+                .{ head, if (d.isObjectId(base)) base else "-" },
+            ));
+        }
+        return out.items;
+    }
+
+    /// Per email, whatever its case, the last review that approves or asks
+    /// for changes.
+    fn standing(d: Dag) Allocator.Error![]const []const u8 {
+        var per: std.array_hash_map.String(std.ArrayList(usize)) = .empty;
+        for (d.commits, 0..) |n, i| {
+            if (!d.inHistory(i) or n.parents.len != 1 or d.hasEvent(i)) continue;
+            const verdict = lastOf(n.block, "X-Review") orelse continue;
+            if (!std.mem.eql(u8, verdict, "approve") and
+                !std.mem.eql(u8, verdict, "request-changes")) continue;
+            if (!d.isObjectId(lastOf(n.block, "X-Review-Revision") orelse "")) continue;
+            const email = try std.ascii.allocLowerString(d.arena, n.commit.author.email);
+            const gop = try per.getOrPut(d.arena, email);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(d.arena, i);
+        }
+        var out: std.ArrayList([]const u8) = .empty;
+        for (per.keys(), per.values()) |email, by| {
+            const block = d.commits[try d.last(by.items)].block;
+            try out.append(d.arena, try std.fmt.allocPrint(d.arena, "{s} {s} {s}", .{
+                email, lastOf(block, "X-Review").?, lastOf(block, "X-Review-Revision").?,
+            }));
+        }
+        return out.items;
+    }
+
+    /// Whether commit `i` is a comment: one parent, no event.
+    fn commentNamed(d: Dag, hex: []const u8) bool {
+        for (d.commits, 0..) |n, i| {
+            if (std.mem.eql(u8, n.hex, hex) and d.inHistory(i))
+                return n.parents.len == 1 and !d.hasEvent(i);
+        }
+        return false;
+    }
+
+    fn resolvedThreads(d: Dag) Allocator.Error![]const []const u8 {
+        var per: std.array_hash_map.String(std.ArrayList(usize)) = .empty;
+        for (d.commits, 0..) |n, i| {
+            if (!d.inHistory(i)) continue;
+            const kind = soleEvent(n.block) orelse continue;
+            if (!std.mem.eql(u8, kind, "thread-resolve") and
+                !std.mem.eql(u8, kind, "thread-unresolve")) continue;
+            const target = lastOf(n.block, "X-Comment") orelse continue;
+            if (!d.commentNamed(target)) continue;
+            const gop = try per.getOrPut(d.arena, target);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(d.arena, i);
+        }
+        var out: std.ArrayList([]const u8) = .empty;
+        for (per.keys(), per.values()) |target, by| {
+            const kind = soleEvent(d.commits[try d.last(by.items)].block).?;
+            if (std.mem.eql(u8, kind, "thread-resolve")) try out.append(d.arena, target);
+        }
+        return out.items;
+    }
+
+    fn replies(d: Dag) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (d.commits, 0..) |n, i| {
+            if (!d.inHistory(i) or !d.commentNamed(n.hex)) continue;
+            const target = lastOf(n.block, "X-Reply-To") orelse continue;
+            if (d.commentNamed(target)) try out.append(
+                d.arena,
+                try std.fmt.allocPrint(d.arena, "{s} {s}", .{ n.hex, target }),
+            );
+        }
+        return out.items;
     }
 
     /// An event commit, stated plainly: one parent, one `X-Event` of a
@@ -986,9 +1140,10 @@ fn resolveMilestone(
         return true;
     };
     if (t.len == 0) {
-        // Invalid values link nothing. A parent given now counts.
+        // Invalid values link nothing, nor does a patch's parent. A parent
+        // given now counts.
         const linked = e.parent != null or if (previous) |p|
-            isUuidShape(p.milestone_id) or isUuidShape(p.parent) or
+            isUuidShape(p.milestone_id) or isUuidShape(p.parentInEffect()) or
                 eql(u8, p.milestone_mode, "inherit") or eql(u8, p.milestone_mode, "none") or
                 eql(u8, p.milestone_mode, "explicit")
         else
@@ -1409,7 +1564,8 @@ const format_keys = [_][]const u8{
     "X-Number",             "X-Locked",          "X-Lock-Reason",  "X-Ref",
     "X-Message",            "X-Original-Author", "X-Original-Id",  "Provider-Comment-ID",
     "Exported-Commit",      "X-Author-Id",       "X-Rank",         "X-Refs",
-};
+    "X-Closes",             "X-Reviewers",       "X-Reply-To",     "X-Revision-Base",
+} ++ patch_keys;
 
 /// format.md §2: a host field is an `X-` key the format doesn't use, made
 /// of letters, digits and `-`.
@@ -1419,6 +1575,7 @@ pub fn hostFieldOk(spec: []const u8) bool {
     if (key.len < 3 or !std.ascii.startsWithIgnoreCase(key, "X-")) return false;
     for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
     for (format_keys) |k| if (std.ascii.eqlIgnoreCase(k, key)) return false;
+    if (std.ascii.startsWithIgnoreCase(key, "X-Review")) return false;
     return std.mem.findAny(u8, spec[eq + 1 ..], "\r\n") == null;
 }
 

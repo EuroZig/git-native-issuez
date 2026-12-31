@@ -404,8 +404,8 @@ fn checkParentCache(
         const now = c.ref(name) orelse continue;
         if (!std.mem.eql(u8, now, entry_tip)) continue;
         const naive = c.naive(now) catch continue;
-        const linked = issuez.format.uuid.isCanonical(naive.parent);
-        const want: []const u8 = if (linked) naive.parent else "";
+        const parent = naive.parentInEffect();
+        const want: []const u8 = if (issuez.format.uuid.isCanonical(parent)) parent else "";
         const has_parent = parent_text.len > 0 and parent_text[0] == '=';
         const got: []const u8 = if (has_parent) parent_text[1..] else "";
         if (!std.mem.eql(u8, want, got)) try report.fail(

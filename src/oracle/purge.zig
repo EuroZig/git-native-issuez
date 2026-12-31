@@ -103,15 +103,18 @@ pub fn leaks(c: commands.Clone, tip: []const u8, t: Tomb) Allocator.Error!?[]con
 /// its text's, its images', its origin's and the rewrite's own. Anything else
 /// can be text that parses as trailers.
 const comment_keeps = [_][]const u8{
-    "State",              "Title",            "Assignee",     "Priority",
-    "Milestone",          "Format-Version",   "Fixed-By",     "Release",
-    "Reason",             "X-Parent",         "X-Start-Date", "X-Due-Date",
-    "X-Estimate-Minutes", "X-Workflow-State", "X-Deleted",    "X-Milestone-Id",
-    "X-Milestone-Mode",   "X-Number",         "X-Locked",     "X-Lock-Reason",
-    "X-Ref",              "Labels",           "X-Blocked-By", "X-Assignees",
-    "Exported-Commit",    "X-Message",        "X-Reaction",   "X-Author-Id",
-    "X-Event",            "X-Comment",        "X-Rank",       "X-Refs",
-};
+    "State",              "Title",             "Assignee",      "Priority",
+    "Milestone",          "Format-Version",    "Fixed-By",      "Release",
+    "Reason",             "X-Parent",          "X-Start-Date",  "X-Due-Date",
+    "X-Estimate-Minutes", "X-Workflow-State",  "X-Deleted",     "X-Milestone-Id",
+    "X-Milestone-Mode",   "X-Number",          "X-Locked",      "X-Lock-Reason",
+    "X-Ref",              "Labels",            "X-Blocked-By",  "X-Assignees",
+    "Exported-Commit",    "X-Message",         "X-Reaction",    "X-Author-Id",
+    "X-Event",            "X-Comment",         "X-Rank",        "X-Refs",
+    "X-Closes",           "X-Reviewers",       "X-Reply-To",    "X-Revision-Base",
+    "X-Review",           "X-Review-Revision", "X-Review-Path", "X-Review-Side",
+    "X-Review-Lines",     "X-Review-Anchor",
+} ++ commands.patch_keys;
 
 /// The tip `tip` rewrites to with `purged` (first IDs) purged. Null when
 /// the history isn't all there, or doesn't settle within as many passes
@@ -211,9 +214,15 @@ const Rewriter = struct {
                 message = try purgedText(arena, block, "Edit comment", "Purged comment", nt, first);
                 stamped = true;
             } else if (!std.mem.eql(u8, nt, t)) {
-                message = try pointAt(arena, message, t, nt);
+                message = try pointAt(arena, message, "X-Comment", t, nt);
             }
         }
+        // A reply follows what it answers.
+        if (trailers.lastValue(block, "X-Reply-To")) |t| if (r.history.contains(t)) {
+            const nt = try r.new(t);
+            if (!std.mem.eql(u8, nt, t))
+                message = try pointAt(arena, message, "X-Reply-To", t, nt);
+        };
         if (moved and !try r.isPurged(hex) and isOwnMerge(cm)) {
             message = try r.restated(cm, block, parent_hexes.items, first);
             stamped = true;
@@ -325,10 +334,11 @@ fn purgedText(
     return out.items;
 }
 
-/// `X-Comment: <old>` lines point at `new`.
+/// `<name>: <old>` lines point at `new`.
 fn pointAt(
     arena: Allocator,
     message: []const u8,
+    name: []const u8,
     old: []const u8,
     new: []const u8,
 ) Allocator.Error![]const u8 {
@@ -342,8 +352,8 @@ fn pointAt(
         if (colon) |i| {
             const key = std.mem.trim(u8, line[0..i], " \t");
             const value = std.mem.trim(u8, line[i + 1 ..], " \t\r");
-            if (std.ascii.eqlIgnoreCase(key, "X-Comment") and std.mem.eql(u8, value, old)) {
-                try out.print(arena, "X-Comment: {s}", .{new});
+            if (std.ascii.eqlIgnoreCase(key, name) and std.mem.eql(u8, value, old)) {
+                try out.print(arena, "{s}: {s}", .{ name, new });
                 continue;
             }
         }
