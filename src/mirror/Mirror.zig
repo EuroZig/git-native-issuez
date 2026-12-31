@@ -529,8 +529,19 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ctx: *Ctx,
             target: usize,
             uuid: []const u8,
-            events: []const ic.Event,
+            /// The issue's number there: its timeline, read once a change
+            /// is to be put to someone (a full listing changes few).
+            number: u64,
+            read: ?[]const ic.Event = null,
             since: i64 = 0,
+
+            fn events(a: *Attribution) []const ic.Event {
+                if (a.read == null) {
+                    const forge = a.ctx.self.targets[a.target].forge;
+                    a.read = forge.timeline(a.ctx.arena, a.number) catch &.{};
+                }
+                return a.read.?;
+            }
 
             fn change(
                 a: *Attribution,
@@ -541,10 +552,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ) Error!void {
                 var actor = fallback;
                 var time = if (at) |x| x.seconds else a.ctx.now;
-                var k = a.events.len;
+                const list = a.events();
+                var k = list.len;
                 while (k > 0) {
                     k -= 1;
-                    const e = a.events[k];
+                    const e = list[k];
                     if (e.kind == kind and e.time.seconds > a.since) {
                         actor = e.actor;
                         time = e.time.seconds;
@@ -2474,8 +2486,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     const at = if (ri.updated) |u| u.seconds else 0;
                     if (x.updated == at and x.remote_comments == (ri.comments orelse 0)) continue;
                 };
-                try reads.append(arena, .{ .comments = ri.number });
-                if (snap != null) try reads.append(arena, .{ .timeline = ri.number });
+                if (ri.comments != 0) try reads.append(arena, .{ .comments = ri.number });
+                // The timeline only says who changed what: where the
+                // issue moved (`Attribution` reads it for the others).
+                if (snap) |x| if (x.updated != if (ri.updated) |u| u.seconds else 0) {
+                    try reads.append(arena, .{ .timeline = ri.number });
+                };
             }
             prefetch(ctx, i, reads.items);
             var it = remote.iterator();
@@ -2613,7 +2629,6 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
 
         fn pullLinked(ctx: *Ctx, i: usize, h: *HubIssue, ri: ic.Issue) Error!void {
             const arena = ctx.arena;
-            const forge = ctx.self.targets[i].forge;
             const snap = ctx.states[i].find(h.id);
             const seen_at = if (ri.updated) |u| u.seconds else 0;
             const count = ri.comments orelse 0;
@@ -2636,10 +2651,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 return;
             }
             const base = snap.?;
-            const events = forge.timeline(arena, ri.number) catch &.{};
             const since = base.updated;
             const body = text.strip(ri.body).text;
-            var add: Attribution = .{ .ctx = ctx, .target = i, .uuid = h.id, .events = events };
+            var add: Attribution = .{ .ctx = ctx, .target = i, .uuid = h.id, .number = ri.number };
             add.since = since;
             const at = ri.updated;
             if (!std.mem.eql(u8, &base.title, &seen.title))
@@ -2657,7 +2671,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const reason_moved = ri.state == .closed and ri.state_reason != null and
                 base.reason != ri.state_reason;
             const wrong_close = ri.state == .closed and base.state == .open and
-                try closedByOthersCommit(ctx, i, h, events, since);
+                try closedByOthersCommit(ctx, i, h, add.events(), since);
             if (wrong_close) {
                 // Not taken in: the push reopens it, as it is open here.
                 ctx.pulled[i].wrong_closes += 1;
@@ -2775,7 +2789,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
             const r = forge.repository();
-            const remote = try forge.comments(arena, ri.number);
+            // None there, the listing says: none to read (one deleted
+            // there counts down).
+            const none: []const ic.Comment = &.{};
+            const remote = if (ri.comments == 0) none else try forge.comments(arena, ri.number);
             const by_id = try commentOids(arena, r, h.comments);
             var by_oid: std.StringHashMapUnmanaged(*const issue_model.Comment) = .empty;
             for (h.comments) |*c| {
@@ -3732,6 +3749,31 @@ test "mirror: incremental: the daily listing of every issue waits for a run with
     _ = try w.run(.{ .incremental = true });
     try testing.expect((try w.repo.find(w.arena, other)).?.deleted);
     try testing.expect(!(try store.load(w.arena, null)).?.relist);
+}
+
+test "mirror: a full listing reads a timeline once it moved, comments when there are some" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(68);
+    const quiet = try w.gh.openBy("ada", "Quiet", "Nothing happens.");
+    const talked = try w.gh.openBy("ada", "Talked about", "Details");
+    _ = try w.gh.commentBy(talked, "bob", "Same here");
+    _ = try w.run(.{});
+    try w.quiet();
+    // Nothing moved: no timeline, and no comments of the one with none.
+    const timelines = w.gh.timeline_reads;
+    const comments = w.gh.comment_reads;
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(timelines, w.gh.timeline_reads);
+    try testing.expectEqual(comments + 1, w.gh.comment_reads);
+    // Retitled there: its timeline says by whom.
+    const g = try w.gh.by(quiet, "bob", .title);
+    g.title = "Loud";
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(timelines + 1, w.gh.timeline_reads);
+    var found = false;
+    for (try w.repo.loadAll(w.arena)) |h| found = found or std.mem.eql(u8, h.title, "Loud");
+    try testing.expect(found);
 }
 
 test "mirror: full scans see comment edits without an issue timestamp change" {

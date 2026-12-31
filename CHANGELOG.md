@@ -20,9 +20,12 @@ versions may change the library API; the on-disk format only ever grows (see
 ### Changed
 
 - A listing of every issue (`--full`, and once a day) reads eight issues'
-  comments, timelines, reactions and links at once over HTTP: 398 issues
-  on a Forgejo instance took 62 s instead of 277 s. Library:
-  `Rest.prefetch`, `Http.getMany`.
+  comments, timelines, reactions and links at once over HTTP, an issue's
+  timeline only once it changed there, its comments only when the
+  listing counts some, and the listing's pages at once where the forge
+  says how many (Forgejo's and Gitea's `X-Total-Count`): 398 issues on a
+  Forgejo instance took 35 s instead of 277 s. Library: `Rest.prefetch`,
+  `Http.getMany`.
 - `git issue sync` with nothing to do takes under a second, fit for a
   pre-push hook: 0.5 to 0.8 s for 398 issues mirrored to a Forgejo
   instance that is also `origin`, instead of 5.3 s (9.4 s before the

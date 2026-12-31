@@ -249,10 +249,11 @@ a trusted one the same about the issue refs alone, and runs nothing on
 the forge. Over `gh` or `gt`, without a token the forge takes, or with
 any other remote, it fetches as before.
 
-A listing of every issue reads each one's comments, timeline, reactions
-and links (Forgejo has no counts of them to skip by): over HTTP, eight
-of these reads go at once, so a few hundred issues take about a minute
-instead of several.
+A listing of every issue reads each one's comments (when the listing
+counts some), reactions and links (Forgejo has no counts of them to skip
+by), and its timeline once it changed there: over HTTP, eight of these
+reads go at once, and the listing's pages where the forge says how many,
+so a few hundred issues take about half a minute instead of several.
 
 ### Who wins
 

@@ -935,6 +935,66 @@ test "prefetch: reads at once, each taken once; a write reads its issue again" {
     try testing.expectEqual(before + 1, server.seen.items.len);
 }
 
+test "a listing's pages at once, where the forge counts its issues" {
+    const rest = @import("rest.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const one = "{{\"number\":{d},\"title\":\"t\",\"body\":\"\",\"state\":\"open\"," ++
+        "\"user\":{{\"login\":\"ada\",\"id\":1}},\"comments\":0," ++
+        "\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}";
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/o/r/issues?state=all&type=issues&limit=50" },
+        .{ .target = "/repos/o/r/issues?limit=50&page=2&state=all&type=issues" },
+        .{ .target = "/repos/o/r/issues?limit=50&page=3&state=all&type=issues" },
+    };
+    var server: TestServer = undefined;
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    const origin = try server.origin(arena);
+    const pages = [_][2]u64{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 5 } };
+    for (&routes, pages, 0..) |*r, p, k| {
+        var body: std.ArrayList(u8) = .empty;
+        try body.append(arena, '[');
+        for (p[0]..p[1] + 1) |n| {
+            if (n > p[0]) try body.append(arena, ',');
+            try body.print(arena, one, .{n});
+        }
+        try body.append(arena, ']');
+        r.body = body.items;
+        if (k == 2) continue;
+        const link = try std.fmt.allocPrint(
+            arena,
+            "<{s}/repos/o/r/issues?limit=50&page={d}&state=all&type=issues>; rel=\"next\"",
+            .{ origin, k + 2 },
+        );
+        r.headers = try arena.dupe(http.Header, &.{
+            .{ .name = "Link", .value = link },
+            .{ .name = "X-Total-Count", .value = "5" },
+        });
+    }
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var t = try Http.init(testing.io, testing.allocator, &env, .{
+        .forge = .forgejo,
+        .host = "git.example.com",
+        .api = origin,
+    });
+    defer t.deinit();
+    var src = rest.Rest(Http).init(&t, try contract.Repository.parse("forgejo:o/r"));
+    defer src.forgetPrefetched();
+    // The first page says 5 in pages of 2: the other two are read with it.
+    var page = try src.issues(arena, .{ .state = .all });
+    try testing.expectEqual(@as(usize, 3), server.seen.items.len);
+    var numbers: std.ArrayList(u64) = .empty;
+    while (true) {
+        for (page.issues) |i| try numbers.append(arena, i.number);
+        page = try src.issues(arena, .{ .state = .all, .cursor = page.next orelse break });
+    }
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5 }, numbers.items);
+    try testing.expectEqual(@as(usize, 3), server.seen.items.len);
+}
+
 test "HTTP: retries, limits, timeouts, redirects, downloads, writes" {
     const rest = @import("rest.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

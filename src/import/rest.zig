@@ -23,6 +23,30 @@ fn resourceOf(target: []const u8) ?[]const u8 {
     return target[at..end];
 }
 
+/// Where a URL's `page=` number is (the parameter, not `per_page=`).
+fn pageNumberAt(url: []const u8) ?struct { start: usize, end: usize } {
+    const query = std.mem.findScalar(u8, url, '?') orelse return null;
+    var i = query;
+    while (std.mem.findPos(u8, url, i, "page=")) |k| : (i = k + 1) {
+        if (url[k - 1] != '?' and url[k - 1] != '&') continue;
+        var end = k + "page=".len;
+        const start = end;
+        while (end < url.len and std.ascii.isDigit(url[end])) end += 1;
+        if (end == start) return null;
+        return .{ .start = start, .end = end };
+    }
+    return null;
+}
+
+test pageNumberAt {
+    const u = "https://h/api/v1/repos/o/r/issues?limit=50&page=2&state=all";
+    const at = pageNumberAt(u).?;
+    try std.testing.expectEqualStrings("2", u[at.start..at.end]);
+    try std.testing.expect(pageNumberAt("https://h/x?per_page=100") == null);
+    const v = "https://h/x?page=12";
+    try std.testing.expectEqualStrings("12", v[pageNumberAt(v).?.start..pageNumberAt(v).?.end]);
+}
+
 /// A GitHub, Gitea or Forgejo repository read over transport `T`: the
 /// dialect follows the repository's forge.
 pub fn Rest(comptime T: type) type {
@@ -92,8 +116,11 @@ pub fn Rest(comptime T: type) type {
                 const t = try self.readTarget(arena, r);
                 if (!self.prefetched.contains(t)) try list.append(arena, t);
             }
-            const targets = list.items;
-            if (targets.len == 0) return;
+            try self.prefetchTargets(arena, list.items);
+        }
+
+        fn prefetchTargets(self: *Self, arena: Allocator, targets: []const []const u8) !void {
+            if (!@hasDecl(T, "getMany") or targets.len == 0) return;
             const out = try arena.alloc(?contract.Response, targets.len);
             self.transport.getMany(arena, targets, out);
             for (targets, out) |t, r| {
@@ -355,6 +382,8 @@ pub fn Rest(comptime T: type) type {
                 return self.fail(error.NotFound, "{f} has issues turned off", .{self.repo});
         }
 
+        const max_prefetched_pages = 200;
+
         fn issuesTarget(
             self: *Self,
             arena: Allocator,
@@ -383,7 +412,36 @@ pub fn Rest(comptime T: type) type {
             const list = try arena.alloc(contract.Issue, v.array.items.len);
             for (v.array.items, list) |item, *out|
                 out.* = try self.decodeIssue(arena, target, item);
+            if (q.cursor == null) if (r.next) |next| if (r.total) |total| {
+                try self.prefetchPages(arena, next, total, list.len);
+            };
             return .{ .issues = list, .next = r.next };
+        }
+
+        /// A listing's other pages at once, where the forge says how many
+        /// issues it has (Forgejo's and Gitea's `X-Total-Count`): each
+        /// page's `next` as the second page's, `page=2` counted on.
+        fn prefetchPages(
+            self: *Self,
+            arena: Allocator,
+            next: []const u8,
+            total: u64,
+            per_page: usize,
+        ) !void {
+            if (!@hasDecl(T, "getMany") or per_page == 0) return;
+            const pages = std.math.divCeil(u64, total, per_page) catch return;
+            // The second alone goes as before; a count past this, a forge's
+            // mistake, isn't believed.
+            if (pages <= 2 or pages > max_prefetched_pages) return;
+            const at = pageNumberAt(next) orelse return;
+            if (!std.mem.eql(u8, next[at.start..at.end], "2")) return;
+            var targets: std.ArrayList([]const u8) = .empty;
+            for (2..pages + 1) |k| try targets.append(arena, try std.fmt.allocPrint(
+                arena,
+                "{s}{d}{s}",
+                .{ next[0..at.start], k, next[at.end..] },
+            ));
+            try self.prefetchTargets(arena, targets.items);
         }
 
         pub fn issue(self: *Self, arena: Allocator, number: u64) Error!contract.Issue {
