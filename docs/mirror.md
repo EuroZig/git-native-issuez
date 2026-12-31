@@ -228,6 +228,16 @@ commit to it, and none when nothing changed, so a cron job every few
 minutes doesn't grow it (or the remote it is pushed to) by itself. Its
 time of the last run is that of the last run that changed something.
 
+An issue linked to a forge without such a snapshot was sent as you, or
+imported, since the last run, or the state was lost. There a difference
+alone doesn't say which side changed. So the first run takes in what the
+forge says was changed there: the fields its timeline names, a close, a
+lock never set here, and a text that no version here has. The later change
+wins, by the times both sides give; everything else is this repository's
+and goes there. Of labels and assignees only adds come in, and a copy the
+mirror wrote counts as edited only where the forge names someone else as
+its editor (GitHub).
+
 A run lists only the issues updated on each forge since the last listing
 (with ten minutes of overlap, for clocks a little apart): a run with
 nothing to do reads one page of each forge's issues instead of one per

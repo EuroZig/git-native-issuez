@@ -278,6 +278,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             /// it was there (`X-Sent-Commit`).
             sent: ?[]const u8 = null,
             observed_body: ?state_mod.Fingerprint = null,
+            /// On an issue the mirror hadn't seen there (`pullUnseen`):
+            /// against the change here as it is dated, whenever the last
+            /// run was. That run saw neither.
+            unseen: bool = false,
 
             const What = union(enum) {
                 title: []const u8,
@@ -534,6 +538,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             number: u64,
             read: ?[]const ic.Event = null,
             since: i64 = 0,
+            /// `Change.unseen` of its changes.
+            unseen: bool = false,
 
             fn events(a: *Attribution) []const ic.Event {
                 if (a.read == null) {
@@ -541,6 +547,16 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     a.read = forge.timeline(a.ctx.arena, a.number) catch &.{};
                 }
                 return a.read.?;
+            }
+
+            /// When a field was last changed there; null: never, as far as
+            /// the timeline says.
+            fn last(a: *Attribution, kind: ic.Event.Kind) ?i64 {
+                var at: ?i64 = null;
+                for (a.events()) |e| if (e.kind == kind) {
+                    at = @max(at orelse e.time.seconds, e.time.seconds);
+                };
+                return at;
             }
 
             fn change(
@@ -569,6 +585,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     .time = time,
                     .actor = actor,
                     .what = what,
+                    .unseen = a.unseen,
                 });
             }
         };
@@ -2652,6 +2669,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             try pullComments(ctx, i, h, ri, snap, &seen);
             try ctx.observed[i].put(arena, h.id, seen);
             if (snap == null) {
+                try pullUnseen(ctx, i, h, ri);
                 if (ctx.changes.items.len > before) try ctx.touched[i].put(arena, h.id, {});
                 return;
             }
@@ -2725,6 +2743,144 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (ctx.changes.items.len > before) try ctx.touched[i].put(arena, h.id, {});
         }
 
+        /// A linked issue the mirror hasn't seen there: sent as you, or
+        /// imported, since its last run, or the state lost. Without a
+        /// snapshot, a difference alone doesn't say which side changed. So
+        /// a field comes in only where the forge says it was changed there
+        /// (its timeline, `closed_at`, the text's editor), and then the
+        /// later change wins, as ever (`applyOne`). The rest is the hub's,
+        /// and the push writes it. Of labels and assignees only the adds:
+        /// one missing there may never have been there.
+        fn pullUnseen(ctx: *Ctx, i: usize, h: *const HubIssue, ri: ic.Issue) Error!void {
+            const arena = ctx.arena;
+            const forge = ctx.self.targets[i].forge.repository().forge;
+            const at = ri.updated;
+            var add: Attribution = .{
+                .ctx = ctx,
+                .target = i,
+                .uuid = h.id,
+                .number = ri.number,
+                .unseen = true,
+            };
+            if (!sameText(ri.title, h.title) and add.last(.title) != null)
+                try add.change(.title, ri.author, at, .{ .title = ri.title });
+
+            if (!exporter.maybeCut(forge, h.description, ri.body, .body) and
+                !try wasHere(ctx, i, ri.body, h.description, h.description_history))
+            {
+                const edited = try editedThere(ctx, i, ri.number, null, ri.body);
+                if (edited) |e| try ctx.changes.append(arena, .{
+                    .uuid = h.id,
+                    .target = i,
+                    .time = if (at) |t| t.seconds else ctx.now,
+                    .actor = e.by orelse ri.author,
+                    .editor_unknown = e.by == null,
+                    .what = .{ .body = try refIn(ctx, i, text.strip(ri.body).text) },
+                    .unseen = true,
+                });
+            }
+
+            const closed = ri.state == .closed;
+            if (closed != ctx.self.repo.isDone(h.*)) {
+                const known = add.last(.state) != null or (closed and ri.closed != null);
+                if (closed and try closedByOthersCommit(ctx, i, h, add.events(), 0)) {
+                    ctx.pulled[i].wrong_closes += 1;
+                    try ctx.touched[i].put(arena, h.id, {});
+                } else if (known) {
+                    const who = if (closed) ri.closed_by orelse ri.author else ri.author;
+                    const when = if (closed) ri.closed orelse at else at;
+                    try add.change(.state, who, when, .{ .state = .{
+                        .state = ri.state,
+                        .reason = ri.state_reason,
+                    } });
+                }
+            }
+
+            const ms = ri.milestone orelse "";
+            if (!std.mem.eql(u8, ctx.milestoneOf(i, h.*) orelse "", ms) and
+                add.last(.milestone) != null)
+                try add.change(.milestone, ri.author, at, .{ .milestone = ms });
+
+            // The forge doesn't say when it was locked: taken in where the
+            // lock was never set here.
+            if (ri.locked orelse false) if (!h.locked and lastSet(h.*, "X-Locked") == null) {
+                const time = if (at) |t| t.seconds else ctx.now;
+                const lock: Change.What = .{ .lock = .{ .on = true, .reason = ri.lock_reason } };
+                try ghostChange(ctx, h.id, i, time, lock);
+                ctx.changes.items[ctx.changes.items.len - 1].unseen = true;
+            };
+
+            const now = try labels_mod.split(arena, ri.labels, ctx.label_map);
+            const more, _ = try labelDelta(arena, forge == .github, h.labels, now.plain);
+            const prio = now.priority != null and now.priority != h.priority;
+            const flow = now.workflow != null and !sameOpt(now.workflow, h.workflow);
+            if (more.len > 0 or prio or flow) if (add.last(.labels)) |t| {
+                if (more.len > 0 and t > (lastSet(h.*, "Labels") orelse h.created))
+                    try add.change(.labels, ri.author, at, .{
+                        .labels = .{ .add = more, .remove = &.{} },
+                    });
+                if (prio) try add.change(.labels, ri.author, at, .{ .priority = now.priority });
+                if (flow) try add.change(.labels, ri.author, at, .{ .workflow = now.workflow });
+            };
+
+            var users: std.ArrayList(ic.User) = .empty;
+            for (ri.assignees) |u| {
+                for (h.assignees) |a| {
+                    const l = loginFor(ctx, i, a.email) orelse continue;
+                    if (std.ascii.eqlIgnoreCase(l, u.login)) break;
+                } else try users.append(arena, u);
+            }
+            if (users.items.len > 0) if (add.last(.assignees)) |t| {
+                if (t > (lastSet(h.*, "Assignee") orelse h.created))
+                    try add.change(.assignees, ri.author, at, .{
+                        .assignees = .{ .add = users.items, .remove = &.{} },
+                    });
+            };
+        }
+
+        /// Whether text `there` is one this repository has, or had: the
+        /// forge's copy is that version then, not someone's edit there.
+        /// As written there, and with its references as they come in.
+        fn wasHere(
+            ctx: *const Ctx,
+            i: usize,
+            there: []const u8,
+            current: []const u8,
+            history: []const issue_model.Revision,
+        ) Allocator.Error!bool {
+            const own = text.strip(there).text;
+            for ([_][]const u8{ own, try refIn(ctx, i, own) }) |t| {
+                if (sameText(t, current)) return true;
+                for (history) |rev| if (sameText(t, rev.text)) return true;
+            }
+            return false;
+        }
+
+        /// By whom; null: the forge doesn't say.
+        const Edited = struct { by: ?ic.User };
+
+        /// Whether `there`, the body (`comment` null) or a comment, may
+        /// have been edited there; null: no. A copy the mirror wrote (its
+        /// header) has mentions and images its own way, which don't all come
+        /// back the same: an edit only where the forge names someone else.
+        fn editedThere(
+            ctx: *Ctx,
+            i: usize,
+            number: u64,
+            comment: ?u64,
+            there: []const u8,
+        ) Error!?Edited {
+            const copy = text.headerOf(there).len > 0;
+            if (try editorOf(ctx, i, number, comment)) |u|
+                return if (copy and ours(ctx, i, u)) null else .{ .by = u };
+            const says = ctx.editors.get(editorsKey(i, number)).? != null;
+            return if (says or copy) null else .{ .by = null };
+        }
+
+        fn editorsKey(i: usize, number: u64) u64 {
+            return (@as(u64, @intCast(i)) << 48) | number;
+        }
+
         /// Decision 2 on 39debbe: a close by a commit whose "fixes #n"
         /// names another issue here, in the numbers commits use (the
         /// `commitNumbers` mirror's, else the default's): numbers differ
@@ -2768,8 +2924,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// Who edited the body (`comment` null) or a comment, where the
         /// forge says (GitHub's GraphQL), once per issue and run.
         fn editorOf(ctx: *Ctx, i: usize, number: u64, comment: ?u64) Error!?ic.User {
-            const key = (@as(u64, @intCast(i)) << 48) | number;
-            const g = try ctx.editors.getOrPut(ctx.arena, key);
+            const g = try ctx.editors.getOrPut(ctx.arena, editorsKey(i, number));
             if (!g.found_existing) {
                 const forge = ctx.self.targets[i].forge;
                 g.value_ptr.* = forge.editors(ctx.arena, number) catch |err| switch (err) {
@@ -2837,8 +2992,12 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 }
                 if (by_id.get(rc.id)) |oid| {
                     try comments.append(arena, try observedComment(arena, oid, rc));
-                    const s = snap orelse continue;
                     const hex = oid.hex();
+                    const s = snap orelse {
+                        const hc = by_oid.get(hex.slice()) orelse continue;
+                        try unseenComment(ctx, i, h, ri.number, hc, rc);
+                        continue;
+                    };
                     const known = s.comment(hex.slice()) orelse continue;
                     if (exporter.sameContent(known.body, stripped.text)) continue;
                     if (s.cutComment(hex.slice())) continue;
@@ -2908,6 +3067,39 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (c.deleted) continue;
                 try ghostChange(ctx, h.id, i, ctx.now, .{ .comment_delete = c.oid });
             }
+        }
+
+        /// `pullUnseen` for a linked comment: an edit there of a text it
+        /// never had here.
+        fn unseenComment(
+            ctx: *Ctx,
+            i: usize,
+            h: *const HubIssue,
+            number: u64,
+            hc: *const issue_model.Comment,
+            rc: ic.Comment,
+        ) Error!void {
+            const updated = rc.updated orelse return;
+            if (updated.seconds <= rc.created.seconds or hc.deleted or hc.purged) return;
+            const here = try hc.currentText(ctx.arena);
+            const forge = ctx.self.targets[i].forge.repository().forge;
+            if (exporter.maybeCut(forge, here, rc.body, .comment)) return;
+            if (try wasHere(ctx, i, rc.body, here, hc.history)) return;
+            const edited = (try editedThere(ctx, i, number, rc.id, rc.body)) orelse
+                return;
+            try ctx.changes.append(ctx.arena, .{
+                .uuid = h.id,
+                .target = i,
+                .time = updated.seconds,
+                .actor = edited.by orelse rc.author,
+                .editor_unknown = edited.by == null,
+                .what = .{ .comment_edit = .{
+                    .oid = hc.oid,
+                    .text = try refIn(ctx, i, text.strip(rc.body).text),
+                    .at = updated.seconds,
+                } },
+                .unseen = true,
+            });
         }
 
         fn observedComment(arena: Allocator, oid: Oid, rc: ic.Comment) !state_mod.Comment {
@@ -3010,16 +3202,24 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             return held.items;
         }
 
-        /// When this repository last set `key` on the issue: its author
-        /// time, kept between the last run and now.
-        fn setterTime(ctx: *const Ctx, issue: HubIssue, key: []const u8, target: usize) i64 {
-            var t: i64 = issue.created;
+        /// The author time of the last change here of `key`
+        /// ("description": the text) since the issue was opened; null: none.
+        fn lastSet(issue: HubIssue, key: []const u8) ?i64 {
+            var t: ?i64 = null;
             if (std.mem.eql(u8, key, "description")) {
                 for (issue.description_history) |rev| t = rev.author.time;
             } else for (issue.comments) |c| for (c.changes) |ch| {
                 if (std.ascii.eqlIgnoreCase(ch.key, key)) t = c.author.time;
             };
-            const last = ctx.states[target].last_run;
+            return t;
+        }
+
+        /// When this repository last set what change `c` sets (`t`, its
+        /// author time): kept between the last run and now, but for an
+        /// issue that run hadn't seen there.
+        fn seenHere(ctx: *const Ctx, c: Change, t: i64) i64 {
+            if (c.unseen) return @min(t, ctx.now);
+            const last = ctx.states[c.target].last_run;
             return std.math.clamp(t, @min(last, ctx.now), ctx.now);
         }
 
@@ -3042,7 +3242,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const pulled = &ctx.pulled[c.target];
             const later = struct {
                 fn f(x: *Ctx, iss: HubIssue, key: []const u8, ch: Change) bool {
-                    return ch.time > setterTime(x, iss, key, ch.target);
+                    return ch.time > seenHere(x, ch, lastSet(iss, key) orelse iss.created);
                 }
             }.f;
             switch (c.what) {
@@ -3214,9 +3414,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     if (sameText(now_text, e.text)) return;
                     var last_edit = hc.author.time;
                     for (hc.history) |rev| last_edit = rev.author.time;
-                    const low = @min(ctx.states[c.target].last_run, ctx.now);
-                    const t_h = std.math.clamp(last_edit, low, ctx.now);
-                    if (e.at <= t_h) return keep(pulled);
+                    if (e.at <= seenHere(ctx, c, last_edit)) return keep(pulled);
                     // Text the hub can't take, as for a new comment: as it is here.
                     _ = repo.commentEvent(arena, c.uuid, .{
                         .target = e.oid,
@@ -5877,6 +6075,184 @@ test "mirror: on GitHub an image links the repository's LFS when it is the git r
     try testing.expect(std.mem.find(u8, on_gh.body, want) != null);
     const file = try std.fmt.allocPrint(w.arena, "/{s}.png)", .{added.ids[0]});
     try testing.expect(std.mem.find(u8, on_gh.body, file) != null);
+    try w.quiet();
+}
+
+/// `issue` sent to forge `f` as its author (`Sender`, `Mode.author`), as a
+/// clone does before its push: linked here, and no mirror has seen it there.
+fn sendAs(w: *World, f: *FakeForge, login: []const u8) !void {
+    const sender = @import("Sender.zig");
+    const bot = f.account;
+    f.account = .{ .login = login, .id = 7, .name = login };
+    defer f.account = bot;
+    var s = sender.Sender(GitSim, FakeForge).init(w.repo, f);
+    const r = try s.run(w.arena, .{ .remote = "origin", .mode = .author });
+    try testing.expectEqual(@as(usize, 0), r.failures.len);
+    _ = try sender.link(GitSim, w.repo, w.arena, "origin", f.repo);
+}
+
+test "mirror: closed there before the mirror saw an issue sent as you: the close comes in" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(260);
+    // A run before it: the state is there, without the issue.
+    _ = try w.repo.create(w.arena, .{ .title = "Older" }, .{});
+    _ = try w.run(.{});
+    const a = try w.repo.create(w.arena, .{
+        .title = "Crash",
+        .body = "It crashes.",
+        .labels = &.{"bug"},
+    }, .{});
+    try sendAs(&w, &w.gh, "ada");
+    const g = try w.copy(&w.gh, a.id);
+    // A pull request merged there closes it.
+    _ = try w.gh.by(g.number, "bob", .state);
+    g.state = .closed;
+    g.state_reason = .completed;
+    g.closed = g.updated;
+
+    const dry = try w.dryRun(.{});
+    try testing.expectEqual(@as(u32, 1), dry.pulled[0].applied);
+    const r = try w.run(.{});
+    try testing.expectEqual(@as(u32, 1), r.pulled[0].applied);
+    const h = (try w.repo.find(w.arena, a.id)).?;
+    try testing.expect(w.repo.isDone(h));
+    try testing.expectEqualStrings("completed", h.field("Reason").?);
+    try testing.expectEqual(ic.State.closed, g.state);
+    try testing.expectEqual(ic.State.closed, (try w.copy(&w.cb, a.id)).state);
+    // What only the hub had goes there.
+    try testing.expectEqualStrings("bug", g.labels[0]);
+    try w.quiet();
+}
+
+test "mirror: an issue not seen there yet: each field changed there comes in, the rest goes" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(261);
+    w.gh.says_editors = true;
+    const a = try w.repo.create(w.arena, .{
+        .title = "Crash",
+        .body = "It crashes.",
+        .labels = &.{"bug"},
+        .priority = .high,
+    }, .{});
+    const c = try w.repo.comment(w.arena, a.id, .{ .text = "Since 0.9." }, .{});
+    const kept = try w.repo.comment(w.arena, a.id, .{ .text = "On Linux." }, .{});
+    try sendAs(&w, &w.gh, "ada");
+    const g = try w.copy(&w.gh, a.id);
+    _ = try w.gh.by(g.number, "bob", .title);
+    g.title = "Crash on start";
+    _ = try w.gh.by(g.number, "bob", .labels);
+    g.labels = &.{"triaged"};
+    _ = try w.gh.by(g.number, "bob", .assignees);
+    g.assignees = &.{"bob"};
+    _ = try w.gh.createMilestone(w.arena, .{ .title = "v1", .description = "" });
+    _ = try w.gh.by(g.number, "bob", .milestone);
+    g.milestone = "v1";
+    g.locked = true;
+    g.body = try std.mem.replaceOwned(u8, w.arena, g.body, "crashes.", "crashes at once.");
+    g.editor = "bob";
+    const gc = &g.comments.items[0];
+    gc.body = try std.mem.replaceOwned(u8, w.arena, gc.body, "0.9.", "0.9.1.");
+    gc.editor = "bob";
+    g.updated = w.gh.tick();
+    gc.updated = g.updated;
+
+    _ = try w.run(.{});
+    const h = (try w.repo.find(w.arena, a.id)).?;
+    try testing.expectEqualStrings("Crash on start", h.title);
+    try testing.expectEqualStrings("It crashes at once.", h.description);
+    try testing.expectEqual(@as(usize, 2), h.labels.len);
+    try testing.expectEqual(@as(usize, 1), h.assignees.len);
+    try testing.expectEqualStrings("v1", h.milestone.?);
+    try testing.expect(h.locked);
+    // Never set there: not a change there.
+    try testing.expectEqual(@as(?core_fmt.Priority, .high), h.priority);
+    for (h.comments) |x| {
+        const want = if (x.oid.eql(c.tip)) "Since 0.9.1." else "On Linux.";
+        if (x.oid.eql(c.tip) or x.oid.eql(kept.tip))
+            try testing.expectEqualStrings(want, try x.currentText(w.arena));
+    }
+    try testing.expectEqualStrings("Crash on start", g.title);
+    try testing.expectEqual(@as(usize, 3), g.labels.len);
+    try testing.expectEqualStrings("Crash on start", (try w.copy(&w.cb, a.id)).title);
+    try w.quiet();
+}
+
+test "mirror: an issue not seen there yet: a later change here wins; an old copy isn't an edit" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(262);
+    const later: Signature = .{
+        .name = "Ada",
+        .email = "ada@example.org",
+        .time = 1_900_000_000,
+        .tz_offset_minutes = 0,
+    };
+    const a = try w.repo.create(w.arena, .{ .title = "Crash", .body = "It crashes." }, .{});
+    const b = try w.repo.create(w.arena, .{ .title = "Other", .body = "First." }, .{});
+    const said = try w.repo.comment(w.arena, b.id, .{ .text = "Said." }, .{});
+    try sendAs(&w, &w.gh, "ada");
+    const ga = try w.copy(&w.gh, a.id);
+    const gb = try w.copy(&w.gh, b.id);
+    // Both sides retitle a; here later (the run is after both).
+    _ = try w.gh.by(ga.number, "bob", .title);
+    ga.title = "Theirs";
+    w.fx.world.clock.now = 1_900_000_100;
+    _ = try w.repo.edit(w.arena, a.id, .{ .title = "Ours", .author = later }, .{});
+    // b's texts change here; there only a comment moves its time on.
+    _ = try w.repo.edit(w.arena, b.id, .{ .description = "Second." }, .{});
+    _ = try w.repo.commentEvent(w.arena, b.id, .{
+        .target = said.tip,
+        .event = .edit,
+        .text = "Said better.",
+    }, .{});
+    w.gh.clock = 1_950_000_000;
+    _ = try w.gh.commentBy(gb.number, "bob", "Me too");
+    gb.comments.items[0].updated = gb.updated;
+
+    _ = try w.run(.{});
+    try testing.expectEqualStrings("Ours", (try w.repo.find(w.arena, a.id)).?.title);
+    try testing.expectEqualStrings("Ours", ga.title);
+    try testing.expectEqualStrings("Second.", (try w.repo.find(w.arena, b.id)).?.description);
+    try testing.expectEqualStrings("Second.", text.strip(gb.body).text);
+    try testing.expectEqualStrings("Said better.", text.strip(gb.comments.items[0].body).text);
+    try w.quiet();
+}
+
+test "mirror: a lost state: what changed there since still comes in, copies aren't edits" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(263);
+    const a = try w.repo.create(w.arena, .{ .title = "One", .body = "See #" ++ "2." }, .{});
+    const b = try w.repo.create(w.arena, .{ .title = "Two", .body = "@ada: see it." }, .{});
+    _ = try w.repo.comment(w.arena, b.id, .{ .text = "Also #" ++ "1." }, .{});
+    _ = try w.run(.{});
+    try w.quiet();
+    const before_a = (try w.repo.find(w.arena, a.id)).?.tip;
+    const before_b = (try w.repo.find(w.arena, b.id)).?.tip;
+    try w.dropStates();
+    _ = try w.run(.{});
+    // Nothing changed there: no commit here.
+    try testing.expect(before_a.eql((try w.repo.find(w.arena, a.id)).?.tip));
+    try testing.expect(before_b.eql((try w.repo.find(w.arena, b.id)).?.tip));
+    try w.quiet();
+    // Closed on one, and a copy's text edited where the forge says by whom.
+    try w.dropStates();
+    w.gh.says_editors = true;
+    const c = try w.copy(&w.cb, a.id);
+    _ = try w.cb.by(c.number, "bob", .state);
+    c.state = .closed;
+    c.closed = c.updated;
+    const g = try w.copy(&w.gh, b.id);
+    g.body = try std.mem.replaceOwned(u8, w.arena, g.body, "see it.", "see it now.");
+    g.editor = "bob";
+    g.updated = w.gh.tick();
+    _ = try w.run(.{});
+    const edited = (try w.repo.find(w.arena, b.id)).?;
+    try testing.expectEqualStrings("@ada: see it now.", edited.description);
+    try testing.expect(w.repo.isDone((try w.repo.find(w.arena, a.id)).?));
+    try testing.expectEqual(ic.State.closed, (try w.copy(&w.gh, a.id)).state);
     try w.quiet();
 }
 

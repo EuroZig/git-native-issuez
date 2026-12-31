@@ -10,6 +10,14 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Fixed
 
+- The mirror: an issue linked to a forge that the mirror hadn't seen there
+  yet (sent as you, or imported, since its last run, or after a lost
+  state) keeps what was changed there meanwhile. The first run took this
+  repository's copy for the truth: an issue closed by a merged pull
+  request before the mirror ran was reopened, and a new title, text or
+  label there was written over. Now what the forge says was changed there
+  comes in where it is the later change (docs/mirror.md, "The hub")
+  (#123).
 - `git issue sync` says that it doesn't use a token store others may read
   also when no mirror runs and nothing is sent (`--no-mirror`, a clone
   whose mirrors run in CI), once a sync. The API check runs all the same,
