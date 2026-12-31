@@ -810,8 +810,8 @@ pub fn Repo(comptime B: type) type {
             dry_run: bool = false,
         };
 
-        /// A command's, in the arena it loads into: what `refs` and
-        /// `loadAll` read there.
+        /// A command's: what `refs` and `loadAll` read, kept in the arena
+        /// they read into, which every call with it passes.
         pub const Listing = struct {
             refs: ?[]const IssueRef = null,
             /// `loadAll`'s, kept while the backend's generation stays.
@@ -819,6 +819,9 @@ pub fn Repo(comptime B: type) type {
             /// The backend's `readGeneration` at the listing: one that
             /// moved since (a merge's or a fetch's refs) lists again.
             generation: ?u64 = null,
+            /// The backend it was read from: another (a preview's) lists
+            /// its own.
+            backend: usize = 0,
         };
 
         /// Internal: the library's own plumbing, not API; it may change.
@@ -1025,11 +1028,18 @@ pub fn Repo(comptime B: type) type {
                 self.backend.readGeneration()
             else
                 null;
-            if (self.call.listing) |l| if (l.refs) |r| if (l.generation == generation) return r;
+            const backend = @intFromPtr(self.backend);
+            if (self.call.listing) |l| if (l.refs) |r| {
+                if (l.generation == generation and l.backend == backend) return r;
+            };
             const entries = try self.backend.listRefs(arena, issue_ref_prefix);
             const out = try arena.alloc(IssueRef, entries.len);
             for (entries, out) |e, *r| r.* = .{ .name = e.name, .tip = e.oid };
-            if (self.call.listing) |l| l.* = .{ .refs = out, .generation = generation };
+            if (self.call.listing) |l| l.* = .{
+                .refs = out,
+                .generation = generation,
+                .backend = backend,
+            };
             return out;
         }
 

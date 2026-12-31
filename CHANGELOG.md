@@ -42,10 +42,15 @@ again under new IDs. Upgrade from 0.10.1.
 - The library: `Repo.loadAll` keeps what it loaded in `call.listing`
   (`Repo.Listing.issues`), where 0.10.1 kept it in the backend by the
   arena's address, which a reset arena could reuse. `GitProcess.Memo`,
-  `memoGet` and `memoPut` are gone.
+  `memoGet` and `memoPut` are deprecated and do nothing; they go in
+  0.11. A listing is of one backend, and `GitProcess.readGeneration`
+  counts its changes also without `cache_reads`, so a listing sees the
+  refs a merge wrote there in the library too.
 - CONTRIBUTING: `.github/workflows/issuez.yml` moves to a release once
   it is published, not before: a scheduled run in between found no
-  release to install.
+  release to install. `tools/check-release.sh` checks that README.md,
+  `install.sh` and the Go binding's README name the version: README.md's
+  install examples still named 0.8.0.
 
 ## [0.10.1] - 2026-12-31
 

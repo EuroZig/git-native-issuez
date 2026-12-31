@@ -354,28 +354,45 @@ test "cached reads: a command's listing of the issues sees refs written past it"
     // Sync's probe listed them before the merge, which writes refs with
     // the backend: the mirror then took the clone for empty, and imported
     // the forge's issues again.
-    const gpa = testing.allocator;
-    var repo = try Repo.init(gpa, &.{});
-    defer repo.deinit(gpa);
-    var git = try GitProcess.open(io, gpa, .{
-        .path = repo.path,
-        .environ_map = &repo.env,
-        .cache_reads = true,
-    });
-    defer git.close();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    // With cached reads (the CLI's) and without (the library's default).
+    for ([_]bool{ true, false }) |cache_reads| {
+        const gpa = testing.allocator;
+        var repo = try Repo.init(gpa, &.{});
+        defer repo.deinit(gpa);
+        var git = try GitProcess.open(io, gpa, .{
+            .path = repo.path,
+            .environ_map = &repo.env,
+            .cache_reads = cache_reads,
+        });
+        defer git.close();
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
 
-    var listing: issuez.Repo(GitProcess).Listing = .{};
-    var listed = issuez.Repo(GitProcess).init(&git);
-    listed.call.listing = &listing;
-    try testing.expectEqual(@as(usize, 0), (try listed.loadAll(arena)).len);
-    // As the merge writes: through the backend, not this `Repo`.
-    _ = try issuez.Repo(GitProcess).init(&git).create(arena, .{ .title = "Merged" }, .{});
-    const all = try listed.loadAll(arena);
-    try testing.expectEqual(@as(usize, 1), all.len);
-    try testing.expectEqualStrings("Merged", all[0].title);
+        var listing: issuez.Repo(GitProcess).Listing = .{};
+        var listed = issuez.Repo(GitProcess).init(&git);
+        listed.call.listing = &listing;
+        try testing.expectEqual(@as(usize, 0), (try listed.loadAll(arena)).len);
+        // As the merge writes: through the backend, not this `Repo`.
+        _ = try issuez.Repo(GitProcess).init(&git).create(arena, .{ .title = "Merged" }, .{});
+        const all = try listed.loadAll(arena);
+        try testing.expectEqual(@as(usize, 1), all.len);
+        try testing.expectEqualStrings("Merged", all[0].title);
+
+        // Another backend (a preview's), at the same generation: its own.
+        var other_repo = try Repo.init(gpa, &.{});
+        defer other_repo.deinit(gpa);
+        var other = try GitProcess.open(io, gpa, .{
+            .path = other_repo.path,
+            .environ_map = &other_repo.env,
+            .cache_reads = cache_reads,
+        });
+        defer other.close();
+        other.generation = git.generation;
+        var elsewhere = listed;
+        elsewhere.backend = &other;
+        try testing.expectEqual(@as(usize, 0), (try elsewhere.loadAll(arena)).len);
+    }
 }
 
 test "ref transactions" {
