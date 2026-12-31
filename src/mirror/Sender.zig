@@ -450,6 +450,54 @@ pub fn waiting(
     return out.items;
 }
 
+/// The issues a run to `remote` can skip: no record waiting, and here as
+/// the remote has them (as sync fetched them last, or pushed them). The
+/// hub has all of those, and its mirror posts them; a run that would skip
+/// every issue needn't ask the forge who you are.
+pub fn settled(
+    comptime B: type,
+    repo: repo_mod.Repo(B),
+    arena: Allocator,
+    remote: []const u8,
+) repo_mod.Repo(B).Error!std.StringHashMapUnmanaged(void) {
+    const store: sent_mod.Store(B) = .{ .backend = repo.backend, .remote = remote };
+    var waiting_ids: std.StringHashMapUnmanaged(void) = .empty;
+    for (try store.ids(arena)) |id| try waiting_ids.put(arena, id, {});
+    // Each tip the remote had, by issue: here as one of them, the hub has it.
+    var there: std.StringHashMapUnmanaged(void) = .empty;
+    for ([_]sync_mod.Record{ .seen, .pushed }) |kind| {
+        const prefix = try sync_mod.recordRef(arena, remote, kind, .issues, "");
+        for (try repo.backend.listRefs(arena, prefix)) |e| {
+            const hex = e.oid.hex();
+            const id = e.name[prefix.len..];
+            const key = try std.fmt.allocPrint(arena, "{s} {s}", .{ id, hex.slice() });
+            try there.put(arena, key, {});
+        }
+    }
+    var out: std.StringHashMapUnmanaged(void) = .empty;
+    const here = "refs/issues/";
+    for (try repo.backend.listRefs(arena, here)) |e| {
+        const id = e.name[here.len..];
+        if (waiting_ids.contains(id)) continue;
+        const hex = e.oid.hex();
+        const key = try std.fmt.allocPrint(arena, "{s} {s}", .{ id, hex.slice() });
+        if (there.contains(key)) try out.put(arena, id, {});
+    }
+    return out;
+}
+
+/// Whether a run to `remote` has anything to look at (`settled`).
+pub fn anyUnsettled(
+    comptime B: type,
+    repo: repo_mod.Repo(B),
+    arena: Allocator,
+    remote: []const u8,
+) repo_mod.Repo(B).Error!bool {
+    const quiet = try settled(B, repo, arena, remote);
+    const here = try repo.backend.listRefs(arena, "refs/issues/");
+    return quiet.count() < here.len;
+}
+
 pub const Outgoing = struct { issues: u32 = 0, comments: u32 = 0 };
 
 /// What a run to the forge `r` would send, counted here without asking
@@ -471,8 +519,9 @@ pub fn outgoing(
     const ident = try repo.backend.identity(arena);
     const me: Me = .{ .email = ident.author.email, .emails = emails };
     var out: Outgoing = .{};
+    const quiet = try settled(B, repo, arena, remote);
     for (try repo.loadAll(arena)) |issue| {
-        if (issue.has_local_only) continue;
+        if (issue.has_local_only or quiet.contains(issue.id)) continue;
         const name = try sync_mod.recordRef(arena, remote, .seen, .issues, issue.id);
         const hub_tip = try repo.backend.resolveRef(name);
         const hub: ?Issue = if (hub_tip) |t|
@@ -1269,8 +1318,10 @@ pub fn Sender(comptime B: type, comptime F: type) type {
             var stopped: ?anyerror = null;
             const all = try self.repo.loadAll(arena);
             std.mem.sort(Issue, all, {}, exporter.byCreated);
+            const quiet = try settled(B, self.repo, arena, options.remote);
             for (all) |issue| {
                 if (options.only) |only| if (!isIn(only, issue.id)) continue;
+                if (quiet.contains(issue.id)) continue;
                 ctx.sendIssue(issue) catch |err| {
                     if (stops(err)) {
                         stopped = err;

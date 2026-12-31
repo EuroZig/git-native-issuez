@@ -45,6 +45,9 @@ calls: u32 = 0,
 writes: u32 = 0,
 /// Listing pages read (`issues`).
 listed: u32 = 0,
+/// Issues whose comments, or timeline, were read.
+comment_reads: u32 = 0,
+timeline_reads: u32 = 0,
 /// GitHub can't delete issues through its REST API.
 can_delete: bool = true,
 private: bool = false,
@@ -402,6 +405,7 @@ pub fn comments(
     number: u64,
 ) Error![]const contract.Comment {
     _ = try self.before();
+    self.comment_reads += 1;
     const i = self.find(number) orelse return self.notFound();
     var out: std.ArrayList(contract.Comment) = .empty;
     for (i.comments.items) |c| if (!c.deleted) try out.append(arena, .{
@@ -929,6 +933,7 @@ pub fn deleteComment(self: *FakeForge, arena: Allocator, number: u64, id: u64) E
 pub fn timeline(self: *FakeForge, arena: Allocator, number: u64) Error![]const contract.Event {
     _ = arena;
     _ = try self.before();
+    self.timeline_reads += 1;
     const i = self.find(number) orelse return self.notFound();
     return i.events.items;
 }

@@ -394,10 +394,15 @@ test "sync with push access: as you before the push, with a token you saved" {
     // Not in CI either: a note says what a saved token would do.
     if (sb.env.get("CI") == null) {
         try testing.expect(std.mem.find(u8, out.stderr, "not posting to GitHub as you") != null);
+        try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "Also", "-m", "One more." }));
         out = try sb.run(&.{ exe, "sync", "--json", "origin" });
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
         const for_ = v.object.get("sign_in").?.object.get("for").?.string;
         try testing.expectEqualStrings("as_you", for_);
+        // Every issue as the remote has it: nothing would go, no note.
+        out = try sb.run(&.{ exe, "sync", "origin" });
+        try Sandbox.expectSuccess(out);
+        try testing.expect(std.mem.find(u8, out.stderr, "not posting to GitHub as you") == null);
     }
     _ = sb.env.swapRemove("GH_TOKEN");
 
@@ -565,6 +570,9 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     out = try sb.run(&.{ exe, "sync" });
     try Sandbox.expectSuccess(out);
     try testing.expect(std.mem.find(u8, out.stderr, "mirror trust") == null);
+    // A hook's `--incremental` too, also with `--no-mirror`: the remote synced.
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "--incremental" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "--incremental", "--no-mirror" }));
     try sb.git(&.{ "config", "issue.mirrorOnSync", "true" });
     out = try sb.run(&.{ exe, "sync" });
     try testing.expect(std.mem.find(u8, out.stderr, "git issue mirror trust github") != null);
@@ -745,6 +753,89 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     });
     try testing.expect(std.mem.startsWith(u8, joined.stdout, theirs.stdout[0..40]));
     try testing.expect(std.mem.endsWith(u8, joined.stdout, "Mirror states of two hosts\n"));
+}
+
+test "sync --no-mirror: the forge's API says the remote's refs are as fetched, no fetch" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/octo/demo/git/matching-refs/issues", .prefix = true, .body = "[]" },
+        .{
+            .target = "/repos/octo/demo",
+            .body = "{\"id\":1,\"private\":true,\"has_issues\":true}",
+        },
+        .{ .target = "/repos/octo/demo/", .prefix = true, .body = "[]" },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    try sb.env.put("GH_TOKEN", "tok");
+    const exe = try sb.exe(paths.git_issue_exe);
+    const hub = try sb.hub();
+    const other = try sb.clone("other", hub);
+    const sync_other = struct {
+        fn run(box: *Sandbox, x: []const u8, dir: []const u8, title: []const u8) !void {
+            try Sandbox.expectSuccess(try box.runIn(dir, &.{ x, "create", title }));
+            try Sandbox.expectSuccess(try box.runIn(dir, &.{ x, "sync", "origin" }));
+        }
+    }.run;
+    try sync_other(&sb, exe, other, "Second");
+    // origin names the mirror's repository; git reaches it in the hub.
+    const url = "https://github.com/octo/demo.git";
+    try sb.git(&.{ "remote", "add", "origin", url });
+    try sb.git(&.{ "config", try std.fmt.allocPrint(a, "url.{s}.insteadOf", .{hub}), url });
+    const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+    });
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "github" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "First" }));
+    const has = struct {
+        fn title(box: *Sandbox, x: []const u8, t: []const u8) !bool {
+            const out = try box.run(&.{ x, "ls" });
+            try Sandbox.expectSuccess(out);
+            return std.mem.find(u8, out.stdout, t) != null;
+        }
+    }.title;
+
+    // The forge can't see the repository (a 404 for its refs too): not
+    // "no refs there", so the first sync fetches.
+    for (&routes) |*r| r.status = 404;
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
+    try testing.expect(try has(&sb, exe, "Second"));
+    for (&routes) |*r| r.status = 200;
+
+    // Third reached seen/ (a fetch of the remote's refs), Fourth only the
+    // remote. The forge has what seen/ has: no fetch, and the merge takes
+    // seen/'s, Third, not Fourth.
+    try sync_other(&sb, exe, other, "Third");
+    const into_seen = "refs/issues/*:refs/issuez-sync/origin/seen/issues/*";
+    try sb.git(&.{ "fetch", "-q", "origin", into_seen });
+    try sync_other(&sb, exe, other, "Fourth");
+    const seen = try sh(&sb, "git for-each-ref --format=" ++
+        "'{\"ref\":\"refs/issues/%(refname:lstrip=5)\",\"object\":{\"sha\":\"%(objectname)\"}}'" ++
+        " refs/issuez-sync/origin/seen/issues/ | paste -sd, -");
+    try Sandbox.expectSuccess(seen);
+    routes[0].body = try std.fmt.allocPrint(a, "[{s}]", .{std.mem.trimEnd(u8, seen.stdout, "\n")});
+    const asked_before = server.seen.items.len;
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
+    var asked = false;
+    for (server.seen.items[asked_before..]) |x| {
+        if (std.mem.startsWith(u8, x.target, "/repos/octo/demo/git/matching-refs/issues"))
+            asked = true;
+    }
+    try testing.expect(asked);
+    try testing.expect(try has(&sb, exe, "Third"));
+    try testing.expect(!try has(&sb, exe, "Fourth"));
+
+    // Moved there: fetched.
+    routes[0].body = "[{\"ref\":\"refs/issues/x\",\"object\":{\"sha\":\"0\"}}]";
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
+    try testing.expect(try has(&sb, exe, "Fourth"));
 }
 
 test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {

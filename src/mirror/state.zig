@@ -295,6 +295,10 @@ pub const State = struct {
     /// of changes doesn't show (deletes, transfers, reactions) waits for
     /// the next.
     full: i64 = 0,
+    /// A listing of every issue was asked for (a copy gone there, or two
+    /// hosts' states combined): the next run lists every issue, also with
+    /// `incremental`, which skips only the daily one.
+    relist: bool = false,
     /// Numbers that left this forge (transferred): not this issue any more.
     gone: std.ArrayList(u64) = .empty,
     /// Comments a moderator hid there (by their ID there): deleted here and
@@ -317,6 +321,12 @@ pub const State = struct {
     /// Logins there whose profile gave an import the email the hub knows
     /// them by (not that forge's noreply address).
     people: std.ArrayList(Person) = .empty,
+
+    /// The next run lists every issue, also with `incremental`.
+    pub fn relistAll(s: *State) void {
+        s.full = 0;
+        s.relist = true;
+    }
 
     pub fn matches(s: *const State, r: ic.Repository) bool {
         var saved = ic.Repository.parseUrl(s.url) catch return false;
@@ -506,6 +516,7 @@ pub const State = struct {
         if (s.last_run != 0) try w.print("lastrun {d}\n", .{s.last_run});
         if (s.listed != 0) try w.print("listed {d}\n", .{s.listed});
         if (s.full != 0) try w.print("full {d}\n", .{s.full});
+        if (s.relist) try w.writeAll("relist\n");
         if (s.gone.items.len > 0) {
             try w.writeAll("gone");
             for (s.gone.items) |n| try w.print(" {d}", .{n});
@@ -733,6 +744,8 @@ pub const State = struct {
                 try s.images.append(arena, .{ .uuid = uuid, .url = url });
             } else if (std.mem.eql(u8, key, "noduplicate")) {
                 s.no_duplicate = true;
+            } else if (std.mem.eql(u8, key, "relist")) {
+                s.relist = true;
             } else if (std.mem.eql(u8, key, "noimg")) {
                 const url = try dec(arena, words.next() orelse return error.InvalidState);
                 try s.refused_images.append(arena, url);
@@ -1043,12 +1056,15 @@ fn commitState(
 /// The state after two hosts ran at once: theirs, and of ours what the
 /// forge's issues don't show again: images, creates begun, accounts,
 /// people, and what was hidden, moved away or kept apart. The next run
-/// lists every issue for the rest.
+/// lists every issue for the rest (`relist`, also with `incremental`):
+/// their snapshots of links and reactions miss what ours wrote, which no
+/// listing of changes shows again.
 fn combined(arena: Allocator, ours: State, theirs: State) Allocator.Error!State {
     var s = theirs;
     s.cursor = @min(ours.cursor, theirs.cursor);
-    s.listed = 0;
+    s.listed = if (ours.listed == 0 or theirs.listed == 0) 0 else @min(ours.listed, theirs.listed);
     s.full = 0;
+    s.relist = true;
     s.no_duplicate = ours.no_duplicate or theirs.no_duplicate;
     if (s.account == null) s.account = ours.account;
     if (ours.account) |a| if (!s.trusts(a)) try s.trusted.append(arena, a);
@@ -1107,7 +1123,8 @@ fn setRef(comptime B: type, backend: *B, name: []const u8, old: ?Oid, new: Oid) 
 }
 
 /// Where `fetchAside` puts the remote's states.
-fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
+/// Where the remote's states are fetched to.
+pub fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
     const sync = @import("../engine/sync.zig");
     const named = contract_b.isValidRemoteName(remote);
     const key = if (named) remote else try sync.remoteKey(arena, remote);
@@ -1115,17 +1132,32 @@ fn asidePrefix(arena: Allocator, remote: []const u8) ![]const u8 {
 }
 
 fn fetchAside(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) ![]const u8 {
+    try backend.fetch(arena, remote, &.{try fetchSpec(arena, remote)}, .{ .prune = true });
+    return asidePrefix(arena, remote);
+}
+
+/// The refspec that fetches the remote's states aside: for a fetch that
+/// brings them with the issues (`fetchStates`' `fetched`).
+pub fn fetchSpec(arena: Allocator, remote: []const u8) ![]const u8 {
     const aside = try asidePrefix(arena, remote);
-    const spec = try std.fmt.allocPrint(arena, "+{s}*:{s}*", .{ ref_prefix, aside });
-    try backend.fetch(arena, remote, &.{spec}, .{ .prune = true });
-    return aside;
+    return std.fmt.allocPrint(arena, "+{s}*:{s}*", .{ ref_prefix, aside });
 }
 
 /// The remote's mirror states, before a run and after its issues are
 /// merged: fetched aside, and taken where they are ahead of ours. Where
-/// another host ran meanwhile, both are brought `together`.
-pub fn fetchStates(comptime B: type, arena: Allocator, backend: *B, remote: []const u8) !usize {
-    const aside = try fetchAside(B, arena, backend, remote);
+/// another host ran meanwhile, both are brought `together`. `fetched`:
+/// the issues' fetch brought them aside already (`fetchSpec`).
+pub fn fetchStates(
+    comptime B: type,
+    arena: Allocator,
+    backend: *B,
+    remote: []const u8,
+    fetched: bool,
+) !usize {
+    const aside = if (fetched)
+        try asidePrefix(arena, remote)
+    else
+        try fetchAside(B, arena, backend, remote);
     var taken: usize = 0;
     for (try backend.listRefs(arena, aside)) |e| {
         const local = try std.fmt.allocPrint(arena, "{s}{s}", .{ ref_prefix, e.name[aside.len..] });
@@ -1155,10 +1187,15 @@ pub fn pushStates(
     names: []const []const u8,
 ) ![]const []const u8 {
     var specs: std.ArrayList([]const u8) = .empty;
+    const seen = try asidePrefix(arena, remote);
     for (names) |n| {
         // A mirror whose first run hasn't got far has no state yet.
         const ref = try std.fmt.allocPrint(arena, "{s}{s}", .{ ref_prefix, n });
-        if (try backend.resolveRef(ref) == null) continue;
+        const ours = (try backend.resolveRef(ref)) orelse continue;
+        // As the remote had it when fetched: nothing to push (a push
+        // costs a connection, and runs the hooks).
+        const at = try std.fmt.allocPrint(arena, "{s}{s}", .{ seen, n });
+        if (try backend.resolveRef(at)) |t| if (t.eql(ours)) continue;
         try specs.append(arena, try std.fmt.allocPrint(arena, "{s}:{s}", .{ ref, ref }));
     }
     var tries: usize = 1;
@@ -1195,6 +1232,7 @@ test "state: round trip" {
     s.last_run = 99;
     s.listed = 98;
     s.full = 50;
+    s.relist = true;
     try s.gone.append(a, 7);
     s.account = .{ .login = "mirror-bot", .id = 900 };
     try s.addPending(a, .{
@@ -1261,6 +1299,7 @@ test "state: round trip" {
     try testing.expect(back.loginOf("ada@old.example") == null);
     try testing.expectEqual(@as(i64, 98), back.listed);
     try testing.expectEqual(@as(i64, 50), back.full);
+    try testing.expect(back.relist);
     const plain = back.find("8a1c0000-0000-4000-8000-000000000003").?;
     try testing.expectEqual(@as(?u64, null), plain.id);
     try testing.expectEqual(@as(usize, 1), back.pending.items.len);
@@ -1385,7 +1424,10 @@ test "combined: theirs, and of ours what no listing shows again" {
     try testing.expect(s.isApart(3, done) and !s.proposed(done) and s.proposed(begun));
     // The next run lists every issue.
     try testing.expectEqual(@as(i64, 5), s.cursor);
-    try testing.expectEqual(@as(i64, 0), s.listed + s.full);
+    // Or since the earlier listing, for a run that only lists what changed.
+    try testing.expectEqual(@as(i64, 0), s.full);
+    try testing.expect(s.relist);
+    try testing.expectEqual(@as(i64, 9), s.listed);
 }
 
 test "store: save, load, compare-and-swap" {

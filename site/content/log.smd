@@ -16,6 +16,23 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.10.1]($section.id('v0.10.1').data('date','2026-12-31'))
+
+- **A sync with nothing to do in under a second:** when a mirror's
+  repository is the git remote's own (a Forgejo instance that is also
+  `origin`), its API says whether anything moved, and there is no fetch.
+  398 issues: 0.6 s for `git issue sync --no-mirror`, 0.7 s with the
+  mirror, instead of 5 s.
+- **A pre-push hook:** the
+  [Syncing guide]($link.page('docs/guides/sync').ref('pre-push-hook'))
+  sets one up with hk and mise.
+- **`git issue sync --incremental`:** what changed on the forges, also
+  when the daily listing of every issue is due, for runs every few
+  minutes while a scheduled one lists them all.
+- **A listing of every issue, eight times faster:** reads go eight at once,
+  a timeline only once the issue changed there, comments only where
+  there are some. 398 issues: 35 s instead of 277 s.
+
 # [v0.10.0]($section.id('v0.10.0').data('date','2026-12-30'))
 
 - **One refused item no longer fails every sync:** what a forge refuses

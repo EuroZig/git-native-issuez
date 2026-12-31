@@ -8,6 +8,70 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-31
+
+`git issue sync` with nothing to do takes well under a second, fit for a
+pre-push hook: when a mirror's repository is the git remote's own, its
+forge's API says whether anything moved, and there is no fetch. A
+listing of every issue is eight times faster, and the Syncing guide
+shows a pre-push hook with hk.
+
+### Added
+
+- `git issue sync --incremental`: only what changed on the forges, also
+  when the daily listing of every issue is due, for frequent runs (cron)
+  while a scheduled one lists them all. A listing of every issue a run
+  asked for (a copy gone there, two hosts' states combined) comes all
+  the same. Where no mirror runs, and with `--no-mirror`, it changes
+  nothing.
+- The Syncing guide: a pre-push hook with [hk](https://hk.jdx.dev) and
+  mise, `git issue sync --no-mirror`, and the mirror from CI or cron with
+  a bot's token.
+
+### Changed
+
+- A listing of every issue (`--full`, and once a day) reads eight issues'
+  comments, timelines, reactions and links at once over HTTP, an issue's
+  timeline only once it changed there, its comments only when the
+  listing counts some, and the listing's pages at once where the forge
+  says how many (Forgejo's and Gitea's `X-Total-Count`): 398 issues on a
+  Forgejo instance took 35 s instead of 277 s. Library: `Rest.prefetch`,
+  `Http.getMany`.
+- `git issue sync` with nothing to do takes under a second, fit for a
+  pre-push hook: 0.5 to 0.8 s for 398 issues mirrored to a Forgejo
+  instance that is also `origin`, instead of 5.3 s (9.4 s before the
+  fetch and push fixes below).
+  - When a mirror's repository is the git remote's own, its API says
+    whether the remote's refs moved (`git/refs`, `git/matching-refs`),
+    over the connection the mirror uses anyway, in one round with the
+    run's first reads: unmoved, no fetch. A fetch costs most of a second
+    on such an instance, whose `git-upload-pack` is slow to start, over
+    SSH or HTTPS alike.
+  - The mirror states come with the issues' fetch, not in one of their
+    own, and are pushed only when they differ from the remote's.
+  - The fetch leaves submodules alone: in a repository with one, each
+    sync fetched it too, over a connection of its own.
+  - It sends nothing as you, and so reads no token and asks the forge
+    nothing, when every issue is as the remote has it. Before, it asked
+    the forge who you are and read a record per issue (398 `git
+    rev-parse`), and said "not posting to … as you" every time.
+  - The forge's account and repository are read once a run, not once per
+    phase, and the lookup of issues a lost create may have made only
+    when an issue has no copy there yet.
+  - The CLI reads git's config and refs once per command, and again only
+    after its own writes (`OpenOptions.cache_reads`), and loads the
+    issues once while they stay as they are: a sync ran some 70 git
+    commands, at about 7 ms each, now 24. It keeps the commits and trees
+    it read, so each step's load of every issue reads git once.
+  - `--no-mirror`, and a sync that runs no mirror, asks a trusted mirror
+    of the remote's repository whether its issue refs moved, as one that
+    runs it does: 0.5 to 0.6 s instead of 1.1 s, the fetch it skips.
+  - The mirror asks for git-lfs only when an image is to come in or go
+    out, relinks only texts with an image here, and finds `#n` in an
+    index, not by a look at every issue: a run's own work with nothing
+    to do went from about 350 ms to 100 ms for 398 issues, and the
+    merge reads the issues while the forge answers.
+
 ## [0.10.0] - 2026-12-30
 
 A sync no longer fails every run because of one thing a forge refuses

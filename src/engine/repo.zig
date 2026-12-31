@@ -1112,8 +1112,24 @@ pub fn Repo(comptime B: type) type {
             try self.checkLimits();
             const all = try self.refs(arena);
             if (all.len > self.limits.max_issues) return error.TooManyIssues;
+            // Loaded already, and nothing moved since: a copy (callers set
+            // fields of their own). `arena` keys it: the issues live there.
+            const memo = comptime @hasDecl(B, "readGeneration");
+            const generation = if (memo) self.backend.readGeneration() else null;
+            if (generation != null) if (self.backend.memoGet()) |m| {
+                if (m.key == @intFromPtr(arena.ptr) and m.len == all.len) {
+                    const kept: [*]const Issue = @ptrCast(@alignCast(m.ptr));
+                    return arena.dupe(Issue, kept[0..m.len]);
+                }
+            };
             const issues = try arena.alloc(Issue, all.len);
             for (all, issues) |r, *i| i.* = try self.load(arena, r);
+            if (generation) |g| try self.backend.memoPut(.{
+                .generation = g,
+                .key = @intFromPtr(arena.ptr),
+                .ptr = (try arena.dupe(Issue, issues)).ptr,
+                .len = issues.len,
+            });
             return issues;
         }
 

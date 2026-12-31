@@ -249,13 +249,20 @@ pub const Resolution = enum {
 };
 
 pub const MergeOptions = struct {
+    /// False merges what `refs/remotes/<remote>/` has (`--no-fetch`).
     fetch: bool = true,
+    /// With `fetch`: `seen/` already has what the remote has (its forge's
+    /// API said so), so no fetch, and the merge reads `seen/` as after one.
+    seen_current: bool = false,
     /// Report only, change nothing.
     check: bool = false,
     progress: ?Progress = null,
     /// Issues that diverged from or are unrelated to the remote's copy
     /// are asked about first: see `Delivery`.
     delivery: ?DeliveryCheck = null,
+    /// More refspecs for the same fetch (the mirror states): one
+    /// connection to the remote, not one each.
+    also_fetch: []const []const u8 = &.{},
 };
 
 pub const MergeReport = struct {
@@ -385,11 +392,14 @@ pub fn Sync(comptime B: type) type {
             const self, const remote = try self_in.at(arena, remote_in);
             var options = options_in;
             // A URL has no staging refs of the user's own fetch to read.
-            if (self.target != null) options.fetch = true;
-            if (options.fetch) {
+            if (self.target != null) {
+                options.fetch = true;
+                options.seen_current = false;
+            }
+            if (options.fetch and !options.seen_current) {
                 try self.ensureRemote(arena, remote);
                 Progress.report(options.progress, .fetching);
-                try self.fetchSeen(arena, remote);
+                try self.fetchSeen(arena, remote, options.also_fetch);
             }
             Progress.report(options.progress, .merging);
             // Before the records are read: applying a tombstone drops
@@ -1733,7 +1743,7 @@ pub fn Sync(comptime B: type) type {
             remote: []const u8,
             fetch: bool,
         ) Error!PushView {
-            if (fetch) try self.fetchSeen(arena, remote);
+            if (fetch) try self.fetchSeen(arena, remote, &.{});
             var view = try self.readView(arena, remote);
             // One transaction for all records, not a git call per issue.
             var ops: std.ArrayList(contract.RefUpdate) = .empty;
@@ -1777,14 +1787,20 @@ pub fn Sync(comptime B: type) type {
 
         /// Brings `seen/` in line with the remote: refs it no longer has
         /// go, and only changed refs are written.
-        fn fetchSeen(self: Self, arena: Allocator, remote: []const u8) Error!void {
-            var specs: [fetched_namespaces.len][]const u8 = undefined;
-            for (fetched_namespaces, &specs) |ns, *spec| spec.* = try std.fmt.allocPrint(
+        fn fetchSeen(
+            self: Self,
+            arena: Allocator,
+            remote: []const u8,
+            also: []const []const u8,
+        ) Error!void {
+            var specs: std.ArrayList([]const u8) = .empty;
+            for (fetched_namespaces) |ns| try specs.append(arena, try std.fmt.allocPrint(
                 arena,
                 "+{s}*:{s}*",
                 .{ ns.refPrefix(), try recordRef(arena, remote, .seen, ns, "") },
-            );
-            try self.b().fetch(arena, self.where(remote), &specs, .{ .prune = true });
+            ));
+            try specs.appendSlice(arena, also);
+            try self.b().fetch(arena, self.where(remote), specs.items, .{ .prune = true });
         }
 
         /// The refs under `prefix`, by the rest of their name.

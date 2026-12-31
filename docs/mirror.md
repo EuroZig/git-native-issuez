@@ -234,7 +234,26 @@ nothing to do reads one page of each forge's issues instead of one per
 100. Some changes there don't move an issue's update time: deletes,
 transfers, reactions, and on some forges comment edits and sub-issue
 links. They come in with a listing of every issue, which a run does once
-a day (the state's `full` time), or now with `--full`.
+a day (the state's `full` time), or now with `--full`. `--incremental`
+leaves it to another run: a pre-push hook's sync then lists only what
+changed, while a scheduled one in CI lists every issue (a mirror's first
+run lists them all the same). After two hosts ran at once, such a run
+lists what changed since the earlier of their two listings.
+
+A sync whose git remote is one mirror's own repository (a Forgejo
+instance that is also `origin`) asks that forge's API whether the
+remote's issue refs and mirror states moved, together with the run's
+first reads, and fetches only when they did: a sync with nothing to do
+takes under a second. `--no-mirror`, or a sync that runs no mirror, asks
+a trusted one the same about the issue refs alone, and runs nothing on
+the forge. Over `gh` or `gt`, without a token the forge takes, or with
+any other remote, it fetches as before.
+
+A listing of every issue reads each one's comments (when the listing
+counts some), reactions and links (Forgejo has no counts of them to skip
+by), and its timeline once it changed there: over HTTP, eight of these
+reads go at once, and the listing's pages where the forge says how many,
+so a few hundred issues take about half a minute instead of several.
 
 ### Who wins
 
@@ -615,7 +634,7 @@ jobs:
           (github.event_name == 'issue_comment' && !github.event.issue.pull_request)
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.10.0'
+          version: '0.10.1'
           mode: issue
           issue: ${{ github.event.issue.html_url }}
 
@@ -627,7 +646,7 @@ jobs:
         if: github.event_name == 'repository_dispatch'
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.10.0'
+          version: '0.10.1'
           mode: issue
           issue: ${{ github.event.client_payload.issue }}
 
@@ -636,7 +655,7 @@ jobs:
         if: github.event.schedule == '17 * * * *'
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.10.0'
+          version: '0.10.1'
           mode: incremental
 
       # Deletes, transfers and reactions don't move an issue's update time.
@@ -645,7 +664,7 @@ jobs:
         if: github.event.schedule == '41 3 * * *'
         uses: EuroZig/issuez-sync@v1.3.0
         with:
-          version: '0.10.0'
+          version: '0.10.1'
           mode: full
 
       # Every input, with what it does; the values left as they are are
@@ -657,7 +676,7 @@ jobs:
         with:
           # git-native-issuez to run: latest, a release, or HEAD (main,
           # built with Zig and cached by commit).
-          version: '0.10.0'
+          version: '0.10.1'
           # With version HEAD: the branch to build, e.g. a pull request's.
           ref: main
           # incremental, full or issue; no default, each step says.
@@ -709,7 +728,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.10.0`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.10.1`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |

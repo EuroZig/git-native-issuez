@@ -45,6 +45,9 @@ tmp_dir: ?[]u8 = null,
 git_lfs_dir: ?[]u8 = null,
 /// See `OpenOptions.no_terminal`.
 no_terminal: bool = false,
+/// See `OpenOptions.cache_reads`.
+cache_reads: bool = false,
+read_cache: ?*ReadCache = null,
 /// Whether `git lfs version` runs, checked once.
 git_lfs: ?bool = null,
 /// stderr of the last failed command, for error messages.
@@ -101,6 +104,11 @@ pub const OpenOptions = struct {
     /// terminal or read from it: for a program that owns the terminal,
     /// like a TUI. On Windows git gets no console.
     no_terminal: bool = false,
+    /// A short-lived command: the config and the ref list are read once,
+    /// and again only after this backend changed them (each git call
+    /// costs a few milliseconds; a sync makes dozens). Not for a program
+    /// that runs long and must see what others change (a TUI, a server).
+    cache_reads: bool = false,
 };
 
 /// The longest a call may take, start to finish, before git is stopped and
@@ -149,6 +157,7 @@ pub fn open(io: Io, gpa: Allocator, options: OpenOptions) Error!GitProcess {
         .timeouts = options.timeouts,
         .cancel = options.cancel,
         .no_terminal = options.no_terminal,
+        .cache_reads = options.cache_reads,
         .cat_file = null,
         .last_stderr = undefined,
         .last_stderr_len = 0,
@@ -369,6 +378,12 @@ fn copyPreviewRefs(
 }
 
 pub fn close(gp: *GitProcess) void {
+    if (gp.read_cache) |c| {
+        c.config_arena.deinit();
+        c.refs_arena.deinit();
+        c.objects_arena.deinit();
+        gp.gpa.destroy(c);
+    }
     if (gp.cat_file) |cf| cf.deinit(gp.io, gp.gpa);
     for (gp.hash_objects) |h| if (h) |ho| ho.deinit(gp.io, gp.gpa);
     if (gp.common_dir) |d| gp.gpa.free(d);
@@ -404,14 +419,25 @@ pub fn objectFormat(gp: *const GitProcess) ObjectFormat {
 
 pub fn readObject(gp: *GitProcess, arena: Allocator, oid: Oid) Error!?contract.Object {
     assert(oid.object_format == gp.format);
+    const cache = try gp.readCache();
+    if (cache) |c| if (c.objects.get(oid.bytes)) |o| {
+        return .{ .kind = o.kind, .data = try arena.dupe(u8, o.data) };
+    };
     const cf = try gp.catFile();
     cf.reader.cancel = gp.cancel;
-    return cf.read(arena, oid, gp.deadline(gp.timeouts.request)) catch |err| {
+    const found = cf.read(arena, oid, gp.deadline(gp.timeouts.request)) catch |err| {
         // A broken session can't be reused. The next read starts a new one.
         cf.deinit(gp.io, gp.gpa);
         gp.cat_file = null;
         return err;
     };
+    // An object never changes: commits and trees (an issue's history, read
+    // again by each step of a command) are kept, blobs aren't (attachments).
+    if (cache) |c| if (found) |o| if (o.kind == .commit or o.kind == .tree) {
+        const a = c.objects_arena.allocator();
+        try c.objects.put(a, oid.bytes, .{ .kind = o.kind, .data = try a.dupe(u8, o.data) });
+    };
+    return found;
 }
 
 /// git writes the object, so its permissions, fsync and checks apply. The
@@ -536,8 +562,98 @@ fn revParseRef(gp: *GitProcess, name: []const u8) Error!?Oid {
         error.GitFailed;
 }
 
+/// `OpenOptions.cache_reads`' copies, each in an arena of its own that a
+/// change empties; callers get copies.
+const ReadCache = struct {
+    config_arena: std.heap.ArenaAllocator,
+    refs_arena: std.heap.ArenaAllocator,
+    /// Commits and trees read, by their ID: no change makes them stale.
+    objects_arena: std.heap.ArenaAllocator,
+    objects: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, contract.Object) = .empty,
+    config: ?[]const ConfigEntry = null,
+    refs: ?[]const contract.RefEntry = null,
+    /// `identity`'s, with the time it was read at (in `config_arena`).
+    identity: ?contract.Identity = null,
+    /// Moves on with each change this backend makes (`readGeneration`).
+    generation: u64 = 0,
+    memo: ?Memo = null,
+};
+
+/// A caller's result over what was read, kept while nothing changed: the
+/// issues `Repo.loadAll` loaded, in the arena `key` names.
+pub const Memo = struct { generation: u64, key: usize, ptr: *const anyopaque, len: usize };
+
+/// With `cache_reads`: a number that changes whenever the refs or the
+/// config may have; null without it.
+pub fn readGeneration(gp: *const GitProcess) ?u64 {
+    if (!gp.cache_reads) return null;
+    const c = gp.read_cache orelse return 0;
+    return c.generation;
+}
+
+pub fn memoGet(gp: *const GitProcess) ?Memo {
+    const c = gp.read_cache orelse return null;
+    const m = c.memo orelse return null;
+    return if (m.generation == c.generation) m else null;
+}
+
+pub fn memoPut(gp: *GitProcess, m: Memo) Error!void {
+    const c = (try gp.readCache()) orelse return;
+    if (m.generation == c.generation) c.memo = m;
+}
+
+fn readCache(gp: *GitProcess) Error!?*ReadCache {
+    if (!gp.cache_reads) return null;
+    if (gp.read_cache == null) {
+        const c = try gp.gpa.create(ReadCache);
+        c.* = .{
+            .config_arena = .init(gp.gpa),
+            .refs_arena = .init(gp.gpa),
+            .objects_arena = .init(gp.gpa),
+        };
+        gp.read_cache = c;
+    }
+    return gp.read_cache;
+}
+
+fn dropRefs(gp: *GitProcess) void {
+    const c = gp.read_cache orelse return;
+    c.generation += 1;
+    c.memo = null;
+    c.refs = null;
+    _ = c.refs_arena.reset(.retain_capacity);
+}
+
+fn dropConfig(gp: *GitProcess) void {
+    const c = gp.read_cache orelse return;
+    c.generation += 1;
+    c.memo = null;
+    c.config = null;
+    c.identity = null;
+    _ = c.config_arena.reset(.retain_capacity);
+}
+
+/// for-each-ref's literal pattern: the ref itself, or those under it.
+fn refMatches(name: []const u8, pattern: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, pattern)) return false;
+    return name.len == pattern.len or pattern[pattern.len - 1] == '/' or name[pattern.len] == '/';
+}
+
 pub fn listRefs(gp: *GitProcess, arena: Allocator, prefix: []const u8) Error![]contract.RefEntry {
     assert(std.mem.startsWith(u8, prefix, "refs/"));
+    const glob = std.mem.findAny(u8, prefix, "*?[") != null;
+    if (!glob) if (try gp.readCache()) |c| {
+        if (c.refs == null) c.refs = try gp.listRefsRun(c.refs_arena.allocator(), "refs/");
+        var out: std.ArrayList(contract.RefEntry) = .empty;
+        for (c.refs.?) |e| if (refMatches(e.name, prefix)) {
+            try out.append(arena, .{ .name = try arena.dupe(u8, e.name), .oid = e.oid });
+        };
+        return out.toOwnedSlice(arena);
+    };
+    return gp.listRefsRun(arena, prefix);
+}
+
+fn listRefsRun(gp: *GitProcess, arena: Allocator, prefix: []const u8) Error![]contract.RefEntry {
     const out = try gp.runOk(arena, &.{
         "git",                               "for-each-ref",
         "--format=%(objectname) %(refname)", "--sort=refname",
@@ -558,6 +674,7 @@ pub fn updateRefs(
     updates: []const contract.RefUpdate,
 ) (Error || error{RefConflict})!void {
     assert(updates.len > 0);
+    defer gp.dropRefs();
     // Never cancelled halfway: a transaction killed mid-commit leaves the
     // caller unable to tell whether it landed. It's local and quick.
     const cancel = gp.cancel;
@@ -655,7 +772,32 @@ pub fn mergeBases(gp: *GitProcess, arena: Allocator, a: Oid, b: Oid) Error![]Oid
     return bases.toOwnedSlice(arena);
 }
 
+/// `key` as `git config --list` prints it: section and name lowercase,
+/// a subsection as it is.
+fn listedKey(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+    const out = try arena.dupe(u8, key);
+    const first = std.mem.findScalar(u8, out, '.') orelse out.len;
+    const last = std.mem.findScalarLast(u8, out, '.') orelse 0;
+    for (out[0..first]) |*ch| ch.* = std.ascii.toLower(ch.*);
+    for (out[last..]) |*ch| ch.* = std.ascii.toLower(ch.*);
+    return out;
+}
+
+fn cachedConfig(gp: *GitProcess) Error!?[]const ConfigEntry {
+    const c = (try gp.readCache()) orelse return null;
+    if (c.config == null) c.config = try gp.configListRun(c.config_arena.allocator());
+    return c.config;
+}
+
 pub fn configGet(gp: *GitProcess, arena: Allocator, key: []const u8) Error!?[]const u8 {
+    if (try gp.cachedConfig()) |entries| {
+        const want = try listedKey(arena, key);
+        var found: ?[]const u8 = null;
+        for (entries) |e| if (std.mem.eql(u8, e.key, want)) {
+            found = e.value;
+        };
+        return if (found) |v| try arena.dupe(u8, v) else null;
+    }
     const result = try gp.run(arena, &.{ "git", "config", "--get", "--", key }, null);
     if (!result.ok()) {
         if (result.exitCode() == 1) return null;
@@ -666,6 +808,14 @@ pub fn configGet(gp: *GitProcess, arena: Allocator, key: []const u8) Error!?[]co
 }
 
 pub fn configGetAll(gp: *GitProcess, arena: Allocator, key: []const u8) Error![]const []const u8 {
+    if (try gp.cachedConfig()) |entries| {
+        const want = try listedKey(arena, key);
+        var out: std.ArrayList([]const u8) = .empty;
+        for (entries) |e| if (std.mem.eql(u8, e.key, want)) {
+            try out.append(arena, try arena.dupe(u8, e.value));
+        };
+        return out.items;
+    }
     const result = try gp.run(arena, &.{ "git", "config", "--get-all", "--", key }, null);
     if (!result.ok()) {
         if (result.exitCode() == 1) return &.{};
@@ -676,6 +826,7 @@ pub fn configGetAll(gp: *GitProcess, arena: Allocator, key: []const u8) Error![]
 }
 
 pub fn configAdd(gp: *GitProcess, key: []const u8, value: []const u8) Error!void {
+    defer gp.dropConfig();
     var arena_state: std.heap.ArenaAllocator = .init(gp.gpa);
     defer arena_state.deinit();
     _ = try gp.runOk(
@@ -687,6 +838,7 @@ pub fn configAdd(gp: *GitProcess, key: []const u8, value: []const u8) Error!void
 
 /// Removes every value of `key` equal to `value`.
 pub fn configUnsetValue(gp: *GitProcess, key: []const u8, value: []const u8) Error!void {
+    defer gp.dropConfig();
     var arena_state: std.heap.ArenaAllocator = .init(gp.gpa);
     defer arena_state.deinit();
     const result = try gp.run(
@@ -749,6 +901,17 @@ pub fn writeRepoFile(
 /// them (section and name lowercase): the contract's optional
 /// `configList`, which reads the settings in one git call.
 pub fn configList(gp: *GitProcess, arena: Allocator) Error![]const ConfigEntry {
+    const entries = (try gp.cachedConfig()) orelse return gp.configListRun(arena);
+    // Copies: a change empties the cache's arena.
+    const out = try arena.alloc(ConfigEntry, entries.len);
+    for (entries, out) |e, *o| o.* = .{
+        .key = try arena.dupe(u8, e.key),
+        .value = try arena.dupe(u8, e.value),
+    };
+    return out;
+}
+
+fn configListRun(gp: *GitProcess, arena: Allocator) Error![]const ConfigEntry {
     const out = try gp.runOk(arena, &.{ "git", "config", "--list", "-z" }, null);
     var entries: std.ArrayList(ConfigEntry) = .empty;
     var it = std.mem.tokenizeScalar(u8, out, 0);
@@ -780,8 +943,14 @@ pub fn fetch(
     options: contract.FetchOptions,
 ) (Error || error{FetchFailed})!void {
     assert(contract.isValidRemoteTarget(remote));
+    defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ "git", "fetch", "--no-tags", "--no-write-fetch-head" });
+    // Issue refs only: no submodule's fetch (a connection each), no
+    // maintenance after.
+    try argv.appendSlice(arena, &.{
+        "git",                   "fetch",                   "--no-tags",
+        "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-maintenance",
+    });
     if (options.prune) try argv.append(arena, "--prune");
     try argv.appendSlice(arena, &.{ "--refmap=", "--quiet", "--", remote });
     try argv.appendSlice(arena, refspecs);
@@ -803,6 +972,7 @@ pub fn push(
 ) (Error || error{PushFailed})!contract.PushResult {
     assert(contract.isValidRemoteTarget(remote));
     assert(refspecs.len > 0);
+    defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
     // Hooks run like for any push, so the user's pre-push policies apply.
     // git-lfs's would refuse derived refs whose history points at objects
@@ -810,7 +980,7 @@ pub fn push(
     // what is needed itself, before the refs.
     try gp.env.put("GIT_LFS_SKIP_PUSH", "1");
     defer _ = gp.env.swapRemove("GIT_LFS_SKIP_PUSH");
-    try argv.appendSlice(arena, &.{ "git", "push", "--porcelain" });
+    try argv.appendSlice(arena, &.{ "git", "push", "--porcelain", "--recurse-submodules=no" });
     if (options.atomic) try argv.append(arena, "--atomic");
     try argv.appendSlice(arena, &.{ "--", remote });
     try argv.appendSlice(arena, refspecs);
@@ -837,10 +1007,13 @@ pub fn pushLeased(
 ) (Error || error{PushFailed})!contract.PushResult {
     assert(contract.isValidRemoteTarget(remote));
     assert(updates.len > 0);
+    defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
     try gp.env.put("GIT_LFS_SKIP_PUSH", "1");
     defer _ = gp.env.swapRemove("GIT_LFS_SKIP_PUSH");
-    try argv.appendSlice(arena, &.{ "git", "push", "--porcelain", "--atomic" });
+    try argv.appendSlice(arena, &.{
+        "git", "push", "--porcelain", "--recurse-submodules=no", "--atomic",
+    });
     for (updates) |u| {
         assert(contract.isValidRefName(u.dst));
         const hex = if (u.expect) |e| e.hex() else null;
@@ -931,6 +1104,8 @@ pub fn identity(
     gp: *GitProcess,
     arena: Allocator,
 ) (Error || error{IdentityUnknown})!contract.Identity {
+    const cache = try gp.readCache();
+    if (cache) |c| if (c.identity) |id| return gp.atNow(arena, id);
     // Like upstream, insist on a configured identity. Without useConfigOnly
     // git makes one up from the login and hostname, and that would end up
     // in the issue history. (`git var -l` ignores it, so two calls.)
@@ -939,10 +1114,38 @@ pub fn identity(
         &.{ "git", "-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT" },
         &.{ "git", "-c", "user.useConfigOnly=true", "var", "GIT_COMMITTER_IDENT" },
     );
-    return .{
+    const id: contract.Identity = .{
         .author = try gp.ident(both[0]),
         .committer = try gp.ident(both[1]),
     };
+    if (cache) |c| {
+        const a = c.config_arena.allocator();
+        var kept = id;
+        kept.author.name = try a.dupe(u8, id.author.name);
+        kept.author.email = try a.dupe(u8, id.author.email);
+        kept.committer.name = try a.dupe(u8, id.committer.name);
+        kept.committer.email = try a.dupe(u8, id.committer.email);
+        c.identity = kept;
+    }
+    return id;
+}
+
+/// A kept identity as git would say it now: the clock's time, unless the
+/// environment fixes it (`GIT_AUTHOR_DATE`, `GIT_COMMITTER_DATE`).
+fn atNow(
+    gp: *GitProcess,
+    arena: Allocator,
+    id: contract.Identity,
+) Allocator.Error!contract.Identity {
+    var out = id;
+    out.author.name = try arena.dupe(u8, id.author.name);
+    out.author.email = try arena.dupe(u8, id.author.email);
+    out.committer.name = try arena.dupe(u8, id.committer.name);
+    out.committer.email = try arena.dupe(u8, id.committer.email);
+    const now: i64 = @intCast(@divFloor(Io.Clock.real.now(gp.io).nanoseconds, std.time.ns_per_s));
+    if (gp.env.get("GIT_AUTHOR_DATE") == null) out.author.time = now;
+    if (gp.env.get("GIT_COMMITTER_DATE") == null) out.committer.time = now;
+    return out;
 }
 
 fn ident(gp: *GitProcess, result: RunResult) (Error || error{IdentityUnknown})!Signature {

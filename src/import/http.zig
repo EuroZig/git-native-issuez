@@ -66,6 +66,8 @@ pub const Http = struct {
     timed_out: bool = false,
     problem_buf: [512]u8 = undefined,
     problem_len: usize = 0,
+    /// `getMany`'s reads fail at once.
+    problem_lock: Io.Mutex = .init,
 
     pub fn init(
         io: Io,
@@ -116,6 +118,8 @@ pub const Http = struct {
     }
 
     fn fail(self: *Http, err: Error, comptime fmt: []const u8, args: anytype) Error {
+        self.problem_lock.lockUncancelable(self.io);
+        defer self.problem_lock.unlock(self.io);
         const text = std.fmt.bufPrint(&self.problem_buf, fmt, args) catch self.problem_buf[0..];
         self.problem_len = text.len;
         return err;
@@ -139,6 +143,65 @@ pub const Http = struct {
     pub fn get(self: *Http, arena: Allocator, target: []const u8) Error!contract.Response {
         return self.call(arena, .GET, target, null, null);
     }
+
+    /// Reads at once, `concurrency` at a time, each answer (any status)
+    /// in `out` and null where none came: a full listing's thousand reads
+    /// wait for the network once per batch, not once each. Best effort:
+    /// what is null is read again one by one, and so reported.
+    pub fn getMany(
+        self: *Http,
+        arena: Allocator,
+        targets: []const []const u8,
+        out: []?contract.Response,
+    ) void {
+        std.debug.assert(targets.len == out.len);
+        @memset(out, null);
+        var batch: Batch = .{ .self = self, .arena = arena, .targets = targets, .out = out };
+        var workers: [first_round]?Io.Future(void) = @splat(null);
+        // A run's first handful all at once; a listing's thousand by eight.
+        const n = if (targets.len <= first_round) targets.len else concurrency;
+        for (workers[0..n]) |*w| {
+            w.* = self.io.concurrent(Batch.work, .{&batch}) catch break;
+        }
+        for (&workers) |*w| if (w.*) |*f| f.await(self.io);
+        // What failed here is read again, and says so then.
+        self.problem_len = 0;
+    }
+
+    /// Reads `getMany` has going at once.
+    pub const concurrency = 8;
+    /// Up to this many go at once, all of them.
+    const first_round = 10;
+
+    const Batch = struct {
+        self: *Http,
+        arena: Allocator,
+        targets: []const []const u8,
+        out: []?contract.Response,
+        next: std.atomic.Value(usize) = .init(0),
+
+        fn work(b: *Batch) void {
+            while (true) {
+                const i = b.next.fetchAdd(1, .monotonic);
+                if (i >= b.targets.len or b.self.canceled()) return;
+                b.out[i] = b.read(b.targets[i]) catch null;
+            }
+        }
+
+        fn read(b: *Batch, target: []const u8) Error!contract.Response {
+            const url = try b.self.urlOf(b.arena, target);
+            var timed_out = false;
+            const raw = try b.self.guardedFor(b.arena, .{
+                .method = .GET,
+                .url = url,
+                .max = max_body_bytes,
+            }, &timed_out);
+            if (retryWait(raw) != null) return error.Network; // one by one, retried
+            var r = head_mod.parse(raw.head) orelse return error.BadResponse;
+            r.body = raw.body;
+            return r;
+        }
+    };
 
     /// A write, with a JSON body.
     pub fn send(
@@ -275,8 +338,12 @@ pub const Http = struct {
     /// own while this waits. Where the Io can't run it so, it runs here,
     /// without either.
     fn guarded(self: *Http, arena: Allocator, req: Req) Error!Raw {
+        return self.guardedFor(arena, req, &self.timed_out);
+    }
+
+    fn guardedFor(self: *Http, arena: Allocator, req: Req, timed_out: *bool) Error!Raw {
         const io = self.io;
-        self.timed_out = false;
+        timed_out.* = false;
         if (self.canceled()) return error.Canceled;
         var done: Io.Event = .unset;
         var future = io.concurrent(work, .{ self, arena, req, &done }) catch
@@ -306,7 +373,7 @@ pub const Http = struct {
             }
             if (by.durationFromNow(io).raw.nanoseconds <= 0) {
                 discard(future.cancel(io));
-                self.timed_out = true;
+                timed_out.* = true;
                 return self.fail(error.Network, "{s} took over {d} s and was stopped", .{
                     req.url, self.options.timeout.toSeconds(),
                 });
@@ -628,6 +695,7 @@ pub const TestServer = struct {
         authorization: ?[]const u8,
         user_agent: ?[]const u8,
         accept: ?[]const u8,
+        accept_encoding: ?[]const u8 = null,
         content_type: ?[]const u8,
         body: []const u8,
     };
@@ -709,6 +777,7 @@ pub const TestServer = struct {
                 if (std.ascii.eqlIgnoreCase(h.name, "authorization")) seen.authorization = v;
                 if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) seen.user_agent = v;
                 if (std.ascii.eqlIgnoreCase(h.name, "accept")) seen.accept = v;
+                if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) seen.accept_encoding = v;
             }
             for (self.routes) |*r| {
                 const hit = if (r.prefix)
@@ -757,6 +826,14 @@ test "GitHub over HTTP: pages, headers, the token's hosts" {
         .{ .target = "/repositories/1/issues?page=2", .body = "[]" },
         .{ .target = "/users/octocat", .body = "{\"login\":\"octocat\",\"id\":583231," ++
             "\"name\":\"The Octocat\",\"email\":null}" },
+        // `{"login":"gz","id":1}`, gzipped.
+        .{
+            .target = "/users/gz",
+            .body = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\xca\xc9\x4f\xcf\xcc" ++
+                "\x53\xb2\x52\x4a\xaf\x52\xd2\x51\xca\x4c\x51\xb2\x32\xac\x05\x00\x12\x92" ++
+                "\xdf\xca\x15\x00\x00\x00",
+            .headers = &.{.{ .name = "content-encoding", .value = "gzip" }},
+        },
     };
     try server.start(testing.io, testing.allocator, &routes);
     defer server.stop();
@@ -787,14 +864,135 @@ test "GitHub over HTTP: pages, headers, the token's hosts" {
     const u = (try src.user(arena, "octocat")).?;
     try testing.expectEqualStrings("The Octocat", u.name.?);
     try testing.expectError(error.NotFound, src.issue(arena, 99));
+    // Compressed, where the forge does (a listing is a tenth the size).
+    try testing.expectEqualStrings("gz", (try src.user(arena, "gz")).?.login);
 
     const seen = server.seen.items;
-    try testing.expectEqual(@as(usize, 4), seen.len);
+    try testing.expectEqual(@as(usize, 5), seen.len);
+    try testing.expect(std.mem.find(u8, seen[0].accept_encoding.?, "gzip") != null);
     try testing.expectEqualStrings("Bearer tok", seen[0].authorization.?);
     try testing.expect(std.mem.startsWith(u8, seen[0].user_agent.?, "git-issue/"));
     try testing.expectEqualStrings("application/vnd.github+json", seen[0].accept.?);
     try testing.expect(seen[1].authorization == null);
     try testing.expectEqualStrings("Bearer tok", seen[2].authorization.?);
+}
+
+test "prefetch: reads at once, each taken once; a write reads its issue again" {
+    const rest = @import("rest.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deps = "[{\"number\":9,\"repository\":{\"full_name\":\"o/r\"}}]";
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/o/r/issues/1/dependencies?limit=50", .body = deps },
+        .{ .target = "/repos/o/r/issues/2/dependencies?limit=50", .body = deps },
+        .{ .target = "/repos/o/r/issues/3/dependencies?limit=50", .body = deps },
+        .{ .target = "/repos/o/r/issues/1/reactions", .body = "null" },
+        .{ .target = "/repos/o/r/issues/comments/7/reactions", .body = "null" },
+        .{ .method = .POST, .target = "/repos/o/r/issues/3/dependencies", .status = 201 },
+    };
+    var server: TestServer = undefined;
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var t = try Http.init(testing.io, testing.allocator, &env, .{
+        .forge = .forgejo,
+        .host = "git.example.com",
+        .api = try server.origin(arena),
+    });
+    defer t.deinit();
+    const repo = try contract.Repository.parse("forgejo:o/r");
+    var src = rest.Rest(Http).init(&t, repo);
+    defer src.forgetPrefetched();
+    try src.prefetch(arena, &.{
+        .{ .blocked_by = 1 },
+        .{ .blocked_by = 2 },
+        .{ .blocked_by = 3 },
+        .{ .blocked_by = 4 }, // not found: kept, the same answer twice
+        .{ .reactions = .{ .number = 1 } },
+        .{ .reactions = .{ .number = 1, .comment = 7 } },
+    });
+    try testing.expectEqual(@as(usize, 6), server.seen.items.len);
+    for ([_]u64{ 1, 2, 3 }) |n| {
+        try testing.expectEqualSlices(u64, &.{9}, try src.blockedBy(arena, n));
+    }
+    try testing.expectEqual(@as(usize, 0), (try src.reactions(arena, 1, null)).len);
+    try testing.expectEqual(@as(usize, 0), (try src.reactions(arena, 1, 7)).len);
+    try testing.expectEqual(@as(usize, 6), server.seen.items.len);
+    try testing.expectEqual(@as(usize, 0), (try src.blockedBy(arena, 4)).len);
+    try testing.expectEqual(@as(usize, 6), server.seen.items.len);
+    // Taken once: a second read asks the forge.
+    _ = try src.blockedBy(arena, 1);
+    try testing.expectEqual(@as(usize, 7), server.seen.items.len);
+    // A write drops what was read of its issue before it, and only that.
+    try src.prefetch(arena, &.{ .{ .blocked_by = 2 }, .{ .blocked_by = 3 } });
+    try src.link(arena, .{ .kind = .blocked_by, .number = 3, .other = 9 }, true);
+    const before = server.seen.items.len;
+    _ = try src.blockedBy(arena, 2);
+    try testing.expectEqual(before, server.seen.items.len);
+    _ = try src.blockedBy(arena, 3);
+    try testing.expectEqual(before + 1, server.seen.items.len);
+}
+
+test "a listing's pages at once, where the forge counts its issues" {
+    const rest = @import("rest.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const one = "{{\"number\":{d},\"title\":\"t\",\"body\":\"\",\"state\":\"open\"," ++
+        "\"user\":{{\"login\":\"ada\",\"id\":1}},\"comments\":0," ++
+        "\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}";
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/o/r/issues?state=all&type=issues&limit=50" },
+        .{ .target = "/repos/o/r/issues?limit=50&page=2&state=all&type=issues" },
+        .{ .target = "/repos/o/r/issues?limit=50&page=3&state=all&type=issues" },
+    };
+    var server: TestServer = undefined;
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    const origin = try server.origin(arena);
+    const pages = [_][2]u64{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 5 } };
+    for (&routes, pages, 0..) |*r, p, k| {
+        var body: std.ArrayList(u8) = .empty;
+        try body.append(arena, '[');
+        for (p[0]..p[1] + 1) |n| {
+            if (n > p[0]) try body.append(arena, ',');
+            try body.print(arena, one, .{n});
+        }
+        try body.append(arena, ']');
+        r.body = body.items;
+        if (k == 2) continue;
+        const link = try std.fmt.allocPrint(
+            arena,
+            "<{s}/repos/o/r/issues?limit=50&page={d}&state=all&type=issues>; rel=\"next\"",
+            .{ origin, k + 2 },
+        );
+        r.headers = try arena.dupe(http.Header, &.{
+            .{ .name = "Link", .value = link },
+            .{ .name = "X-Total-Count", .value = "5" },
+        });
+    }
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var t = try Http.init(testing.io, testing.allocator, &env, .{
+        .forge = .forgejo,
+        .host = "git.example.com",
+        .api = origin,
+    });
+    defer t.deinit();
+    var src = rest.Rest(Http).init(&t, try contract.Repository.parse("forgejo:o/r"));
+    defer src.forgetPrefetched();
+    // The first page says 5 in pages of 2: the other two are read with it.
+    var page = try src.issues(arena, .{ .state = .all });
+    try testing.expectEqual(@as(usize, 3), server.seen.items.len);
+    var numbers: std.ArrayList(u64) = .empty;
+    while (true) {
+        for (page.issues) |i| try numbers.append(arena, i.number);
+        page = try src.issues(arena, .{ .state = .all, .cursor = page.next orelse break });
+    }
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5 }, numbers.items);
+    try testing.expectEqual(@as(usize, 3), server.seen.items.len);
 }
 
 test "HTTP: retries, limits, timeouts, redirects, downloads, writes" {

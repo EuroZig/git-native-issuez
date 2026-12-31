@@ -28,6 +28,71 @@ the forge as you.
 >to the repository's forge as you instead, and the forge's mirror brings
 >them in: see [Without push access]($link.page('docs/guides/mirror').ref('without-push-access')).
 
+# [On every push]($heading.id('pre-push-hook'))
+
+A pre-push hook syncs the issues before each `git push`, so nobody has to
+remember to. With [hk](https://hk.jdx.dev) and [mise](https://mise.jdx.dev),
+pinned in `mise.toml` for everyone who clones the repository:
+
+```toml
+[env]
+HK_MISE = 1
+
+[tools]
+hk = "2.19.0"
+pkl = "0.33.2"
+"packslip:EuroZig/git-native-issuez" = "0.10.1"
+
+[tasks.setup]
+description = "Set up this clone: git hooks and issue sync"
+run = ["hk install --mise", "git issue init"]
+```
+
+and the hook in `hk.pkl`, with the same hk version in both places of the
+URL:
+
+```
+amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
+
+hooks {
+  ["pre-push"] {
+    steps {
+      ["issues"] {
+        // The sync pushes refs/issues/* itself, and that push runs this
+        // hook again: skipped there.
+        env { ["HK_SKIP_HOOK"] = "pre-push" }
+        check = "git issue sync --no-mirror"
+      }
+    }
+  }
+}
+```
+
+Each clone then runs `mise install && mise run setup` once.
+
+- `--no-mirror` syncs with the git remote only, and leaves the forges to
+  CI ([In CI]($link.page('docs/guides/mirror').ref('in-ci')); the
+  reference setup lists what changed every hour, every issue every day). With nothing to sync it takes
+  under a second: when a mirror this clone trusts is the remote's own
+  repository and a token reads it, the forge's API says whether anything
+  moved, and there is no fetch.
+- Without a mirror in CI, keep `--no-mirror` in the hook and mirror from
+  cron instead, in one clone with a bot's token (a mirror writes with the
+  token it finds, so not a developer's): `git issue sync --incremental`
+  every few minutes, a plain `git issue sync` once a day for the listing
+  of every issue, with `git config issue.mirrorOnSync true` and
+  `git config issue.mirror.<name>.tokenEnv` there
+  ([Tokens]($link.page('docs/guides/mirror').ref('tokens'))). A mirror in
+  the hook would post others' issues under the developer's account, and
+  stop the push whenever the forge is down or refuses something.
+- `--no-mirror` still sends your own new issues and comments to the
+  forge as you, with your token, before the push; without one, the
+  mirror posts them on its next run.
+- With other pre-push steps, `depends = List("lint", "test")` on this one
+  syncs only once they pass.
+- A failed sync stops the push. `HK_SKIP_STEPS=issues git push` pushes
+  without it once.
+
 # [Concurrent edits]($heading.id('concurrent-edits'))
 
 When two clones edit the same issue, the merge writes a merge commit, and

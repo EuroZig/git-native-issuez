@@ -11,6 +11,42 @@ const Value = std.json.Value;
 
 pub const Dialect = enum { github, gitea };
 
+/// The issue or comment a target is about: `issues/12`,
+/// `issues/comments/7`; null for the rest.
+fn resourceOf(target: []const u8) ?[]const u8 {
+    const at = std.mem.find(u8, target, "issues/") orelse return null;
+    var end = at + "issues/".len;
+    if (std.mem.startsWith(u8, target[end..], "comments/")) end += "comments/".len;
+    const digits = end;
+    while (end < target.len and std.ascii.isDigit(target[end])) end += 1;
+    if (end == digits) return null;
+    return target[at..end];
+}
+
+/// Where a URL's `page=` number is (the parameter, not `per_page=`).
+fn pageNumberAt(url: []const u8) ?struct { start: usize, end: usize } {
+    const query = std.mem.findScalar(u8, url, '?') orelse return null;
+    var i = query;
+    while (std.mem.findPos(u8, url, i, "page=")) |k| : (i = k + 1) {
+        if (url[k - 1] != '?' and url[k - 1] != '&') continue;
+        var end = k + "page=".len;
+        const start = end;
+        while (end < url.len and std.ascii.isDigit(url[end])) end += 1;
+        if (end == start) return null;
+        return .{ .start = start, .end = end };
+    }
+    return null;
+}
+
+test pageNumberAt {
+    const u = "https://h/api/v1/repos/o/r/issues?limit=50&page=2&state=all";
+    const at = pageNumberAt(u).?;
+    try std.testing.expectEqualStrings("2", u[at.start..at.end]);
+    try std.testing.expect(pageNumberAt("https://h/x?per_page=100") == null);
+    const v = "https://h/x?page=12";
+    try std.testing.expectEqualStrings("12", v[pageNumberAt(v).?.start..pageNumberAt(v).?.end]);
+}
+
 /// A GitHub, Gitea or Forgejo repository read over transport `T`: the
 /// dialect follows the repository's forge.
 pub fn Rest(comptime T: type) type {
@@ -34,6 +70,14 @@ pub fn Rest(comptime T: type) type {
         labels: ?std.StringHashMapUnmanaged(u64) = null,
         milestone_ids: ?std.StringHashMapUnmanaged(u64) = null,
         budget: ?*contract.WriteBudget = null,
+        /// `prefetch`'s answers by target, each taken once by the read it
+        /// was for; a write drops its issue's. In the prefetch's arena,
+        /// until `forgetPrefetched`.
+        prefetched: std.StringHashMapUnmanaged(contract.Response) = .empty,
+        /// The account and the repository as the forge said, read once a
+        /// run (several phases ask), in the arena of the first read.
+        account: ?contract.User = null,
+        repo_json: ?Value = null,
 
         pub fn setWriteBudget(self: *Self, budget: ?*contract.WriteBudget) void {
             self.budget = budget;
@@ -58,6 +102,91 @@ pub fn Rest(comptime T: type) type {
             return self.problem_buf[0..self.problem_len];
         }
 
+        /// Makes `reads` at once where the transport can (HTTP), for the
+        /// methods to take their first pages from; the rest, and what
+        /// failed here, they read themselves. In `arena`, which outlives
+        /// the reads; `forgetPrefetched` before it goes.
+        pub fn prefetch(self: *Self, arena: Allocator, reads: []const contract.Read) !void {
+            if (!@hasDecl(T, "getMany") or reads.len == 0) return;
+            var list: std.ArrayList([]const u8) = .empty;
+            for (reads) |r| {
+                // Read already, and kept: not again.
+                if (r == .repo and self.repo_json != null) continue;
+                if (r == .user and self.account != null) continue;
+                const t = try self.readTarget(arena, r);
+                if (!self.prefetched.contains(t)) try list.append(arena, t);
+            }
+            try self.prefetchTargets(arena, list.items);
+        }
+
+        fn prefetchTargets(self: *Self, arena: Allocator, targets: []const []const u8) !void {
+            if (!@hasDecl(T, "getMany") or targets.len == 0) return;
+            const out = try arena.alloc(?contract.Response, targets.len);
+            self.transport.getMany(arena, targets, out);
+            for (targets, out) |t, r| {
+                const got = r orelse continue;
+                // What may pass (a limit, a forge down) is read again, and
+                // reported then; a 404 is the same answer twice.
+                const kept = (got.status >= 200 and got.status <= 299) or
+                    got.status == 404 or got.status == 410;
+                if (!kept) continue;
+                try self.prefetched.put(arena, t, got);
+            }
+        }
+
+        pub fn forgetPrefetched(self: *Self) void {
+            self.prefetched = .empty;
+        }
+
+        /// The first page a read's method asks for.
+        fn readTarget(self: *Self, arena: Allocator, r: contract.Read) Allocator.Error![]const u8 {
+            return switch (r) {
+                .comments => |n| self.dialectPath(
+                    arena,
+                    "/issues/{d}/comments?per_page=100",
+                    "/issues/{d}/comments",
+                    .{n},
+                ),
+                .timeline => |n| self.dialectPath(
+                    arena,
+                    "/issues/{d}/timeline?per_page=100",
+                    "/issues/{d}/timeline?limit=50",
+                    .{n},
+                ),
+                .reactions => |x| self.reactionsTarget(arena, x.number, x.comment),
+                .blocked_by => |n| self.dialectPath(
+                    arena,
+                    "/issues/{d}/dependencies/blocked_by?per_page=100",
+                    "/issues/{d}/dependencies?limit=50",
+                    .{n},
+                ),
+                .children => |n| self.path(arena, "/issues/{d}/sub_issues?per_page=100", .{n}),
+                .repo => self.repoPath(arena, ""),
+                .user => "user",
+                .milestones => self.dialectPath(
+                    arena,
+                    "/milestones?state=all&per_page=100",
+                    "/milestones?state=all&limit=50",
+                    .{},
+                ),
+                .issues => |since| self.issuesTarget(arena, .{ .state = .all, .since = since }),
+                .refs => |ns| self.refsTarget(arena, ns),
+            };
+        }
+
+        /// A write's issue (or comment) is read afresh after it.
+        fn dropPrefetched(self: *Self, target: []const u8) void {
+            if (self.prefetched.count() == 0) return;
+            const of = resourceOf(target) orelse return;
+            var it = self.prefetched.keyIterator();
+            while (it.next()) |k| {
+                const other = resourceOf(k.*) orelse continue;
+                if (!std.mem.eql(u8, other, of)) continue;
+                _ = self.prefetched.remove(k.*);
+                it = self.prefetched.keyIterator(); // removed under it: again
+            }
+        }
+
         fn fail(self: *Self, err: Error, comptime fmt: []const u8, args: anytype) Error {
             self.problem_from_transport = false;
             const text = std.fmt.bufPrint(&self.problem_buf, fmt, args) catch blk: {
@@ -71,6 +200,8 @@ pub fn Rest(comptime T: type) type {
 
         fn get(self: *Self, arena: Allocator, target: []const u8) Error!contract.Response {
             self.status = 0;
+            if (self.prefetched.fetchRemove(target)) |kv|
+                return self.answer(arena, target, kv.value);
             // A transport's errors are SourceError's (assertTransport).
             const r = self.transport.get(arena, target) catch |err| {
                 self.problem_from_transport = true;
@@ -103,6 +234,7 @@ pub fn Rest(comptime T: type) type {
             json: ?[]const u8,
         ) Error!contract.Response {
             self.status = 0;
+            self.dropPrefetched(target);
             const r = self.transport.send(arena, method, target, json) catch |err| {
                 self.problem_from_transport = true;
                 return err;
@@ -154,7 +286,10 @@ pub fn Rest(comptime T: type) type {
 
         /// The repository's own.
         fn repoJson(self: *Self, arena: Allocator) Error!Value {
-            return self.getJson(arena, try self.repoPath(arena, ""));
+            if (self.repo_json) |v| return v;
+            const v = try self.getJson(arena, try self.repoPath(arena, ""));
+            self.repo_json = v;
+            return v;
         }
 
         fn parse(
@@ -197,26 +332,77 @@ pub fn Rest(comptime T: type) type {
             return if (url.len == 0) null else url;
         }
 
+        fn refsTarget(self: *Self, arena: Allocator, ns: []const u8) Allocator.Error![]const u8 {
+            return self.dialectPath(
+                arena,
+                "/git/matching-refs/{s}?per_page=100",
+                "/git/refs/{s}",
+                .{ns},
+            );
+        }
+
+        /// The repository's git refs under `refs/<ns>/`, as the forge's
+        /// API has them: a sync whose remote is this repository asks
+        /// here whether anything moved, over the connection it has open,
+        /// instead of a fetch of its own (`git-upload-pack` takes most of
+        /// a second on some instances).
+        pub fn refs(self: *Self, arena: Allocator, ns: []const u8) Error![]const contract.GitRef {
+            const first = try self.refsTarget(arena, ns);
+            const list = self.all(arena, first) catch |err| switch (err) {
+                // None there: Gitea's answer to a prefix nothing has.
+                error.NotFound => return &.{},
+                else => |e| return e,
+            };
+            const prefix = try std.fmt.allocPrint(arena, "refs/{s}/", .{ns});
+            var out: std.ArrayList(contract.GitRef) = .empty;
+            for (list) |v| {
+                const name = str(field(v, "ref")) orelse
+                    return self.fail(error.BadResponse, "{s}: a ref without a name", .{first});
+                if (!std.mem.startsWith(u8, name, prefix)) continue;
+                const sha = str(field(field(v, "object"), "sha")) orelse
+                    return self.fail(error.BadResponse, "{s}: {s} without a sha", .{ first, name });
+                try out.append(arena, .{ .name = name, .sha = sha });
+            }
+            return out.items;
+        }
+
+        /// Whether `prefetch` makes its reads at once (HTTP): only then is
+        /// asking here quicker than a fetch.
+        pub fn readsAtOnce(self: *const Self) bool {
+            if (!@hasDecl(T, "concurrent")) return false;
+            return self.transport.concurrent();
+        }
+
         pub fn check(self: *Self, arena: Allocator) Error!void {
             const target = try self.repoPath(arena, "");
-            const v = try self.getJson(arena, target);
+            const v = try self.repoJson(arena);
             if (v != .object)
                 return self.fail(error.BadResponse, "{s}: not a repository", .{target});
             if (self.dialect == .github) if (field(v, "has_issues")) |h| if (h == .bool and !h.bool)
                 return self.fail(error.NotFound, "{f} has issues turned off", .{self.repo});
         }
 
-        pub fn issues(self: *Self, arena: Allocator, q: contract.Query) Error!contract.IssuePage {
+        const max_prefetched_pages = 200;
+
+        fn issuesTarget(
+            self: *Self,
+            arena: Allocator,
+            q: contract.Query,
+        ) Allocator.Error![]const u8 {
             const since: []const u8 = if (q.since) |t|
                 try std.fmt.allocPrint(arena, "&since={s}", .{try isoTime(arena, t)})
             else
                 "";
-            const target = q.cursor orelse try self.dialectPath(
+            return q.cursor orelse try self.dialectPath(
                 arena,
                 "/issues?state={t}&per_page=100&sort=created&direction=asc{s}",
                 "/issues?state={t}&type=issues&limit=50{s}",
                 .{ q.state, since },
             );
+        }
+
+        pub fn issues(self: *Self, arena: Allocator, q: contract.Query) Error!contract.IssuePage {
+            const target = try self.issuesTarget(arena, q);
             const r = try self.get(arena, target);
             const v = try self.parse(arena, target, r.body);
             if (self.dialect == .gitea and v == .null) return .{ .issues = &.{}, .next = null };
@@ -226,7 +412,36 @@ pub fn Rest(comptime T: type) type {
             const list = try arena.alloc(contract.Issue, v.array.items.len);
             for (v.array.items, list) |item, *out|
                 out.* = try self.decodeIssue(arena, target, item);
+            if (q.cursor == null) if (r.next) |next| if (r.total) |total| {
+                try self.prefetchPages(arena, next, total, list.len);
+            };
             return .{ .issues = list, .next = r.next };
+        }
+
+        /// A listing's other pages at once, where the forge says how many
+        /// issues it has (Forgejo's and Gitea's `X-Total-Count`): each
+        /// page's `next` as the second page's, `page=2` counted on.
+        fn prefetchPages(
+            self: *Self,
+            arena: Allocator,
+            next: []const u8,
+            total: u64,
+            per_page: usize,
+        ) !void {
+            if (!@hasDecl(T, "getMany") or per_page == 0) return;
+            const pages = std.math.divCeil(u64, total, per_page) catch return;
+            // The second alone goes as before; a count past this, a forge's
+            // mistake, isn't believed.
+            if (pages <= 2 or pages > max_prefetched_pages) return;
+            const at = pageNumberAt(next) orelse return;
+            if (!std.mem.eql(u8, next[at.start..at.end], "2")) return;
+            var targets: std.ArrayList([]const u8) = .empty;
+            for (2..pages + 1) |k| try targets.append(arena, try std.fmt.allocPrint(
+                arena,
+                "{s}{d}{s}",
+                .{ next[0..at.start], k, next[at.end..] },
+            ));
+            try self.prefetchTargets(arena, targets.items);
         }
 
         pub fn issue(self: *Self, arena: Allocator, number: u64) Error!contract.Issue {
@@ -327,7 +542,10 @@ pub fn Rest(comptime T: type) type {
         pub fn me(self: *Self, arena: Allocator) Error!contract.User {
             // A 403 does not identify the account. A repository-scoped
             // token's author can be learned from the response to a write.
-            return self.decodeUser("user", try self.getJson(arena, "user"));
+            if (self.account) |a| return a;
+            const a = try self.decodeUser("user", try self.getJson(arena, "user"));
+            self.account = a;
+            return a;
         }
 
         /// Every page of a list, as one.
@@ -821,17 +1039,26 @@ pub fn Rest(comptime T: type) type {
                 self.path(arena, "/issues/{d}/reactions", .{number});
         }
 
+        fn reactionsTarget(
+            self: *Self,
+            arena: Allocator,
+            number: u64,
+            comment: ?u64,
+        ) Allocator.Error![]const u8 {
+            const base = try self.reactionPath(arena, number, comment);
+            return std.fmt.allocPrint(arena, "{s}{s}", .{ base, switch (self.dialect) {
+                .github => "?per_page=100",
+                .gitea => "",
+            } });
+        }
+
         pub fn reactions(
             self: *Self,
             arena: Allocator,
             number: u64,
             comment: ?u64,
         ) Error![]const contract.Reaction {
-            const base = try self.reactionPath(arena, number, comment);
-            const first = try std.fmt.allocPrint(arena, "{s}{s}", .{ base, switch (self.dialect) {
-                .github => "?per_page=100",
-                .gitea => "",
-            } });
+            const first = try self.reactionsTarget(arena, number, comment);
             var out: std.ArrayList(contract.Reaction) = .empty;
             for (try self.all(arena, first)) |v| {
                 const content = str(field(v, "content")) orelse continue;
@@ -1521,6 +1748,37 @@ test "Gitea: an empty list may be null (Codeberg's reactions)" {
     var gt = Rest(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
     try testing.expectEqual(@as(usize, 0), (try gt.reactions(arena, 41, null)).len);
     try testing.expectEqual(@as(usize, 0), (try gt.comments(arena, 41)).len);
+}
+
+test "git refs by the API: a namespace's only, none where Gitea has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t: FixtureTransport = .{ .answers = &.{
+        .{
+            .target = "repos/o/r/git/refs/issues",
+            .response = .{ .status = 200, .body =
+            \\[{"ref":"refs/issues/a","object":{"sha":"aa"}},
+            \\ {"ref":"refs/issuesx/b","object":{"sha":"bb"}}]
+            },
+        },
+        .{
+            .target = "repos/o/r/git/matching-refs/milestones?per_page=100",
+            .response = .{ .status = 200, .body =
+            \\[{"ref":"refs/milestones/m","object":{"sha":"cc"}}]
+            },
+        },
+    } };
+    var gt = Rest(FixtureTransport).init(&t, try contract.Repository.parse("forgejo:o/r"));
+    const got = try gt.refs(arena, "issues");
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("refs/issues/a", got[0].name);
+    try testing.expectEqualStrings("aa", got[0].sha);
+    try testing.expectEqual(@as(usize, 0), (try gt.refs(arena, "attachments")).len);
+    var gh = Rest(FixtureTransport).init(&t, try contract.Repository.parse("github:o/r"));
+    try testing.expectEqualStrings("cc", (try gh.refs(arena, "milestones"))[0].sha);
+    // No prefetch over a transport that reads one by one.
+    try testing.expect(!gt.readsAtOnce());
 }
 
 test "issues since a time: GitHub's and Gitea's since=" {

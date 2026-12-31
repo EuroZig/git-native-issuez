@@ -79,12 +79,38 @@ pub const Options = struct {
     /// transfers, reactions, on some forges comment edits and links) waits
     /// for it.
     full_every: i64 = 24 * 60 * 60,
+    /// A listing of what changed, also when `full_every` has gone by or
+    /// the state was combined with another host's: a pre-push hook's run,
+    /// while a scheduled one lists every issue. Not a mirror's first run.
+    incremental: bool = false,
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 /// How far back before the last listing a listing of changes reaches:
 /// for writes that landed while it ran, and for clocks a little apart.
 pub const listing_overlap: i64 = 10 * 60;
+
+/// Since when a run lists the issues of the forge `r` with state `st`:
+/// what changed since its last listing, or null for every issue (the
+/// first run, `full`, or `full_every` gone by). `now` is the hub's clock.
+pub fn listingSince(st: *const state_mod.State, options: Options, now: i64, r: ic.Repository) ?i64 {
+    if (options.full or options.link or options.reject) return null;
+    if (st.listed == 0 or st.relist) return null;
+    const due = st.full == 0 or now - st.full >= options.full_every;
+    if (due and !options.incremental) return null;
+    // Its url spelled otherwise since (`Acme/App` for `acme/app`):
+    // records without the instance match it exactly, so every copy
+    // is looked at once and linked again by its marker.
+    if (!sameSpelling(st, r)) return null;
+    return st.listed - listing_overlap;
+}
+
+fn sameSpelling(st: *const state_mod.State, r: ic.Repository) bool {
+    var buf: [512]u8 = undefined;
+    const url = std.fmt.bufPrint(&buf, "{f}", .{r}) catch return false;
+    return std.mem.eql(u8, st.url, url) and
+        (st.host.len == 0 or std.mem.eql(u8, st.host, r.host));
+}
 
 /// An issue for `Options.only`.
 pub const Only = union(enum) {
@@ -503,8 +529,19 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ctx: *Ctx,
             target: usize,
             uuid: []const u8,
-            events: []const ic.Event,
+            /// The issue's number there: its timeline, read once a change
+            /// is to be put to someone (a full listing changes few).
+            number: u64,
+            read: ?[]const ic.Event = null,
             since: i64 = 0,
+
+            fn events(a: *Attribution) []const ic.Event {
+                if (a.read == null) {
+                    const forge = a.ctx.self.targets[a.target].forge;
+                    a.read = forge.timeline(a.ctx.arena, a.number) catch &.{};
+                }
+                return a.read.?;
+            }
 
             fn change(
                 a: *Attribution,
@@ -515,10 +552,11 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             ) Error!void {
                 var actor = fallback;
                 var time = if (at) |x| x.seconds else a.ctx.now;
-                var k = a.events.len;
+                const list = a.events();
+                var k = list.len;
                 while (k > 0) {
                     k -= 1;
-                    const e = a.events[k];
+                    const e = list[k];
                     if (e.kind == kind and e.time.seconds > a.since) {
                         actor = e.actor;
                         time = e.time.seconds;
@@ -680,6 +718,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 .label_map = self.labelMap(),
                 .lfs_link = try arena.alloc(bool, n),
             };
+            defer forgetPrefetched(&ctx);
             for (self.targets, ctx.lfs_link) |t, *l| {
                 l.* = self.lfsThere(arena, t.forge.repository());
             }
@@ -723,6 +762,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
             defer if (comptime ic.WriteBudget.countsRequests(F)) for (self.targets) |t| {
                 t.forge.setWriteBudget(null);
+            };
+            // The first reads on every forge at once: a run with nothing to
+            // do waits for the network once, not four times.
+            if (comptime @hasDecl(F, "prefetch")) if (options.only.len == 0) {
+                for (self.targets, 0..) |t, i| t.forge.prefetch(arena, &.{
+                    .repo, .user, .milestones, .{ .issues = sinceOf(&ctx, i) },
+                }) catch {};
             };
             // With dry_run: the milestone writes it would make (`planned`).
             try syncMilestones(&ctx);
@@ -792,7 +838,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     st.last_run = ctx.now;
                     if (ctx.scope == null and !ctx.unsettled[i]) {
                         st.listed = ctx.now;
-                        if (ctx.since[i] == null) st.full = ctx.now;
+                        if (ctx.since[i] == null) {
+                            st.full = ctx.now;
+                            st.relist = false;
+                        }
                     }
                     const r = t.forge.repository();
                     // As spelled now; a run that changed the spelling listed
@@ -869,7 +918,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const repo = ctx.self.repo;
             const att = attachments_mod.Attachments(B).fromRepo(repo);
-            att.ready(arena) catch return; // No git-lfs: links stay URLs.
+            // No git-lfs: links stay URLs. Asked once there is an image to
+            // take in or link (a process of its own).
+            var lfs: ?bool = null;
             const max = repo.limits.max_attachment_bytes;
             for (ctx.self.targets, 0..) |t, i| {
                 const r = t.forge.repository();
@@ -884,9 +935,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         try texts.append(arena, try c.currentText(arena));
                     };
                     var stop = false;
+                    // Only a text with an image here, or a note, changes.
+                    var relink = false;
                     for (texts.items) |x| for (try images.urls(arena, x)) |url| {
+                        if (imageHere(ctx, url) != null) relink = true;
                         if (!images.ofForge(r, url) or imageHere(ctx, url) != null) continue;
                         if (st.refusedImage(url) or stop) continue;
+                        if (!lfsReady(att, arena, &lfs)) return;
                         if (ctx.options.dry_run) {
                             try ctx.planned.append(arena, .{
                                 .target = t.name,
@@ -928,13 +983,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .url = try arena.dupe(u8, url),
                         });
                         wrote = true;
+                        relink = true;
                     };
-                    if (!ctx.options.dry_run) try relinkTexts(ctx, h.id);
+                    if (!relink) for (texts.items) |x| {
+                        if (images.hasNote(x)) relink = true;
+                    };
+                    if (relink and !ctx.options.dry_run) {
+                        if (!lfsReady(att, arena, &lfs)) return;
+                        try relinkTexts(ctx, h.id);
+                    }
                 }
                 if (!wrote) continue;
                 const who = try repo.identity(arena, null);
                 try ctx.stores[i].save(arena, st, who, "Mirror images\n");
             }
+        }
+
+        fn lfsReady(att: anytype, arena: Allocator, known: *?bool) bool {
+            if (known.* == null) known.* = if (att.ready(arena)) |_| true else |_| false;
+            return known.*.?;
         }
 
         /// The issue's text with URLs of images here as attachment links.
@@ -976,7 +1043,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const repo = ctx.self.repo;
             const att = attachments_mod.Attachments(B).fromRepo(repo);
-            att.ready(arena) catch return 0;
+            // git-lfs, asked once an attachment is to go.
+            var lfs: ?bool = null;
             var count: u32 = 0;
             const hub = try repo.loadAll(arena);
             for (ctx.self.targets, 0..) |t, i| {
@@ -1000,6 +1068,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         const a = for (h.attachments) |x| {
                             if (std.mem.eql(u8, x.id, id)) break x;
                         } else continue;
+                        if (!lfsReady(att, arena, &lfs)) return count;
                         const data = switch (att.read(arena, a) catch continue) {
                             .bytes => |b| b,
                             else => continue,
@@ -1198,6 +1267,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 states[i] = try stores[i].load(arena, null);
                 const st = if (states[i]) |*x| x else continue;
                 const map: Numbering = try .init(arena, st, t.forge.repository(), hub);
+                const github = t.forge.repository().forge == .github;
+                var numbers: std.ArrayList(u64) = .empty;
+                var reads: std.ArrayList(ic.Read) = .empty;
                 var it = map.by_number.iterator();
                 while (it.next()) |e| {
                     const number = e.key_ptr.*;
@@ -1211,13 +1283,21 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             false;
                         if (!moved and !counted) continue;
                     };
+                    try numbers.append(arena, number);
+                    try reads.append(arena, .{ .blocked_by = number });
+                    if (github) try reads.append(arena, .{ .children = number });
+                }
+                prefetch(ctx, i, reads.items);
+                for (numbers.items) |number| {
+                    const snap = st.relationsOf(number);
+                    const h = map.by_number.get(number).?;
                     const s = readRelations(ctx, i, number, snap) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         try failure(ctx, i, number, err);
                         break;
                     };
                     try seen[i].put(arena, number, s);
-                    try relationsIn(ctx, i, &map, e.value_ptr.*, s, snap);
+                    try relationsIn(ctx, i, &map, h, s, snap);
                 }
             }
             // Out: the hub's, to every forge. A dry run's changes in are on
@@ -1466,7 +1546,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         // the next run lists all, and takes the delete in.
                         if (there == .unread) break;
                         if (there == .gone or err == error.NotFound) {
-                            st.full = 0;
+                            st.relistAll();
                             moved = true;
                         }
                         continue;
@@ -1571,6 +1651,14 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             if (account.login.len == 0) return;
             const hub = try ctx.self.repo.loadAll(arena);
             var wrote = false;
+            var todo: std.ArrayList(struct {
+                h: HubIssue,
+                number: u64,
+                snap: *state_mod.Issue,
+                comments: ?std.ArrayList(u64),
+                hub_print: state_mod.Fingerprint,
+            }) = .empty;
+            var reads: std.ArrayList(ic.Read) = .empty;
             for (hub) |h| {
                 if (!ctx.canWrite(i, h) or !ctx.inScope(h.id)) continue;
                 const number = numberOnState(&st, t.forge.repository(), h) orelse continue;
@@ -1596,6 +1684,32 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                     false;
                 if (remote == null and ctx.since[i] != null and comments == null and same_here and
                     !ctx.examined[i].contains(h.id)) continue;
+                try todo.append(arena, .{
+                    .h = h,
+                    .number = number,
+                    .snap = snap,
+                    .comments = comments,
+                    .hub_print = hub_print,
+                });
+                // What `syncIssueReactions` reads, but for comments only
+                // the hub's reactions name: read then.
+                try reads.append(arena, .{ .reactions = .{ .number = number } });
+                for (snap.reactions) |sr| if (sr.comment != 0) {
+                    const c = sr.comment;
+                    try reads.append(arena, .{ .reactions = .{ .number = number, .comment = c } });
+                };
+                if (comments) |x| for (x.items) |c| {
+                    try reads.append(arena, .{ .reactions = .{ .number = number, .comment = c } });
+                };
+            }
+            prefetch(ctx, i, reads.items);
+            for (todo.items) |w| {
+                const h = w.h;
+                const number = w.number;
+                const snap = w.snap;
+                const comments = w.comments;
+                const hub_print = w.hub_print;
+                const remote = ctx.remotes[i].get(number);
                 // One issue's failure is its own; the next run tries it
                 // again. The budget, a rate limit, the network end them.
                 syncIssueReactions(ctx, i, h, number, snap, account, comments) catch |err| {
@@ -2162,24 +2276,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
         /// listing, or null for every issue (the first run, `full`, or
         /// `full_every` gone by).
         fn sinceOf(ctx: *const Ctx, i: usize) ?i64 {
-            const st = &ctx.states[i];
             // `only` lists nothing; its issues are read one by one.
             if (ctx.scope != null) return null;
-            if (ctx.options.full or ctx.options.link or ctx.options.reject) return null;
-            if (st.listed == 0 or st.full == 0) return null;
-            if (ctx.now - st.full >= ctx.options.full_every) return null;
-            // Its url spelled otherwise since (`Acme/App` for `acme/app`):
-            // records without the instance match it exactly, so every copy
-            // is looked at once and linked again by its marker.
-            if (!sameSpelling(st, ctx.self.targets[i].forge.repository())) return null;
-            return st.listed - listing_overlap;
-        }
-
-        fn sameSpelling(st: *const state_mod.State, r: ic.Repository) bool {
-            var buf: [512]u8 = undefined;
-            const url = std.fmt.bufPrint(&buf, "{f}", .{r}) catch return false;
-            return std.mem.eql(u8, st.url, url) and
-                (st.host.len == 0 or std.mem.eql(u8, st.host, r.host));
+            const r = ctx.self.targets[i].forge.repository();
+            return listingSince(&ctx.states[i], ctx.options, ctx.now, r);
         }
 
         /// One issue there, as a listing would show it; none when it's
@@ -2374,6 +2474,26 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 if (linked.contains(ri.number) or copy) continue;
                 try ctx.incoming[i].put(arena, ri.number, {});
             }
+            // What `pullLinked` reads of each, at once.
+            var reads: std.ArrayList(ic.Read) = .empty;
+            var ahead = remote.iterator();
+            while (ahead.next()) |e| {
+                const ri = e.value_ptr.*;
+                const h = linked.get(ri.number) orelse continue;
+                if (h.deleted) continue;
+                const snap = ctx.states[i].find(h.id);
+                if (ctx.since[i] != null) if (snap) |x| {
+                    const at = if (ri.updated) |u| u.seconds else 0;
+                    if (x.updated == at and x.remote_comments == (ri.comments orelse 0)) continue;
+                };
+                if (ri.comments != 0) try reads.append(arena, .{ .comments = ri.number });
+                // The timeline only says who changed what: where the
+                // issue moved (`Attribution` reads it for the others).
+                if (snap) |x| if (x.updated != if (ri.updated) |u| u.seconds else 0) {
+                    try reads.append(arena, .{ .timeline = ri.number });
+                };
+            }
+            prefetch(ctx, i, reads.items);
             var it = remote.iterator();
             while (it.next()) |e| {
                 var ri = e.value_ptr.*;
@@ -2493,9 +2613,22 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             }
         }
 
+        /// Reads a phase is about to make on forge `i`, at once where it
+        /// can: a full listing's thousand wait for the network once per
+        /// few. Worth it from a handful; what fails here is read again.
+        fn prefetch(ctx: *Ctx, i: usize, reads: []const ic.Read) void {
+            if (comptime !@hasDecl(F, "prefetch")) return;
+            if (reads.len < 8) return;
+            ctx.self.targets[i].forge.prefetch(ctx.arena, reads) catch {};
+        }
+
+        fn forgetPrefetched(ctx: *Ctx) void {
+            if (comptime !@hasDecl(F, "prefetch")) return;
+            for (ctx.self.targets) |t| t.forge.forgetPrefetched();
+        }
+
         fn pullLinked(ctx: *Ctx, i: usize, h: *HubIssue, ri: ic.Issue) Error!void {
             const arena = ctx.arena;
-            const forge = ctx.self.targets[i].forge;
             const snap = ctx.states[i].find(h.id);
             const seen_at = if (ri.updated) |u| u.seconds else 0;
             const count = ri.comments orelse 0;
@@ -2518,10 +2651,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                 return;
             }
             const base = snap.?;
-            const events = forge.timeline(arena, ri.number) catch &.{};
             const since = base.updated;
             const body = text.strip(ri.body).text;
-            var add: Attribution = .{ .ctx = ctx, .target = i, .uuid = h.id, .events = events };
+            var add: Attribution = .{ .ctx = ctx, .target = i, .uuid = h.id, .number = ri.number };
             add.since = since;
             const at = ri.updated;
             if (!std.mem.eql(u8, &base.title, &seen.title))
@@ -2539,7 +2671,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const reason_moved = ri.state == .closed and ri.state_reason != null and
                 base.reason != ri.state_reason;
             const wrong_close = ri.state == .closed and base.state == .open and
-                try closedByOthersCommit(ctx, i, h, events, since);
+                try closedByOthersCommit(ctx, i, h, add.events(), since);
             if (wrong_close) {
                 // Not taken in: the push reopens it, as it is open here.
                 ctx.pulled[i].wrong_closes += 1;
@@ -2657,7 +2789,10 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const forge = ctx.self.targets[i].forge;
             const r = forge.repository();
-            const remote = try forge.comments(arena, ri.number);
+            // None there, the listing says: none to read (one deleted
+            // there counts down).
+            const none: []const ic.Comment = &.{};
+            const remote = if (ri.comments == 0) none else try forge.comments(arena, ri.number);
             const by_id = try commentOids(arena, r, h.comments);
             var by_oid: std.StringHashMapUnmanaged(*const issue_model.Comment) = .empty;
             for (h.comments) |*c| {
@@ -3573,6 +3708,74 @@ test "mirror: a listing of what changed; every issue once a day" {
     try testing.expect((try w.repo.find(w.arena, ids[2])).?.deleted);
 }
 
+test "mirror: incremental: the daily listing of every issue waits for a run without it" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(67);
+    const clock = &w.repo.backend.world.clock;
+    const id = (try w.repo.create(w.arena, .{ .title = "Issue" }, .{})).id;
+    const later = struct {
+        fn by(wd: *World, c: anytype, seconds: i64) void {
+            c.now += seconds;
+            wd.gh.clock = c.now;
+            wd.cb.clock = c.now;
+        }
+    }.by;
+    later(&w, clock, 0);
+    _ = try w.run(.{});
+    try w.quiet();
+    // Deleted on Codeberg, a day on: a hook's run lists only what changed.
+    (try w.copy(&w.cb, id)).deleted = true;
+    later(&w, clock, 25 * 3600);
+    const pages = w.gh.listed;
+    _ = try w.run(.{ .incremental = true });
+    try testing.expectEqual(pages + 1, w.gh.listed);
+    try testing.expect(!(try w.repo.find(w.arena, id)).?.deleted);
+    // The scheduled run lists every issue, and finds it.
+    _ = try w.run(.{});
+    try testing.expect((try w.repo.find(w.arena, id)).?.deleted);
+
+    // One asked for (a copy gone there, two hosts at once) isn't left to
+    // it: an incremental run lists every issue then, once.
+    const other = (try w.repo.create(w.arena, .{ .title = "Other" }, .{})).id;
+    _ = try w.run(.{});
+    try w.quiet();
+    (try w.copy(&w.cb, other)).deleted = true;
+    var store = try state_mod.Store(GitSim).init(w.repo.backend, "codeberg");
+    var st = (try store.load(w.arena, null)).?;
+    st.relistAll();
+    try store.save(w.arena, &st, try w.repo.identity(w.arena, null), "relist\n");
+    later(&w, clock, 60);
+    _ = try w.run(.{ .incremental = true });
+    try testing.expect((try w.repo.find(w.arena, other)).?.deleted);
+    try testing.expect(!(try store.load(w.arena, null)).?.relist);
+}
+
+test "mirror: a full listing reads a timeline once it moved, comments when there are some" {
+    var w: World = .{};
+    defer w.fx.deinit();
+    try w.setUp(68);
+    const quiet = try w.gh.openBy("ada", "Quiet", "Nothing happens.");
+    const talked = try w.gh.openBy("ada", "Talked about", "Details");
+    _ = try w.gh.commentBy(talked, "bob", "Same here");
+    _ = try w.run(.{});
+    try w.quiet();
+    // Nothing moved: no timeline, and no comments of the one with none.
+    const timelines = w.gh.timeline_reads;
+    const comments = w.gh.comment_reads;
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(timelines, w.gh.timeline_reads);
+    try testing.expectEqual(comments + 1, w.gh.comment_reads);
+    // Retitled there: its timeline says by whom.
+    const g = try w.gh.by(quiet, "bob", .title);
+    g.title = "Loud";
+    _ = try w.run(.{ .full = true });
+    try testing.expectEqual(timelines + 1, w.gh.timeline_reads);
+    var found = false;
+    for (try w.repo.loadAll(w.arena)) |h| found = found or std.mem.eql(u8, h.title, "Loud");
+    try testing.expect(found);
+}
+
 test "mirror: full scans see comment edits without an issue timestamp change" {
     var w: World = .{};
     defer w.fx.deinit();
@@ -4150,7 +4353,7 @@ const Host = struct {
     fn mirror(h: *Host, arena: Allocator) !Result {
         const s = @import("../engine/sync.zig").Sync(GitSim).fromRepo(h.repo);
         _ = try s.merge(arena, "origin", .{});
-        _ = try state_mod.fetchStates(GitSim, arena, &h.sim, "origin");
+        _ = try state_mod.fetchStates(GitSim, arena, &h.sim, "origin", false);
         var m = Mirror(GitSim, FakeForge).init(h.repo, h.targets);
         return m.run(arena, .{});
     }
