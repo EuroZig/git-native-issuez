@@ -8,6 +8,12 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-31
+
+Fixes a regression of 0.10.1: a sync whose mirror is the git remote's
+own repository, in a fresh clone (CI's), imported the forge's issues
+again under new IDs. Upgrade from 0.10.1.
+
 ### Fixed
 
 - `git issue sync` with a mirror of the remote's own repository (CI's,
