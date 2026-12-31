@@ -557,6 +557,224 @@ test "GitSim agrees with git" {
     }
 }
 
+const CodeFile = struct { path: []const u8, data: []const u8, mode: u32 = 0o100644 };
+
+/// A commit with these files, at the top or one directory down.
+fn codeCommit(
+    arena: Allocator,
+    backend: anytype,
+    parents: []const Oid,
+    msg: []const u8,
+    files: []const CodeFile,
+) !Oid {
+    const Entry = object.Tree.Entry;
+    var top: std.ArrayList(Entry) = .empty;
+    var dirs: std.array_hash_map.String(std.ArrayList(Entry)) = .empty;
+    for (files) |f| {
+        const oid = try backend.writeObject(.blob, f.data);
+        const slash = std.mem.findScalar(u8, f.path, '/') orelse {
+            try top.append(arena, .{ .name = f.path, .oid = oid, .mode = f.mode });
+            continue;
+        };
+        const dir = try dirs.getOrPutValue(arena, f.path[0..slash], .empty);
+        try dir.value_ptr.append(arena, .{
+            .name = f.path[slash + 1 ..],
+            .oid = oid,
+            .mode = f.mode,
+        });
+    }
+    for (dirs.keys(), dirs.values()) |name, entries| try top.append(arena, .{
+        .name = name,
+        .oid = try backend.writeObject(
+            .tree,
+            try object.Tree.serializeAlloc(arena, entries.items),
+        ),
+        .mode = Entry.dir_mode,
+    });
+    const c: object.Commit = .{
+        .tree = try backend.writeObject(.tree, try object.Tree.serializeAlloc(arena, top.items)),
+        .parents = parents,
+        .author = sig,
+        .committer = sig,
+        .message = msg,
+    };
+    return backend.writeObject(.commit, try c.serializeAlloc(arena));
+}
+
+fn diffText(arena: Allocator, d: issuez.backend.diff.Diff) ![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(arena);
+    try issuez.backend.diff.write(d, &w.writer);
+    return w.written();
+}
+
+test "the code: diffs, ranges and merges, GitSim as git" {
+    const gpa = testing.allocator;
+    for ([_]object.ObjectFormat{ .sha1, .sha256 }) |format| {
+        var repo = try Repo.init(
+            gpa,
+            if (format == .sha256) &.{"--object-format=sha256"} else &.{},
+        );
+        defer repo.deinit(gpa);
+        // What users set that would change how a diff reads.
+        for ([_][2][]const u8{
+            .{ "diff.suppressBlankEmpty", "true" }, .{ "diff.noprefix", "true" },
+            .{ "color.ui", "always" },              .{ "core.quotePath", "true" },
+            .{ "diff.context", "0" },               .{ "diff.external", "false" },
+        }) |kv| try runGit(gpa, &repo.env, repo.path, &.{ "git", "config", kv[0], kv[1] });
+        var git = try repo.open(gpa);
+        defer git.close();
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var world: GitSim.World = .{ .format = format, .clones = &.{.{ .name = "a" }} };
+        var sim = try GitSim.init(arena, &world, 0);
+
+        const one = [_]CodeFile{
+            .{ .path = "bin", .data = "x\x00y" },
+            .{ .path = "gone", .data = "bye\n" },
+            .{ .path = "link", .data = "main.zig", .mode = 0o120000 },
+            .{ .path = "old name", .data = "a\nb\nc\nd\n" },
+            .{ .path = "src/main.zig", .data = "1\n\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12" },
+            .{ .path = "t\tab\"q", .data = "x" },
+        };
+        const two = [_]CodeFile{
+            .{ .path = "bin", .data = "x\x00z" },
+            .{ .path = "empty", .data = "" },
+            .{ .path = "link", .data = "a file now\n" },
+            .{ .path = "src/caf\u{e9} b", .data = "a\nb\nc\nd\n" },
+            .{ .path = "src/main.zig", .data = "1\n\n-- 3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" },
+            .{ .path = "t\tab\"q", .data = "y\n", .mode = 0o100755 },
+        };
+        const main_only = [_]CodeFile{ one[0], one[1], one[2], one[3], one[4], .{
+            .path = "t\tab\"q",
+            .data = "other",
+        } };
+        const elsewhere = one ++ [_]CodeFile{.{ .path = "src/new.zig", .data = "new\n" }};
+        const make = struct {
+            fn make(
+                a: Allocator,
+                g: *GitProcess,
+                s: *GitSim,
+                parents: []const Oid,
+                msg: []const u8,
+                files: []const CodeFile,
+            ) !Oid {
+                const x = try codeCommit(a, g, parents, msg, files);
+                try testing.expect(x.eql(try codeCommit(a, s, parents, msg, files)));
+                return x;
+            }
+        }.make;
+        const root = try make(arena, &git, &sim, &.{}, "root\n", &one);
+        const next = try make(arena, &git, &sim, &.{root}, "next\n", &two);
+        const clash = try make(arena, &git, &sim, &.{root}, "clash\n", &main_only);
+        const fine = try make(arena, &git, &sim, &.{root}, "fine\n", &elsewhere);
+
+        for ([_][2]?Oid{ .{ root, next }, .{ next, root }, .{ null, next }, .{ root, root } }) |p| {
+            const real = try git.diffCommits(arena, p[0], p[1].?, .{});
+            const simulated = try sim.diffCommits(arena, p[0], p[1].?, .{});
+            const from = p[0] orelse object.emptyTree(format);
+            const want = try std.process.run(arena, io, .{
+                .argv = &.{
+                    "git",                           "-c",
+                    "core.quotePath=false",          "-c",
+                    "diff.noprefix=false",           "-c",
+                    "core.abbrev=7",                 "-c",
+                    "diff.suppressBlankEmpty=false", "diff-tree",
+                    "-r",                            "-M",
+                    "-p",                            "--no-color",
+                    "--no-ext-diff",                 try from.hexAlloc(arena),
+                    try p[1].?.hexAlloc(arena),
+                },
+                .cwd = .{ .path = repo.path },
+                .environ_map = &repo.env,
+            });
+            try testing.expectEqualStrings(want.stdout, try diffText(arena, real));
+            try testing.expectEqualStrings(want.stdout, try diffText(arena, simulated));
+            const counted = try git.diffCommits(arena, p[0], p[1].?, .{ .hunks = false });
+            try testing.expectEqual(real.files.len, counted.files.len);
+            try testing.expectEqual(real.added(), counted.added());
+            try testing.expectEqual(real.added(), simulated.added());
+            try testing.expectEqual(real.deleted(), simulated.deleted());
+        }
+        // One file of many, by a name git would take for a pattern.
+        for ([_][]const u8{ "t\tab\"q", "src/main.zig", "src", "*" }) |path| {
+            const o: issuez.backend.diff.Options = .{ .paths = &.{path}, .context = 1 };
+            const real = try git.diffCommits(arena, root, next, o);
+            if (std.mem.eql(u8, path, "src")) {
+                try testing.expectEqual(@as(usize, 2), real.files.len);
+                continue;
+            }
+            const simulated = try sim.diffCommits(arena, root, next, o);
+            try testing.expectEqualStrings(
+                try diffText(arena, real),
+                try diffText(arena, simulated),
+            );
+        }
+
+        const top = try make(arena, &git, &sim, &.{next}, "top\n", &one);
+        const joined = try make(arena, &git, &sim, &.{ fine, top }, "join\n", &two);
+        for ([_]struct { ?Oid, u32 }{
+            .{ null, 100 }, .{ root, 100 }, .{ top, 100 },
+            .{ fine, 100 }, .{ joined, 9 }, .{ root, 2 },
+        }) |x| {
+            const real = try git.revList(arena, x[0], joined, x[1]);
+            const simulated = try sim.revList(arena, x[0], joined, x[1]);
+            try testing.expectEqual(real.len, simulated.len);
+            if (real.len > 0) try testing.expect(real[real.len - 1].eql(joined));
+        }
+        const line = try git.revList(arena, root, top, 100);
+        try testing.expect(line.len == 2 and line[0].eql(next) and line[1].eql(top));
+
+        // `next` again on another base, and changed.
+        const with_new = two ++ [_]CodeFile{.{ .path = "src/new.zig", .data = "new\n" }};
+        const again = try make(arena, &git, &sim, &.{fine}, "next\n", &with_new);
+        const other = try make(arena, &git, &sim, &.{again}, "other\n", &elsewhere);
+        const old: issuez.backend.diff.Range = .{ .base = root, .head = top };
+        const new: issuez.backend.diff.Range = .{ .base = fine, .head = other };
+        const pairs = [_]issuez.backend.diff.RangeDiff{
+            try git.rangeDiff(arena, old, new), try sim.rangeDiff(arena, old, new),
+        };
+        for (pairs) |r| {
+            var kept: usize = 0;
+            for (r.pairs) |p| if (p.change == .same) {
+                kept += 1;
+                try testing.expectEqualStrings("next", p.subject);
+                try testing.expect(p.old.?.oid.eql(next) and p.new.?.oid.eql(again));
+            };
+            try testing.expectEqual(@as(usize, 1), kept);
+        }
+        const with_more = two ++ [_]CodeFile{.{ .path = "zz", .data = "more\n" }};
+        const reworded = try make(arena, &git, &sim, &.{root}, "next\n", &with_more);
+        const changed = try git.rangeDiff(arena, .{ .base = root, .head = next }, .{
+            .base = root,
+            .head = reworded,
+        });
+        try testing.expect(changed.pairs[0].change == .changed);
+        try testing.expect(changed.pairs[0].diff.len > 0);
+
+        // Merges need a newer git than the rest.
+        const Merge = issuez.backend.contract.Merge;
+        const ours: Merge = .{ .ours = next, .theirs = fine };
+        const real = git.mergeCommits(arena, ours) catch |e| switch (e) {
+            error.MergeUnsupported => continue,
+            else => return e,
+        };
+        const simulated = try sim.mergeCommits(arena, ours);
+        try testing.expect(real.tree.eql(simulated.tree));
+        const picked: Merge = .{ .ours = fine, .theirs = top, .base = next };
+        const real_pick = try git.mergeCommits(arena, picked);
+        const sim_pick = try sim.mergeCommits(arena, picked);
+        try testing.expect(real_pick.tree.eql(sim_pick.tree));
+        const clashing: Merge = .{ .ours = next, .theirs = clash };
+        const real_clash = (try git.mergeCommits(arena, clashing)).conflicts;
+        const sim_clash = (try sim.mergeCommits(arena, clashing)).conflicts;
+        try testing.expectEqual(@as(usize, 1), real_clash.len);
+        try testing.expectEqualStrings("t\tab\"q", real_clash[0]);
+        try testing.expectEqual(@as(usize, 1), sim_clash.len);
+        try testing.expectEqualStrings(real_clash[0], sim_clash[0]);
+    }
+}
+
 test "push and fetch" {
     const gpa = testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

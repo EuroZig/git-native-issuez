@@ -30,6 +30,7 @@ repo_path: []u8,
 /// `OpenOptions.git`, owned.
 git_exe: []u8,
 format: ObjectFormat,
+version: std.SemanticVersion = min_git_version,
 timeouts: Timeouts,
 cat_file: ?*CatFile,
 /// One per object type, started on first use.
@@ -191,6 +192,7 @@ pub fn open(io: Io, gpa: Allocator, options: OpenOptions) Error!GitProcess {
     }
     const version = parseGitVersion(both[0].stdout) orelse return error.GitFailed;
     if (version.order(min_git_version) == .lt) return error.GitTooOld;
+    gp.version = version;
 
     const rp = both[1];
     if (!rp.ok()) return error.NotARepository;
@@ -769,6 +771,132 @@ pub fn mergeBases(gp: *GitProcess, arena: Allocator, a: Oid, b: Oid) Error![]Oid
     return bases.toOwnedSlice(arena);
 }
 
+// ─── The code, for patches ─────────────────────────────────────────────
+
+/// The first with `git merge-tree --write-tree --merge-base`.
+pub const min_merge_git_version: std.SemanticVersion = .{ .major = 2, .minor = 40, .patch = 0 };
+
+/// A longer file counts as binary: nobody reviews its lines.
+const big_file = "core.bigFileThreshold=8m";
+
+pub fn revList(gp: *GitProcess, arena: Allocator, base: ?Oid, head: Oid, max: u32) Error![]Oid {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git",
+        "rev-list",
+        "--topo-order",
+        "--reverse",
+        try std.fmt.allocPrint(arena, "--max-count={d}", .{max}),
+        try head.hexAlloc(arena),
+    });
+    if (base) |b| try argv.append(arena, try std.fmt.allocPrint(arena, "^{f}", .{b}));
+    const result = try gp.runOk(arena, argv.items, null);
+    var out: std.ArrayList(Oid) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, result, '\n');
+    while (lines.next()) |line|
+        try out.append(arena, Oid.parseHex(gp.format, line) catch return error.GitFailed);
+    return out.items;
+}
+
+/// Hunks that are too long to read (64 MiB of them) are left out, and
+/// `too_long` says so.
+pub fn diffCommits(
+    gp: *GitProcess,
+    arena: Allocator,
+    old: ?Oid,
+    new: Oid,
+    options: contract.diff.Options,
+) Error!contract.diff.Diff {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git",                           "-c",
+        big_file,                        "-c",
+        // Without it an empty context line may have no sign.
+        "diff.suppressBlankEmpty=false", "diff-tree",
+        "-r",                            "-M",
+        "-z",                            "--raw",
+        "--numstat",                     "--no-abbrev",
+        "--no-color",                    "--no-ext-diff",
+        "--no-textconv",                 "--submodule=short",
+        "--diff-algorithm=histogram",
+    });
+    if (options.hunks) try argv.appendSlice(arena, &.{
+        "-p", try std.fmt.allocPrint(arena, "-U{d}", .{options.context}),
+    });
+    const from = old orelse object.emptyTree(gp.format);
+    try argv.appendSlice(arena, &.{ try from.hexAlloc(arena), try new.hexAlloc(arena), "--" });
+    for (options.paths) |path|
+        try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
+    const result = gp.runOk(arena, argv.items, null) catch |e| {
+        if (e != error.OutputTooLong or !options.hunks) return e;
+        var less = options;
+        less.hunks = false;
+        var out = try gp.diffCommits(arena, old, new, less);
+        out.too_long = true;
+        return out;
+    };
+    return contract.diff.parse(arena, gp.format, result) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidDiff => error.GitFailed,
+    };
+}
+
+pub fn rangeDiff(
+    gp: *GitProcess,
+    arena: Allocator,
+    old: contract.diff.Range,
+    new: contract.diff.Range,
+) Error!contract.diff.RangeDiff {
+    const result = try gp.runOk(arena, &.{
+        "git",
+        "-c",
+        big_file,
+        "-c",
+        try std.fmt.allocPrint(arena, "core.abbrev={d}", .{gp.format.hexLen()}),
+        "range-diff",
+        "--no-color",
+        "--no-ext-diff",
+        try std.fmt.allocPrint(arena, "{f}..{f}", .{ old.base, old.head }),
+        try std.fmt.allocPrint(arena, "{f}..{f}", .{ new.base, new.head }),
+    }, null);
+    return contract.diff.parseRangeDiff(arena, gp.format, result) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidDiff => error.GitFailed,
+    };
+}
+
+pub fn mergeCommits(
+    gp: *GitProcess,
+    arena: Allocator,
+    merge: contract.Merge,
+) (Error || error{MergeUnsupported})!contract.MergeResult {
+    if (gp.version.order(min_merge_git_version) == .lt) return error.MergeUnsupported;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git", "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
+    });
+    if (merge.base) |b|
+        try argv.append(arena, try std.fmt.allocPrint(arena, "--merge-base={f}", .{b}));
+    try argv.appendSlice(arena, &.{
+        try merge.ours.hexAlloc(arena), try merge.theirs.hexAlloc(arena),
+    });
+    const result = try gp.run(arena, argv.items, null);
+    const clean = result.ok();
+    if (!clean and result.exitCode() != 1) {
+        gp.keepStderr(result.stderr);
+        return error.GitFailed;
+    }
+    var parts = std.mem.splitScalar(u8, result.stdout, 0);
+    const tree = Oid.parseHex(gp.format, parts.first()) catch return error.GitFailed;
+    if (clean) return .{ .tree = tree };
+    var paths: std.ArrayList([]const u8) = .empty;
+    while (parts.next()) |path| {
+        if (path.len == 0) break;
+        try paths.append(arena, path);
+    }
+    return .{ .conflicts = paths.items };
+}
+
 /// `key` as `git config --list` prints it: section and name lowercase,
 /// a subsection as it is.
 fn listedKey(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
@@ -852,12 +980,19 @@ pub fn configUnsetValue(gp: *GitProcess, key: []const u8, value: []const u8) Err
 
 pub const ConfigEntry = contract.ConfigEntry;
 
+/// Relative, and not out of the work tree by its name.
+fn isInside(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |p| if (p.len == 0 or std.mem.eql(u8, p, "..")) return false;
+    return true;
+}
+
 /// A file of the repository's own (`.gitissuez`): the work tree's when
 /// there is one (null when it isn't there: deleted means gone, not
 /// HEAD's), else the blob at `HEAD` (bare clones). StoreFailed when the
 /// work tree's can't be read.
 pub fn repoFile(gp: *GitProcess, arena: Allocator, path: []const u8) Error!?[]const u8 {
-    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    assert(isInside(path));
     if (gp.work_tree) |dir| {
         const full = try std.fs.path.join(arena, &.{ dir, path });
         return Io.Dir.cwd().readFileAlloc(gp.io, full, arena, .limited(1 << 20)) catch |e|
@@ -883,7 +1018,7 @@ pub fn writeRepoFile(
     path: []const u8,
     data: []const u8,
 ) Error!bool {
-    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    assert(isInside(path));
     const dir = gp.work_tree orelse return false;
     const full = try std.fs.path.join(arena, &.{ dir, path });
     var file = Io.Dir.cwd().createFileAtomic(gp.io, full, .{ .replace = true }) catch

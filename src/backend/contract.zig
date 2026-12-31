@@ -66,9 +66,25 @@
 //! `lfsPush` uploads objects from the store. `lfsFetch` downloads the
 //! objects the trees of those refs or commits point at, so that
 //! `lfsRead` finds them afterwards.
+//!
+//! Optional, the code itself, for patches (format.md §12):
+//!
+//! ```
+//! fn revList(self, arena, base: ?Oid, head: Oid, max: u32) Error![]Oid
+//! fn diffCommits(self, arena, old: ?Oid, new: Oid, diff.Options) Error!diff.Diff
+//! fn rangeDiff(self, arena, old: diff.Range, new: diff.Range) Error!diff.RangeDiff
+//! fn mergeCommits(self, arena, Merge) (Error || error{MergeUnsupported})!MergeResult
+//! ```
+//!
+//! `revList` has the commits of `head` that `base` doesn't, oldest first,
+//! the newest `max` of them. `diffCommits` compares two commits' trees, or
+//! one with nothing. `mergeCommits` writes the merged tree and touches no
+//! work tree and no ref; MergeUnsupported when the backend can't (a git
+//! before 2.40).
 
 const std = @import("std");
 const object = @import("object.zig");
+pub const diff = @import("diff.zig");
 
 pub const ObjectFormat = object.ObjectFormat;
 pub const ObjectKind = object.ObjectKind;
@@ -93,6 +109,28 @@ pub fn hasLfsTransport(comptime B: type) bool {
     return hasLfs(B) and @hasDecl(B, "lfsAvailable") and
         @hasDecl(B, "lfsPush") and @hasDecl(B, "lfsFetch");
 }
+
+/// Whether the backend can show and merge code: what patches need.
+pub fn hasCode(comptime B: type) bool {
+    return @hasDecl(B, "revList") and @hasDecl(B, "diffCommits") and
+        @hasDecl(B, "rangeDiff") and @hasDecl(B, "mergeCommits");
+}
+
+/// What a backend's `mergeCommits` takes: `theirs` into `ours`, as
+/// changes since `base`; null for their merge base. With a commit's
+/// parent as `base` it is a cherry-pick.
+pub const Merge = struct {
+    ours: Oid,
+    theirs: Oid,
+    base: ?Oid = null,
+};
+
+pub const MergeResult = union(enum) {
+    /// The merged tree, written.
+    tree: Oid,
+    /// The files both sides changed in ways that don't go together.
+    conflicts: []const []const u8,
+};
 
 pub const LfsTransportError = error{
     /// git-lfs isn't installed.

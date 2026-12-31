@@ -75,7 +75,14 @@ set of plumbing operations:
   and optionally the size without reading) and LFS transfer (push and
   fetch objects). Where transfers keep copies is the backend's business:
   the git backend goes through git-lfs's store. A backend without a store
-  works for everything but attachments.
+  works for everything but attachments;
+- optionally, the code itself, for patches: the commits of a range, diffs
+  of two commits, range-diffs, and merges that write a tree and touch
+  neither refs nor a work tree (`git diff-tree`, `range-diff`,
+  `merge-tree`). Results are typed (`src/backend/diff.zig`), and
+  `src/engine/code.zig` finds a comment's lines in another revision with
+  them. `GitSim` has a line diff of its own and merges file by file; a
+  test compares both backends' diffs with git's, byte for byte.
 
 | Backend      | Use                                                                                                                                                                                                                                                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

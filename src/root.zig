@@ -18,6 +18,7 @@ pub const sort = @import("sort.zig");
 pub const backend = struct {
     pub const contract = @import("backend/contract.zig");
     pub const object = @import("backend/object.zig");
+    pub const diff = @import("backend/diff.zig");
     pub const GitProcess = @import("backend/GitProcess.zig");
     pub const GitSim = @import("backend/GitSim.zig");
 
@@ -178,6 +179,7 @@ test {
     _ = sort;
     _ = backend.contract;
     _ = backend.object;
+    _ = backend.diff;
     _ = backend.GitProcess;
     _ = backend.GitSim;
     _ = format.trailers;
