@@ -349,3 +349,163 @@ test "the diff: the cursor stays on its line when the patch changes" {
     try testing.expect(h.app.state.diff.anchor == null);
     try testing.expectEqual(ui.View.diff, h.app.state.view);
 }
+
+/// The comments of a patch and the drafts still kept here.
+fn counts(h: *Harness, a: Allocator, id: []const u8) ![2]usize {
+    const issue = h.snap().issues[h.snap().find(id).?];
+    const drafts = issuez.Drafts(GitSim).init(h.app.store.repo());
+    return .{ issue.comments.len, (try drafts.list(a, id)).len };
+}
+
+fn save(h: *Harness) !void {
+    try h.press('s', .{ .ctrl = true });
+}
+
+test "the diff: comments are drafts until the review is submitted" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const a = project.a;
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const bob = try project.person("Bob");
+    const question = try project.ask(id, bob, "src/list.zig", 3, "Why shout?");
+    h.app.state.openDiff(id, question);
+    try h.draw();
+
+    // An answer to Bob, and two lines selected: the deleted one and the new.
+    try h.press('r', .{});
+    try testing.expect(h.shows("Answer Bob"));
+    try h.typeText("It matters.");
+    try save(h);
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(h.shows("It matters."));
+    try testing.expect(h.app.state.diff.current().? == .comment);
+    try testing.expectEqual([2]usize{ 1, 1 }, try counts(h, a, id));
+
+    try h.press('n', .{});
+    for (0..20) |_| {
+        const at = h.app.state.diff.current().?;
+        if (at == .line and at.line.line == 5) break;
+        try h.press('j', .{});
+    }
+    try h.press('v', .{});
+    try h.press('j', .{});
+    try h.press('c', .{});
+    try testing.expect(h.shows("Comment on src/list.zig:5-6"));
+    try h.press(K.escape, .{});
+    try testing.expectEqual([2]usize{ 1, 1 }, try counts(h, a, id));
+    try h.press('c', .{});
+    try save(h);
+    try testing.expect(h.shows("a comment needs some text"));
+    try h.typeText("Both?");
+    try save(h);
+    try testing.expectEqual([2]usize{ 1, 2 }, try counts(h, a, id));
+    try testing.expect(h.shows("✓ Review (2)  R"));
+
+    // Another process drafts one, which moves no patch.
+    const drafts = issuez.Drafts(GitSim).init(h.app.store.repo());
+    const other = try drafts.add(a, id, .{ .text = "From the CLI", .reply_to = question });
+    h.app.changedElsewhere(false);
+    try h.draw();
+    try testing.expect(h.shows("✓ Review (3)  R"));
+    try testing.expect(h.shows("From the CLI"));
+    try testing.expect(h.shows("Both?"));
+    try drafts.remove(a, id, other);
+    h.app.changedElsewhere(false);
+    try h.draw();
+
+    // Its text again, and dropped.
+    try h.press('e', .{});
+    try h.typeText(" Really?");
+    try save(h);
+    try testing.expect(h.shows("Really?"));
+    try testing.expectEqual([2]usize{ 1, 2 }, try counts(h, a, id));
+    try h.press('d', .{});
+    try h.press(K.right, .{});
+    try h.press(K.enter, .{});
+    try testing.expectEqual([2]usize{ 1, 1 }, try counts(h, a, id));
+
+    // A deleted line: on the old side. A file: no lines.
+    try h.press('g', .{});
+    try h.press('c', .{});
+    try testing.expect(h.shows("Comment on src/list.zig"));
+    try h.press(K.escape, .{});
+    // Not on what only parts the lines.
+    try h.press('n', .{});
+    try h.press('c', .{});
+    try testing.expect(h.app.state.modal == null);
+    for (0..3) |_| try h.press('j', .{});
+    try h.press('c', .{});
+    try testing.expect(h.shows("Comment on src/list.zig:3 (old)"));
+    try h.typeText("Was fine.");
+    try save(h);
+
+    // All of it at once.
+    try h.press('R', .{});
+    try testing.expect(h.shows("Review revision 1, with 2 comments"));
+    try testing.expect(h.shows("it won't count"));
+    h.app.state.modal.?.menu.selected = 1;
+    try h.press(K.enter, .{});
+    try h.typeText("Not yet.");
+    try save(h);
+    try testing.expect(h.shows("requested changes on"));
+    try testing.expectEqual([2]usize{ 4, 0 }, try counts(h, a, id));
+    const issue = h.snap().issues[h.snap().find(id).?];
+    var sides: usize = 0;
+    for (issue.comments) |c| {
+        if (c.anchor) |x| if (x.side == .old) {
+            sides += 1;
+            try testing.expectEqual(3, x.lines.?.first);
+        };
+    }
+    try testing.expectEqual(1, sides);
+    try testing.expect(h.shows("✓ Review  R"));
+}
+
+test "a thread is settled and opened again, in the diff and the patch" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const bob = try project.person("Bob");
+    const question = try project.ask(id, bob, "src/list.zig", 3, "Why shout?");
+    h.app.state.openDiff(id, question);
+    try h.draw();
+    try h.press('x', .{});
+    try testing.expect(h.shows("resolved"));
+    try testing.expect(h.shows("no open threads") or !h.shows("1 open thread"));
+    try h.press('x', .{});
+    try testing.expect(h.shows("open again"));
+    try testing.expect(h.shows("1 open thread"));
+    try h.press(K.escape, .{});
+
+    // One on no code: answered from the patch itself.
+    const repo = h.app.store.repo();
+    _ = try repo.update(project.a, id, .{ .edit = .{
+        .comment = "Nice idea.",
+        .author = bob,
+    } }, .{});
+    try h.app.store.reload();
+    h.app.state.openIssue(id);
+    try h.draw();
+    try h.press('G', .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Bob's comment"));
+    try h.press(K.enter, .{});
+    try h.typeText("Thanks.");
+    try save(h);
+    try testing.expect(h.shows("Thanks."));
+
+    // An approval needs no words; a comment does.
+    try h.press('R', .{});
+    h.app.state.modal.?.menu.selected = 2;
+    try h.press(K.enter, .{});
+    try save(h);
+    try testing.expect(h.shows("nothing to submit yet"));
+    try h.press(K.escape, .{});
+    try h.press('R', .{});
+    h.app.state.modal.?.menu.selected = 0;
+    try h.press(K.enter, .{});
+    try save(h);
+    try testing.expect(h.shows("approved #"));
+}

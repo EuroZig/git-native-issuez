@@ -71,6 +71,14 @@ pub const Action = union(enum) {
     toggle: Id,
     /// A patch made a draft, or ready for review.
     draft: struct { id: Id, draft: bool },
+    /// A comment on a patch, kept here until the review is submitted.
+    draft_comment: struct { to: diff_view.Draft, text: []const u8 },
+    drop_draft: struct { id: Id, draft: issuez.engine.Oid },
+    review: struct { of: diff_view.Review, text: []const u8 },
+    /// An answer to a comment, at once.
+    reply: struct { id: Id, to: issuez.engine.Oid, text: []const u8 },
+    /// The thread `comment` is in, settled or open again.
+    resolve_thread: struct { id: Id, comment: issuez.engine.Oid, resolved: bool },
     /// To a board column: a workflow state, or done.
     move: struct { id: Id, column: []const u8, done: bool },
     /// To `at` among `others`, its column's other cards in your order as
@@ -1199,13 +1207,13 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         .detail => if (s.detail.select != null)
             "↑↓ j k extend  g G to the start / end  o other end  y ⏎ copy  esc cancel"
         else if (s.detail.isPatch(s.snap))
-            "↑↓ select  ⏎ edit/open  D diff  e description  c comment  T ready/draft  " ++
+            "↑↓ select  ⏎ edit/open  D diff  R review  e description  c comment  T ready/draft  " ++
                 "x close/reopen  t title  r raw  v select text  esc back  ? help"
         else
             "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++
                 "A add existing  x close/reopen  t title  r raw  v select text  esc back  ? help",
-        .diff => "↑↓ move  ] [ file  n N change  m M thread  ⏎ fold  v J K select lines  " ++
-            "s revision  ←→ scroll  esc back  ? help",
+        .diff => "↑↓ move  ] [ file  n N change  m M thread  v select lines  c comment  " ++
+            "r answer  x resolve  R review  s revision  ⏎ fold  esc back  ? help",
     };
     _ = ui.text(bar, 1, 0, hint, .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg });
     // Over the end of the hints, which are cut anyway on most terminals.

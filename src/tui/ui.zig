@@ -125,6 +125,10 @@ pub const Copy = union(enum) {
 pub const DiffCommand = enum {
     /// Which revision, or what changed since one.
     revision,
+    /// On the lines selected, or the thread's.
+    comment,
+    /// Your verdict, with the comments not submitted yet.
+    review,
 };
 
 pub const TimelineCommand = enum {

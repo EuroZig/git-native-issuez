@@ -201,6 +201,17 @@ pub const Harness = struct {
         try h.input(.{ .mouse = up });
     }
 
+    /// The screen, to look at while writing a test.
+    pub fn dump(h: *Harness) void {
+        for (0..rows) |y| {
+            for (0..cols) |x| {
+                const cell = h.screen.readCell(@intCast(x), @intCast(y)) orelse continue;
+                std.debug.print("{s}", .{cell.char.grapheme});
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+
     /// Where `needle` starts on the screen.
     pub fn posOf(h: *Harness, needle: []const u8) ?struct { x: u16, y: u16 } {
         var line: std.ArrayList(u8) = .empty;

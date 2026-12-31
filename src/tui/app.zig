@@ -254,6 +254,12 @@ pub fn App(comptime B: type) type {
         pub fn changedElsewhere(self: *Self, settings: bool) void {
             const s = &self.state;
             if (settings) self.loadTeamViews();
+            // Branches and drafts are no versions of a patch.
+            s.patch_info.id = .{};
+            if (s.view == .diff) if (s.diff.data) |*d| {
+                const now = self.store.draftsRef(d.issue.id) catch d.drafts_ref;
+                if (!std.meta.eql(now, d.drafts_ref)) s.diff.refresh(null);
+            };
             const found = self.store.reloadIfChanged(settings) catch |e| return self.failWith(e);
             const out = found orelse return;
             if (s.status_kind == .err and s.status().len > 0) return;
@@ -395,6 +401,51 @@ pub fn App(comptime B: type) type {
                     s.info("#{s} is {s}", .{
                         shortId(d.id.slice()),
                         if (d.draft) "a draft now" else "ready for review",
+                    });
+                },
+                .draft_comment => |c| {
+                    const oid = st.draftComment(c.to, c.text) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.patch_info.id = .{};
+                    s.diff.refresh(oid);
+                    s.info("kept here: R submits it with your review", .{});
+                },
+                .drop_draft => |x| {
+                    st.dropDraft(x.id.slice(), x.draft) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.patch_info.id = .{};
+                    s.diff.refresh(null);
+                    s.info("dropped", .{});
+                },
+                .reply => |r| {
+                    st.reply(r.id.slice(), r.to, r.text) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.info("answered", .{});
+                },
+                .resolve_thread => |r| {
+                    st.resolveThread(r.id.slice(), r.comment, r.resolved) catch |e|
+                        return self.failed(e);
+                    s.closeModal();
+                    s.info("{s}", .{if (r.resolved) "resolved" else "open again"});
+                },
+                .review => |r| {
+                    const with = st.review(r.of, r.text) catch |e| {
+                        if (e != error.EmptyComment) return self.failed(e);
+                        s.fail("nothing to submit yet: it needs some text", .{});
+                        return true;
+                    };
+                    s.closeModal();
+                    s.diff.refresh(null);
+                    s.info("{s} #{s}{s}", .{
+                        switch (r.of.verdict) {
+                            .approve => "approved",
+                            .request_changes => "requested changes on",
+                            .comment => "commented on",
+                        },
+                        shortId(r.of.id.slice()),
+                        if (with == 0) "" else s.fmtInput(", with {d} {s} on the code", .{
+                            with, if (with == 1) "comment" else "comments",
+                        }),
                     });
                 },
                 .move => |m| self.move(m.id, m.column, m.done),

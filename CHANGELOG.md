@@ -63,7 +63,9 @@ versions may change the library API; the on-disk format only ever grows (see
   what is in the way of a merge and its comments as threads; `T` makes a
   draft ready. `D` shows what it changes: the files, their lines and the
   threads where their lines are now, another revision, or what changed
-  since one.
+  since one. There `c` comments on a line, the lines selected or a file,
+  `r` answers, `x` resolves; comments stay here until `R` submits them with
+  your verdict.
 - Filters (`/` in the terminal UI, the views of `.gitissuez`, `filter.zig`)
   leave patches out unless a term asks for them: `is:patch`, `is:draft`,
   `is:merged`, or `review:ada`, those that wait for Ada's review (#73).

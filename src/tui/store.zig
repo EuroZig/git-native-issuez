@@ -701,6 +701,71 @@ pub fn Store(comptime B: type) type {
             out.merge = try pm.preview(a, id, rules);
         }
 
+        /// The tip of the drafts of the patch `id`, its full ID.
+        pub fn draftsRef(self: *Self, id: []const u8) !?Oid {
+            var buf: [512]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+            return self.backend.resolveRef(
+                try issuez.pins.draftRefName(fixed.allocator(), id),
+            );
+        }
+
+        /// Kept in this clone until `review`. Its ID.
+        pub fn draftComment(self: *Self, to: diff_view.Draft, text: []const u8) !Oid {
+            const a = self.begin();
+            const drafts = issuez.Drafts(B).init(self.repo());
+            const id = to.id.slice();
+            switch (to.on) {
+                .edit => |oid| return drafts.edit(a, id, oid, text),
+                .reply_to => |oid| return drafts.add(a, id, .{ .text = text, .reply_to = oid }),
+                .place => |x| {
+                    var code: issuez.code.Code(B) = .init(a, self.backend);
+                    return drafts.add(a, id, .{
+                        .text = text,
+                        .anchor = try code.anchor(x.revision, x.base, .{
+                            .path = x.path,
+                            .side = x.side,
+                            .lines = x.lines,
+                        }),
+                    });
+                },
+            }
+        }
+
+        pub fn dropDraft(self: *Self, id: []const u8, draft: Oid) !void {
+            try issuez.Drafts(B).init(self.repo()).remove(self.begin(), id, draft);
+        }
+
+        /// The drafts and the verdict, at once; how many drafts there were.
+        pub fn review(self: *Self, of: diff_view.Review, text: []const u8) !usize {
+            const a = self.begin();
+            const drafts = issuez.Drafts(B).init(self.repo());
+            const n = (try drafts.list(a, of.id.slice())).len;
+            const says = std.mem.trim(u8, text, " \t\r\n").len > 0;
+            if (of.verdict == .comment and !says and n == 0) return error.EmptyComment;
+            _ = try drafts.submit(a, of.id.slice(), .{
+                .verdict = of.verdict,
+                .revision = of.revision,
+                .text = if (says) text else null,
+            }, .{});
+            self.reloadAfterWrite();
+            return n;
+        }
+
+        pub fn reply(self: *Self, id: []const u8, to: Oid, text: []const u8) !void {
+            _ = try self.update(id, .{ .edit = .{
+                .comment = text,
+                .about = .{ .reply_to = to },
+            } });
+        }
+
+        pub fn resolveThread(self: *Self, id: []const u8, comment_oid: Oid, resolved: bool) !void {
+            _ = try self.update(id, .{ .comment_event = .{
+                .target = comment_oid,
+                .event = if (resolved) .resolve else .unresolve,
+            } });
+        }
+
         /// What a patch changes, with its threads and your drafts.
         pub fn readDiff(
             self: *Self,
@@ -708,6 +773,7 @@ pub fn Store(comptime B: type) type {
             id: []const u8,
             ask: diff_view.Ask,
         ) !diff_view.Data {
+            const drafts_ref = try self.draftsRef(id);
             const read = try issuez.Drafts(B).init(self.repo()).preview(a, id);
             const p = &(read.issue.patch orelse return error.NotAPatch);
             const revision = if (ask.revision) |r|
@@ -717,6 +783,7 @@ pub fn Store(comptime B: type) type {
             var out: diff_view.Data = .{
                 .issue = read.issue,
                 .drafts = read.drafts,
+                .drafts_ref = drafts_ref,
                 .revision = revision,
             };
             const ps = issuez.Patches(B).init(self.repo(), self.patchRemote());

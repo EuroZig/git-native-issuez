@@ -43,6 +43,8 @@ pub const Item = union(enum) {
     // A patch's.
     /// What it changes.
     diff,
+    /// Your verdict.
+    review,
     /// A draft made ready for review, or one ready a draft.
     ready,
     /// A comment and its answers, by its index in the issue's comments.
@@ -373,6 +375,7 @@ fn drawActions(s: *AppState, f: ui.Frame, bar: ui.Window, i: u32) Allocator.Erro
     const buttons: []const Button = if (patch) |p| &.{
         .{ .back, "‹ Back" },
         .{ .diff, "± Diff  D" },
+        .{ .review, "✓ Review  R" },
         .{ .title, "✎ Title  t" },
         .{ .description, "✎ Description  e" },
         .{ .comment, "✉ Comment  c" },
@@ -1130,6 +1133,8 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         return activate(s, i, .toggle);
     } else if (k.matches('D', .{})) {
         return activate(s, i, .diff);
+    } else if (k.matches('R', .{})) {
+        return activate(s, i, .review);
     } else if (k.matches('T', .{})) {
         return activate(s, i, .ready);
     } else if (k.matches('r', .{})) {
@@ -1337,7 +1342,7 @@ fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
             return s.noted("a patch has no sub-issues", .{}),
         .field => |field| if (field == .parent and patch != null)
             return s.noted("a patch has no parent", .{}),
-        .diff, .ready, .thread => if (patch == null)
+        .diff, .review, .ready, .thread => if (patch == null)
             return s.noted("that is for patches (p): this is an issue", .{}),
         else => {},
     }
@@ -1351,7 +1356,18 @@ fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
         .add_existing => openAdoptPicker(s, i),
         .toggle => return s.toggleAction(i),
         .diff => s.openDiff(s.snap.issues[i].id, null),
-        .thread => |n| s.openDiff(s.snap.issues[i].id, s.snap.issues[i].comments[n].oid),
+        .review => {
+            const issue = &s.snap.issues[i];
+            const now = issue.patch.?.latest() orelse
+                return s.noted("no commits to review yet", .{});
+            modal.openReview(s, .of(issue.id), issue, now.head, s.patch_info.drafts);
+        },
+        // On code: there. Else what can be done with it.
+        .thread => |n| {
+            const issue = &s.snap.issues[i];
+            const c = &issue.comments[n];
+            if (c.anchor != null) s.openDiff(issue.id, c.oid) else modal.openThread(s, issue, n);
+        },
         .ready => return .{ .draft = .{
             .id = .of(s.snap.issues[i].id),
             .draft = !patch.?.draft,

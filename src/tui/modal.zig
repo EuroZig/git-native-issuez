@@ -28,6 +28,8 @@ const K = vaxis.Key;
 const palette = &ui.palette;
 const fields_fmt = issuez.format.fields;
 const Date = fields_fmt.Date;
+const review_fmt = issuez.format.review;
+const diff_view = @import("diff_view.zig");
 const core = issuez.format.core;
 const shortId = issuez.format.uuid.shortId;
 
@@ -122,6 +124,16 @@ pub const Purpose = union(enum) {
     theme,
     /// Which revision of a patch the diff view shows.
     diff_revision,
+    /// A comment on a patch, kept here until the review is submitted.
+    draft: diff_view.Draft,
+    /// An answer to a comment, at once.
+    reply: struct { id: Id, to: issuez.engine.Oid },
+    /// What a thread that is on no code can be told.
+    thread: struct { id: Id, comment: issuez.engine.Oid },
+    /// Which verdict on this revision.
+    verdict: struct { id: Id, revision: issuez.engine.Oid },
+    /// What to say with it.
+    review: diff_view.Review,
 
     pub const MilestonePart = struct { id: Id, tip: issuez.engine.Oid, what: enum { name, due } };
 
@@ -137,7 +149,7 @@ pub const Purpose = union(enum) {
             .milestone_block, .milestone_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
             .import_source, .import, .token, .mirror, .copy, .context, .theme => null,
-            .diff_revision => null,
+            .diff_revision, .draft, .reply, .thread, .verdict, .review => null,
         };
     }
 };
@@ -179,6 +191,9 @@ pub const Editor = struct {
                 .{shortId(id.slice())},
             ),
             .comment => |id| std.fmt.allocPrint(a, "ISSUE_COMMENT-{s}.md", .{shortId(id.slice())}),
+            .reply => |r| std.fmt.allocPrint(a, "PATCH_COMMENT-{s}.md", .{shortId(r.id.slice())}),
+            .draft => |d| std.fmt.allocPrint(a, "PATCH_COMMENT-{s}.md", .{shortId(d.id.slice())}),
+            .review => |r| std.fmt.allocPrint(a, "PATCH_REVIEW-{s}.md", .{shortId(r.id.slice())}),
             else => unreachable,
         };
     }
@@ -644,6 +659,110 @@ pub fn addComment(s: *AppState, i: u32) Action {
         .purpose = .{ .comment = .of(issue.id) },
     } });
     return .external_edit;
+}
+
+/// An `Editor` for `text`; in the user's own, if they have one.
+fn openEditor(
+    s: *AppState,
+    purpose: Purpose,
+    text: []const u8,
+    comptime title: []const u8,
+    args: anytype,
+) Action {
+    // It may name what the open dialog has in its arena.
+    const name = s.fmtInput(title, args);
+    s.closeModal();
+    var e: Editor = .{
+        .title = dupe(s, name),
+        .original = dupe(s, text),
+        .purpose = purpose,
+    };
+    e.input.set(s.gpa, text) catch {};
+    s.openModal(.{ .editor = e });
+    return .external_edit;
+}
+
+/// A comment on lines of a patch, or a file, kept until submitted.
+pub fn draftComment(s: *AppState, issue: *const issuez.engine.Issue, at: diff_view.Where) Action {
+    const old = if (at.side == .old) " (old)" else "";
+    const lines = if (at.lines) |l| s.fmtInput(":{f}", .{l}) else "";
+    const act = openEditor(s, .{ .draft = .{ .id = .of(issue.id), .on = .{
+        .place = at,
+    } } }, "", "Comment on {s}{s}{s}", .{ at.path, lines, old });
+    const place = &s.modal.?.editor.purpose.draft.on.place;
+    place.path = dupe(s, at.path);
+    return act;
+}
+
+pub fn answerDraft(s: *AppState, id: Id, to: issuez.engine.Oid, who: []const u8) Action {
+    return openEditor(
+        s,
+        .{ .draft = .{ .id = id, .on = .{ .reply_to = to } } },
+        "",
+        "Answer {s}",
+        .{who},
+    );
+}
+
+pub fn editDraft(s: *AppState, id: Id, draft: issuez.engine.Oid, text: []const u8) Action {
+    return openEditor(
+        s,
+        .{ .draft = .{ .id = id, .on = .{ .edit = draft } } },
+        text,
+        "Your comment, not submitted yet",
+        .{},
+    );
+}
+
+/// What to do with a thread that is on no code: `at` is its first comment.
+pub fn openThread(s: *AppState, issue: *const issuez.engine.Issue, at: u32) void {
+    const c = &issue.comments[at];
+    s.closeModal();
+    const options = s.modalArena().dupe(Menu.Option, &.{
+        .{ .label = "Answer", .value = "answer" },
+        if (c.resolved)
+            .{ .label = "Open again", .value = "unresolve" }
+        else
+            .{ .label = "Resolve", .value = "resolve" },
+    }) catch return s.fail("out of memory", .{});
+    s.openModal(.{ .menu = .{
+        .title = print(s, "{s}'s comment", .{c.author.name}),
+        .options = options,
+        .purpose = .{ .thread = .{ .id = .of(issue.id), .comment = c.oid } },
+    } });
+}
+
+/// The verdicts on `revision`, with your `drafts`.
+pub fn openReview(
+    s: *AppState,
+    id: Id,
+    issue: *const issuez.engine.Issue,
+    revision: issuez.engine.Oid,
+    drafts: usize,
+) void {
+    const p = &(issue.patch orelse return);
+    s.closeModal();
+    const own = s.snap.me.len > 0 and std.ascii.eqlIgnoreCase(s.snap.me, p.author.email);
+    const options = s.modalArena().dupe(Menu.Option, &.{
+        .{
+            .label = if (own) "Approve (your own: it won't count)" else "Approve",
+            .value = review_fmt.Verdict.approve.text(),
+        },
+        .{ .label = "Request changes", .value = review_fmt.Verdict.request_changes.text() },
+        .{ .label = "Comment only", .value = review_fmt.Verdict.comment.text() },
+    }) catch return s.fail("out of memory", .{});
+    const with = if (drafts == 0) "" else print(s, ", with {d} {s}", .{
+        drafts, if (drafts == 1) "comment" else "comments",
+    });
+    s.openModal(.{
+        .menu = .{
+            .title = print(s, "Review revision {d}{s}", .{ p.numberOf(revision) orelse 0, with }),
+            .options = options,
+            // Whoever reviews their own has something to say, not to approve.
+            .selected = if (own) 2 else 0,
+            .purpose = .{ .verdict = .{ .id = id, .revision = revision } },
+        },
+    });
 }
 
 pub fn editField(s: *AppState, i: u32, field: Field) void {
@@ -1193,7 +1312,8 @@ pub fn editedElsewhere(s: *AppState, result: EditorResult) Allocator.Error!Actio
     e.waiting = false;
     switch (result) {
         .saved => |t| {
-            if (std.mem.eql(u8, t, e.original)) return unchanged(s);
+            // A verdict needs no words.
+            if (std.mem.eql(u8, t, e.original) and e.purpose != .review) return unchanged(s);
             try e.input.set(s.gpa, t);
             return submit(s);
         },
@@ -1249,6 +1369,21 @@ fn submit(s: *AppState) Action {
                     }
                     return .{ .comment = .{ .id = id, .text = t } };
                 },
+                .draft, .reply => {
+                    if (std.mem.trim(u8, t, " \t\n").len == 0) {
+                        return s.failed("a comment needs some text", .{});
+                    }
+                    if (std.mem.eql(u8, t, e.original)) return unchanged(s);
+                    return if (e.purpose == .draft)
+                        .{ .draft_comment = .{ .to = e.purpose.draft, .text = t } }
+                    else
+                        .{ .reply = .{
+                            .id = e.purpose.reply.id,
+                            .to = e.purpose.reply.to,
+                            .text = t,
+                        } };
+                },
+                .review => |r| return .{ .review = .{ .of = r, .text = t } },
                 else => unreachable,
             }
         },
@@ -1333,7 +1468,35 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             return .none;
         },
         .copy => @import("copy.zig").chosen(s, o),
-        .diff_revision => @import("diff_view.zig").chooseRevision(s, o.value),
+        .diff_revision => diff_view.chooseRevision(s, o.value),
+        .thread => |t| {
+            if (std.mem.eql(u8, o.value, "answer")) return openEditor(
+                s,
+                .{ .reply = .{ .id = t.id, .to = t.comment } },
+                "",
+                "Answer on #{s}",
+                .{shortId(t.id.slice())},
+            );
+            return .{ .resolve_thread = .{
+                .id = t.id,
+                .comment = t.comment,
+                .resolved = std.mem.eql(u8, o.value, "resolve"),
+            } };
+        },
+        .verdict => |v| {
+            const verdict = review_fmt.Verdict.parse(o.value).?;
+            return openEditor(
+                s,
+                .{ .review = .{ .id = v.id, .verdict = verdict, .revision = v.revision } },
+                "",
+                "{s} #{s}: what to say, if anything",
+                .{ switch (verdict) {
+                    .approve => "Approve",
+                    .request_changes => "Request changes on",
+                    .comment => "Comment on",
+                }, shortId(v.id.slice()) },
+            );
+        },
         .context => |at| @import("context_menu.zig").chosen(s, at, o),
         .theme => s.chooseTheme(std.meta.stringToEnum(user_state.Theme, o.value).?),
         .view_key => |name| return .{ .save_view = .{
@@ -2533,7 +2696,9 @@ const help_lines = [_]HelpLine{
     helpSection("Patch"),
     helpNote("An issue that proposes a change: the issue's keys, and"),
     helpBinding("D", "what it changes (also in the list)"),
-    helpBinding("⏎", "on a comment: the lines it is on"),
+    helpBinding("⏎", "on a comment: the lines it is on; answer or resolve it"),
+    helpBinding("R", "review: approve, request changes or comment, with the"),
+    helpBinding("", "comments you made in the diff"),
     helpBinding("T", "ready for review / a draft"),
     .gap,
     helpSection("A patch's diff (D)"),
@@ -2543,6 +2708,11 @@ const help_lines = [_]HelpLine{
     helpBinding("m M", "next / previous thread"),
     helpBinding("⏎  space", "fold or unfold a file or thread"),
     helpBinding("v  J K", "select lines (or drag over them)"),
+    helpBinding("c  ⏎", "comment on the line, the lines selected or the file:"),
+    helpBinding("", "kept here until R submits it"),
+    helpBinding("r  x", "answer the thread / settle it, or open it again"),
+    helpBinding("e  d", "edit / drop a comment not submitted"),
+    helpBinding("R", "review: submit them with your verdict"),
     helpBinding("s", "another revision, or what changed since one"),
     helpBinding("← →", "scroll long lines"),
     helpBinding("esc", "back"),

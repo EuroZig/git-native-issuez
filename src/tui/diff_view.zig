@@ -44,12 +44,39 @@ pub const Ask = struct {
     since: ?Oid = null,
 };
 
+/// Lines of a file, or all of it, in the revision shown.
+pub const Where = struct {
+    revision: Oid,
+    base: ?Oid,
+    path: []const u8,
+    side: review_fmt.Side,
+    /// Null: the file.
+    lines: ?review_fmt.Lines,
+};
+
+/// A comment kept here until the review is submitted.
+pub const Draft = struct {
+    id: Id,
+    on: union(enum) {
+        /// Its path in the modal arena.
+        place: Where,
+        reply_to: Oid,
+        /// A new text for this one.
+        edit: Oid,
+    },
+};
+
+/// A verdict on the revision looked at.
+pub const Review = struct { id: Id, verdict: review_fmt.Verdict, revision: Oid };
+
 /// Read by `App`, in an arena of its own.
 pub const Data = struct {
     /// The patch with your drafts as its newest comments.
     issue: Issue,
     /// Those that are drafts.
     drafts: []const Oid = &.{},
+    /// What keeps them, to see that they changed.
+    drafts_ref: ?Oid = null,
     /// The one shown.
     revision: model.Revision,
     diff: diff_mod.Diff = .{ .files = &.{} },
@@ -118,6 +145,8 @@ pub const State = struct {
     read: ?struct { id: Id, tip: Oid, ask: Ask } = null,
     /// The drafts changed, which the patch's tip doesn't tell.
     stale: bool = false,
+    /// The comment to go to when it is read again.
+    next: ?Oid = null,
     problem_buf: [400]u8 = undefined,
     problem_len: u16 = 0,
 
@@ -168,6 +197,13 @@ pub const State = struct {
         d.ask = ask;
     }
 
+    /// The drafts changed: they are read again, and the cursor goes to
+    /// `comment`.
+    pub fn refresh(d: *State, comment: ?Oid) void {
+        d.stale = true;
+        d.next = comment;
+    }
+
     pub fn wants(d: *const State, tip: Oid) bool {
         const r = d.read orelse return true;
         return d.stale or !r.id.eql(d.id.slice()) or !r.tip.eql(tip) or
@@ -177,6 +213,8 @@ pub const State = struct {
     /// `data` is in `arena`, which is the state's from now on.
     pub fn adopt(d: *State, arena: std.heap.ArenaAllocator, data: Data, tip: Oid) void {
         d.keepPlace();
+        if (d.next) |c| d.place = .{ .comment = c };
+        d.next = null;
         var next = arena;
         // It may name a path in the old one.
         d.place = switch (d.place) {
@@ -698,6 +736,12 @@ fn drawBar(s: *AppState, f: ui.Frame, bar: ui.Window, i: ?u32) Allocator.Error!v
             f.fmt("revision {d} of {d} ▾  s", .{ now, p.revisions.len });
     } else "revision ▾  s";
     try l.button(label, .{ .diff_command = .revision }, ui.buttonStyle(false));
+    l.x += 1;
+    try l.button("✉ Comment  c", .{ .diff_command = .comment }, ui.buttonStyle(false));
+    l.x += 1;
+    const drafts = if (d.data) |*data| data.drafts.len else 0;
+    const review = if (drafts > 0) f.fmt("✓ Review ({d})  R", .{drafts}) else "✓ Review  R";
+    try l.button(review, .{ .diff_command = .review }, ui.buttonStyle(true));
     l.x += 2;
     l.word(f.fmt("#{s}", .{shortId(issue.id)}), .{ .fg = palette.id });
     l.word(issue.title, .{ .bold = true });
@@ -1124,6 +1168,18 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
             if (r != .line) return s.noted("v selects lines of code: none here", .{});
             d.anchor = d.cursor;
         }
+    } else if (k.matches('c', .{})) {
+        return command(s, .comment);
+    } else if (k.matches('R', .{})) {
+        return command(s, .review);
+    } else if (k.matches('r', .{})) {
+        return answer(s);
+    } else if (k.matches('x', .{})) {
+        return resolve(s);
+    } else if (k.matches('e', .{})) {
+        return editDraft(s);
+    } else if (k.matches('d', .{})) {
+        return dropDraft(s);
     } else if (k.matches(K.enter, .{}) or k.matches(K.space, .{})) {
         return activate(s);
     }
@@ -1159,6 +1215,7 @@ fn activate(s: *AppState) Allocator.Error!AppState.Action {
             // An answer is folded away.
             d.place = .{ .comment = root };
         },
+        .line => return addComment(s),
         else => {},
     }
     return .none;
@@ -1167,8 +1224,132 @@ fn activate(s: *AppState) Allocator.Error!AppState.Action {
 pub fn command(s: *AppState, c: ui.DiffCommand) AppState.Action {
     switch (c) {
         .revision => openRevisions(s),
+        .comment => return addComment(s),
+        .review => openReview(s),
     }
     return .none;
+}
+
+/// What the cursor or the selection is on, for a comment. The path is the
+/// data's.
+fn whereNow(d: *const State) ?Where {
+    const data = &(d.data orelse return null);
+    const rows = d.list();
+    const at = d.current() orelse return null;
+    var out: Where = .{
+        .revision = data.revision.head,
+        .base = data.revision.base,
+        .path = "",
+        .side = .new,
+        .lines = null,
+    };
+    if (at == .file) {
+        const f = &data.diff.files[at.file];
+        if (f.new == null) out.side = .old;
+        out.path = f.path();
+        return out;
+    }
+    if (at != .line) return null;
+    const f = &data.diff.files[at.line.file];
+    const lines = f.hunks[at.line.hunk].lines;
+    const from = @min(d.anchor orelse d.cursor, d.cursor);
+    const to = @max(d.anchor orelse d.cursor, d.cursor);
+    // Lines taken away only: on the old side. Else those there are now.
+    out.side = for (rows[from .. to + 1]) |r| {
+        if (r == .line and lines[r.line.line].kind != .deleted) break .new;
+    } else .old;
+    var range: review_fmt.Lines = .{ .first = std.math.maxInt(u32), .last = 0 };
+    for (rows[from .. to + 1]) |r| {
+        if (r != .line) continue;
+        const l = lines[r.line.line];
+        const n = if (out.side == .new) l.new else l.old;
+        if (n == 0) continue;
+        range = .{ .first = @min(range.first, n), .last = @max(range.last, n) };
+    }
+    out.lines = range;
+    out.path = (if (out.side == .new) f.new orelse return null else f.old orelse return null).path;
+    return out;
+}
+
+/// The comment the cursor is on.
+fn commentHere(d: *const State) ?struct { thread: model.Thread, oid: Oid, draft: bool } {
+    const data = &(d.data orelse return null);
+    const c = switch (d.current() orelse return null) {
+        .comment => |c| c,
+        else => return null,
+    };
+    const oid = data.issue.comments[c.comment].oid;
+    return .{
+        .thread = data.threads[c.thread].thread,
+        .oid = oid,
+        .draft = data.isDraft(oid),
+    };
+}
+
+/// A new comment, kept here until the review is submitted: on the lines
+/// selected, or the one the cursor is on, or the file. On a thread, an
+/// answer to it.
+fn addComment(s: *AppState) AppState.Action {
+    const d = &s.diff;
+    if (commentHere(d) != null) return answer(s);
+    const where = whereNow(d) orelse
+        return s.noted("a comment is on lines or a file: none here", .{});
+    const issue = &s.snap.issues[s.snap.find(d.id.slice()) orelse return .none];
+    return modal.draftComment(s, issue, where);
+}
+
+fn answer(s: *AppState) AppState.Action {
+    const d = &s.diff;
+    const c = commentHere(d) orelse return s.noted("r answers a comment: none here", .{});
+    const data = &d.data.?;
+    const root = data.issue.comments[c.thread.root].oid;
+    if (data.isDraft(root))
+        return s.noted("nobody has this comment yet: e edits it, R submits it", .{});
+    return modal.answerDraft(s, d.id, root, data.issue.comments[c.thread.root].author.name);
+}
+
+fn resolve(s: *AppState) AppState.Action {
+    const d = &s.diff;
+    const c = commentHere(d) orelse return s.noted("x settles a thread: none here", .{});
+    const root = d.data.?.issue.comments[c.thread.root].oid;
+    if (d.data.?.isDraft(root)) return s.noted("nobody has this comment yet: d drops it", .{});
+    return .{ .resolve_thread = .{
+        .id = d.id,
+        .comment = root,
+        .resolved = !c.thread.resolved,
+    } };
+}
+
+fn editDraft(s: *AppState) AppState.Action {
+    const d = &s.diff;
+    const c = commentHere(d) orelse return s.noted("e edits a comment of yours: none here", .{});
+    if (!c.draft) return s.noted("it was submitted: r answers it", .{});
+    const comment = for (d.data.?.issue.comments) |x| {
+        if (x.oid.eql(c.oid)) break x;
+    } else return .none;
+    const text = copy_mod.commentText(s.input_arena.allocator(), comment) catch
+        return s.failed("out of memory", .{});
+    return modal.editDraft(s, d.id, c.oid, text);
+}
+
+fn dropDraft(s: *AppState) AppState.Action {
+    const d = &s.diff;
+    const c = commentHere(d) orelse
+        return s.noted("d drops a comment not submitted: none here", .{});
+    if (!c.draft) return s.noted("it was submitted: only those not submitted yet go", .{});
+    modal.openConfirm(s, "Drop this comment", &.{
+        "It wasn't submitted, so nobody else has it.",
+    }, &.{
+        .{ .label = "Keep it", .action = .none },
+        .{ .label = "Drop", .action = .{ .drop_draft = .{ .id = d.id, .draft = c.oid } } },
+    });
+    return .none;
+}
+
+fn openReview(s: *AppState) void {
+    const d = &s.diff;
+    const data = &(d.data orelse return);
+    modal.openReview(s, d.id, &data.issue, data.revision.head, data.drafts.len);
 }
 
 /// The revisions to look at, and what changed since each.
