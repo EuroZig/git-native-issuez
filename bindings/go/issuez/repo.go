@@ -235,12 +235,16 @@ const (
 	// In push verdicts: refs/attachments/<uuid> and refs/issuez-purged/<uuid>.
 	KindAttachments Kind = C.ISSUEZ_KIND_ATTACHMENTS
 	KindTombstone   Kind = C.ISSUEZ_KIND_TOMBSTONE
+	// In push verdicts: refs/patches/<uuid>/<commit>, a patch's revision.
+	KindRevision Kind = C.ISSUEZ_KIND_REVISION
 )
 
-var refPrefixes = [...]string{"refs/issues/", "refs/milestones/", "refs/attachments/", "refs/issuez-purged/"}
+var refPrefixes = [...]string{
+	"refs/issues/", "refs/milestones/", "refs/attachments/", "refs/issuez-purged/", "refs/patches/",
+}
 
 // RefPrefixes are the ref namespaces the library keeps: issues,
-// milestones, attachments and tombstones. Hosts route pushes to these
+// milestones, attachments, tombstones and patches' revisions. Hosts route pushes to these
 // refs to PushCheck, and mirror them with RefSpecs. The slice is the
 // caller's.
 func RefPrefixes() []string { return append([]string(nil), refPrefixes[:]...) }

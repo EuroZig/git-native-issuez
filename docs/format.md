@@ -17,11 +17,12 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/attachments/<uuid>` | LFS pointers for the attachments of issue `<uuid>`, derived (§7) |
 | `refs/issuez-purged/<uuid>` | the tombstone of issue `<uuid>`: what was purged from it (§10) |
 | `refs/remotes/<remote>/{issues,milestones,attachments}/<uuid>` | refs a plain `git fetch` brought, read by `merge --no-fetch` |
-| `refs/issuez-sync/<remote>/<kind>/{issues,milestones,attachments}/<uuid>` | sync bookkeeping, local only (§8) |
+| `refs/issuez-sync/<remote>/<kind>/{issues,milestones,attachments,patches}/<uuid>` | sync bookkeeping, local only (§8) |
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
 | `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
-| `refs/patches/<uuid>/<oid>`, `refs/issuez-drafts/<uuid>` | reserved for patches (§12): a revision's commit, and review drafts (local only) |
+| `refs/patches/<uuid>/<oid>` | the commit `<oid>`, a revision of patch `<uuid>` (§12, Pins) |
+| `refs/issuez-drafts/<uuid>` | reserved for patches: a review not submitted yet, local only |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -30,9 +31,9 @@ writers and sync apply `refs/issuez-purged/*` (§10).
 
 `git issue merge`, `push` and `sync` fetch into
 `refs/issuez-sync/<remote>/seen/` (§8), and `git fetch` after
-`git issue init` into `refs/remotes/<remote>/issues/`, `.../milestones/`
-and `.../attachments/`. Neither writes `refs/issues/`, `refs/milestones/`
-or `refs/attachments/` directly.
+`git issue init` into `refs/remotes/<remote>/issues/`, `.../milestones/`,
+`.../attachments/` and `.../patches/`. Neither writes `refs/issues/`,
+`refs/milestones/`, `refs/attachments/` or `refs/patches/` directly.
 
 ## 2. Issue commits
 
@@ -538,11 +539,20 @@ same atomic batch as its issue. If the upload fails, nothing is pushed.
 The derived refs of quarantined issues are not pushed. Bytes are never
 downloaded during a sync.
 
+The pins of patches' revisions (§12) are fetched into `.../seen/patches/`,
+with their commits. After the merge each pin the local clone lacks is
+created, when it is on the commit it names and the merged patch has that
+revision; any other is left there. A push sends a revision's pin in the
+same atomic batch as its patch, and a pin only the remote lacks alone. A
+local pin that names no revision of the patch (one the remote's version of
+a quarantined patch doesn't have, say) is kept and never pushed.
+
 ### Bookkeeping refs
 
 These refs are local and never pushed. Losing them only costs extra work on
 the next sync. Milestones have the same refs, with `milestones` in place of
-`issues`. Derived attachment refs only have `pushed` and `seen`:
+`issues`. Derived attachment refs and patches' pins
+(`.../patches/<uuid>/<oid>`) only have `pushed` and `seen`:
 - `refs/issuez-sync/<remote>/merged/issues/<uuid>`: the remote tip last
   merged, used to detect rewritten history;
 - `.../pushed/issues/<uuid>`: the tip the remote has;
@@ -722,6 +732,10 @@ naming an issue tip that left the issue's history. A purged issue's remote ref i
 way. Anyone who can push tombstones can purge every clone: hosts should
 limit who may (§11).
 
+A purged patch loses its pins (§12) and drafts too, here and on the remote:
+its commits then go with `git gc` unless a branch has them. Purging one of
+its comments leaves the revisions, also when that commit recorded one.
+
 Other issues' references to a purged issue (`X-Parent`, `X-Blocked-By`)
 dangle afterwards; readers report them like any missing issue, and a
 dangling parent counts as none.
@@ -744,11 +758,12 @@ quarantine (`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`),
 and nothing is written. A push is accepted when every update is.
 
 Each update `<old> <new> <ref>` gets a verdict:
-- refs outside `refs/issues/`, `refs/milestones/`, `refs/attachments/` and
-  `refs/issuez-*` are ignored: they are the host's business;
+- refs outside `refs/issues/`, `refs/milestones/`, `refs/attachments/`,
+  `refs/patches/` and `refs/issuez-*` are ignored: they are the host's
+  business;
 - the local-only refs (`refs/issuez-*` other than `refs/issuez-purged/`)
-  and names under these prefixes that aren't a canonical UUID are
-  rejected;
+  and names under these prefixes that aren't a canonical UUID (under
+  `refs/patches/` one, `/` and a full commit ID) are rejected;
 - a delete, and an update whose old tip isn't an ancestor of the new one,
   are rejected, except for purges (below).
 
@@ -823,6 +838,12 @@ included, can ride along under a derived tip. A derived ref's history is
 checked against the tombstones like an issue's. The LFS
 bytes are not checked: they are the host's LFS server's.
 
+A pin (§12) must be on the commit it names, and the patch, as the push
+leaves it, must have that revision (`not_a_revision`). A pin of a purged
+patch is rejected, and one may be deleted only with a purge of its patch.
+The commits a pin brings are code, and aren't checked: whoever may push a
+branch may push them.
+
 ## 12. Patches
 
 A patch proposes a change to the code: commits to be merged into a branch,
@@ -870,6 +891,14 @@ commits they say nothing, and an `X-Revision` there records no revision.
   revision is the one `X-Revision` resolves to, so a branch can go back to
   an earlier commit; when that names none, the last one recorded.
   A record's message is its author's note on the revision.
+- **Pins.** `refs/patches/<uuid>/<oid>` points at the commit `<oid>`, a
+  revision of patch `<uuid>`. Writers create it in the ref transaction
+  that records the revision, and sync carries it (§8), so every clone has
+  the commits proposed, whatever happens to the branch. A pin never moves,
+  and stays when the patch is merged or closed: only a purge of the patch
+  removes it (§10). A revision without a pin reads as any other, its
+  commits just may not be there; `fsck` notes it, and a pin that names no
+  revision.
 - **Line comments** are comments with `X-Review-Revision` and
   `X-Review-Path`; without `X-Review-Lines` they are on the whole file. The
   anchor is the SHA-256 of the lines, each without its line ending (LF or

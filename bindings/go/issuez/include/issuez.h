@@ -343,6 +343,8 @@ typedef enum issuez_problem_kind {
     ISSUEZ_PROBLEM_MILESTONE_BLOCKED = 37,
     /* an open or completed milestone has the name already */
     ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN = 38,
+    /* a ref under refs/patches/ on a commit that is no revision of its patch, or not the one it names (push check) */
+    ISSUEZ_PROBLEM_NOT_A_REVISION = 39,
 } issuez_problem_kind;
 
 typedef enum issuez_field {
@@ -655,6 +657,7 @@ typedef enum issuez_kind {
     ISSUEZ_KIND_MILESTONE = 2,
     ISSUEZ_KIND_ATTACHMENTS = 3,
     ISSUEZ_KIND_TOMBSTONE = 4,
+    ISSUEZ_KIND_REVISION = 5,
 } issuez_kind;
 
 /* The buffer issuez_resolve_one writes: a hyphenated UUID and a NUL. */
@@ -1626,6 +1629,10 @@ typedef enum issuez_fsck_kind {
     /* note: a milestone blocked by one that isn't there, itself, or a loop */
     ISSUEZ_FSCK_MILESTONE_BLOCKER = 12,
     ISSUEZ_FSCK_MILESTONE_NAME = 13, /* note: two milestones that aren't retired have one name */
+    /* note: a patch's revision without its ref refs/patches/<id>/<commit> */
+    ISSUEZ_FSCK_REVISION_UNPINNED = 14,
+    /* note: a ref under refs/patches/ that names no revision of a patch */
+    ISSUEZ_FSCK_STRAY_PIN = 15,
 } issuez_fsck_kind;
 
 typedef struct issuez_fsck_finding {

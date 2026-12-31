@@ -12,7 +12,40 @@ const Allocator = std.mem.Allocator;
 const GitSim = @import("../backend/GitSim.zig");
 const Oid = @import("../backend/object.zig").Oid;
 const repo_mod = @import("repo.zig");
+const pins = @import("pins.zig");
 const Repo = repo_mod.Repo(GitSim);
+
+/// A commit of the code, not an issue's.
+pub fn code(repo: Repo, arena: Allocator, parents: []const Oid, message: []const u8) !Oid {
+    return repo.writeCommit(arena, parents, try repo.identity(arena, null), message);
+}
+
+/// A patch as any tool may write one: its root with the revision `head`,
+/// and the pin unless `pinned` is false.
+pub fn rawPatch(
+    repo: Repo,
+    arena: Allocator,
+    head: Oid,
+    base: Oid,
+    pinned: bool,
+) !struct { id: []const u8, ref: []const u8, tip: Oid } {
+    const text = "A patch\n\nState: open\nX-Kind: patch\nX-Base: main\nX-Revision: {s}\n" ++
+        "X-Revision-Base: {s}\nFormat-Version: 1\n";
+    const tip = try code(repo, arena, &.{}, try std.fmt.allocPrint(
+        arena,
+        text,
+        .{ try head.hexAlloc(arena), try base.hexAlloc(arena) },
+    ));
+    var random: [16]u8 = undefined;
+    repo.backend.randomBytes(&random);
+    const id = @import("../format/uuid.zig").Uuid.fromRandom(random);
+    const ref = try repo_mod.refNameOf(arena, id.slice());
+    try repo.backend.updateRefs(&.{.{ .name = ref, .op = .{ .create = tip } }});
+    if (pinned) try repo.backend.updateRefs(&.{
+        (try pins.pinOf(arena, repo.backend, id.slice(), head)).?,
+    });
+    return .{ .id = ref[repo_mod.issue_ref_prefix.len..], .ref = ref, .tip = tip };
+}
 
 pub const TestRepo = struct {
     arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator),

@@ -68,6 +68,8 @@ pub const forge_ids = @import("engine/forge_ids.zig");
 pub const errors = @import("engine/errors.zig");
 pub const changes = @import("engine/changes.zig");
 pub const purge = @import("engine/purge.zig");
+/// The refs that keep the commits of patches.
+pub const pins = @import("engine/pins.zig");
 pub const remote = @import("engine/remote.zig");
 pub const fsck = @import("engine/fsck.zig");
 pub const json = @import("engine/json.zig");

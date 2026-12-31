@@ -148,6 +148,8 @@ pub const Kind = enum(u32) {
     attachments,
     // `refs/issuez-purged/<uuid>`, in push verdicts.
     tombstone,
+    // `refs/patches/<uuid>/<commit>`, in push verdicts.
+    revision,
     _,
 
     pub const c_name = "issuez_kind";
@@ -225,6 +227,9 @@ pub const ProblemKind = enum(u32) {
     milestone_blocked,
     /// an open or completed milestone has the name already
     milestone_name_taken,
+    /// a ref under refs/patches/ on a commit that is no revision of its
+    /// patch, or not the one it names (push check)
+    not_a_revision,
     _,
 
     pub const c_name = "issuez_problem_kind";
@@ -707,6 +712,10 @@ pub const FsckKind = enum(u32) {
     milestone_blocker,
     /// note: two milestones that aren't retired have one name
     milestone_name,
+    /// note: a patch's revision without its ref refs/patches/<id>/<commit>
+    revision_unpinned,
+    /// note: a ref under refs/patches/ that names no revision of a patch
+    stray_pin,
     _,
 
     pub const c_name = "issuez_fsck_kind";

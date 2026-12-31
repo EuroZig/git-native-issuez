@@ -138,6 +138,10 @@ func (v FsckKind) String() string {
 		return "milestone_blocker"
 	case FsckMilestoneName:
 		return "milestone_name"
+	case FsckRevisionUnpinned:
+		return "revision_unpinned"
+	case FsckStrayPin:
+		return "stray_pin"
 	}
 	return "FsckKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -168,6 +172,8 @@ func (v Kind) String() string {
 		return "attachments"
 	case KindTombstone:
 		return "tombstone"
+	case KindRevision:
+		return "revision"
 	}
 	return "Kind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -345,6 +351,8 @@ func (v ProblemKind) String() string {
 		return "milestone_blocked"
 	case ProblemMilestoneNameTaken:
 		return "milestone_name_taken"
+	case ProblemNotARevision:
+		return "not_a_revision"
 	}
 	return "ProblemKind(" + strconv.Itoa(int(v)) + ")"
 }

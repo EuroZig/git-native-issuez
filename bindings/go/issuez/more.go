@@ -310,6 +310,8 @@ const (
 	FsckProjection        FsckKind = C.ISSUEZ_FSCK_PROJECTION
 	FsckMilestoneBlocker  FsckKind = C.ISSUEZ_FSCK_MILESTONE_BLOCKER
 	FsckMilestoneName     FsckKind = C.ISSUEZ_FSCK_MILESTONE_NAME
+	FsckRevisionUnpinned  FsckKind = C.ISSUEZ_FSCK_REVISION_UNPINNED
+	FsckStrayPin          FsckKind = C.ISSUEZ_FSCK_STRAY_PIN
 )
 
 // FsckReport is what Fsck checked and found, in order.

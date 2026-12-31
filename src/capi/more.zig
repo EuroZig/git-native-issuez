@@ -499,6 +499,8 @@ fn fsckReportObj(a: Allocator, report: Fsck.Report) !FsckReportObj {
             .attachment_missing => |m| .{ .attachment_missing, .issue, m.id },
             .attachment_corrupt => |m| .{ .attachment_corrupt, .issue, m.id },
             .derived_ref => |d| .{ .derived_ref, .issue, d.id },
+            .revision_unpinned => |r| .{ .revision_unpinned, .issue, r.id },
+            .stray_pin => |r| .{ .stray_pin, .issue, r.id },
             .attachments_failed => |f| .{
                 .attachments_failed,
                 if (f.id != null) .issue else .unknown,
@@ -681,6 +683,7 @@ fn verdictKind(k: check_mod.Kind) api.Kind {
         .milestone => .milestone,
         .attachments => .attachments,
         .tombstone => .tombstone,
+        .revision => .revision,
         .other, .invalid => .unknown,
     };
 }
@@ -700,6 +703,7 @@ fn verdictProblem(a: Allocator, p: check_mod.Problem) !rt.ProblemSpec {
         .purge_not_allowed => .purge_not_allowed,
         .not_a_purge => .not_a_purge,
         .not_derived => .not_derived,
+        .not_a_revision => .not_a_revision,
     };
     const value: []const u8 = if (p.commit) |oid| try oid.hexAlloc(a) else "";
     return .{
