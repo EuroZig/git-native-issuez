@@ -378,17 +378,18 @@ fn syncWith(
         }
         // A mirror of the remote's own repository says whether its refs
         // moved: unmoved, no fetch (a connection that is most of a sync
-        // with nothing to do).
-        if (!f.dry_run and mirrors.len > 0 and remote_mirror == null)
+        // with nothing to do). With no mirror to run, any trusted one.
+        const asked = if (mirrors.len > 0) mirrors else cmd_mirror.trustedMirrors(B, ctx, repo);
+        if (!f.dry_run and asked.len > 0)
             remote_mirror =
-                cmd_mirror.openRemoteMirror(B, ctx, repo.backend, mirrors, name, f.transport);
+                cmd_mirror.openRemoteMirror(B, ctx, repo.backend, asked, name, f.transport);
         const unmoved = if (remote_mirror) |*rm| cmd_mirror.remoteUnchanged(
             B,
             ctx,
-            repo.backend,
+            repo,
             rm,
             target.?,
-            .{ .full = f.full, .incremental = f.incremental },
+            if (mirrors.len > 0) .{ .full = f.full, .incremental = f.incremental } else null,
             if (repo.identity(arena, null)) |id| id.committer.time else |_| 0,
         ) else false;
         // The mirror states with the issues: one connection, not two.

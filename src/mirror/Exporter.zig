@@ -244,6 +244,9 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
             verified_account: bool,
             /// Every issue here, for `#n` references.
             issues: []const HubIssue = &.{},
+            /// Of `issues`, the first not deleted with each number on the
+            /// default mirror (`refTarget`).
+            by_default_number: std.AutoHashMapUnmanaged(u64, usize) = .empty,
             /// An issue's failure the run words itself (a close it holds),
             /// in place of the forge's last words.
             note: ?[]const u8 = null,
@@ -421,20 +424,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 const ctx: *const Run = @ptrCast(@alignCast(context.?));
                 // `#n` here is the default mirror's number (forge IDs).
                 const p = ctx.options.default_mirror orelse return null;
-                const issue = for (ctx.issues) |i| {
-                    if (i.deleted) continue;
-                    if (hasNumber(i, p, n)) break i;
-                } else {
+                const k = ctx.by_default_number.get(n) orelse {
                     if (ctx.r.eql(p)) return null;
                     return .{ .text = try issueUrl(arena, p, n) };
                 };
+                const issue = ctx.issues[k];
                 if (ctx.numberOf(issue)) |m| return .{ .number = m };
                 return .{ .text = try issueUrl(arena, p, n) };
-            }
-
-            fn hasNumber(issue: HubIssue, p: ic.Repository, n: u64) bool {
-                for (issue.provider_ids) |pid| if (p.numberOf(pid) == n) return true;
-                return false;
             }
 
             fn desiredLabels(ctx: *Run, issue: HubIssue) Allocator.Error![]const []const u8 {
@@ -1451,6 +1447,13 @@ pub fn Exporter(comptime B: type, comptime F: type) type {
                 try ctx.milestone_names.put(arena, m.id, there);
             }
             std.mem.sort(HubIssue, issues, {}, byCreated);
+            if (options.default_mirror) |p| for (issues, 0..) |issue, k| {
+                if (issue.deleted) continue;
+                for (issue.provider_ids) |pid| if (p.numberOf(pid)) |n| {
+                    const e = try ctx.by_default_number.getOrPut(arena, n);
+                    if (!e.found_existing) e.value_ptr.* = k;
+                };
+            };
             var push: ?bool = null;
             // 403s in a row, with no write between.
             var forbidden_row: u32 = 0;

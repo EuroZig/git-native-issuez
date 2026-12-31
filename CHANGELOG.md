@@ -24,7 +24,7 @@ versions may change the library API; the on-disk format only ever grows (see
   on a Forgejo instance took 62 s instead of 277 s. Library:
   `Rest.prefetch`, `Http.getMany`.
 - `git issue sync` with nothing to do takes under a second, fit for a
-  pre-push hook: 0.8 to 1.0 s for 398 issues mirrored to a Forgejo
+  pre-push hook: 0.5 to 0.8 s for 398 issues mirrored to a Forgejo
   instance that is also `origin`, instead of 5.3 s (9.4 s before the
   fetch and push fixes below).
   - When a mirror's repository is the git remote's own, its API says
@@ -47,7 +47,16 @@ versions may change the library API; the on-disk format only ever grows (see
   - The CLI reads git's config and refs once per command, and again only
     after its own writes (`OpenOptions.cache_reads`), and loads the
     issues once while they stay as they are: a sync ran some 70 git
-    commands, at about 7 ms each, now 24.
+    commands, at about 7 ms each, now 24. It keeps the commits and trees
+    it read, so each step's load of every issue reads git once.
+  - `--no-mirror`, and a sync that runs no mirror, asks a trusted mirror
+    of the remote's repository whether its issue refs moved, as one that
+    runs it does: 0.5 to 0.6 s instead of 1.1 s, the fetch it skips.
+  - The mirror asks for git-lfs only when an image is to come in or go
+    out, relinks only texts with an image here, and finds `#n` in an
+    index, not by a look at every issue: a run's own work with nothing
+    to do went from about 350 ms to 100 ms for 398 issues, and the
+    merge reads the issues while the forge answers.
 
 ## [0.10.0] - 2026-12-30
 

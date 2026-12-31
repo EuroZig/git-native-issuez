@@ -695,6 +695,7 @@ pub const TestServer = struct {
         authorization: ?[]const u8,
         user_agent: ?[]const u8,
         accept: ?[]const u8,
+        accept_encoding: ?[]const u8 = null,
         content_type: ?[]const u8,
         body: []const u8,
     };
@@ -776,6 +777,7 @@ pub const TestServer = struct {
                 if (std.ascii.eqlIgnoreCase(h.name, "authorization")) seen.authorization = v;
                 if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) seen.user_agent = v;
                 if (std.ascii.eqlIgnoreCase(h.name, "accept")) seen.accept = v;
+                if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) seen.accept_encoding = v;
             }
             for (self.routes) |*r| {
                 const hit = if (r.prefix)
@@ -824,6 +826,14 @@ test "GitHub over HTTP: pages, headers, the token's hosts" {
         .{ .target = "/repositories/1/issues?page=2", .body = "[]" },
         .{ .target = "/users/octocat", .body = "{\"login\":\"octocat\",\"id\":583231," ++
             "\"name\":\"The Octocat\",\"email\":null}" },
+        // `{"login":"gz","id":1}`, gzipped.
+        .{
+            .target = "/users/gz",
+            .body = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\xca\xc9\x4f\xcf\xcc" ++
+                "\x53\xb2\x52\x4a\xaf\x52\xd2\x51\xca\x4c\x51\xb2\x32\xac\x05\x00\x12\x92" ++
+                "\xdf\xca\x15\x00\x00\x00",
+            .headers = &.{.{ .name = "content-encoding", .value = "gzip" }},
+        },
     };
     try server.start(testing.io, testing.allocator, &routes);
     defer server.stop();
@@ -854,9 +864,12 @@ test "GitHub over HTTP: pages, headers, the token's hosts" {
     const u = (try src.user(arena, "octocat")).?;
     try testing.expectEqualStrings("The Octocat", u.name.?);
     try testing.expectError(error.NotFound, src.issue(arena, 99));
+    // Compressed, where the forge does (a listing is a tenth the size).
+    try testing.expectEqualStrings("gz", (try src.user(arena, "gz")).?.login);
 
     const seen = server.seen.items;
-    try testing.expectEqual(@as(usize, 4), seen.len);
+    try testing.expectEqual(@as(usize, 5), seen.len);
+    try testing.expect(std.mem.find(u8, seen[0].accept_encoding.?, "gzip") != null);
     try testing.expectEqualStrings("Bearer tok", seen[0].authorization.?);
     try testing.expect(std.mem.startsWith(u8, seen[0].user_agent.?, "git-issue/"));
     try testing.expectEqualStrings("application/vnd.github+json", seen[0].accept.?);

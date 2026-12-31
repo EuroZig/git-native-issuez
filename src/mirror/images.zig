@@ -160,6 +160,11 @@ pub fn rewriteIn(arena: Allocator, text: []const u8, in: In) Allocator.Error![]c
     return b.items;
 }
 
+/// Whether `t` has a note `rewriteOut` wrote, which `rewriteIn` restores.
+pub fn hasNote(t: []const u8) bool {
+    return std.mem.find(u8, t, note_marker) != null;
+}
+
 /// Each note `rewriteOut` wrote as `![alt](attachment:<uuid>)` again. A
 /// marker whose note was edited away goes with it.
 fn restoreNotes(arena: Allocator, t: []const u8) Allocator.Error![]const u8 {

@@ -903,7 +903,9 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const repo = ctx.self.repo;
             const att = attachments_mod.Attachments(B).fromRepo(repo);
-            att.ready(arena) catch return; // No git-lfs: links stay URLs.
+            // No git-lfs: links stay URLs. Asked once there is an image to
+            // take in or link (a process of its own).
+            var lfs: ?bool = null;
             const max = repo.limits.max_attachment_bytes;
             for (ctx.self.targets, 0..) |t, i| {
                 const r = t.forge.repository();
@@ -918,9 +920,13 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         try texts.append(arena, try c.currentText(arena));
                     };
                     var stop = false;
+                    // Only a text with an image here, or a note, changes.
+                    var relink = false;
                     for (texts.items) |x| for (try images.urls(arena, x)) |url| {
+                        if (imageHere(ctx, url) != null) relink = true;
                         if (!images.ofForge(r, url) or imageHere(ctx, url) != null) continue;
                         if (st.refusedImage(url) or stop) continue;
+                        if (!lfsReady(att, arena, &lfs)) return;
                         if (ctx.options.dry_run) {
                             try ctx.planned.append(arena, .{
                                 .target = t.name,
@@ -962,13 +968,25 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                             .url = try arena.dupe(u8, url),
                         });
                         wrote = true;
+                        relink = true;
                     };
-                    if (!ctx.options.dry_run) try relinkTexts(ctx, h.id);
+                    if (!relink) for (texts.items) |x| {
+                        if (images.hasNote(x)) relink = true;
+                    };
+                    if (relink and !ctx.options.dry_run) {
+                        if (!lfsReady(att, arena, &lfs)) return;
+                        try relinkTexts(ctx, h.id);
+                    }
                 }
                 if (!wrote) continue;
                 const who = try repo.identity(arena, null);
                 try ctx.stores[i].save(arena, st, who, "Mirror images\n");
             }
+        }
+
+        fn lfsReady(att: anytype, arena: Allocator, known: *?bool) bool {
+            if (known.* == null) known.* = if (att.ready(arena)) |_| true else |_| false;
+            return known.*.?;
         }
 
         /// The issue's text with URLs of images here as attachment links.
@@ -1010,7 +1028,8 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
             const arena = ctx.arena;
             const repo = ctx.self.repo;
             const att = attachments_mod.Attachments(B).fromRepo(repo);
-            att.ready(arena) catch return 0;
+            // git-lfs, asked once an attachment is to go.
+            var lfs: ?bool = null;
             var count: u32 = 0;
             const hub = try repo.loadAll(arena);
             for (ctx.self.targets, 0..) |t, i| {
@@ -1034,6 +1053,7 @@ pub fn Mirror(comptime B: type, comptime F: type) type {
                         const a = for (h.attachments) |x| {
                             if (std.mem.eql(u8, x.id, id)) break x;
                         } else continue;
+                        if (!lfsReady(att, arena, &lfs)) return count;
                         const data = switch (att.read(arena, a) catch continue) {
                             .bytes => |b| b,
                             else => continue,

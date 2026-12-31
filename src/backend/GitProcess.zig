@@ -381,6 +381,7 @@ pub fn close(gp: *GitProcess) void {
     if (gp.read_cache) |c| {
         c.config_arena.deinit();
         c.refs_arena.deinit();
+        c.objects_arena.deinit();
         gp.gpa.destroy(c);
     }
     if (gp.cat_file) |cf| cf.deinit(gp.io, gp.gpa);
@@ -418,14 +419,25 @@ pub fn objectFormat(gp: *const GitProcess) ObjectFormat {
 
 pub fn readObject(gp: *GitProcess, arena: Allocator, oid: Oid) Error!?contract.Object {
     assert(oid.object_format == gp.format);
+    const cache = try gp.readCache();
+    if (cache) |c| if (c.objects.get(oid.bytes)) |o| {
+        return .{ .kind = o.kind, .data = try arena.dupe(u8, o.data) };
+    };
     const cf = try gp.catFile();
     cf.reader.cancel = gp.cancel;
-    return cf.read(arena, oid, gp.deadline(gp.timeouts.request)) catch |err| {
+    const found = cf.read(arena, oid, gp.deadline(gp.timeouts.request)) catch |err| {
         // A broken session can't be reused. The next read starts a new one.
         cf.deinit(gp.io, gp.gpa);
         gp.cat_file = null;
         return err;
     };
+    // An object never changes: commits and trees (an issue's history, read
+    // again by each step of a command) are kept, blobs aren't (attachments).
+    if (cache) |c| if (found) |o| if (o.kind == .commit or o.kind == .tree) {
+        const a = c.objects_arena.allocator();
+        try c.objects.put(a, oid.bytes, .{ .kind = o.kind, .data = try a.dupe(u8, o.data) });
+    };
+    return found;
 }
 
 /// git writes the object, so its permissions, fsync and checks apply. The
@@ -555,6 +567,9 @@ fn revParseRef(gp: *GitProcess, name: []const u8) Error!?Oid {
 const ReadCache = struct {
     config_arena: std.heap.ArenaAllocator,
     refs_arena: std.heap.ArenaAllocator,
+    /// Commits and trees read, by their ID: no change makes them stale.
+    objects_arena: std.heap.ArenaAllocator,
+    objects: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, contract.Object) = .empty,
     config: ?[]const ConfigEntry = null,
     refs: ?[]const contract.RefEntry = null,
     /// `identity`'s, with the time it was read at (in `config_arena`).
@@ -591,7 +606,11 @@ fn readCache(gp: *GitProcess) Error!?*ReadCache {
     if (!gp.cache_reads) return null;
     if (gp.read_cache == null) {
         const c = try gp.gpa.create(ReadCache);
-        c.* = .{ .config_arena = .init(gp.gpa), .refs_arena = .init(gp.gpa) };
+        c.* = .{
+            .config_arena = .init(gp.gpa),
+            .refs_arena = .init(gp.gpa),
+            .objects_arena = .init(gp.gpa),
+        };
         gp.read_cache = c;
     }
     return gp.read_cache;

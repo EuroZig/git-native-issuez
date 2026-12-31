@@ -752,6 +752,63 @@ test "sync runs the remote and the mirrors; --mirror, --no-remote, --no-mirror, 
     try testing.expect(std.mem.endsWith(u8, joined.stdout, "Mirror states of two hosts\n"));
 }
 
+test "sync --no-mirror: the forge's API says the remote's refs are as fetched, no fetch" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const a = sb.arena();
+    var server: TestServer = undefined;
+    var routes = [_]TestServer.Route{
+        .{ .target = "/repos/octo/demo/git/matching-refs/issues", .prefix = true, .body = "[]" },
+        .{ .target = "/repos/octo/demo/", .prefix = true, .body = "[]" },
+    };
+    try server.start(testing.io, testing.allocator, &routes);
+    defer server.stop();
+    try isolate(&sb, &server);
+    try sb.env.put("GH_TOKEN", "tok");
+    const exe = try sb.exe(paths.git_issue_exe);
+    // origin names the mirror's repository; git reaches it in the hub.
+    const hub = try sb.hub();
+    const url = "https://github.com/octo/demo.git";
+    try sb.git(&.{ "remote", "add", "origin", url });
+    try sb.git(&.{ "config", try std.fmt.allocPrint(a, "url.{s}.insteadOf", .{hub}), url });
+    const cfg = try std.fmt.allocPrint(a, "{s}/.gitissuez", .{sb.repo});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = cfg,
+        .data = "[mirrors]\n\tprimary = github\n[mirror \"github\"]\n\turl = github:octo/demo\n",
+    });
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "mirror", "trust", "github" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "create", "First" }));
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
+    // Another clone pushes an issue.
+    const other = try sb.clone("other", hub);
+    try Sandbox.expectSuccess(try sb.runIn(other, &.{ exe, "sync", "origin" }));
+    try Sandbox.expectSuccess(try sb.runIn(other, &.{ exe, "create", "Second" }));
+    try Sandbox.expectSuccess(try sb.runIn(other, &.{ exe, "sync", "origin" }));
+
+    // The forge has what this clone saw last: no fetch, Second not here.
+    const seen = try sh(&sb, "git for-each-ref --format=" ++
+        "'{\"ref\":\"refs/issues/%(refname:lstrip=5)\",\"object\":{\"sha\":\"%(objectname)\"}}'" ++
+        " refs/issuez-sync/origin/seen/issues/ | paste -sd, -");
+    try Sandbox.expectSuccess(seen);
+    routes[0].body = try std.fmt.allocPrint(a, "[{s}]", .{std.mem.trimEnd(u8, seen.stdout, "\n")});
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
+    var asked = false;
+    for (server.seen.items) |x| {
+        if (std.mem.startsWith(u8, x.target, "/repos/octo/demo/git/matching-refs/issues"))
+            asked = true;
+    }
+    try testing.expect(asked);
+    var out = try sb.run(&.{ exe, "ls" });
+    try testing.expect(std.mem.find(u8, out.stdout, "Second") == null);
+
+    // Moved there: fetched.
+    routes[0].body = "[{\"ref\":\"refs/issues/x\",\"object\":{\"sha\":\"0\"}}]";
+    try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
+    out = try sb.run(&.{ exe, "ls" });
+    try testing.expect(std.mem.find(u8, out.stdout, "Second") != null);
+}
+
 test "mirror add, remove, trust --off: .gitissuez and this clone's trust" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var sb = try Sandbox.init(.{});

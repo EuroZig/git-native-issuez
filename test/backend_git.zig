@@ -331,6 +331,21 @@ test "cached reads: config and refs read once, again after this backend's own wr
     const two = try git.identity(arena);
     try testing.expectEqualStrings(one.author.email, two.author.email);
     try testing.expectEqual(one.committer.time, two.committer.time);
+
+    // Commits once read stay read, gone from disk or not; blobs aren't kept.
+    const blob = try git.writeObject(.blob, "data\n");
+    for ([_]Oid{ c1, blob }) |oid| {
+        try testing.expect(try git.readObject(arena, oid) != null);
+        const hex = oid.hex();
+        const loose = try std.fmt.allocPrint(arena, "{s}/.git/objects/{s}/{s}", .{
+            repo.path, hex.slice()[0..2], hex.slice()[2..],
+        });
+        try std.Io.Dir.cwd().deleteFile(io, loose);
+    }
+    const kept = (try git.readObject(arena, c1)).?;
+    try testing.expectEqual(object.ObjectKind.commit, kept.kind);
+    try testing.expectEqualStrings(try commitBytes(arena, .sha1, &.{}, "one\n"), kept.data);
+    try testing.expect(try git.readObject(arena, blob) == null);
 }
 
 test "ref transactions" {

@@ -360,7 +360,9 @@ fn repositoryOf(ctx: anytype, m: repo_config.Mirror) ?contract.Repository {
 /// repository that is also `origin`), opened before the merge: its API
 /// says whether the remote's refs moved, and the run goes on with it.
 pub const RemoteMirror = struct {
+    /// In the `mirrors` it was opened from.
     index: usize,
+    name: []const u8,
     conn: forge_mod.Connection,
     /// `run` has it, and closes it.
     taken: bool = false,
@@ -396,26 +398,45 @@ pub fn openRemoteMirror(
             conn.deinit();
             return null;
         }
-        return .{ .index = i, .conn = conn };
+        return .{ .index = i, .name = m.name, .conn = conn };
     }
     return null;
 }
 
+/// The mirrors `.gitissuez` names that this clone trusts, said nothing
+/// about: those a sync that runs none may still ask about the remote.
+pub fn trustedMirrors(
+    comptime B: type,
+    ctx: *context.Context(B),
+    repo: issuez.engine.Repo(B),
+) []const repo_config.Mirror {
+    const cfg = ctx.repo_config orelse return &.{};
+    var out: std.ArrayList(repo_config.Mirror) = .empty;
+    for (cfg.mirrors) |m| {
+        if (!(repo_config.trusted(B, ctx.arena, repo.backend, m) catch false)) continue;
+        out.append(ctx.arena, m) catch return &.{};
+    }
+    return out.items;
+}
+
 /// Whether the remote has what this clone fetched from it last, by its
 /// forge's API: then the merge needs no fetch (and its connection, which
-/// is most of a sync with nothing to do). The mirror's first reads go in
-/// the same round. False when unsure.
+/// is most of a sync with nothing to do). When the mirror runs (`options`),
+/// its states too, and its first reads go in the same round. False when
+/// unsure.
 pub fn remoteUnchanged(
     comptime B: type,
     ctx: *context.Context(B),
-    backend: *B,
+    repo: issuez.engine.Repo(B),
     rm: *RemoteMirror,
     remote: []const u8,
-    /// The run's, for its first listing's `since` (`run.listingSince`).
-    options: issuez.mirror.run.Options,
+    /// The run's, for its first listing's `since` (`run.listingSince`);
+    /// null when no mirror runs.
+    options: ?issuez.mirror.run.Options,
     now: i64,
 ) bool {
     const arena = ctx.arena;
+    const backend = repo.backend;
     const forge = &rm.conn.forge;
     const sync = issuez.sync;
     const spaces = sync.fetched_namespaces;
@@ -424,22 +445,38 @@ pub fn remoteUnchanged(
     var names: [spaces.len + 1][]const u8 = undefined;
     for (spaces, 0..) |ns, k| names[k] = ns.refPrefix()["refs/".len .. ns.refPrefix().len - 1];
     names[spaces.len] = "issuez-mirror";
-    for (names, 0..) |n, k| reads[k] = .{ .refs = n };
-    reads[names.len..][0..3].* = .{ .repo, .user, .milestones };
-    var n_reads = names.len + 3;
-    // The first page of issues, as the run will list them if the state
-    // here is the remote's.
-    const name = ctx.repo_config.?.mirrors[rm.index].name;
-    if (issuez.mirror.state.Store(B).init(backend, name)) |store_v| {
-        var store = store_v;
-        if (store.load(arena, null) catch null) |st| {
-            const r = forge.repository();
-            reads[n_reads] = .{ .issues = issuez.mirror.run.listingSince(&st, options, now, r) };
-            n_reads += 1;
+    // Without the mirror its states aren't fetched either.
+    const checked = if (options == null) names[0..spaces.len] else names[0..];
+    for (checked, 0..) |n, k| reads[k] = .{ .refs = n };
+    var n_reads = checked.len;
+    if (options) |o| {
+        reads[n_reads..][0..3].* = .{ .repo, .user, .milestones };
+        n_reads += 3;
+        // The first page of issues, as the run will list them if the state
+        // here is the remote's.
+        if (issuez.mirror.state.Store(B).init(backend, rm.name)) |store_v| {
+            var store = store_v;
+            if (store.load(arena, null) catch null) |st| {
+                const r = forge.repository();
+                reads[n_reads] = .{ .issues = issuez.mirror.run.listingSince(&st, o, now, r) };
+                n_reads += 1;
+            }
+        } else |_| {}
+    }
+    const Reads = struct {
+        fn run(f: @TypeOf(forge), a: std.mem.Allocator, r: []const contract.Read) bool {
+            f.prefetch(a, r) catch return false;
+            return true;
         }
-    } else |_| {}
-    forge.prefetch(arena, reads[0..n_reads]) catch return false;
-    for (names, 0..) |n, k| {
+    };
+    // While the forge answers, what the merge reads here anyway: the refs
+    // and the issues (kept, `OpenOptions.cache_reads`).
+    var pending = ctx.io.concurrent(Reads.run, .{ forge, arena, reads[0..n_reads] }) catch null;
+    _ = backend.listRefs(arena, "refs/issues/") catch {};
+    if (pending != null) _ = repo.loadAll(arena) catch {};
+    const read = if (pending) |*p| p.await(ctx.io) else Reads.run(forge, arena, reads[0..n_reads]);
+    if (!read) return false;
+    for (checked, 0..) |n, k| {
         const mine = (if (k < spaces.len)
             sync.recordRef(arena, remote, .seen, spaces[k], "")
         else
