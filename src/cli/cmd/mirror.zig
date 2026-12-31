@@ -390,10 +390,12 @@ pub fn openRemoteMirror(
         if (!std.ascii.eqlIgnoreCase(r.host, there.host) or
             !std.ascii.eqlIgnoreCase(r.owner, there.owner) or
             !std.ascii.eqlIgnoreCase(r.name, there.name)) continue;
-        // Quietly: a setup that warns (a token store others may read, a
-        // bad issue.transport) gets no probe, and says so once, when the
-        // mirror or the sender opens it.
-        var said: std.Io.Writer.Discarding = .init(&.{});
+        // A setup it can't open (a bad issue.transport) gets no probe, and
+        // the mirror or the sender says why. One it opens with a warning (a
+        // token store others may read) is probed: a token may come from
+        // elsewhere. The warning is said here, once a command
+        // (`Context.store_warned`): maybe nothing else opens the forge.
+        var said: std.Io.Writer.Allocating = .init(arena);
         const err = ctx.err;
         ctx.err = &said.writer;
         const opened = forge_mod.open(B, ctx, r, .{
@@ -402,7 +404,8 @@ pub fn openRemoteMirror(
         });
         ctx.err = err;
         var conn = opened orelse return null;
-        if (said.fullCount() > 0 or !conn.forge.readsAtOnce()) {
+        err.writeAll(said.written()) catch {};
+        if (!conn.forge.readsAtOnce()) {
             conn.deinit();
             return null;
         }

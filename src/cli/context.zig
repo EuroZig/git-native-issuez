@@ -36,6 +36,9 @@ pub fn Context(comptime B: type) type {
         err_kept: ?*std.Io.Writer.Allocating = null,
         sync_progress: ?@import("issuez").sync.Progress = null,
         sync_offer: bool = false,
+        /// Said that the token store isn't used, and why: several parts of
+        /// a sync open a forge, and one says it.
+        store_warned: bool = false,
         /// A forge a token would have done more with; the first one.
         sign_in: ?@import("issuez").auth.login.Wanted = null,
 

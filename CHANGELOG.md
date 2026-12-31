@@ -10,6 +10,11 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Fixed
 
+- `git issue sync` says that it doesn't use a token store others may read
+  also when no mirror runs and nothing is sent (`--no-mirror`, a clone
+  whose mirrors run in CI), once a sync. The API check runs all the same,
+  with a token from elsewhere (`GH_TOKEN`, a mirror's `tokenEnv`), where
+  0.10.2 fetched on every sync (#122).
 - The library: a write through `import.rest.Rest` drops every prefetched
   read it changes, not only its own target's: a comment's edit, delete or
   reaction its issue's comment list, and a sub-issue's move the lists of
