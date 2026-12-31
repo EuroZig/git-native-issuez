@@ -249,8 +249,8 @@ are installed.
   refused when an open or completed milestone has the name (byte for byte);
   `fsck` notes two that came together in a merge ([format.md](format.md)
   §6).
-- `patch create|ls|show|update|checkout|reviewers|ready|draft|close|reopen`:
-  propose a branch's commits, and follow them through revisions
+- `patch create|ls|show|update|diff|checkout|reviewers|ready|draft|close|
+  reopen`: propose a branch's commits, and follow them through revisions
   ([format.md](format.md) §12). To upstream a patch is an issue with
   fields it doesn't know.
 - `attach add|ls|cat|rename|rm|fetch`: images on issues

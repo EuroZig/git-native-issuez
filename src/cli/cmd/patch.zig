@@ -31,6 +31,8 @@ pub const help =
     \\                       can be merged
     \\   update [<patch>]    Record the branch's new commits as a revision (-m says
     \\                       what is new); a sync does it for a branch on the remote
+    \\   diff [<patch>]      What it changes, or with --range what changed between two
+    \\                       revisions, commit by commit
     \\   checkout [<patch>]  Switch to its branch, made or moved forward if needed
     \\   reviewers [<patch>]  Who is to review it (--add, --remove)
     \\   ready [<patch>]     Ready for review: no draft any more
@@ -56,12 +58,16 @@ pub const help =
     \\   -a, --all             The same as --state all (ls)
     \\   --review-requested <who>  Only those that wait for this email's review, or
     \\                         me (ls)
-    \\   --revision <revision>  Another than the current one (checkout)
+    \\   --revision <revision>  Another than the current one (diff, checkout)
+    \\   --range <n>..<m>      From one revision to another (diff)
+    \\   --path <file>         Only this file (diff; repeatable)
+    \\   --stat                Only the files and how much changed (diff)
     \\   --detach              On no branch (checkout)
     \\   --add <email>         Ask for a review (reviewers; repeatable)
     \\   --remove <email>      Don't ask any more (reviewers; repeatable)
     \\   --ids                 Each comment's ID (show)
-    \\   --color <when>        auto, always or never (show)
+    \\   --color <when>        auto (on a terminal, unless NO_COLOR is set), always or
+    \\                         never (show, diff)
     \\   --json                The result as JSON (docs/json.md)
     \\   --local               Here only, though this clone sends through a forge
     \\   -h, --help            Show this help
@@ -73,6 +79,7 @@ pub const Sub = enum {
     ls,
     show,
     update,
+    diff,
     checkout,
     reviewers,
     ready,
@@ -82,7 +89,7 @@ pub const Sub = enum {
 
     fn writes(s: Sub) bool {
         return switch (s) {
-            .ls, .show, .checkout => false,
+            .ls, .show, .diff, .checkout => false,
             else => true,
         };
     }
@@ -106,6 +113,9 @@ const Given = struct {
     state: ?[]const u8 = null,
     review_requested: ?[]const u8 = null,
     revision: ?[]const u8 = null,
+    range: ?[]const u8 = null,
+    paths: List = .empty,
+    stat: bool = false,
     detach: bool = false,
     add: List = .empty,
     remove: List = .empty,
@@ -116,7 +126,7 @@ const Given = struct {
     const Use = struct { []const u8, common.FlagAction, []const Sub };
 
     /// Each flag with the subcommands it goes with.
-    fn uses(g: *Given) [19]Use {
+    fn uses(g: *Given) [22]Use {
         return .{
             .{ "-t --title", .{ .line = .{ &g.title, "title" } }, &.{.create} },
             .{
@@ -135,12 +145,15 @@ const Given = struct {
             .{ "-s --state", .{ .text = &g.state }, &.{.ls} },
             .{ "-a --all", .{ .constant = .{ &g.state, "all" } }, &.{.ls} },
             .{ "--review-requested", .{ .text = &g.review_requested }, &.{.ls} },
-            .{ "--revision", .{ .text = &g.revision }, &.{.checkout} },
+            .{ "--revision", .{ .text = &g.revision }, &.{ .diff, .checkout } },
+            .{ "--range", .{ .text = &g.range }, &.{.diff} },
+            .{ "--path", .{ .list = &g.paths }, &.{.diff} },
+            .{ "--stat", .{ .on = &g.stat }, &.{.diff} },
             .{ "--detach", .{ .on = &g.detach }, &.{.checkout} },
             .{ "--add", .{ .list = &g.add }, &.{.reviewers} },
             .{ "--remove", .{ .list = &g.remove }, &.{.reviewers} },
             .{ "--ids", .{ .on = &g.ids }, &.{.show} },
-            .{ "--color", .{ .text = &g.color }, &.{.show} },
+            .{ "--color", .{ .text = &g.color }, &.{ .show, .diff } },
         };
     }
 
@@ -207,6 +220,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .ls => run.ls(),
         .show => run.show_(),
         .update => run.update(),
+        .diff => run.diff(),
         .checkout => run.checkout(),
         .reviewers => run.reviewers(),
         .ready, .draft => run.setDraft(sub == .draft),
@@ -308,9 +322,31 @@ fn Run(comptime B: type) type {
         }
 
         fn revisionOf(r: Self, p: *const model.Patch) !?model.Revision {
-            const text = r.given.revision orelse return null;
+            return try r.revisionNamed(p, r.given.revision orelse return null);
+        }
+
+        fn revisionNamed(r: Self, p: *const model.Patch, text: []const u8) !model.Revision {
             return p.named(text) orelse
                 r.say("no revision '{s}' (it has {d})", .{ text, p.revisions.len });
+        }
+
+        /// The commits of a revision, for a diff.
+        fn commitsOf(
+            r: Self,
+            p: *const model.Patch,
+            revision: model.Revision,
+        ) !issuez.backend.diff.Range {
+            const base = revision.base orelse return r.say(
+                "it isn't recorded what {f} is based on",
+                .{output.revision(p, revision.head)},
+            );
+            const code = try r.patches();
+            for ([_]Oid{ base, revision.head }) |oid| {
+                if (try code.commitAt(r.ctx.arena, oid) != null) continue;
+                const hex = oid.hex();
+                return r.say("commit {s} isn't here; 'git issue sync' fetches it", .{hex.short()});
+            }
+            return .{ .base = base, .head = revision.head };
         }
 
         /// After a write, for `--json`: `{ "id", "wrote", "revision",
@@ -473,6 +509,67 @@ fn Run(comptime B: type) type {
                     .{ short, now.current.? + 1, hex.short() },
                 );
             }
+            return common.exit_ok;
+        }
+
+        fn diff(r: Self) !u8 {
+            const arena = r.ctx.arena;
+            const g = r.given;
+            const w = r.ctx.out;
+            const mode = show.Color.parse(r.ctx.err, g.color) orelse return error.Said;
+            const color = B == issuez.backend.GitProcess and mode.on(r.ctx);
+            const issue = try r.only();
+            const p = &issue.patch.?;
+            if (g.range) |text| {
+                if (g.revision != null or g.stat or g.paths.items.len > 0)
+                    return r.usage("--range goes without --revision, --path and --stat");
+                const dots = std.mem.find(u8, text, "..") orelse
+                    return r.usage("--range takes two revisions, like 1..2");
+                const old = try r.revisionNamed(p, text[0..dots]);
+                const new = try r.revisionNamed(p, text[dots + 2 ..]);
+                const pairs = try r.repo.backend.rangeDiff(
+                    arena,
+                    try r.commitsOf(p, old),
+                    try r.commitsOf(p, new),
+                );
+                if (!g.json) {
+                    try output.rangeDiff(w, pairs, color);
+                    return common.exit_ok;
+                }
+                var s = json.begin(w);
+                try s.beginObject();
+                try json.field(&s, "id", issue.id);
+                try json.oid(&s, "from", old.head);
+                try json.oid(&s, "to", new.head);
+                try json.rangeDiff(&s, pairs);
+                try s.endObject();
+                try json.end(&s);
+                return common.exit_ok;
+            }
+            const revision = try r.revisionOf(p) orelse p.latest() orelse
+                return error.NoSuchRevision;
+            const range = try r.commitsOf(p, revision);
+            const d = try r.repo.backend.diffCommits(arena, range.base, range.head, .{
+                .hunks = !g.stat,
+                .paths = g.paths.items,
+            });
+            if (g.json) {
+                var s = json.begin(w);
+                try s.beginObject();
+                try json.field(&s, "id", issue.id);
+                try json.field(&s, "revision", p.numberOf(revision.head).?);
+                try json.oid(&s, "commit", revision.head);
+                try json.oid(&s, "base", revision.base);
+                try json.diff(&s, d);
+                try s.endObject();
+                try json.end(&s);
+                return common.exit_ok;
+            }
+            if (d.too_long) return r.say(
+                "the change is too long to print; ask for files with --path (--stat lists them)",
+                .{},
+            );
+            if (g.stat) try output.stat(arena, w, d) else try output.diff(arena, w, d, color);
             return common.exit_ok;
         }
 

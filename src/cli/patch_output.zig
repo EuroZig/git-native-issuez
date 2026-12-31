@@ -186,3 +186,134 @@ pub const RevisionName = struct {
         try w.print("revision {s}", .{hex.short()});
     }
 };
+
+// ─── Code ──────────────────────────────────────────────────────────────
+
+const Paint = enum {
+    head,
+    hunk,
+    added,
+    deleted,
+
+    fn code(p: Paint) []const u8 {
+        return switch (p) {
+            .head => "\x1b[1m",
+            .hunk => "\x1b[36m",
+            .added => "\x1b[32m",
+            .deleted => "\x1b[31m",
+        };
+    }
+};
+
+fn painted(w: *Writer, text: []const u8, paint: ?Paint) Writer.Error!void {
+    if (paint) |p| try w.print("{s}{s}\x1b[m\n", .{ p.code(), text }) else {
+        try w.print("{s}\n", .{text});
+    }
+}
+
+/// As `git diff` prints it, with its colors when asked to.
+pub fn diff(
+    arena: std.mem.Allocator,
+    w: *Writer,
+    d: issuez.backend.diff.Diff,
+    color: bool,
+) (Writer.Error || std.mem.Allocator.Error)!void {
+    if (!color) return issuez.backend.diff.write(d, w);
+    for (d.files) |f| {
+        var text: Writer.Allocating = .init(arena);
+        issuez.backend.diff.writeFile(f, &text.writer) catch return error.OutOfMemory;
+        // A line of a hunk begins with its sign, so these are none.
+        var in_hunk = false;
+        const all = std.mem.trimEnd(u8, text.written(), "\n");
+        var lines = std.mem.splitScalar(u8, all, '\n');
+        while (lines.next()) |l| {
+            if (std.mem.startsWith(u8, l, "diff --git ")) in_hunk = false;
+            const hunk = std.mem.startsWith(u8, l, "@@ ");
+            if (hunk) in_hunk = true;
+            try painted(w, l, if (!in_hunk) .head else if (hunk) .hunk else signPaint(l));
+        }
+    }
+}
+
+fn signPaint(l: []const u8) ?Paint {
+    if (l.len == 0) return null;
+    return switch (l[0]) {
+        '+' => .added,
+        '-' => .deleted,
+        else => null,
+    };
+}
+
+/// The files and how much of each changed, as `git diff --stat`.
+pub fn stat(
+    arena: std.mem.Allocator,
+    w: *Writer,
+    d: issuez.backend.diff.Diff,
+) (Writer.Error || std.mem.Allocator.Error)!void {
+    const names = try arena.alloc([]const u8, d.files.len);
+    var widest: usize = 0;
+    var most: u32 = 1;
+    for (d.files, names) |f, *name| {
+        const moved = f.status == .renamed or f.status == .copied;
+        name.* = if (moved)
+            try std.fmt.allocPrint(arena, "{s} => {s}", .{ f.old.?.path, f.path() })
+        else
+            f.path();
+        widest = @max(widest, @min(name.len, 60));
+        most = @max(most, f.added +| f.deleted);
+    }
+    const bar = 40;
+    for (d.files, names) |f, name| {
+        try w.print(" {s}", .{name});
+        try w.splatByteAll(' ', widest -| name.len);
+        if (f.binary) {
+            try w.writeAll(" | binary\n");
+            continue;
+        }
+        try w.print(" | {d: >5} ", .{f.added +| f.deleted});
+        for ([_]struct { u32, u8 }{ .{ f.added, '+' }, .{ f.deleted, '-' } }) |x| {
+            // One that changed shows, however short the bar.
+            const n = if (most <= bar) x[0] else (@as(u64, x[0]) * bar + most - 1) / most;
+            try w.splatByteAll(x[1], n);
+        }
+        try w.writeByte('\n');
+    }
+    try w.print(" {d} file{s} changed, {d} added, {d} deleted\n", .{
+        d.files.len,
+        if (d.files.len == 1) "" else "s",
+        d.added(),
+        d.deleted(),
+    });
+}
+
+/// As `git range-diff`: `=` the same commit, `!` changed, `<` gone, `>` new.
+pub fn rangeDiff(w: *Writer, r: issuez.backend.diff.RangeDiff, color: bool) Writer.Error!void {
+    for (r.pairs) |p| {
+        const paint: ?Paint = if (!color) null else switch (p.change) {
+            .same => null,
+            .changed => .hunk,
+            .added => .added,
+            .deleted => .deleted,
+        };
+        if (paint) |x| try w.writeAll(x.code());
+        try rangeSide(w, p.old);
+        try w.print(" {c} ", .{@as(u8, switch (p.change) {
+            .same => '=',
+            .changed => '!',
+            .added => '>',
+            .deleted => '<',
+        })});
+        try rangeSide(w, p.new);
+        try w.print(" {s}{s}\n", .{ p.subject, if (paint != null) "\x1b[m" else "" });
+        for (p.diff) |l| {
+            try w.writeAll("    ");
+            try painted(w, l, if (color) signPaint(l) else null);
+        }
+    }
+}
+
+fn rangeSide(w: *Writer, c: ?issuez.backend.diff.RangeDiff.Commit) Writer.Error!void {
+    const x = c orelse return w.writeAll("-:  -------");
+    const hex = x.oid.hex();
+    try w.print("{d}:  {s}", .{ x.number, hex.short() });
+}

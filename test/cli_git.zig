@@ -739,6 +739,55 @@ test "patch: propose, list, show, update, check out, close" {
     }
 }
 
+test "patch diff: a revision as git shows it, and what changed between two" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    try withBranch(&sb);
+    try expectSuccess(try patchCmd(&sb, &.{"create"}));
+    // The first commit again, by another message; a file of its own.
+    try sb.write("b c.txt", "new\n");
+    try sb.git(&.{ "add", "." });
+    try sb.git(&.{ "commit", "-q", "-m", "Another" });
+    try expectSuccess(try patchCmd(&sb, &.{"update"}));
+
+    const want = try sb.run(&.{ "git", "-c", "core.abbrev=7", "diff", "main", "fix" });
+    try expectOut(want.stdout, try patchCmd(&sb, &.{"diff"}));
+    const colored = try patchCmd(&sb, &.{ "diff", "--color", "always" });
+    try expectSuccess(colored);
+    try expectHas(colored.stdout, "\x1b[36m@@ -1,3 +1,4 @@\x1b[m\n one\n");
+    try expectHas(colored.stdout, "\x1b[32m+four\x1b[m\n");
+    const one = try patchCmd(&sb, &.{ "diff", "--revision", "1" });
+    try expectHas(one.stdout, "\n+four\n");
+    try testing.expect(std.mem.find(u8, one.stdout, "b c.txt") == null);
+    const file = try patchCmd(&sb, &.{ "diff", "--path", "b c.txt" });
+    try expectHas(file.stdout, "+++ b/b c.txt\t\n");
+    try testing.expect(std.mem.find(u8, file.stdout, "a.txt") == null);
+    try expectOut(
+        \\ a.txt   |     1 +
+        \\ b c.txt |     1 +
+        \\ 2 files changed, 2 added, 0 deleted
+        \\
+    , try patchCmd(&sb, &.{ "diff", "--stat" }));
+
+    const range = try patchCmd(&sb, &.{ "diff", "--range", "1..2" });
+    try expectSuccess(range);
+    try expectHas(range.stdout, " Add four\n-:  ------- > 2:  ");
+    const as_json = try patchCmd(&sb, &.{ "diff", "--range", "1..2", "--json" });
+    try expectSuccess(as_json);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, as_json.stdout, .{});
+    const commits = v.object.get("commits").?.array.items;
+    try testing.expectEqualStrings("same", commits[0].object.get("change").?.string);
+    const whole = try patchCmd(&sb, &.{ "diff", "--json" });
+    const d = try std.json.parseFromSliceLeaky(std.json.Value, arena, whole.stdout, .{});
+    try testing.expectEqual(@as(i64, 2), d.object.get("revision").?.integer);
+    try testing.expectEqual(@as(usize, 2), d.object.get("files").?.array.items.len);
+    for ([_][]const []const u8{
+        &.{ "diff", "--range", "1" },              &.{ "diff", "--range", "1..3" },
+        &.{ "diff", "--range", "1..2", "--stat" }, &.{ "diff", "--color", "x" },
+    }) |args| try testing.expectEqual(@as(u8, 1), (try patchCmd(&sb, args)).code);
+}
+
 test "remote branches named issues/ are not issues" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();
