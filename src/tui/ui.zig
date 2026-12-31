@@ -17,7 +17,7 @@ const ui = @This();
 pub const Window = vaxis.Window;
 pub const Style = vaxis.Style;
 
-pub const View = enum { list, board, milestones, timeline, milestone, detail };
+pub const View = enum { list, board, milestones, timeline, patches, milestone, detail };
 
 /// What a click means. One union for every view, so the hit map is shared.
 pub const Target = union(enum) {

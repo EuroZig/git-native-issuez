@@ -56,6 +56,10 @@ versions may change the library API; the on-disk format only ever grows (see
   whose commits are in its base branch is closed as merged, with the
   issues it closes; one that can't be closed is named with the reason.
   `MergeReport.patches` and `sync --json` (`remote.patches`) have them.
+- The terminal UI has a tab of the patches, `p` (#73): each with where it
+  stands (a draft, waiting for your review, approved, changes requested),
+  its branches and its author, with a filter of their own. The tab says how
+  many wait for your review.
 - Filters (`/` in the terminal UI, the views of `.gitissuez`, `filter.zig`)
   leave patches out unless a term asks for them: `is:patch`, `is:draft`,
   `is:merged`, or `review:ada`, those that wait for Ada's review (#73).

@@ -1756,6 +1756,7 @@ test {
     _ = custom_view;
     _ = app_mod;
     _ = @import("app_test.zig");
+    _ = @import("patch_test.zig");
 }
 
 /// Where tokens come from, as for `git issue import`.

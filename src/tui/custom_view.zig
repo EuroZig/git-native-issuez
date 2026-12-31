@@ -57,7 +57,7 @@ pub fn baseOf(v: ui.View) ?Base {
         .board => .board,
         .milestones => .milestones,
         .timeline => .timeline,
-        .milestone, .detail => null,
+        .patches, .milestone, .detail => null,
     };
 }
 

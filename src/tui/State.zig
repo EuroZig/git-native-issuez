@@ -26,6 +26,7 @@ const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const copy_mod = @import("copy.zig");
 const filter_completion = @import("filter_completion.zig");
+const patches_view = @import("patches_view.zig");
 const user_state = @import("user_state.zig");
 
 const State = @This();
@@ -221,6 +222,13 @@ timeline: timeline_view.State = .{},
 /// The timeline's issue query, by start date; its text is `tl_search`'s.
 tl_query: filter.Query = default_tl_query,
 tl_search: TextArea = .init(false),
+patches: list_view.State = .{},
+/// The patches' query, the last changed first; its text is `pt_search`'s.
+pt_query: filter.Query = .{ .key = .updated },
+pt_search: TextArea = .init(false),
+/// `[patches]` of `.gitissuez`; set when it is read. Its name is the forge
+/// arena's.
+patch_config: issuez.repo_config.Patches = .{},
 /// The user's views, by key: 5 first, 0 last.
 views: [custom_view.max]?custom_view.View = @splat(null),
 /// Copies of the repository's views, hidden while those show; the gpa's.
@@ -326,6 +334,7 @@ pub fn deinit(s: *State) void {
     s.ms_search.deinit(s.gpa);
     s.mv_search.deinit(s.gpa);
     s.tl_search.deinit(s.gpa);
+    s.pt_search.deinit(s.gpa);
     s.timeline.deinit(s.gpa);
     s.milestone.deinit(s.gpa);
     s.hits.deinit(s.gpa);
@@ -464,10 +473,18 @@ pub fn setForges(
     };
     const hs = try a.alloc([]const u8, hidden.len);
     for (hidden, hs) |h, *o| o.* = try a.dupe(u8, h);
+    // It lives there too.
+    if (s.patch_config.default_base) |b| s.patch_config.default_base = try a.dupe(u8, b);
     s.forge_arena.deinit();
     s.forge_arena = next;
     s.forges = ms;
     s.hidden_forges = hs;
+}
+
+/// `.gitissuez`'s `[patches]`, copied.
+pub fn setPatchConfig(s: *State, c: issuez.repo_config.Patches) Allocator.Error!void {
+    s.patch_config = .{ .required_approvals = c.required_approvals };
+    if (c.default_base) |b| s.patch_config.default_base = try s.forge_arena.allocator().dupe(u8, b);
 }
 
 /// Whether mirror `name`'s IDs are hidden here.
@@ -718,6 +735,7 @@ pub fn current(s: *const State) ?u32 {
         .list => s.list.selectedIssue(),
         .board => s.board.selectedIssue(),
         .milestones => null,
+        .patches => s.patches.selectedIssue(),
         .timeline => s.timeline.selectedIssue(),
         .milestone => s.milestone.panes[s.milestone.pane].selectedIssue(),
         .detail => s.detail.issue(s.snap),
@@ -731,8 +749,16 @@ pub fn issueQuery(s: *State) *filter.Query {
         .board => &s.bd_query,
         .milestone => &s.mv_query,
         .timeline => &s.tl_query,
+        .patches => &s.pt_query,
         else => &s.query,
     };
+}
+
+/// What the view's filter looks at: the patches view at nothing else.
+pub fn source(s: *const State) filter.Source {
+    var src = s.snap.source();
+    src.patches = s.view == .patches;
+    return src;
 }
 
 /// The filter text box of the view.
@@ -742,6 +768,7 @@ pub fn searchBox(s: *State) *TextArea {
         .milestones => &s.ms_search,
         .milestone => &s.mv_search,
         .timeline => &s.tl_search,
+        .patches => &s.pt_search,
         else => &s.search,
     };
 }
@@ -763,6 +790,8 @@ pub fn select(s: *State, id: Id) void {
     s.list.follow = true;
     s.board.selected_id = id;
     s.board.follow = true;
+    s.patches.selected_id = id;
+    s.patches.follow = true;
     const pane = &s.milestone.panes[s.milestone.pane];
     pane.selected_id = id;
     pane.follow = true;
@@ -780,12 +809,14 @@ pub fn currentQuery(s: *const State) filter.Query {
         .milestone => s.mv_query,
         .timeline => s.tl_query,
         .board => s.bd_query,
+        .patches => s.pt_query,
         else => s.query,
     };
     q.text = switch (s.view) {
         .milestone => s.mv_search.text(),
         .timeline => s.tl_search.text(),
         .board => s.bd_search.text(),
+        .patches => s.pt_search.text(),
         else => s.search.text(),
     };
     q.utc_offset_s = s.utc_offset_s;
@@ -797,6 +828,8 @@ pub fn currentQuery(s: *const State) filter.Query {
 pub fn filterChanged(s: *State) void {
     s.list.selected = 0;
     s.list.follow = true;
+    s.patches.selected = 0;
+    s.patches.follow = true;
     s.board.follow = true;
     s.milestones.selected = 0;
     s.milestones.follow = true;
@@ -829,6 +862,7 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     if (s.too_small) {
         // Nothing shown: the rows and columns were in the frame arena.
         s.list.rows = &.{};
+        s.patches.rows = &.{};
         s.board.columns = &.{};
         s.milestones.rows = &.{};
         s.timeline.rows = &.{};
@@ -859,16 +893,19 @@ fn sayFilterProblem(s: *State) void {
     if (s.status_len > 0 or s.modal != null) return;
     var buf: [filter.problem_max]u8 = undefined;
     const why = switch (s.view) {
-        .list, .board, .timeline, .milestone => filter.problem(&buf, s.currentQuery().text),
+        .list, .board, .timeline, .patches, .milestone => filter.problem(
+            &buf,
+            s.currentQuery().text,
+        ),
         .milestones => milestone_filter.problem(&buf, s.currentMilestoneQuery().text),
         .detail => null,
     };
     if (why) |msg| return s.fail("filter: {s}", .{msg});
     if (!done) return;
     const hint = switch (s.view) {
-        .list, .board, .timeline, .milestone => filter.hint(
+        .list, .board, .timeline, .patches, .milestone => filter.hint(
             &buf,
-            s.snap.source(),
+            s.source(),
             s.currentQuery().text,
         ),
         .milestones => milestone_filter.hint(
@@ -888,6 +925,7 @@ pub fn drawView(s: *State, f: ui.Frame, body: ui.Window) Allocator.Error!void {
         .board => try board_view.draw(s, f, body),
         .milestones => try milestones_view.draw(s, f, body),
         .timeline => try timeline_view.draw(s, f, body),
+        .patches => try patches_view.draw(s, f, body),
         .milestone => try milestone_view.draw(s, f, body),
         .detail => try detail_view.draw(s, f, body),
     }
@@ -916,6 +954,11 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         try l.button(f.fmt("{d} {s}", .{ n, t[1] }), .{ .tab = t[0] }, ui.buttonStyle(active));
         l.x += 1;
     }
+    // With how many wait for your review.
+    const waiting = patches_view.awaiting(s.snap);
+    const patches = if (waiting > 0) f.fmt("p Patches ({d})", .{waiting}) else "p Patches";
+    try l.button(patches, .{ .tab = .patches }, ui.buttonStyle(s.view == .patches));
+    l.x += 1;
     const badge = s.syncBadge(f);
     // Right side buttons.
     const buttons = [_]struct { []const u8, ui.Command }{
@@ -1124,6 +1167,8 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         else
             "↑↓ row  ←→ scroll  z Z zoom  . today  [ ] group  space fold  ⏎ open  D deps  v " ++
                 "grouping  E edit  / filter",
+        .patches => "↑↓ move  ⏎ open  x close/reopen  / filter  s sort  b then  f scope  " ++
+            "? help  q quit",
         .milestone => if (s.milestone.split)
             "+ add existing  m move to…  space mark  > < move across  tab pane  p pick pane  [ " ++
                 "] prev/next  n new  v single  esc back"
@@ -1289,6 +1334,11 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         s.goTo(t[1]);
         return .none;
     };
+    // In an issue p is its priority, in a milestone the other pane.
+    if (k.matches('p', .{}) and s.view != .detail and s.view != .milestone) {
+        s.goTo(.patches);
+        return .none;
+    }
     for (custom_view.keys, 0..) |c, n| if (k.matches(c, .{})) {
         const slot: u8 = @intCast(n);
         if (s.views[slot] == null) return s.failed(
@@ -1314,6 +1364,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
                 .list => .board,
                 .board => .milestones,
                 .milestones => .timeline,
+                .timeline => .patches,
                 else => .list,
             });
             return .none;
@@ -1322,9 +1373,10 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     // The issue tables' keys; not the timeline's edit mode: they sort,
     // filter and create.
     const timeline = s.view == .timeline and !s.timeline.editing;
-    if (s.view == .list or s.view == .board or s.view == .milestone or timeline) {
+    const patches = s.view == .patches;
+    if (s.view == .list or s.view == .board or s.view == .milestone or patches or timeline) {
         const q = s.issueQuery();
-        if (k.matches('n', .{})) {
+        if (k.matches('n', .{}) and !patches) {
             s.newIssue(null);
             return .none;
         }
@@ -1377,6 +1429,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         .board => board_view.key(s, k),
         .milestones => milestones_view.key(s, k),
         .timeline => timeline_view.key(s, k),
+        .patches => patches_view.key(s, k),
         .milestone => milestone_view.key(s, k),
         .detail => detail_view.key(s, k),
     };
@@ -1421,6 +1474,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
             if (m.button == .wheel_left or m.button == .wheel_right) return .none;
             switch (s.view) {
                 .list => s.list.scrollBy(delta),
+                .patches => s.patches.scrollBy(delta),
                 .board => board_view.wheel(s, found, delta),
                 .milestones => s.milestones.scrollBy(delta),
                 .timeline => {},

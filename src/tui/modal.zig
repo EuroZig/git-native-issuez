@@ -2463,6 +2463,7 @@ const help_what_col = 20;
 const help_lines = [_]HelpLine{
     helpSection("Views"),
     helpBinding("1 2 3 4  tab", "list, board, milestones, timeline"),
+    helpBinding("p", "patches (in an issue: its priority)"),
     helpBinding("5 … 9 0", "your views: a saved filter and sort of one of the four"),
     helpBinding("V", "save the filter and sort shown as a view"),
     helpBinding("X", "delete one of your views"),

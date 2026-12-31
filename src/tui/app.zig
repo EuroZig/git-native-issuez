@@ -778,6 +778,7 @@ pub fn App(comptime B: type) type {
             _ = custom_view.loadShared(s, cfg.views) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
+            s.setPatchConfig(cfg.patches) catch s.fail("out of memory", .{});
             // Read: the hidden ones of mirrors gone go too.
             if (read) |_| s.pruneHiddenForges() else |_| {}
         }

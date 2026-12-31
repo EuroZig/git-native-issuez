@@ -28,6 +28,9 @@ pub const Snapshot = struct {
     milestones: []const Milestone = &.{},
     /// Against the remote syncs go to, from local refs.
     remote: RemoteState = .{},
+    /// Your email, to tell which patches wait for you; empty when git
+    /// doesn't know it.
+    me: []const u8 = "",
     /// The forges' image URLs the mirrors downloaded, and the attachment
     /// each is (their states, `refs/issuez-mirror/*`): images in text that
     /// still links a forge show from here.
@@ -269,6 +272,8 @@ pub fn Store(comptime B: type) type {
             var arena = next;
             const remote = self.readRemote(arena.allocator());
             const image_urls = self.readImageUrls(arena.allocator());
+            const who = self.backend.identity(arena.allocator());
+            const me = if (who) |id| id.author.email else |_| "";
             self.snap_arena.deinit();
             self.snap_arena = arena;
             const l = &self.live.snap;
@@ -279,6 +284,7 @@ pub fn Store(comptime B: type) type {
                 .milestones = l.milestones,
                 .remote = remote,
                 .image_urls = image_urls,
+                .me = me,
             };
             self.sync_refs = sync_refs;
             self.generation +%= 1;
