@@ -109,6 +109,8 @@ are installed.
   any state unless `--state` is given.
 - Deleted issues are left out. `--deleted` lists only them. Upstream doesn't
   know about deletion and lists them.
+- Patches ([format.md](format.md) §12) are left out. `--kind patch` lists
+  them, `--kind all` both. To upstream they are issues, and listed.
 
 ## show
 

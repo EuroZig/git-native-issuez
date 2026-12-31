@@ -41,7 +41,11 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
 
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
     const proj = ext_flags.project(B, ctx, repo) orelse return common.exit_error;
-    var start: []const u32 = proj.roots;
+    // Patches have no place in it: they are no work of their own.
+    var roots: std.ArrayList(u32) = .empty;
+    for (proj.roots) |i| if (proj.issues[i].kind != .patch)
+        roots.append(ctx.arena, i) catch return common.oom(ctx.err);
+    var start: []const u32 = roots.items;
     var single: [1]u32 = undefined;
     if (prefix) |p| {
         const ref = common.resolveOne(B, repo, ctx.arena, ctx.err, p) orelse

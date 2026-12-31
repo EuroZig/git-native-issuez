@@ -40,6 +40,9 @@ versions may change the library API; the on-disk format only ever grows (see
   a comment's `reply_to`, `resolved`, `anchor` and `review`; in the library
   `issuez.json.threads`, `diff` and `rangeDiff`. `Code.threads` places a
   patch's threads in another revision or the work tree.
+- `git issue ls` and `tree` leave patches out: `ls --kind patch` lists them,
+  `--kind all` both. `search` finds them too, marked. `query.Filter` hides
+  them unless `patches` says otherwise (#72).
 - `X-Reply-To` and the events `thread-resolve` and `thread-unresolve`, for
   comments of any issue. The timeline has them as `thread_resolve` and
   `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,
