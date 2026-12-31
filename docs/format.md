@@ -21,7 +21,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | `refs/issuez-guard/<uuid>`, `refs/issuez-guard/number-<n>` | write serialization, local only (§3, Guards) |
 | `refs/issuez-cache/parents` | every issue's parent, a local cache (§3, Guards) |
 | `refs/issuez-mirror/<name>` | what a mirror's forge showed when a run last looked, a commit whose tree holds a `state` blob; pushed to the run's git remote so hosts that mirror share it ([mirror.md](mirror.md)) |
-| `refs/patches/<uuid>/<oid>`, `refs/issuez-drafts/<uuid>` | reserved for patches: a revision's commit, and review drafts (local only) |
+| `refs/patches/<uuid>/<oid>`, `refs/issuez-drafts/<uuid>` | reserved for patches (§12): a revision's commit, and review drafts (local only) |
 
 UUIDs are lowercase, hyphenated, version 4. Readers MUST NOT read data from
 any ref other than `refs/issues/*` and `refs/milestones/*`, except that
@@ -147,9 +147,11 @@ Format-Version: 1
 | `X-Attachment` | keyed set | an attachment (§7) |
 | `X-Attachment-Removed` | keyed set | an attachment's UUID (§7) |
 | `X-Event`, `X-Comment` | event | §5 |
+| `X-Kind` | scalar | `issue` (as without it) or `patch` (§12); another value is a kind this version doesn't know |
+| `X-Reply-To` | per commit | the full ID of the comment this one answers (§5) |
 
 - Keys match case-insensitively, as in git.
-- Reserved for patches, issues that propose a change: `X-Kind`, `X-Base`,
+- Patches, issues that propose a change (§12), have `X-Kind`, `X-Base`,
   `X-Head`, `X-Draft`, `X-Revision`, `X-Revision-Base`, `X-Merged-Revision`,
   `X-Reply-To`, `X-Closes`, `X-Reviewers` and every key starting `X-Review`.
   They are no host fields. An issue whose `X-Kind` is set to anything but
@@ -326,6 +328,7 @@ Lifecycle changes are commits carrying `X-Event`, at most one per commit:
 | edit the description | `X-Event: description-edit` | the full new description |
 | delete or restore the issue | `X-Deleted: true` or `false` (an ordinary field) | none |
 | react | `X-Event: reaction`, `X-Reaction: +<emoji>` or `-<emoji>`, and `X-Comment: <full oid>` for a comment's | none |
+| settle a thread, or open it again | `X-Event: thread-resolve` or `thread-unresolve`, `X-Comment: <full oid>` | none |
 
 - A comment's ID is the full OID of its commit (40 or 64 hex digits;
   abbreviations are invalid). The target MUST be a non-root, non-merge,
@@ -341,6 +344,15 @@ Lifecycle changes are commits carrying `X-Event`, at most one per commit:
   1 to 64 bytes without whitespace or commas. Per (target, emoji, email)
   §4 applies as to a set member: a concurrent add and take-back resolve
   to add. Writers don't write a reaction that changes nothing.
+- A comment with `X-Reply-To: <full oid>` answers that comment, which MUST
+  be a comment of the same issue as an event's target is; else the value is
+  reported and the comment answers none. A comment that answers none starts
+  a thread, and its replies, theirs included, are in it. A thread is
+  settled when the last `thread-resolve` or `thread-unresolve` (§4) on the
+  comment that starts it is a `thread-resolve`. On a reply they say
+  nothing of the thread, so writers name the comment that starts it. This
+  holds for any issue, patch or not. Clients before 0.11 show a reply as a
+  comment and report the two events as ones that can't apply.
 - A deleted issue is hidden from `ls`, `tree` and `search` and kept in
   history. Its sub-issues take its place in `tree`.
 - Upstream shows event commits as ordinary updates. Their subjects ("Edit
@@ -633,7 +645,8 @@ rewrites history.
 The rewrite is a function of the issue's commits and the set of purged
 comments, so every clone that applies the same purges gets the same
 commits, and applying it again changes nothing. Commits are rewritten in
-causal order, an event after the comment it targets:
+causal order, an event after the comment it targets, a reply after the one
+it answers:
 - a purged comment becomes `Purged comment`, no body, the trailers this
   format names minus `X-Attachment`, `X-Attachment-Removed`,
   `X-Original-Author`, `X-Original-Id` and `Provider-Comment-ID`, then
@@ -641,10 +654,10 @@ causal order, an event after the comment it targets:
   too: they can't be told from a comment's text that parses as trailers;
 - an edit event targeting it becomes `Edit comment`, body `Purged comment`,
   trailers treated the same way;
-- every other commit whose parent or `X-Comment` target was rewritten keeps
-  its message, with the `X-Comment` lines pointing at the new target and
-  `X-Rewritten-From` added to its trailer block (a new paragraph when it
-  has none);
+- every other commit whose parent, `X-Comment` target or `X-Reply-To`
+  comment was rewritten keeps its message, with the `X-Comment` and
+  `X-Reply-To` lines pointing at the new one and `X-Rewritten-From` added to
+  its trailer block (a new paragraph when it has none);
 - a merge commit with a rewritten parent, when one of its new parents now
   has the others in its history, is dropped and the commits after it take
   that parent: it merges nothing any more;
@@ -809,3 +822,76 @@ a tip a replaced history dropped. So no other commit, an issue's own
 included, can ride along under a derived tip. A derived ref's history is
 checked against the tombstones like an issue's. The LFS
 bytes are not checked: they are the host's LFS server's.
+
+## 12. Patches
+
+A patch proposes a change to the code: commits to be merged into a branch,
+with the discussion and reviews of them. It is an issue whose root has
+`X-Kind: patch`, so everything above holds for it, and upstream shows it as
+an issue. Writers write `X-Kind` on the root only.
+
+```
+Faster ls
+
+Reads each issue once.
+
+State: open
+X-Kind: patch
+X-Base: main
+X-Head: ls/fast
+X-Revision: 5186cff79af42ee5c6a80d822eec95a842832b34
+X-Revision-Base: 1f6bbd9f0c5b0f0ad1a94b4c9a8b8b4be2ad2f5e
+Format-Version: 1
+```
+
+| Trailer | Kind | Value |
+| --- | --- | --- |
+| `X-Base` | scalar | the branch it is to be merged into, a ref name as `X-Ref` |
+| `X-Head` | scalar | the branch it comes from, a ref name; for people and tools that follow the branch, the revisions are what is proposed |
+| `X-Draft` | scalar | `true` (not ready to be merged) or `false` |
+| `X-Revision` | scalar | the full ID of the commit proposed, a revision |
+| `X-Revision-Base` | per commit | beside `X-Revision`: the full ID of its merge base with the base branch then |
+| `X-Closes` | set | the UUIDs of the issues that merging it closes, comma-separated |
+| `X-Reviewers` | set | whose review is asked for, each as `Assignee`, comma-separated |
+| `X-Merged-Revision` | scalar | the full ID of the revision that was merged |
+| `X-Review` | per commit | a review's verdict: `approve`, `request-changes` or `comment` |
+| `X-Review-Revision` | per commit | the full ID of the revision a review or a line comment is about |
+| `X-Review-Path` | per commit | the file a comment is on, from the top of the tree, `/` between its parts, without control characters or a space at either end |
+| `X-Review-Side` | per commit | `new` (the default), the file in the revision, or `old`, in its base |
+| `X-Review-Lines` | per commit | the lines it is on: `12` or `12-14`, from 1 |
+| `X-Review-Anchor` | per commit | `sha256:<64 hex digits>`, those lines' hash |
+
+Per-commit trailers describe their commit and are no fields. On merge
+commits they say nothing, and an `X-Revision` there records no revision.
+
+- **Revisions.** Every commit with `X-Revision` records one. A revision is
+  its commit ID: recording it again, as two clones may, makes no second
+  one, and its base is the one of the record §4 resolves to. The current
+  revision is the one `X-Revision` resolves to, so a branch can go back to
+  an earlier commit; when that names none, the last one recorded.
+  A record's message is its author's note on the revision.
+- **Line comments** are comments with `X-Review-Revision` and
+  `X-Review-Path`; without `X-Review-Lines` they are on the whole file. The
+  anchor is the SHA-256 of the lines, each without its line ending (LF or
+  CR LF) and with one LF after it. It finds the same lines in another
+  revision or in a work tree. A comment whose anchor is missing is shown at
+  its own revision only.
+- **Reviews.** A commit with `X-Review` and `X-Review-Revision` is a review
+  of that revision, its message the summary. A reviewer, named by email
+  ignoring case, stands by their last review (§4) that isn't a `comment`.
+  - An approval counts while it is on the current revision, and not when
+    the patch's author, that of its root, gave it.
+  - A change request stands until its reviewer's next verdict. A new
+    revision doesn't clear it.
+  - Hiding a review's text (§5) or purging it takes no verdict back.
+- **Merged** is `State: closed` with `Reason: merged`, `Fixed-By` the
+  commit that merged it and `X-Merged-Revision`.
+- **Planning.** A patch is work on other issues, not work of its own: it
+  has no parent and no sub-issues (an `X-Parent` on a patch, or naming one,
+  counts as none and is reported), and may be in a milestone but doesn't
+  count in its progress, nor in the guards on it (§3). It blocks and is
+  blocked like any issue. Writers refuse to give a patch a parent, or to
+  make it one.
+
+Clients before 0.11 show a patch as an issue, with these trailers as plain
+fields, and count it in milestones. Since 0.9 they send it to no forge.

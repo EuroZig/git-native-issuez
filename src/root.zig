@@ -35,6 +35,7 @@ pub const format = struct {
     pub const attachment = @import("format/attachment.zig");
     pub const time = @import("format/time.zig");
     pub const rank = @import("format/rank.zig");
+    pub const review = @import("format/review.zig");
     pub const gitconfig = @import("format/gitconfig.zig");
 };
 
