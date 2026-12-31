@@ -223,7 +223,7 @@ pub fn PatchMerge(comptime B: type) type {
                             .found = true,
                             .closes = m.closed,
                         };
-                        if (options.dry_run) return .{ .merged = done };
+                        if (options.dry_run) return self.planned(arena, before.id, done);
                         return self.finish(arena, f.id, spec, options, done);
                     },
                 };
@@ -249,7 +249,7 @@ pub fn PatchMerge(comptime B: type) type {
                         else => |x| return x,
                     };
                 const done: Merged = .{ .by = by, .revision = want, .base = base };
-                if (options.dry_run) return .{ .merged = done };
+                if (options.dry_run) return self.planned(arena, before.id, done);
                 const key = try self.remoteKey(arena);
                 const record = try sync_mod.recordRef(arena, key, .pushed, .issues, issue.id);
                 const there = (try self.b().resolveRef(record)) orelse
@@ -273,6 +273,16 @@ pub fn PatchMerge(comptime B: type) type {
                 return self.finish(arena, issue.id, spec, options, done);
             }
             return error.PushRoundsExhausted;
+        }
+
+        /// What a dry run says: with the issues the merge would close.
+        fn planned(self: Self, arena: Allocator, id: []const u8, done: Merged) Error!Outcome {
+            var out = done;
+            const issue = try self.patch(arena, id);
+            const projected = try self.project(arena);
+            if (out.closes.len == 0)
+                out.closes = try patches_mod.closing(arena, &projected, &issue.patch.?);
+            return .{ .merged = out };
         }
 
         fn mergeHere(
@@ -305,14 +315,14 @@ pub fn PatchMerge(comptime B: type) type {
                         .diagnostics = options.diagnostics,
                         .dry_run = true,
                     });
-                    if (options.dry_run) return .{ .merged = done };
+                    if (options.dry_run) return self.planned(arena, id, done);
                     switch (try self.b().fastForward(arena, base_ref, done.by)) {
                         .moved, .current => {},
                         .in_use => return error.BaseInUse,
                         .absent, .diverged => continue,
                     }
                 }
-                if (options.dry_run) return .{ .merged = done };
+                if (options.dry_run) return self.planned(arena, id, done);
                 var edit = try P.mergedEdit(arena, want, done.by);
                 edit.author = spec.author;
                 _ = try self.repo.update(arena, id, .{ .edit = edit }, options);

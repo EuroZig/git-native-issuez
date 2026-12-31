@@ -250,9 +250,9 @@ are installed.
   `fsck` notes two that came together in a merge ([format.md](format.md)
   §6).
 - `patch create|ls|show|update|diff|checkout|comment|comments|resolve|
-  unresolve|review|drafts|reviewers|ready|draft|close|reopen`: propose a
-  branch's commits, follow them through revisions and review them
-  ([format.md](format.md) §12). To upstream a patch is an issue with
+  unresolve|review|drafts|merge|reviewers|ready|draft|close|reopen`:
+  propose a branch's commits, follow them through revisions, review and
+  merge them ([format.md](format.md) §12). To upstream a patch is an issue with
   fields it doesn't know.
 - `attach add|ls|cat|rename|rm|fetch`: images on issues
   ([attachments.md](attachments.md)). `cat` writes the bytes to stdout and

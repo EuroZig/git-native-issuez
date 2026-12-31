@@ -211,7 +211,11 @@ pub const Projection = struct {
         const issue = &p.issues[i];
         const patch = &(issue.patch orelse return &.{});
         var out: std.ArrayList(patch_model.Obstacle) = .empty;
-        if (!p.isActive(i)) try out.append(arena, .done);
+        if (!p.isActive(i)) {
+            // The rest matters only once it is open again.
+            try out.append(arena, .done);
+            return out.items;
+        }
         if (patch.draft) try out.append(arena, .draft);
         if (patch.current == null) try out.append(arena, .no_revision);
         for (try patch.changeRequests(arena)) |r|

@@ -346,6 +346,37 @@ The subcommands that write print, with `--json`, what the patch is after:
   `change` `same`, `changed`, `added` or `deleted`, `old` and `new`
   commits, `diff` the lines of the diff between the two.
 
+`git issue patch merge --json` prints what it did, or why it didn't (and
+exits with 1 then):
+
+```json
+{
+  "id": "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+  "outcome": "merged", "dry_run": false, "strategy": "merge",
+  "remote": "origin", "base": "main",
+  "revision": "1c0e39…", "by": "44d5e6…", "found": false,
+  "local": "moved",
+  "obstacles": [], "conflicts": [],
+  "closes": [ { "id": "bd787fc5-…", "title": "…", "result": "closed", "problem": null } ],
+  "head_branch": { "name": "fix-login", "remote": "deleted", "here": "in_use" },
+  "problem": null
+}
+```
+
+- `outcome` is `merged`, `refused` (see `obstacles`), `conflicts` (the
+  files) or `superseded`: the patch has another `revision` by now.
+- `by` is the merge, or the last commit written; null in a dry run.
+  `found`: the base branch had the commits already.
+- `remote` is null when merged into the branch here. `local` is what
+  became of that branch otherwise: `moved`, `current` (it had them),
+  `absent`, `diverged` (it has other commits and stays) or `in_use`
+  (changes in its work tree are in the way); null when it wasn't touched.
+- `head_branch` is null without `--delete-branch`; `remote` and `here` are
+  `deleted`, `absent`, `moved` (it has other commits and stays) or
+  `in_use`.
+- `problem`: it is merged, but something after that failed; the next sync
+  does it.
+
 ## Node
 
 ```json

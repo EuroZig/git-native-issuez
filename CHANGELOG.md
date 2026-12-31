@@ -22,8 +22,11 @@ versions may change the library API; the on-disk format only ever grows (see
   another revision or the work tree (`--at worktree`, for editors),
   `resolve` and `unresolve` settle one. `comment --draft` keeps comments
   here until `review --approve`, `--request-changes` or `--comment`
-  submits them with the verdict; `drafts` lists them. `git issue show`
-  shows a patch the same way: its
+  submits them with the verdict; `drafts` lists them. `merge` merges it
+  onto the remote's base without your work tree, with a merge commit,
+  `--squash`, `--rebase` or `--ff-only`, pushed with the closed patch, all
+  or nothing; it says what is in the way, and `--dry-run` only that. `git
+  issue show` shows a patch the same way: its
   branches, revision, reviews and whether it can be merged. In the
   library: `Patches.describe`, `model.patch.statusOf`, `Patch.named`.
 - Patches, issues that propose a change, in the format and the library

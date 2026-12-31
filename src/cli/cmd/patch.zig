@@ -44,6 +44,8 @@ pub const help =
     \\   review [<patch>]    Submit your drafts with a verdict: --approve,
     \\                       --request-changes or --comment
     \\   drafts [<patch>]    Your comments not submitted yet (--edit, --delete, --clear)
+    \\   merge [<patch>]     Merge it: into the branch on the remote, all or nothing,
+    \\                       without touching your work tree
     \\   reviewers [<patch>]  Who is to review it (--add, --remove)
     \\   ready [<patch>]     Ready for review: no draft any more
     \\   draft [<patch>]     A draft again: it can't be merged
@@ -54,7 +56,8 @@ pub const help =
     \\   -t, --title <text>    The title (create); without one, one commit's message
     \\   -m, --message <text>  The description (create), what is new (update), the
     \\                         comment (comment, drafts --edit), the summary (review),
-    \\                         or why (close, reopen); repeat for more paragraphs
+    \\                         the merge's message (merge), or why (close, reopen);
+    \\                         repeat for more paragraphs
     \\   --base <branch>       The branch to merge into (create, update); default
     \\                         .gitissuez's defaultBase or the remote's. ls: only those
     \\   --head <branch>       The branch or commit to propose (create); the commit to
@@ -71,7 +74,7 @@ pub const help =
     \\   --review-requested <who>  Only those that wait for this email's review, or
     \\                         me (ls)
     \\   --revision <revision>  Another than the current one (diff, checkout, comment,
-    \\                         review)
+    \\                         review); the one you looked at (merge)
     \\   --range <n>..<m>      From one revision to another (diff)
     \\   --path <file>         Only this file (diff, comments); the one to comment on
     \\                         (comment)
@@ -90,6 +93,17 @@ pub const help =
     \\   --clear               Drop them all (drafts)
     \\   --stat                Only the files and how much changed (diff)
     \\   --detach              On no branch (checkout)
+    \\   --merge               With a merge commit, the default (merge)
+    \\   --squash              As one commit (merge)
+    \\   --rebase              Each commit again on top of the branch (merge)
+    \\   --ff-only             Only if the branch hasn't moved on (merge)
+    \\   --force               Despite missing approvals, change requests and open
+    \\                         blockers (merge)
+    \\   --delete-branch       The branch it comes from goes, here and there (merge)
+    \\   --dry-run             Only say what would happen (merge)
+    \\   --remote <remote>     Another one than git config issue.remote or origin
+    \\                         (merge)
+    \\   --no-remote           Into the branch here, pushing nothing (merge)
     \\   --add <email>         Ask for a review (reviewers; repeatable)
     \\   --remove <email>      Don't ask any more (reviewers; repeatable)
     \\   --ids                 Each comment's ID (show)
@@ -114,6 +128,7 @@ pub const Sub = enum {
     unresolve,
     review,
     drafts,
+    merge,
     reviewers,
     ready,
     draft,
@@ -160,6 +175,12 @@ const Given = struct {
     edit: ?[]const u8 = null,
     delete: ?[]const u8 = null,
     clear: bool = false,
+    strategy: ?[]const u8 = null,
+    force: bool = false,
+    delete_branch: bool = false,
+    dry_run: bool = false,
+    remote: ?[]const u8 = null,
+    no_remote: bool = false,
     add: List = .empty,
     remove: List = .empty,
     ids: bool = false,
@@ -169,13 +190,13 @@ const Given = struct {
     const Use = struct { []const u8, common.FlagAction, []const Sub };
 
     /// Each flag with the subcommands it goes with.
-    fn uses(g: *Given) [32]Use {
+    fn uses(g: *Given) [41]Use {
         return .{
             .{ "-t --title", .{ .line = .{ &g.title, "title" } }, &.{.create} },
             .{
                 "-m --message",
                 .{ .list = &g.message },
-                &.{ .create, .update, .comment, .review, .drafts, .close, .reopen },
+                &.{ .create, .update, .comment, .review, .drafts, .merge, .close, .reopen },
             },
             .{ "--base", .{ .text = &g.base }, &.{ .create, .update, .ls } },
             .{ "--head", .{ .text = &g.head }, &.{ .create, .update } },
@@ -191,7 +212,7 @@ const Given = struct {
             .{
                 "--revision",
                 .{ .text = &g.revision },
-                &.{ .diff, .checkout, .comment, .review },
+                &.{ .diff, .checkout, .comment, .review, .merge },
             },
             .{ "--range", .{ .text = &g.range }, &.{.diff} },
             .{ "--path", .{ .list = &g.paths }, &.{ .diff, .comment, .comments } },
@@ -205,6 +226,15 @@ const Given = struct {
             .{ "--edit", .{ .text = &g.edit }, &.{.drafts} },
             .{ "--delete", .{ .text = &g.delete }, &.{.drafts} },
             .{ "--clear", .{ .on = &g.clear }, &.{.drafts} },
+            .{ "--merge", .{ .constant = .{ &g.strategy, "merge" } }, &.{.merge} },
+            .{ "--squash", .{ .constant = .{ &g.strategy, "squash" } }, &.{.merge} },
+            .{ "--rebase", .{ .constant = .{ &g.strategy, "rebase" } }, &.{.merge} },
+            .{ "--ff-only", .{ .constant = .{ &g.strategy, "ff-only" } }, &.{.merge} },
+            .{ "--force", .{ .on = &g.force }, &.{.merge} },
+            .{ "--delete-branch", .{ .on = &g.delete_branch }, &.{.merge} },
+            .{ "--dry-run", .{ .on = &g.dry_run }, &.{.merge} },
+            .{ "--remote", .{ .text = &g.remote }, &.{.merge} },
+            .{ "--no-remote", .{ .on = &g.no_remote }, &.{.merge} },
             .{ "--stat", .{ .on = &g.stat }, &.{.diff} },
             .{ "--detach", .{ .on = &g.detach }, &.{.checkout} },
             .{ "--add", .{ .list = &g.add }, &.{.reviewers} },
@@ -287,6 +317,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .resolve, .unresolve => run.resolve(sub == .resolve),
         .review => run.review(),
         .drafts => run.drafts(),
+        .merge => run.merge(),
         .reviewers => run.reviewers(),
         .ready, .draft => run.setDraft(sub == .draft),
         .close, .reopen => run.setClosed(sub == .close),
@@ -922,6 +953,50 @@ fn Run(comptime B: type) type {
                 found = oid;
             }
             return found orelse error.DraftNotFound;
+        }
+
+        fn merge(r: Self) !u8 {
+            const arena = r.ctx.arena;
+            const g = r.given;
+            if (g.remote != null and g.no_remote)
+                return r.usage("--remote doesn't go with --no-remote");
+            const issue = try r.only();
+            const p = &issue.patch.?;
+            const revision = try r.revisionOf(p);
+            const remote = if (g.no_remote) null else g.remote orelse
+                try issuez.sync.defaultRemote(B, arena, r.repo.backend);
+            if (g.remote) |name| {
+                for (try r.repo.backend.remoteNames(arena)) |n| {
+                    if (std.mem.eql(u8, n, name)) break;
+                } else return r.say("no remote '{s}' here", .{name});
+            }
+            const strategy: issuez.patch_merge.Strategy = if (g.strategy) |s|
+                issuez.patch_merge.Strategy.parse(s).?
+            else
+                .default;
+            const outcome = try issuez.PatchMerge(B).init(r.repo, remote).merge(arena, issue.id, .{
+                .strategy = strategy,
+                .revision = if (revision) |x| x.head else null,
+                .rules = if (r.ctx.repoConfig()) |c| c.patches.rules() else .{},
+                .force = g.force,
+                .message = try g.text(arena),
+                .delete_head = g.delete_branch,
+                .progress = r.ctx.sync_progress,
+            }, .{ .dry_run = g.dry_run });
+            if (g.json) {
+                try output.mergedJson(arena, r.ctx.out, .{
+                    .id = issue.id,
+                    .strategy = strategy,
+                    .dry_run = g.dry_run,
+                    .remote = remote,
+                }, outcome);
+            } else try output.merged(r.ctx.out, r.ctx.err, .{
+                .id = issue.id,
+                .strategy = strategy,
+                .dry_run = g.dry_run,
+                .remote = remote,
+            }, outcome);
+            return if (outcome == .merged) common.exit_ok else common.exit_error;
         }
 
         fn reviewers(r: Self) !u8 {

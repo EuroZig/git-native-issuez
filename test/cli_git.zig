@@ -940,6 +940,103 @@ test "patch: comments on lines, drafts, a review, and where they are later" {
     }
 }
 
+test "patch merge: onto the remote's base, or refused with nothing changed" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    const hub = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+    const id = try wordAfter(
+        try patchCmd(&sb, &.{ "create", "--draft", "--closes", bug }),
+        "Created patch ",
+    );
+    const at_hub = &.{ "git", "--git-dir", hub, "rev-parse", "main" };
+    const before = (try sb.run(at_hub)).stdout;
+
+    const draft = try patchCmd(&sb, &.{ "merge", "--force" });
+    try testing.expectEqual(@as(u8, 1), draft.code);
+    try expectHas(draft.stderr, "not merged: it is a draft\n");
+    try expectSuccess(try patchCmd(&sb, &.{"ready"}));
+    try sb.write(".gitissuez", "[patches]\nrequiredApprovals = 1\n");
+    const alone = try patchCmd(&sb, &.{"merge"});
+    try testing.expectEqual(@as(u8, 1), alone.code);
+    try expectHas(alone.stderr, "it has 0 of 1 approvals\n       --force merges it anyway\n");
+    const why = try patchCmd(&sb, &.{ "merge", "--json" });
+    try testing.expectEqual(@as(u8, 1), why.code);
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, arena, why.stdout, .{});
+    try testing.expectEqualStrings("refused", v.object.get("outcome").?.string);
+    try testing.expectEqual(@as(usize, 1), v.object.get("obstacles").?.array.items.len);
+
+    const plan = try patchCmd(&sb, &.{ "merge", "--force", "--dry-run" });
+    try expectSuccess(plan);
+    try expectHas(plan.stdout, " can be merged into main\nWould close ");
+    try testing.expectEqualStrings(before, (try sb.run(at_hub)).stdout);
+
+    // The remote says no: main and the patch stay.
+    const hook = try std.fmt.allocPrint(arena, "{s}/hooks/pre-receive", .{hub});
+    try expectSuccess(try sb.run(&.{
+        "sh", "-c",
+        "printf '#!/bin/sh\\ngrep -q refs/heads/main || exit 0\\necho closed today >&2\\n" ++
+            "exit 1\\n' > \"$1\" && chmod +x \"$1\"",
+        "sh", hook,
+    }));
+    const refused = try patchCmd(&sb, &.{ "merge", "--force" });
+    try testing.expectEqual(@as(u8, 1), refused.code);
+    try expectHas(refused.stderr, "closed today");
+    try testing.expectEqualStrings(before, (try sb.run(at_hub)).stdout);
+    try expectHas((try patchCmd(&sb, &.{"ls"})).stdout, "[open]");
+    try expectSuccess(try sb.run(&.{ "rm", hook }));
+
+    try sb.git(&.{ "checkout", "-q", "--detach" });
+    const done = try patchCmd(&sb, &.{ "merge", id, "--force", "--delete-branch" });
+    const by = try wordAfter(done, " into main: ");
+    try expectHas(done.stdout, "Closed ");
+    try expectHas(done.stdout, "Deleted branch fix on origin\nDeleted branch fix\n");
+    try expectHas((try sb.run(at_hub)).stdout, by);
+    try testing.expectEqualStrings(
+        (try sb.run(at_hub)).stdout,
+        (try sb.run(&.{ "git", "rev-parse", "main" })).stdout,
+    );
+    try expectHas((try patchCmd(&sb, &.{ "show", id })).stdout, "[merged]\n");
+    try expectHas((try gitIssue(&sb, &.{ "show", bug })).stdout, "[closed]");
+    const again = try patchCmd(&sb, &.{ "merge", id });
+    try testing.expectEqual(@as(u8, 1), again.code);
+    try expectHas(again.stderr, "not merged: it is closed\n");
+
+    // Both sides changed the same lines; without the remote.
+    try sb.write(".gitissuez", "");
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try sb.git(&.{ "checkout", "-q", "-b", "other" });
+    try addLine(&sb, "4\n", "Digits");
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try addLine(&sb, "FOUR\n", "Shout");
+    const clash = try wordAfter(
+        try patchCmd(&sb, &.{ "create", "--head", "other", "--base", "main" }),
+        "Created patch ",
+    );
+    const both = try patchCmd(&sb, &.{ "merge", clash, "--no-remote" });
+    try testing.expectEqual(@as(u8, 1), both.code);
+    try expectHas(both.stderr, "both sides changed\n         a.txt\n");
+    const fails = try patchCmd(&sb, &.{ "merge", clash, "--no-remote", "--ff-only" });
+    try testing.expectEqual(@as(u8, 1), fails.code);
+    try expectHas(fails.stderr, "can't just be fast-forwarded");
+    try sb.git(&.{ "checkout", "-q", "other" });
+    try sb.git(&.{ "reset", "-q", "--hard", "main" });
+    try addLine(&sb, "FOUR\n5\n", "Digits");
+    try expectSuccess(try patchCmd(&sb, &.{ "update", clash }));
+    const squashed = try patchCmd(&sb, &.{
+        "merge", clash, "--no-remote", "--squash", "-m", "Five", "--json",
+    });
+    try expectSuccess(squashed);
+    v = try std.json.parseFromSliceLeaky(std.json.Value, arena, squashed.stdout, .{});
+    try testing.expectEqualStrings("merged", v.object.get("outcome").?.string);
+    try testing.expectEqualStrings("squash", v.object.get("strategy").?.string);
+    const subject = try sb.run(&.{ "git", "log", "-1", "--format=%s", "main" });
+    try testing.expectEqualStrings("Five\n", subject.stdout);
+}
+
 test "remote branches named issues/ are not issues" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

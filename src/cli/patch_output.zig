@@ -3,6 +3,7 @@
 const std = @import("std");
 const issuez = @import("issuez");
 const context = @import("context.zig");
+const sync_output = @import("sync_output.zig");
 const model = issuez.model.patch;
 const Comment = issuez.model.issue.Comment;
 const Issue = issuez.engine.Issue;
@@ -186,6 +187,154 @@ pub const RevisionName = struct {
         try w.print("revision {s}", .{hex.short()});
     }
 };
+
+// ─── Merging ───────────────────────────────────────────────────────────
+
+pub const Asked = struct {
+    id: []const u8,
+    strategy: issuez.patch_merge.Strategy,
+    dry_run: bool,
+    /// Null: merged into the branch here.
+    remote: ?[]const u8,
+};
+
+/// What `patch merge` did, or why it didn't.
+pub fn merged(
+    out: *Writer,
+    err: *Writer,
+    asked: Asked,
+    outcome: issuez.patch_merge.Outcome,
+) Writer.Error!void {
+    const short = issuez.format.uuid.shortId(asked.id);
+    const m = switch (outcome) {
+        .merged => |m| m,
+        .refused => |list| {
+            try err.writeAll("error: not merged: ");
+            var can_force = true;
+            for (list, 0..) |o, i| {
+                try err.print("{s}{f}", .{ if (i == 0) "" else "; ", o });
+                if (!o.canForce()) can_force = false;
+            }
+            try err.writeAll(if (can_force) "\n       --force merges it anyway\n" else "\n");
+            for (list) |o| if (o == .draft)
+                try err.writeAll("       'git issue patch ready' makes it ready\n");
+            return;
+        },
+        .conflicts => |paths| {
+            try err.writeAll("error: not merged: both sides changed\n");
+            for (paths) |path| try err.print("         {s}\n", .{path});
+            return err.writeAll("       merge the base into the branch, then 'git issue patch " ++
+                "update'\n");
+        },
+        .superseded => |head| {
+            const hex = head.hex();
+            return err.print(
+                "error: not merged: the patch has another revision by now ({s}); " ++
+                    "look at that one first\n",
+                .{hex.short()},
+            );
+        },
+    };
+    const hex = m.by.hex();
+    // A dry run's commit is on no branch.
+    if (asked.dry_run) {
+        try out.print("Patch {s} can be merged into {s}\n", .{ short, m.base });
+    } else if (m.found) {
+        try out.print("Patch {s} was in {s} already, by {s}: closed\n", .{
+            short, m.base, hex.short(),
+        });
+    } else try out.print("Merged patch {s} into {s}: {s}\n", .{ short, m.base, hex.short() });
+    if (asked.dry_run) {
+        for (m.closes) |c| if (c.result == .closed) try out.print("Would close {s}: {s}\n", .{
+            issuez.format.uuid.shortId(c.id), c.title,
+        });
+        return;
+    }
+    sync_output.printClosed(out, err, m.closes);
+    if (m.local) |l| switch (l) {
+        .moved, .current, .absent => {},
+        .diverged => try err.print(
+            "note: your {s} has other commits, so it stays; 'git pull' brings the merge\n",
+            .{m.base},
+        ),
+        .in_use => try err.print(
+            "note: your {s} stays: changes in its work tree are in the way of the merge\n",
+            .{m.base},
+        ),
+    };
+    if (m.head_branch) |h| {
+        if (h.remote) |r| try branch(out, err, h.name, asked.remote, r);
+        try branch(out, err, h.name, null, h.here);
+    }
+    if (m.trouble) |e| try err.print(
+        "warning: merged, but then: {s}; 'git issue sync' does the rest\n",
+        .{issuez.errors.describe(e) orelse @errorName(e)},
+    );
+}
+
+fn branch(
+    out: *Writer,
+    err: *Writer,
+    name: []const u8,
+    remote: ?[]const u8,
+    what: issuez.backend.contract.DeleteBranch,
+) Writer.Error!void {
+    const on = if (remote != null) " on " else "";
+    const there = remote orelse "";
+    switch (what) {
+        .deleted => try out.print("Deleted branch {s}{s}{s}\n", .{ name, on, there }),
+        .absent => {},
+        .moved => try err.print("note: branch {s}{s}{s} stays: it has other commits now\n", .{
+            name, on, there,
+        }),
+        .in_use => try err.print("note: branch {s} stays: it is checked out\n", .{name}),
+    }
+}
+
+/// docs/json.md, "Patch".
+pub fn mergedJson(
+    arena: std.mem.Allocator,
+    w: *Writer,
+    asked: Asked,
+    outcome: issuez.patch_merge.Outcome,
+) issuez.json.Error!void {
+    const json = issuez.json;
+    var s = json.begin(w);
+    try s.beginObject();
+    try json.field(&s, "id", asked.id);
+    try json.field(&s, "outcome", @tagName(outcome));
+    try json.field(&s, "dry_run", asked.dry_run);
+    try json.field(&s, "strategy", asked.strategy.text());
+    try json.optional(&s, "remote", asked.remote);
+    const m: ?issuez.patch_merge.Merged = if (outcome == .merged) outcome.merged else null;
+    try json.optional(&s, "base", if (m) |x| x.base else null);
+    try json.oid(&s, "revision", if (m) |x| x.revision else switch (outcome) {
+        .superseded => |head| head,
+        else => null,
+    });
+    try json.oid(&s, "by", if (m) |x| (if (asked.dry_run) null else x.by) else null);
+    try json.field(&s, "found", if (m) |x| x.found else false);
+    try json.optional(&s, "local", if (m) |x| (if (x.local) |l| @tagName(l) else null) else null);
+    try json.obstacles(&s, arena, if (outcome == .refused) outcome.refused else &.{});
+    try json.field(&s, "conflicts", if (outcome == .conflicts) outcome.conflicts else &.{});
+    try json.closes(&s, if (m) |x| x.closes else &.{});
+    try s.objectField("head_branch");
+    const head = if (m) |x| x.head_branch else null;
+    if (head) |h| {
+        try s.beginObject();
+        try json.field(&s, "name", h.name);
+        try json.optional(&s, "remote", if (h.remote) |r| @tagName(r) else null);
+        try json.field(&s, "here", @tagName(h.here));
+        try s.endObject();
+    } else try s.write(null);
+    const trouble = if (m) |x| x.trouble else null;
+    try json.optional(&s, "problem", if (trouble) |e|
+        issuez.errors.describe(e) orelse @errorName(e)
+    else
+        null);
+    try s.endObject();
+    try json.end(&s);
+}
 
 // ─── Threads ───────────────────────────────────────────────────────────
 
