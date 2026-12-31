@@ -258,8 +258,9 @@ fn rewriteOnce(
     // The commits as rewritten, for what a merge's new parents hold.
     var lineage: Lineage = .empty;
 
-    // A commit is ready once its parents and its `X-Comment` target are.
-    // Events never target events, so every pass makes progress.
+    // A commit is ready once its parents, its `X-Comment` target and the
+    // comment it answers are. Events never target events, and a reply names
+    // a commit that was there before it, so every pass makes progress.
     var remaining = n;
     var passes: usize = 0;
     while (remaining > 0) : (passes += 1) {
@@ -278,6 +279,12 @@ fn rewriteOnce(
                 null;
             const target_index: ?usize = if (target) |t| index.get(t.bytes) else null;
             if (target_index) |ti| if (ti != i and new[ti] == null) continue;
+            const answers: ?Oid = if (trailers.lastValue(block, reply_key)) |h|
+                Oid.parseHex(format, h) catch null
+            else
+                null;
+            const answers_index: ?usize = if (answers) |t| index.get(t.bytes) else null;
+            if (answers_index) |ai| if (ai != i and new[ai] == null) continue;
 
             const parents = try arena.alloc(Oid, c.parents.len);
             var changed = false;
@@ -312,9 +319,18 @@ fn rewriteOnce(
                         first,
                     );
                 } else if (!new[ti].?.eql(target.?)) {
-                    message = try retarget(arena, message, target.?, new[ti].?);
+                    message = try retarget(
+                        arena,
+                        message,
+                        comment_key,
+                        target.?,
+                        new[ti].?,
+                    );
                 }
             }
+            if (answers_index) |ai| if (ai != i and !new[ai].?.eql(answers.?)) {
+                message = try retarget(arena, message, reply_key, answers.?, new[ai].?);
+            };
             if (changed and !is_purged[i] and isOwnMerge(c)) {
                 stamped = true;
                 message = try restatedMerge(arena, &lineage, parents, c, block, first);
@@ -456,9 +472,18 @@ fn sortedCopy(arena: Allocator, set: []const []const u8) Allocator.Error![]const
     return out;
 }
 
-/// The message with its `X-Comment: <old>` trailer lines pointing at
-/// `new`. Nothing else changes, not even a subject that names `old`.
-fn retarget(arena: Allocator, message: []const u8, old: Oid, new: Oid) ![]const u8 {
+const comment_key = "X-Comment";
+const reply_key = "X-Reply-To";
+
+/// The message with its `<key>: <old>` trailer lines pointing at `new`.
+/// Nothing else changes, not even a subject that names `old`.
+fn retarget(
+    arena: Allocator,
+    message: []const u8,
+    key: []const u8,
+    old: Oid,
+    new: Oid,
+) ![]const u8 {
     const old_hex = old.hex();
     const new_hex = new.hex();
     var out: std.ArrayList(u8) = .empty;
@@ -469,12 +494,12 @@ fn retarget(arena: Allocator, message: []const u8, old: Oid, new: Oid) ![]const 
         first = false;
         const sep = trailers.separatorPos(line);
         const is_target = if (sep) |p|
-            std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..p], " \t"), "X-Comment") and
+            std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..p], " \t"), key) and
                 std.mem.eql(u8, std.mem.trim(u8, line[p + 1 ..], " \t\r"), old_hex.slice())
         else
             false;
         if (is_target) {
-            try out.print(arena, "X-Comment: {s}", .{new_hex.slice()});
+            try out.print(arena, "{s}: {s}", .{ key, new_hex.slice() });
         } else {
             try out.appendSlice(arena, line);
         }
@@ -1334,4 +1359,38 @@ test "purge: a dry run rewrites in memory and writes nothing" {
     );
     const obj = (try sim.readObject(arena, done.tombstone)).?;
     try std.testing.expect(std.mem.find(u8, obj.data, ada) != null);
+}
+
+test "purging a comment keeps its thread: replies follow it" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(9);
+    _, const ref = try fx.issue(.{ .title = "T" });
+    const code = "1111111111111111111111111111111111111111";
+    const bad = try fx.append(ref, "Abuse\n\nX-Review-Revision: " ++ code ++
+        "\nX-Review-Path: src/a.zig\nX-Review-Lines: 3\n");
+    const reply = try fx.append(ref, try std.fmt.allocPrint(
+        arena,
+        "No\n\nX-Reply-To: {s}\n",
+        .{try bad.hexAlloc(arena)},
+    ));
+    _ = try fx.append(ref, try std.fmt.allocPrint(
+        arena,
+        "Please\n\nX-Reply-To: {s}\n",
+        .{try reply.hexAlloc(arena)},
+    ));
+    _ = try fx.append(ref, try std.fmt.allocPrint(
+        arena,
+        "Resolve thread\n\nX-Event: thread-resolve\nX-Comment: {s}\n",
+        .{try bad.hexAlloc(arena)},
+    ));
+    const r = try Purge(GitSim).fromRepo(repo).comment(arena, ref, bad, .{}, .{});
+    const issue = try repo.load(arena, .{ .name = ref, .tip = r.tip.? });
+    const c = issue.comments;
+    try std.testing.expectEqual(@as(usize, 3), c.len);
+    try std.testing.expect(c[0].purged and c[0].resolved);
+    try std.testing.expectEqualStrings("src/a.zig", c[0].anchor.?.path);
+    try std.testing.expect(c[1].reply_to.?.eql(c[0].oid));
+    try std.testing.expect(c[2].reply_to.?.eql(c[1].oid));
+    try std.testing.expectEqual(@as(usize, 0), issue.invalid_fields.len);
 }
