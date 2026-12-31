@@ -121,6 +121,17 @@ pub fn shows(key: []const u8) bool {
     return false;
 }
 
+/// Whether `about` says what this trailer of a patch's comment does.
+pub fn says(trailer: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, trailer, ':') orelse return false;
+    for ([_][]const u8{
+        "X-Message",      "X-Reply-To",      "X-Review",          "X-Review-Anchor",
+        "X-Review-Lines", "X-Review-Path",   "X-Review-Revision", "X-Review-Side",
+        "X-Revision",     "X-Revision-Base",
+    }) |k| if (std.mem.eql(u8, trailer[0..colon], k)) return true;
+    return false;
+}
+
 fn said(v: issuez.format.review.Verdict) []const u8 {
     return switch (v) {
         .approve => "approved",

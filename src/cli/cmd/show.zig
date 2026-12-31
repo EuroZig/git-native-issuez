@@ -266,7 +266,8 @@ pub fn print(
             // Rendered: the subject and body as Markdown, then the lone
             // trailer paragraph upstream shows (`X-Workflow-State: ready`)
             // as written.
-            const rest = if (style) |st| blk: {
+            const block = @min(c.body.len, c.text.len);
+            const start, const rest = if (style) |st| blk: {
                 var text: std.ArrayList(u8) = .empty;
                 // The text's first paragraph, line breaks kept.
                 text.appendSlice(arena, c.head) catch {};
@@ -278,14 +279,16 @@ pub fn print(
                 }
                 render(ctx, w, text.items, st, 2);
                 // `body` is `text` without its trailer block.
-                break :blk c.text[@min(c.body.len, c.text.len)..];
+                break :blk .{ block, c.text[block..] };
             } else blk: {
                 w.print("  {s}\n", .{c.subject}) catch {};
-                break :blk c.text;
+                break :blk .{ 0, c.text };
             };
-            for (rest) |line| {
+            for (rest, start..) |line, i| {
                 if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
                 if (isPurgeLine(line)) continue;
+                const said = i >= block and issue.patch != null and patch_output.says(line);
+                if (said and !options.raw) continue;
                 w.print("  {s}\n", .{line}) catch {};
             }
             for (c.attachments) |id| {
