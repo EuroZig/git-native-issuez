@@ -1318,6 +1318,14 @@ test "branches: names, HEAD, and fast-forwards that keep work, GitSim as git" {
         const three = try codeCommit(arena, s, &.{two}, "three\n", &a);
         try testing.expectEqual(.moved, try s.fastForward(arena, side, three));
         try testing.expect((try s.resolveRef(side)).?.eql(three));
+
+        const main = "refs/heads/main";
+        try testing.expectEqual(.absent, try s.deleteBranch(arena, "refs/heads/no", one));
+        try testing.expectEqual(.moved, try s.deleteBranch(arena, side, two));
+        try testing.expectEqual(.in_use, try s.deleteBranch(arena, main, one));
+        try testing.expectEqual(.deleted, try s.deleteBranch(arena, side, three));
+        try testing.expect(try s.resolveRef(side) == null);
+        try testing.expect(try s.resolveRef(main) != null);
     }
 
     // main is checked out here: its files come along, and what isn't

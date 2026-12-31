@@ -88,13 +88,15 @@
 //! fn commitOf(self, arena, name) Error!?Oid
 //! fn symbolicRef(self, arena, ref) Error!?[]const u8
 //! fn fastForward(self, arena, branch_ref, to: Oid) Error!FastForward
+//! fn deleteBranch(self, arena, branch_ref, at: Oid) Error!DeleteBranch
 //! ```
 //!
 //! `commitOf` is the commit a name stands for as git reads it (a branch,
 //! a tag, `HEAD`, an abbreviated ID), null for none. `symbolicRef` is the
 //! ref `HEAD` or `refs/remotes/<remote>/HEAD` points at, null when it
 //! doesn't point at one. `fastForward` moves a local branch, and the work
-//! tree it is checked out in, only when nothing is lost.
+//! tree it is checked out in, only when nothing is lost. `deleteBranch`
+//! deletes a local branch that is at that commit, merged or not.
 
 const std = @import("std");
 const object = @import("object.zig");
@@ -133,7 +135,7 @@ pub fn hasCode(comptime B: type) bool {
 /// Whether the backend knows the branches people work on.
 pub fn hasBranches(comptime B: type) bool {
     return @hasDecl(B, "commitOf") and @hasDecl(B, "symbolicRef") and
-        @hasDecl(B, "fastForward");
+        @hasDecl(B, "fastForward") and @hasDecl(B, "deleteBranch");
 }
 
 /// What a backend's `fastForward` did.
@@ -146,6 +148,17 @@ pub const FastForward = enum {
     /// It has commits the other doesn't.
     diverged,
     /// Changes in the work tree it is checked out in are in the way.
+    in_use,
+};
+
+/// What a backend's `deleteBranch` did.
+pub const DeleteBranch = enum {
+    deleted,
+    /// No such branch here.
+    absent,
+    /// It is at another commit.
+    moved,
+    /// Checked out in a work tree.
     in_use,
 };
 

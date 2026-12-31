@@ -697,6 +697,20 @@ pub fn fastForward(
     return .moved;
 }
 
+pub fn deleteBranch(
+    sim: *GitSim,
+    arena: Allocator,
+    branch_ref: []const u8,
+    at: Oid,
+) Error!contract.DeleteBranch {
+    const tip = sim.refs.get(branch_ref) orelse return .absent;
+    if (!tip.eql(at)) return .moved;
+    const head = (try sim.symbolicRef(arena, "HEAD")) orelse "";
+    if (std.mem.eql(u8, head, branch_ref)) return .in_use;
+    _ = sim.refs.orderedRemove(branch_ref);
+    return .deleted;
+}
+
 pub fn configGet(sim: *GitSim, arena: Allocator, key: []const u8) Error!?[]const u8 {
     _ = arena;
     var found: ?[]const u8 = null;

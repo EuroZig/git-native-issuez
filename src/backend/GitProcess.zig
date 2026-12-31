@@ -954,6 +954,23 @@ pub fn fastForward(
     return if (result.ok()) .moved else .in_use;
 }
 
+pub fn deleteBranch(
+    gp: *GitProcess,
+    arena: Allocator,
+    branch_ref: []const u8,
+    at: Oid,
+) Error!contract.DeleteBranch {
+    const prefix = "refs/heads/";
+    assert(std.mem.startsWith(u8, branch_ref, prefix));
+    const tip = (try gp.resolveRef(branch_ref)) orelse return .absent;
+    if (!tip.eql(at)) return .moved;
+    defer gp.dropRefs();
+    // Refuses a branch some work tree has, one being rebased too.
+    const name = branch_ref[prefix.len..];
+    const result = try gp.run(arena, &.{ "git", "branch", "-q", "-D", "--", name }, null);
+    return if (result.ok()) .deleted else .in_use;
+}
+
 /// The work tree `ref` is checked out in, from `git worktree list
 /// --porcelain`.
 fn worktreeOf(list: []const u8, ref: []const u8) ?[]const u8 {

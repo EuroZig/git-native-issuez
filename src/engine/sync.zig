@@ -166,6 +166,9 @@ pub const PushOptions = struct {
     progress: ?Progress = null,
     /// For the merges a refused push makes: `MergeOptions.delivery`.
     delivery: ?DeliveryCheck = null,
+    /// The issues and milestones to send, by ID, with what belongs to
+    /// them. Null: everything not pushed yet.
+    only: ?[]const []const u8 = null,
 };
 
 /// Where a merge or push is, for a front end to show.
@@ -1686,9 +1689,10 @@ pub fn Sync(comptime B: type) type {
             var round: usize = 0;
             while (round < push_rounds) : (round += 1) {
                 skipped.clearRetainingCapacity();
+                const pending = try self.pendingIn(arena, &skipped, &view, &waiting);
                 const todo = try self.purgeQuarantined(
                     arena,
-                    try self.pendingIn(arena, &skipped, &view, &waiting),
+                    if (options.only) |ids| try onlyOf(arena, pending, ids) else pending,
                     &view,
                 );
                 report.skipped_quarantined = skipped.items.len;
@@ -2228,6 +2232,28 @@ pub fn Sync(comptime B: type) type {
                 x.leased = x.leased or view.tombs.contains(x.id);
                 try out.append(arena, x);
             };
+            return out.items;
+        }
+
+        /// The groups of `pending` that are about one of `ids`.
+        fn onlyOf(
+            arena: Allocator,
+            pending: []const Pending,
+            ids: []const []const u8,
+        ) Allocator.Error![]Pending {
+            var out: std.ArrayList(Pending) = .empty;
+            var start: usize = 0;
+            while (start < pending.len) {
+                var end = start + 1;
+                while (end < pending.len and pending[end].group == pending[start].group) end += 1;
+                const group = pending[start..end];
+                start = end;
+                // A pin's is `<uuid>/<oid>`.
+                const wanted = for (ids) |id| {
+                    if (std.mem.startsWith(u8, group[0].id, id)) break true;
+                } else false;
+                if (wanted) try out.appendSlice(arena, group);
+            }
             return out.items;
         }
 
@@ -3069,6 +3095,28 @@ test "seen refs follow the remote, deleted refs are pushed again" {
     try a.sim.commit();
     hub = try GitSim.init(arena, &world, 2);
     try testing.expect((try hub.resolveRef(ref_name)).?.eql(created.tip));
+}
+
+test "a push of some issues leaves the others" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var world = testWorld();
+    var a = try onClone(arena, &world, 0);
+    const repo = a.sync.repo;
+    const T = @import("test_repo.zig");
+    const head = try T.code(repo, arena, &.{}, "head\n");
+    const p = try T.rawPatch(repo, arena, head, head, true);
+    const one = try repo.create(arena, .{ .title = "One" }, .{});
+    const two = try repo.create(arena, .{ .title = "Two" }, .{});
+    const some = try a.sync.push(arena, "origin", .{ .only = &.{ one.id, p.id } });
+    try testing.expectEqual(@as(usize, 2), some.pushed);
+    try testing.expectEqual(@as(usize, 1), some.revisions);
+    const none = try a.sync.push(arena, "origin", .{ .only = &.{one.id} });
+    try testing.expectEqual(@as(usize, 0), none.pushed);
+    const rest = try a.sync.push(arena, "origin", .{});
+    try testing.expectEqual(@as(usize, 1), rest.pushed);
+    try testing.expectEqualStrings(two.id, rest.refs[0].id);
 }
 
 test "sync reports conflicts" {
