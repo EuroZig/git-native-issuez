@@ -8,14 +8,25 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-31
+
+`git issue sync` with nothing to do takes well under a second, fit for a
+pre-push hook: when a mirror's repository is the git remote's own, its
+forge's API says whether anything moved, and there is no fetch. A
+listing of every issue is eight times faster, and the Syncing guide
+shows a pre-push hook with hk.
+
 ### Added
 
 - `git issue sync --incremental`: only what changed on the forges, also
-  when the daily listing of every issue is due, for a pre-push hook while
-  CI's scheduled sync lists them. Before, the first push of a day could
-  wait minutes for it. After two hosts ran at once such a run lists what
-  changed since the earlier of their listings; one without it lists
-  every issue, as before.
+  when the daily listing of every issue is due, for frequent runs (cron)
+  while a scheduled one lists them all. A listing of every issue a run
+  asked for (a copy gone there, two hosts' states combined) comes all
+  the same. Where no mirror runs, and with `--no-mirror`, it changes
+  nothing.
+- The Syncing guide: a pre-push hook with [hk](https://hk.jdx.dev) and
+  mise, `git issue sync --no-mirror`, and the mirror from CI or cron with
+  a bot's token.
 
 ### Changed
 
