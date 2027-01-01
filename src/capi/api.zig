@@ -150,6 +150,8 @@ pub const Kind = enum(u32) {
     tombstone,
     // `refs/patches/<uuid>/<commit>`, in push verdicts.
     revision,
+    /// an issue that proposes a change, in issuez_issue_info.kind
+    patch,
     _,
 
     pub const c_name = "issuez_kind";
@@ -275,6 +277,18 @@ pub const Field = enum(u32) {
     lock_reason,
     /// X-Rank, the place in an order set by hand
     rank,
+    /// patches: the branch it is to be merged into
+    base,
+    /// patches: the branch it comes from
+    head,
+    /// patches: not ready for review
+    draft,
+    /// patches: the commit proposed
+    revision,
+    /// patches: whose review is asked for
+    reviewers,
+    /// patches: the issues merging it closes
+    closes,
     _,
 
     pub const c_name = "issuez_field";
@@ -310,6 +324,12 @@ pub const Field = enum(u32) {
             .extra => "",
             .lock_reason => "X-Lock-Reason",
             .rank => "X-Rank",
+            .base => "X-Base",
+            .head => "X-Head",
+            .draft => "X-Draft",
+            .revision => "X-Revision",
+            .reviewers => "X-Reviewers",
+            .closes => "X-Closes",
             .unknown, _ => "",
         };
     }
@@ -372,6 +392,13 @@ pub const Opt = enum(u32) {
     /// forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3")
     /// is written as given
     provider_id,
+    /// update: oid. COMMENT answers this comment
+    reply_to,
+    /// update: oid, any comment of the thread. The write settles the thread instead; only EXPECT
+    /// and SUBJECT go with it
+    resolve_thread,
+    /// update: oid. The write opens the thread again; as RESOLVE_THREAD
+    unresolve_thread,
 
     /// query: num 0 not done (default), 1 done, -1 any
     q_done = 0x200,
@@ -409,6 +436,10 @@ pub const Opt = enum(u32) {
     q_limit,
     /// query: SET str, a cursor from issuez_issue_list_next_cursor
     q_after,
+    /// query: num 0 only issues (default), 1 only patches, -1 both
+    q_patches,
+    /// query: ADD str, an email: patches that wait for its review; OR
+    q_review_requested,
 
     /// open: str. Default "git" from PATH
     git_path = 0x300,
@@ -436,6 +467,10 @@ pub const Opt = enum(u32) {
     /// open: num 0/1 (default 1). 0: the caller keeps attachment bytes (a host's LFS store); writes
     /// store none and need no git-lfs
     attachment_store,
+    /// open: str, the remote patches' branches are on ("origin"): BASE is read there, as last
+    /// fetched, and a merge fetches from it and pushes to it. Default: none, the branches here,
+    /// as a host has them
+    patch_remote,
 
     /// push check: person; its user_id counts as pusher_user_id
     pusher = 0x500,
@@ -923,6 +958,9 @@ pub const IssueInfo = extern struct {
     rewritten: bool,
     /// its key in your order (X-Rank); {NULL,0} for none
     rank: Str,
+    /// issuez_kind: ISSUE or PATCH (see issuez_issue_patch); UNKNOWN: a kind this version
+    /// doesn't know
+    kind: u32,
 
     pub const c_name = "issuez_issue_info";
     pub const type_kind: TypeKind = .record;
@@ -1106,8 +1144,122 @@ pub const Comment = extern struct {
     original_id: Str,
     /// a purge took its text, attachments and origin; its fields stay
     purged: bool,
+    /// the comment it answers; zero for none
+    reply_to: Oid = .{},
+    /// the thread it starts is settled
+    resolved: bool = false,
+    /// where it is in a patch's files; NULL when on none
+    anchor: ?*const Anchor = null,
+    /// issuez_verdict: it is a review of a patch; 0 otherwise
+    verdict: u32 = 0,
+    /// the revision a review judges
+    reviewed: Oid = .{},
+    /// not submitted yet, only in this repository (issuez_patch_threads with DRAFTS)
+    draft: bool = false,
 
     pub const c_name = "issuez_comment";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const PatchStatus = enum(u32) {
+    unknown = 0,
+    open,
+    /// open, and not ready for review
+    draft,
+    merged,
+    /// without being merged
+    closed,
+    _,
+
+    pub const c_name = "issuez_patch_status";
+    pub const c_prefix = "ISSUEZ_PATCH_";
+};
+
+pub const Verdict = enum(u32) {
+    unknown = 0,
+    approve,
+    /// stands in a merge's way until its reviewer's next verdict
+    request_changes,
+    /// neither
+    comment,
+    _,
+
+    pub const c_name = "issuez_verdict";
+    pub const c_prefix = "ISSUEZ_VERDICT_";
+};
+
+pub const Side = enum(u32) {
+    unknown = 0,
+    /// the file in the revision
+    new,
+    /// the file in its base, for deleted lines
+    old,
+    _,
+
+    pub const c_name = "issuez_side";
+    pub const c_prefix = "ISSUEZ_SIDE_";
+};
+
+/// Where a comment was written, in the files of a patch's revision.
+pub const Anchor = extern struct {
+    /// the revision's commit
+    revision: Oid,
+    path: Str,
+    /// issuez_side
+    side: u32,
+    /// from 1; 0: on the whole file
+    first_line: u32,
+    /// = first_line for one line
+    last_line: u32,
+
+    pub const c_name = "issuez_anchor";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const PatchInfo = extern struct {
+    /// issuez_patch_status
+    status: u32,
+    /// the branch it is to be merged into
+    base: Str,
+    /// the branch it comes from; {NULL,0} for none
+    head: Str,
+    /// the number of the revision proposed now, from 1 (issuez_issue_revision_at's k + 1); 0: none
+    current: u32,
+    /// what was merged; zero otherwise
+    merged_revision: Oid,
+
+    pub const c_name = "issuez_patch_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const PatchRevision = extern struct {
+    /// the commit proposed
+    commit: Oid,
+    /// its merge base with the base branch then: what a diff of it starts from; zero when unknown
+    base: Oid,
+    /// the issue commit that recorded it first
+    recorded_in: Oid,
+    author: ?*const Person,
+    at: Time,
+
+    pub const c_name = "issuez_patch_revision";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const Review = extern struct {
+    /// the comment with its summary
+    comment: Oid,
+    /// the revision it judges
+    revision: Oid,
+    /// issuez_verdict
+    verdict: u32,
+    author: ?*const Person,
+    at: Time,
+    /// an approval that counts (of the current revision, not the author's own), or a change request
+    /// that stands
+    counts: bool,
+
+    pub const c_name = "issuez_review";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -1159,9 +1311,9 @@ pub const Change = extern struct {
     old_value: Str,
     /// a cleared TITLE: the root's subject again
     new_value: Str,
-    /// ASSIGNEES: the member removed, parsed; NULL otherwise
+    /// ASSIGNEES, REVIEWERS: the member removed, parsed; NULL otherwise
     old_person: ?*const Person = null,
-    /// ASSIGNEES: the member added, parsed; NULL otherwise
+    /// ASSIGNEES, REVIEWERS: the member added, parsed; NULL otherwise
     new_person: ?*const Person = null,
     /// START_DATE, DUE_DATE: parsed; zero: none
     old_date: Date = .{},
@@ -1659,6 +1811,13 @@ pub const items = [_]Item{
             "  NUMBER                     refused: forges number issues (forge IDs)\n" ++
             "  MILESTONE_STATUS           SET num (issuez_milestone_status)\n" ++
             "  EXTRA                      SET name, str (\"\" clears)\n" ++
+            "Patches (a create with BASE makes one; an update on an issue fails):\n" ++
+            "  BASE                       SET str, the branch to merge into\n" ++
+            "  HEAD                       SET str, the branch it comes from, CLEAR\n" ++
+            "  REVISION                   SET oid, the commit proposed; zero: HEAD's now\n" ++
+            "  DRAFT                      SET num (0/1)\n" ++
+            "  REVIEWERS                  ADD/REMOVE person\n" ++
+            "  CLOSES                     ADD/REMOVE str (UUID)\n" ++
             "DESCRIPTION on create is the body; on update a description-edit event,\n" ++
             "which can't share a commit with COMMENT. COMMENT on create is INCOMPATIBLE.",
     } },
@@ -1712,7 +1871,7 @@ pub const items = [_]Item{
         fn (Str, OpsPtr, usize, ?*?*Repo, Err) callconv(.c) Code,
         &.{ "path", "opts", "n_opts", "out", "err" },
         "path: a work tree, any directory in it, or the git dir of a bare repo. " ++
-            "opts: ISSUEZ_OPT_GIT_PATH .. ISSUEZ_OPT_CACHE_ISSUES (may be NULL, 0). Checks " ++
+            "opts: ISSUEZ_OPT_GIT_PATH .. ISSUEZ_OPT_PATCH_REMOTE (may be NULL, 0). Checks " ++
             "git's version; git sessions start lazily.",
     ),
     f(
@@ -1905,6 +2064,9 @@ pub const items = [_]Item{
     ),
     .{ .prose = "Comments: text someone wrote, in order, deleted ones included. Field-only " ++
         "commits and merges are in the timeline." },
+    .{ .type = Side },
+    .{ .type = Anchor },
+    .{ .type = Verdict },
     .{ .type = Comment },
     f("issuez_issue_comment_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f(
@@ -1964,6 +2126,49 @@ pub const items = [_]Item{
         fn (?*const Issue, ?*const Oid, usize) callconv(.c) ?*const Revision,
         &.{ "i", "comment", "k" },
         "",
+    ),
+
+    .{ .section = .{
+        "Patches: reading",
+        "A patch is an issue (issuez_issue_info.kind) that proposes commits to be merged into " ++
+            "a branch. Queries leave patches out unless Q_PATCHES asks for them. These read " ++
+            "one off its issue: NULL and no items on an issue that is none.",
+    } },
+    .{ .type = PatchStatus },
+    .{ .type = PatchInfo },
+    f("issuez_issue_patch", fn (?*const Issue) callconv(.c) ?*const PatchInfo, &.{"i"}, ""),
+    .{ .prose = "The commits proposed, in the order they were recorded first. git keeps each, " ++
+        "whatever happens to the branch: diff from base to commit." },
+    .{ .type = PatchRevision },
+    f("issuez_issue_revision_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_revision_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const PatchRevision,
+        &.{ "i", "k" },
+        "",
+    ),
+    .{ .prose = "Every review, oldest first. Their summaries are comments too." },
+    .{ .type = Review },
+    f("issuez_issue_review_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_review_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const Review,
+        &.{ "i", "k" },
+        "",
+    ),
+    f("issuez_issue_reviewer_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_reviewer_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const Person,
+        &.{ "i", "k" },
+        "Whose review is asked for, whether they gave one or not.",
+    ),
+    f("issuez_issue_closes_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_closes_at",
+        fn (?*const Issue, usize) callconv(.c) Str,
+        &.{ "i", "k" },
+        "The UUID of an issue that merging it closes.",
     ),
 
     .{ .section = .{ "Issues: query", "" } },
@@ -2604,6 +2809,8 @@ pub const helpers = [_]Helper{
     h(.set, "q_done", .num, .{ .param = "done" }),
     h(.set, "q_limit", .num, .{}),
     h(.set, "q_after", .str, .{}),
+    h(.set, "q_patches", .num, .{ .param = "patches" }),
+    h(.add, "q_review_requested", .str, .{}),
     h(.set, "git_path", .str, .{}),
     h(.set, "committer", .committer, .{}),
     h(.set, "pool_size", .num, .{}),
@@ -2637,6 +2844,19 @@ pub const helpers = [_]Helper{
     h(.add, "reactions", .str, .{}),
     h(.remove, "reactions", .str, .{}),
     h(.set, "reaction_target", .oid, .{ .name = "issuez_reaction_target" }),
+    h(.set, "base", .str, .{}),
+    h(.set, "head", .str, .{}),
+    h(.clear, "head", .none, .{}),
+    h(.set, "draft", .num, .{ .num_type = "bool", .param = "draft" }),
+    h(.set, "revision", .oid, .{}),
+    h(.add, "reviewers", .person, .{}),
+    h(.remove, "reviewers", .person, .{}),
+    h(.add, "closes", .str, .{ .name = "issuez_add_closes" }),
+    h(.remove, "closes", .str, .{ .name = "issuez_remove_closes" }),
+    h(.set, "reply_to", .oid, .{ .name = "issuez_reply_to" }),
+    h(.set, "resolve_thread", .oid, .{ .name = "issuez_resolve_thread" }),
+    h(.set, "unresolve_thread", .oid, .{ .name = "issuez_unresolve_thread" }),
+    h(.set, "patch_remote", .str, .{}),
     h(.set, "q_deleted", .num, .{ .param = "deleted" }),
     h(.add, "q_workflow_state", .str, .{}),
     h(.set, "q_no_labels", .none, .{}),

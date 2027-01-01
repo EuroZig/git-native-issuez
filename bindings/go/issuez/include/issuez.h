@@ -380,6 +380,12 @@ typedef enum issuez_field {
     /* timeline only: the lock's reason changed (the LOCKED change of the same commit carries it too) */
     ISSUEZ_FIELD_LOCK_REASON = 27,
     ISSUEZ_FIELD_RANK = 28, /* X-Rank, the place in an order set by hand */
+    ISSUEZ_FIELD_BASE = 29, /* patches: the branch it is to be merged into */
+    ISSUEZ_FIELD_HEAD = 30, /* patches: the branch it comes from */
+    ISSUEZ_FIELD_DRAFT = 31, /* patches: not ready for review */
+    ISSUEZ_FIELD_REVISION = 32, /* patches: the commit proposed */
+    ISSUEZ_FIELD_REVIEWERS = 33, /* patches: whose review is asked for */
+    ISSUEZ_FIELD_CLOSES = 34, /* patches: the issues merging it closes */
 } issuez_field;
 
 /*
@@ -425,6 +431,13 @@ void issuez_problems_free(issuez_problems *p);
  *   NUMBER                     refused: forges number issues (forge IDs)
  *   MILESTONE_STATUS           SET num (issuez_milestone_status)
  *   EXTRA                      SET name, str ("" clears)
+ * Patches (a create with BASE makes one; an update on an issue fails):
+ *   BASE                       SET str, the branch to merge into
+ *   HEAD                       SET str, the branch it comes from, CLEAR
+ *   REVISION                   SET oid, the commit proposed; zero: HEAD's now
+ *   DRAFT                      SET num (0/1)
+ *   REVIEWERS                  ADD/REMOVE person
+ *   CLOSES                     ADD/REMOVE str (UUID)
  * DESCRIPTION on create is the body; on update a description-edit event,
  * which can't share a commit with COMMENT. COMMENT on create is INCOMPATIBLE.
  */
@@ -461,6 +474,11 @@ typedef enum issuez_opt {
     ISSUEZ_OPT_RANK_AFTER = 267, /* update: str. As RANK_BEFORE, right after that issue */
     /* writes: str, a Provider-ID ("forgejo:git.example.com/o/r#12"): the issue's number on that forge. On create on the root; alone in an update, a "Record export to <forge> #12" commit. How a host numbers its issues (PUSH_CHECK's HOST_REPOSITORY). github:, gitea: and forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3") is written as given */
     ISSUEZ_OPT_PROVIDER_ID = 268,
+    ISSUEZ_OPT_REPLY_TO = 269, /* update: oid. COMMENT answers this comment */
+    /* update: oid, any comment of the thread. The write settles the thread instead; only EXPECT and SUBJECT go with it */
+    ISSUEZ_OPT_RESOLVE_THREAD = 270,
+    /* update: oid. The write opens the thread again; as RESOLVE_THREAD */
+    ISSUEZ_OPT_UNRESOLVE_THREAD = 271,
     ISSUEZ_OPT_Q_DONE = 512, /* query: num 0 not done (default), 1 done, -1 any */
     ISSUEZ_OPT_Q_DELETED = 513, /* query: num 0 (default), 1, -1 */
     ISSUEZ_OPT_Q_STATE = 514, /* query: ADD str; members OR */
@@ -479,6 +497,9 @@ typedef enum issuez_opt {
     ISSUEZ_OPT_Q_ORDER = 527, /* query: SET num (issuez_sort), num2 1 ascending */
     ISSUEZ_OPT_Q_LIMIT = 528, /* query: SET num (default 100) */
     ISSUEZ_OPT_Q_AFTER = 529, /* query: SET str, a cursor from issuez_issue_list_next_cursor */
+    ISSUEZ_OPT_Q_PATCHES = 530, /* query: num 0 only issues (default), 1 only patches, -1 both */
+    /* query: ADD str, an email: patches that wait for its review; OR */
+    ISSUEZ_OPT_Q_REVIEW_REQUESTED = 531,
     ISSUEZ_OPT_GIT_PATH = 768, /* open: str. Default "git" from PATH */
     /* open: SET name=str; CLEAR without name starts empty. Default: the process environment */
     ISSUEZ_OPT_ENV = 769,
@@ -496,6 +517,8 @@ typedef enum issuez_opt {
     ISSUEZ_OPT_CACHE_ISSUES = 778,
     /* open: num 0/1 (default 1). 0: the caller keeps attachment bytes (a host's LFS store); writes store none and need no git-lfs */
     ISSUEZ_OPT_ATTACHMENT_STORE = 779,
+    /* open: str, the remote patches' branches are on ("origin"): BASE is read there, as last fetched, and a merge fetches from it and pushes to it. Default: none, the branches here, as a host has them */
+    ISSUEZ_OPT_PATCH_REMOTE = 780,
     ISSUEZ_OPT_PUSHER = 1280, /* push check: person; its user_id counts as pusher_user_id */
     ISSUEZ_OPT_PUSHER_EMAIL = 1281, /* push check: ADD str, the pusher's other verified emails */
     ISSUEZ_OPT_AUTHOR_POLICY = 1282, /* push check: num (issuez_author_policy) */
@@ -604,7 +627,7 @@ typedef struct issuez_repo issuez_repo;
 
 /*
  * path: a work tree, any directory in it, or the git dir of a bare repo. opts:
- * ISSUEZ_OPT_GIT_PATH .. ISSUEZ_OPT_CACHE_ISSUES (may be NULL, 0). Checks git's
+ * ISSUEZ_OPT_GIT_PATH .. ISSUEZ_OPT_PATCH_REMOTE (may be NULL, 0). Checks git's
  * version; git sessions start lazily.
  */
 issuez_code issuez_repo_open(issuez_str path, const issuez_op *opts, size_t n_opts,
@@ -658,6 +681,7 @@ typedef enum issuez_kind {
     ISSUEZ_KIND_ATTACHMENTS = 3,
     ISSUEZ_KIND_TOMBSTONE = 4,
     ISSUEZ_KIND_REVISION = 5,
+    ISSUEZ_KIND_PATCH = 6, /* an issue that proposes a change, in issuez_issue_info.kind */
 } issuez_kind;
 
 /* The buffer issuez_resolve_one writes: a hyphenated UUID and a NUL. */
@@ -793,6 +817,8 @@ typedef struct issuez_issue_info {
     /* issuez_issue_load_since's since isn't in the history; false from other loads */
     bool rewritten;
     issuez_str rank; /* its key in your order (X-Rank); {NULL,0} for none */
+    /* issuez_kind: ISSUE or PATCH (see issuez_issue_patch); UNKNOWN: a kind this version doesn't know */
+    uint32_t kind;
 } issuez_issue_info;
 
 /*
@@ -871,6 +897,28 @@ const issuez_person *issuez_reaction_user_at(const issuez_reaction *r, size_t k)
  * Comments: text someone wrote, in order, deleted ones included. Field-only
  * commits and merges are in the timeline.
  */
+typedef enum issuez_side {
+    ISSUEZ_SIDE_UNKNOWN = 0,
+    ISSUEZ_SIDE_NEW = 1, /* the file in the revision */
+    ISSUEZ_SIDE_OLD = 2, /* the file in its base, for deleted lines */
+} issuez_side;
+
+typedef struct issuez_anchor {
+    issuez_oid revision; /* the revision's commit */
+    issuez_str path;
+    uint32_t side; /* issuez_side */
+    uint32_t first_line; /* from 1; 0: on the whole file */
+    uint32_t last_line; /* = first_line for one line */
+} issuez_anchor;
+
+typedef enum issuez_verdict {
+    ISSUEZ_VERDICT_UNKNOWN = 0,
+    ISSUEZ_VERDICT_APPROVE = 1,
+    /* stands in a merge's way until its reviewer's next verdict */
+    ISSUEZ_VERDICT_REQUEST_CHANGES = 2,
+    ISSUEZ_VERDICT_COMMENT = 3, /* neither */
+} issuez_verdict;
+
 typedef struct issuez_comment {
     issuez_oid id; /* full commit OID: the comment's stable ID */
     const issuez_person *author;
@@ -883,6 +931,12 @@ typedef struct issuez_comment {
     issuez_str original_author; /* imported: its author in the other tracker; {NULL,0} otherwise */
     issuez_str original_id; /* imported: its ID in the other tracker */
     bool purged; /* a purge took its text, attachments and origin; its fields stay */
+    issuez_oid reply_to; /* the comment it answers; zero for none */
+    bool resolved; /* the thread it starts is settled */
+    const issuez_anchor *anchor; /* where it is in a patch's files; NULL when on none */
+    uint32_t verdict; /* issuez_verdict: it is a review of a patch; 0 otherwise */
+    issuez_oid reviewed; /* the revision a review judges */
+    bool draft; /* not submitted yet, only in this repository (issuez_patch_threads with DRAFTS) */
 } issuez_comment;
 
 size_t issuez_issue_comment_count(const issuez_issue *i);
@@ -928,8 +982,10 @@ typedef struct issuez_change {
     /* canonical text: "2026-12-01", "high", a UUID, ...; the value before, also when the trailer didn't say it (a first TITLE: the root's subject, a first STATE: "open") */
     issuez_str old_value;
     issuez_str new_value; /* a cleared TITLE: the root's subject again */
-    const issuez_person *old_person; /* ASSIGNEES: the member removed, parsed; NULL otherwise */
-    const issuez_person *new_person; /* ASSIGNEES: the member added, parsed; NULL otherwise */
+    /* ASSIGNEES, REVIEWERS: the member removed, parsed; NULL otherwise */
+    const issuez_person *old_person;
+    /* ASSIGNEES, REVIEWERS: the member added, parsed; NULL otherwise */
+    const issuez_person *new_person;
     issuez_date old_date; /* START_DATE, DUE_DATE: parsed; zero: none */
     issuez_date new_date; /* START_DATE, DUE_DATE: parsed; zero: none */
     bool old_done; /* STATE: whether the old state is done, by the repo's done states */
@@ -993,6 +1049,82 @@ size_t issuez_issue_history_count(const issuez_issue *i, const issuez_oid *comme
 
 const issuez_revision *issuez_issue_history_at(
     const issuez_issue *i, const issuez_oid *comment, size_t k);
+
+
+/* ---------------------------------------- Patches: reading --------------------------------- */
+/*
+ * A patch is an issue (issuez_issue_info.kind) that proposes commits to be
+ * merged into a branch. Queries leave patches out unless Q_PATCHES asks for
+ * them. These read one off its issue: NULL and no items on an issue that is
+ * none.
+ */
+
+typedef enum issuez_patch_status {
+    ISSUEZ_PATCH_UNKNOWN = 0,
+    ISSUEZ_PATCH_OPEN = 1,
+    ISSUEZ_PATCH_DRAFT = 2, /* open, and not ready for review */
+    ISSUEZ_PATCH_MERGED = 3,
+    ISSUEZ_PATCH_CLOSED = 4, /* without being merged */
+} issuez_patch_status;
+
+typedef struct issuez_patch_info {
+    uint32_t status; /* issuez_patch_status */
+    issuez_str base; /* the branch it is to be merged into */
+    issuez_str head; /* the branch it comes from; {NULL,0} for none */
+    /* the number of the revision proposed now, from 1 (issuez_issue_revision_at's k + 1); 0: none */
+    uint32_t current;
+    issuez_oid merged_revision; /* what was merged; zero otherwise */
+} issuez_patch_info;
+
+const issuez_patch_info *issuez_issue_patch(const issuez_issue *i);
+
+/*
+ * The commits proposed, in the order they were recorded first. git keeps each,
+ * whatever happens to the branch: diff from base to commit.
+ */
+typedef struct issuez_patch_revision {
+    issuez_oid commit; /* the commit proposed */
+    /* its merge base with the base branch then: what a diff of it starts from; zero when unknown */
+    issuez_oid base;
+    issuez_oid recorded_in; /* the issue commit that recorded it first */
+    const issuez_person *author;
+    issuez_time at;
+} issuez_patch_revision;
+
+size_t issuez_issue_revision_count(const issuez_issue *i);
+
+const issuez_patch_revision *issuez_issue_revision_at(const issuez_issue *i, size_t k);
+
+/*
+ * Every review, oldest first. Their summaries are comments too.
+ */
+typedef struct issuez_review {
+    issuez_oid comment; /* the comment with its summary */
+    issuez_oid revision; /* the revision it judges */
+    uint32_t verdict; /* issuez_verdict */
+    const issuez_person *author;
+    issuez_time at;
+    /* an approval that counts (of the current revision, not the author's own), or a change request that stands */
+    bool counts;
+} issuez_review;
+
+size_t issuez_issue_review_count(const issuez_issue *i);
+
+const issuez_review *issuez_issue_review_at(const issuez_issue *i, size_t k);
+
+size_t issuez_issue_reviewer_count(const issuez_issue *i);
+
+/*
+ * Whose review is asked for, whether they gave one or not.
+ */
+const issuez_person *issuez_issue_reviewer_at(const issuez_issue *i, size_t k);
+
+size_t issuez_issue_closes_count(const issuez_issue *i);
+
+/*
+ * The UUID of an issue that merging it closes.
+ */
+issuez_str issuez_issue_closes_at(const issuez_issue *i, size_t k);
 
 
 /* ---------------------------------------- Issues: query ------------------------------------ */
@@ -2101,6 +2233,20 @@ static inline issuez_op issuez_q_after(issuez_str v) {
     o.str = v;
     return o;
 }
+static inline issuez_op issuez_q_patches(int64_t patches) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_Q_PATCHES;
+    o.num = patches;
+    return o;
+}
+static inline issuez_op issuez_q_review_requested(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_ADD;
+    o.target = ISSUEZ_OPT_Q_REVIEW_REQUESTED;
+    o.str = v;
+    return o;
+}
 static inline issuez_op issuez_opt_git_path(issuez_str v) {
     issuez_op o = ISSUEZ_OP_INIT;
     o.verb = ISSUEZ_OP_SET;
@@ -2332,6 +2478,96 @@ static inline issuez_op issuez_reaction_target(issuez_oid v) {
     o.verb = ISSUEZ_OP_SET;
     o.target = ISSUEZ_OPT_REACTION_TARGET;
     o.oid = v;
+    return o;
+}
+static inline issuez_op issuez_set_base(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_FIELD_BASE;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_set_head(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_FIELD_HEAD;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_clear_head(void) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_CLEAR;
+    o.target = ISSUEZ_FIELD_HEAD;
+    return o;
+}
+static inline issuez_op issuez_set_draft(bool draft) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_FIELD_DRAFT;
+    o.num = draft;
+    return o;
+}
+static inline issuez_op issuez_set_revision(issuez_oid v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_FIELD_REVISION;
+    o.oid = v;
+    return o;
+}
+static inline issuez_op issuez_add_reviewer(issuez_person v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_ADD;
+    o.target = ISSUEZ_FIELD_REVIEWERS;
+    o.person = v;
+    return o;
+}
+static inline issuez_op issuez_remove_reviewer(issuez_person v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_REMOVE;
+    o.target = ISSUEZ_FIELD_REVIEWERS;
+    o.person = v;
+    return o;
+}
+static inline issuez_op issuez_add_closes(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_ADD;
+    o.target = ISSUEZ_FIELD_CLOSES;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_remove_closes(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_REMOVE;
+    o.target = ISSUEZ_FIELD_CLOSES;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_reply_to(issuez_oid v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_REPLY_TO;
+    o.oid = v;
+    return o;
+}
+static inline issuez_op issuez_resolve_thread(issuez_oid v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_RESOLVE_THREAD;
+    o.oid = v;
+    return o;
+}
+static inline issuez_op issuez_unresolve_thread(issuez_oid v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_UNRESOLVE_THREAD;
+    o.oid = v;
+    return o;
+}
+static inline issuez_op issuez_opt_patch_remote(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_PATCH_REMOTE;
+    o.str = v;
     return o;
 }
 static inline issuez_op issuez_q_deleted(int64_t deleted) {

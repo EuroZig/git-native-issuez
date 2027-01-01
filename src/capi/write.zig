@@ -58,6 +58,9 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
         .delete_comment,
         .restore_comment,
         .reaction_target,
+        .reply_to,
+        .resolve_thread,
+        .unresolve_thread,
         => if (update) set_only else null,
         else => null,
     };
@@ -78,6 +81,9 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
         .milestone => &.{ .set, .clear, .inherit },
         .attachments => add_remove,
         .reactions => if (update) add_remove else null,
+        .base, .draft, .revision => set_only,
+        .head => if (update) set_clear else set_only,
+        .reviewers, .closes => if (update) add_remove else &.{.add},
         else => null,
     };
 }
@@ -132,6 +138,13 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
                 s,
                 "workflow states are lowercase letters, digits and '-'",
             ),
+            .base, .head => if (!fields_fmt.isWritableRef(s)) {
+                try check.addValue(.bad_format, s, "not the name of a branch");
+            },
+            .closes => if (!uuid_fmt.isCanonical(s))
+                try check.addValue(.bad_format, s, "references are full UUIDs"),
+            .revision => if (op.oid.len != 0 and rt.oidFrom(op.oid) == null)
+                try check.add(.bad_format, "not an object ID"),
             .ref => if (!fields_fmt.isRefName(s)) {
                 try check.addValue(.bad_format, s, "not a branch or tag name");
             } else if (std.mem.findScalar(u8, s, ',') != null) {
@@ -148,7 +161,7 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
                 try check.addValue(.bad_format, s, "labels must not contain commas or newlines"),
             .blocked_by, .parent, .milestone => if (!uuid_fmt.isCanonical(s))
                 try check.addValue(.bad_format, s, "references are full UUIDs"),
-            .assignees => {
+            .assignees, .reviewers => {
                 const email = op.person.email.slice();
                 if (core_fmt.checkEmail(email) != null)
                     try check.addValue(.bad_format, email, "not an email address");
@@ -198,7 +211,10 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
             op.target == @backingInt(Opt.edit_comment) or
             op.target == @backingInt(Opt.delete_comment) or
             op.target == @backingInt(Opt.restore_comment) or
-            op.target == @backingInt(Opt.reaction_target);
+            op.target == @backingInt(Opt.reaction_target) or
+            op.target == @backingInt(Opt.reply_to) or
+            op.target == @backingInt(Opt.resolve_thread) or
+            op.target == @backingInt(Opt.unresolve_thread);
         if (oid_opt and rt.oidFrom(op.oid) == null) try check.add(.bad_format, "not an object ID");
     }
 }
@@ -301,8 +317,20 @@ const Plan = struct {
     edit_comment: ?Oid = null,
     /// ISSUEZ_OPT_EXPECT_EDITS: the edits the text it edits has had.
     expect_edits: ?i64 = null,
-    /// ISSUEZ_OPT_DELETE_COMMENT / RESTORE_COMMENT.
-    comment_event: ?struct { target: Oid, delete: bool } = null,
+    /// ISSUEZ_OPT_DELETE_COMMENT, RESTORE_COMMENT, RESOLVE_THREAD, UNRESOLVE_THREAD.
+    comment_event: @FieldType(issuez.Update, "comment_event") = null,
+    /// BASE, HEAD, REVISION, ...: what a create proposes, or an update changes of a patch.
+    patch: struct {
+        base: ?[]const u8 = null,
+        head: ?[]const u8 = null,
+        clear_head: bool = false,
+        draft: ?bool = null,
+        /// REVISION was given; null: what HEAD is now.
+        revision: ?struct { commit: ?Oid } = null,
+        reviewers: SetEdit(fields_fmt.Assignee) = .{},
+        closes: SetEdit([]const u8) = .{},
+        touched: bool = false,
+    } = .{},
     /// REACTIONS ADD or REMOVE, on REACTION_TARGET or the issue.
     reaction: ?struct { emoji: []const u8, present: bool } = null,
     reaction_target: ?Oid = null,
@@ -368,12 +396,19 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                         try check.add(.bad_format, "invalid prepared attachment metadata");
                     }
                 },
-                .delete_comment, .restore_comment => if (rt.oidFrom(op.oid)) |t| {
-                    p.comment_event = .{
-                        .target = t,
-                        .delete = op.target == @backingInt(Opt.delete_comment),
-                    };
+                .delete_comment,
+                .restore_comment,
+                .resolve_thread,
+                .unresolve_thread,
+                => |event| if (rt.oidFrom(op.oid)) |t| {
+                    p.comment_event = .{ .target = t, .event = switch (event) {
+                        .delete_comment => .delete,
+                        .restore_comment => .restore,
+                        .resolve_thread => .resolve,
+                        else => .unresolve,
+                    } };
                 },
+                .reply_to => p.edit.about.reply_to = rt.oidFrom(op.oid),
                 .reaction_target => p.reaction_target = rt.oidFrom(op.oid),
                 .rank_before, .rank_after => {
                     const check = whole.on(.rank, index);
@@ -415,6 +450,10 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         switch (field) {
             .comment, .deleted, .reactions => {},
             .state, .fixed_by, .release, .reason => p.has_state = true,
+            .base, .head, .draft, .revision, .reviewers, .closes => {
+                p.has_fields = true;
+                p.patch.touched = true;
+            },
             else => p.has_fields = true,
         }
         switch (field) {
@@ -433,13 +472,22 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
             .workflow_state => setText(&p.edit.workflow, &p.create.workflow, verb, s),
             .labels => try p.labels.apply(a, verb, s, s),
             .blocked_by => try p.blockers.apply(a, verb, s, s),
+            .base => p.patch.base = s,
+            .head => {
+                p.patch.head = if (verb == .clear) null else s;
+                p.patch.clear_head = verb == .clear;
+            },
+            .draft => p.patch.draft = op.num != 0,
+            .revision => p.patch.revision = .{ .commit = rt.oidFrom(op.oid) },
+            .reviewers => {
+                const who = assigneeOf(op.person);
+                try p.patch.reviewers.apply(a, verb, who, who.email);
+            },
+            .closes => try p.patch.closes.apply(a, verb, s, s),
             .assignees => {
                 const email = op.person.email.slice();
                 const uid = op.person.user_id.slice();
-                const who: fields_fmt.Assignee = .{
-                    .uuid = if (uid.len > 0) uid else null,
-                    .email = email,
-                };
+                const who = assigneeOf(op.person);
                 const key = if (verb == .remove and uid.len > 0) try who.text(a) else email;
                 try p.assignees.apply(a, verb, who, key);
             },
@@ -514,6 +562,11 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         if (p.create.title.len == 0)
             try whole.on(.title, -1).add(.missing_value, "a new issue needs a title");
         if (p.deleted != null) try deleted.add(.incompatible, "a new issue isn't deleted");
+        if (p.patch.touched and p.patch.base == null)
+            try whole.on(.base, -1).add(.missing_value, "a patch needs a branch to merge into");
+        if (p.patch.touched and p.patch.head == null and
+            (p.patch.revision == null or p.patch.revision.?.commit == null))
+            try whole.on(.revision, -1).add(.missing_value, "a patch needs HEAD or a commit");
     }
     if (list == .issue_update) {
         if (p.deleted != null and (p.has_state or p.has_fields or p.comment != null))
@@ -522,6 +575,8 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         if (p.comment != null and p.edit.description != null)
             try whole.on(.comment, p.opOf(.comment)).add(.incompatible, "a description edit " ++
                 "can't carry a comment: its text is the description");
+        if (p.edit.about.reply_to != null and (p.comment == null or p.edit_comment != null))
+            try whole.on(.comment, -1).add(.missing_value, "an answer needs a COMMENT of its own");
         if (p.comment_event != null or p.reaction != null) {
             // A commit of its own: only EXPECT and SUBJECT (and the
             // reaction's target) go with it.
@@ -550,6 +605,53 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         }
     }
     return p;
+}
+
+fn assigneeOf(person: api.Person) fields_fmt.Assignee {
+    const uid = person.user_id.slice();
+    return .{ .uuid = if (uid.len > 0) uid else null, .email = person.email.slice() };
+}
+
+/// The patch a create proposes; null for an issue.
+fn patchSpec(c: *Call, p: *const Plan) !?issuez.engine.PatchSpec {
+    if (!p.patch.touched) return null;
+    const a = c.arena();
+    const commit = if (p.patch.revision) |r| r.commit else null;
+    const named = if (commit) |oid| try oid.hexAlloc(a) else p.patch.head.?;
+    var spec = (try c.patches().propose(a, p.patch.base.?, named)).spec();
+    if (p.patch.head) |head| if (commit != null) {
+        spec.head = head;
+    };
+    spec.draft = p.patch.draft orelse false;
+    spec.closes = p.patch.closes.add.items;
+    spec.reviewers = p.patch.reviewers.add.items;
+    return spec;
+}
+
+/// What an update changes of a patch. Another base has another merge base,
+/// so it records the commits proposed again.
+fn patchEdit(c: *Call, p: *const Plan, id: []const u8) !issuez.engine.PatchEdit {
+    if (!p.patch.touched) return .{};
+    const a = c.arena();
+    const x = &p.patch;
+    var out: issuez.engine.PatchEdit = .{
+        .base = x.base,
+        .head = if (x.clear_head) .clear else if (x.head) |h| .{ .set = h } else null,
+        .draft = x.draft,
+        .add_closes = x.closes.add.items,
+        .remove_closes = x.closes.remove.items,
+        .add_reviewers = x.reviewers.add.items,
+        .remove_reviewers = x.reviewers.remove.items,
+    };
+    if (x.revision == null and x.base == null) return out;
+    const issue = (try c.engine().find(a, id)) orelse return error.IssueDisappeared;
+    const now = &(issue.patch orelse return error.NotAPatch);
+    const commit = if (x.revision) |r| r.commit orelse
+        (try c.patches().headTip(a, x.head orelse now.head orelse return error.NoSuchCommit)) orelse
+        return error.NoSuchCommit else (now.latest() orelse return error.NoSuchCommit).head;
+    const base = x.base orelse now.base orelse return error.NoSuchBase;
+    out.revision = try c.patches().revisionOf(a, commit, base);
+    return out;
 }
 
 /// The attachments to add, validated and hashed; their bytes stored
@@ -873,6 +975,13 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.TooManyBlockers, error.BlocksItself, error.BlockerCycle => .blocked_by,
         error.ParentIsSelf, error.ParentCycle, error.TooDeep, error.ParentDeleted => .parent,
         error.PatchInHierarchy => .parent,
+        error.NoSuchBase => .base,
+        error.NoSuchCommit,
+        error.NothingToMerge,
+        error.UnrelatedHistories,
+        error.PatchClosed,
+        => .revision,
+        error.ClosesPatch => .closes,
         error.UnknownWorkflowState, error.InvalidWorkflowStates => .workflow_state,
         error.MilestoneCompleted,
         error.MilestoneRetired,
@@ -1051,6 +1160,7 @@ pub fn issuez_issue_create(
     p.create.reason = p.reason;
     p.create.attachments = prepareAttachments(&c, p) catch |e|
         return writeFailed(&c, err, e, p, "");
+    p.create.patch = patchSpec(&c, p) catch |e| return writeFailed(&c, err, e, p, "");
     const created = c.engine().create(a, p.create, .{}) catch |e|
         return writeFailed(&c, err, e, p, "");
     const id = created.id;
@@ -1132,16 +1242,12 @@ pub fn issuez_issue_update(
     p.edit.message = p.subject;
     p.edit.author = w.author;
     p.edit.expect = expect;
-    const comment_event: @FieldType(issuez.Update, "comment_event") = if (p.edit_comment) |t|
-        .{ .target = t, .event = .edit }
-    else if (p.comment_event) |ce|
-        .{ .target = ce.target, .event = if (ce.delete) .delete else .restore }
-    else
-        null;
+    p.edit.patch = patchEdit(&c, p, ident) catch |e| return writeFailed(&c, err, e, p, ident);
+    if (p.edit_comment) |t| p.comment_event = .{ .target = t, .event = .edit };
     if (p.beside) |b| return besideWrite(&c, &w, o, err, p, ident, ref_name, old_tip, b);
     const receipt = engine.update(a, ref_name, .{
         .edit = p.edit,
-        .comment_event = comment_event,
+        .comment_event = p.comment_event,
         .deleted = p.deleted,
         .reaction = if (p.reaction) |rx|
             .{ .target = p.reaction_target, .emoji = rx.emoji, .present = rx.present }

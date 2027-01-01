@@ -10,6 +10,16 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
+- The C API has patches (#74): an issue's `kind`, `issuez_issue_patch` and
+  its revisions, reviews, reviewers and the issues it closes, a comment's
+  place in the files, what it answers and whether its thread is settled.
+  A create with `issuez_set_base` proposes a branch, an update takes
+  `issuez_set_revision`, `_head`, `_draft`, reviewers and closes. On any
+  issue, `issuez_reply_to` answers a comment, `issuez_resolve_thread` and
+  `_unresolve_thread` settle a thread. Queries leave patches out unless
+  asked with `issuez_q_patches`; `issuez_opt_patch_remote` names the remote
+  their branches are on. In the library: `Patches.headTip`, and
+  `view.Field` has a patch's fields.
 - `git issue mcp` has patches (#74): `list_patches`, `show_patch` and
   `patch_diff`, which numbers the lines as `comment_patch` takes them, for
   agents that review (`review_patch`, `resolve_thread`), and `create_patch`

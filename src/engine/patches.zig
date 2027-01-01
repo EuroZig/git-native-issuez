@@ -338,6 +338,12 @@ pub fn Patches(comptime B: type) type {
             return message[0..at];
         }
 
+        /// What the branch a patch comes from is here, else on the remote.
+        pub fn headTip(self: Self, arena: Allocator, head: []const u8) Error!?Oid {
+            const here = try self.b().commitOf(arena, try branchRef(arena, head));
+            return here orelse try self.tipOf(arena, head);
+        }
+
         pub const UpdateSpec = struct {
             /// Null: what the branch it comes from is here, else on the
             /// remote.
@@ -366,10 +372,7 @@ pub fn Patches(comptime B: type) type {
             const p = &(issue.patch orelse return error.NotAPatch);
             const base = spec.base orelse p.base orelse return error.NoSuchBase;
             const commit = spec.commit orelse blk: {
-                if (p.head) |head| {
-                    const here = try self.b().commitOf(arena, try branchRef(arena, head));
-                    if (here orelse try self.tipOf(arena, head)) |tip| break :blk tip;
-                }
+                if (p.head) |head| if (try self.headTip(arena, head)) |tip| break :blk tip;
                 // Without its branch the rest can still change.
                 if (spec.base == null and spec.add_closes.len == 0 and
                     spec.remove_closes.len == 0) return error.NoSuchCommit;
