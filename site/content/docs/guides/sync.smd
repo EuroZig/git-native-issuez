@@ -41,7 +41,7 @@ HK_MISE = 1
 [tools]
 hk = "2.19.0"
 pkl = "0.33.2"
-"packslip:EuroZig/git-native-issuez" = "0.10.2"
+"packslip:EuroZig/git-native-issuez" = "0.11.0"
 
 [tasks.setup]
 description = "Set up this clone: git hooks and issue sync"

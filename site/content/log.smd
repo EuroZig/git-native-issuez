@@ -16,6 +16,28 @@ and C API changes, is in
 Before 1.0, minor versions may change the library API; the on-disk format
 only ever grows.
 
+# [v0.11.0]($section.id('v0.11.0').data('date','2027-01-01'))
+
+- **Patches, pull requests without a forge:** `git issue patch` proposes a
+  branch, `git issue sync` brings it with its commits to everyone, and
+  `merge` puts it onto the remote's branch, all or nothing. Every version
+  that was proposed is kept, so `diff --range 1..2` shows what changed
+  since your last look. See the
+  [Patches guide]($link.page('docs/guides/patches')).
+- **Review where you work:** comments on lines, as drafts until you submit
+  them with an approval or a request for changes, on the command line, in
+  the terminal UI (`p`, then `D`) and for agents in `git issue mcp`.
+  Comments follow their lines into newer revisions, and
+  `git issue patch comments --at worktree --json` has them for an editor.
+- **Rules for a merge:** `[patches] requiredApprovals` in `.gitissuez` of
+  the branch merged into. Requested changes, missing approvals and open
+  blockers stand in the way, and a merge closes the issues the patch names.
+- **Patches from C and Go,** for hosts that embed the library.
+- **The mirror keeps what was changed on the forge** before its first run
+  saw the issue: one closed by a merged pull request isn't reopened.
+- **Upgrading:** run `git issue init <remote>` again in each clone, for the
+  commits of patches. Merging them needs git 2.40.
+
 # [v0.10.2]($section.id('v0.10.2').data('date','2026-12-31'))
 
 - **No more issues imported twice:** with 0.10.1, a sync whose mirror is

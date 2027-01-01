@@ -8,6 +8,8 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
 Patches: propose a branch, review it line by line and merge it, all in git,
 from the command line, the terminal UI, an MCP client, C and Go. They sync
 with the issues; no forge is involved.
