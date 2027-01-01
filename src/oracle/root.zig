@@ -58,12 +58,12 @@ pub const draft_prefix = "refs/issuez-drafts/";
 
 pub fn isOwnedRef(name: []const u8) bool {
     for (owned_prefixes) |p| if (std.mem.startsWith(u8, name, p)) return true;
-    // Fetch staging: refs/remotes/<remote>/{issues,milestones,attachments,patches}/
+    // Fetch staging: refs/remotes/<remote>/{issues,milestones,attachments,issuez-patches}/
     if (std.mem.startsWith(u8, name, "refs/remotes/")) {
         const rest = name["refs/remotes/".len..];
         const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
         const ns = rest[slash + 1 ..];
-        for ([_][]const u8{ "issues/", "milestones/", "attachments/", "patches/" }) |p|
+        for ([_][]const u8{ "issues/", "milestones/", "attachments/", "issuez-patches/" }) |p|
             if (std.mem.startsWith(u8, ns, p)) return true;
     }
     return false;
@@ -1384,8 +1384,9 @@ fn checkInit(
         for ([_][]const u8{ "issues", "milestones", "attachments", "patches" }) |ns| {
             const expected = try std.fmt.allocPrint(
                 arena,
-                "+refs/{s}/*:refs/remotes/{s}/{s}/*",
-                .{ ns, remote, ns },
+                "+refs/{s}/*:refs/remotes/{s}/{s}{s}/*",
+                // refs/remotes/<remote>/patches/ may be the remote's branches.
+                .{ ns, remote, if (std.mem.eql(u8, ns, "patches")) "issuez-" else "", ns },
             );
             if (std.mem.eql(u8, e.value, expected)) ok = true;
         }

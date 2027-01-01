@@ -190,8 +190,9 @@ are installed.
   fetches milestones the same way, and a third,
   `+refs/attachments/*:refs/remotes/<remote>/attachments/*`, the derived
   attachment refs. A fourth, since 0.11,
-  `+refs/patches/*:refs/remotes/<remote>/patches/*`, has the commits of
-  patches' revisions; a remote set up before gets it with another
+  `+refs/patches/*:refs/remotes/<remote>/issuez-patches/*`, has the commits
+  of patches' revisions (not `.../patches/`, which a branch of that name
+  would collide with); a remote set up before gets it with another
   `git issue init <remote>`.
 - Several remotes as arguments are refused. Upstream takes the last one.
 

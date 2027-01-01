@@ -25,8 +25,13 @@ fn attachmentRefspec(arena: Allocator, remote: []const u8) Allocator.Error![]con
     return std.fmt.allocPrint(arena, spec, .{remote});
 }
 
+/// The commits of patches under a name no branch of the code has by
+/// chance: `patches` would be in the way of a branch called that.
+pub const staged_patches = "issuez-patches";
+
 fn patchRefspec(arena: Allocator, remote: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "+refs/patches/*:refs/remotes/{s}/patches/*", .{remote});
+    const spec = "+refs/patches/*:refs/remotes/{s}/" ++ staged_patches ++ "/*";
+    return std.fmt.allocPrint(arena, spec, .{remote});
 }
 
 /// The remote to set up when none is named: the only one, else `origin`.

@@ -20,6 +20,7 @@ const trailers = @import("../format/trailers.zig");
 const labels_fmt = @import("../format/labels.zig");
 const uuid_fmt = @import("../format/uuid.zig");
 const issue_model = @import("../model/issue.zig");
+const remote_mod = @import("remote.zig");
 const repo_mod = @import("repo.zig");
 const attachments_mod = @import("attachments.zig");
 const purge_mod = @import("purge.zig");
@@ -2377,7 +2378,8 @@ fn sourcePrefix(
     fetched: bool,
 ) Allocator.Error![]const u8 {
     if (fetched) return recordRef(arena, remote, .seen, ns, "");
-    return std.fmt.allocPrint(arena, "refs/remotes/{s}/{t}/", .{ remote, ns });
+    const dir = if (ns == .patches) remote_mod.staged_patches else @tagName(ns);
+    return std.fmt.allocPrint(arena, "refs/remotes/{s}/{s}/", .{ remote, dir });
 }
 
 fn titleIn(ns: Namespace, loaded: issue_model.Issue) []const u8 {
