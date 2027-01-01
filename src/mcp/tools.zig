@@ -18,6 +18,7 @@ const std = @import("std");
 const issuez = @import("issuez");
 const Date = issuez.format.fields.Date;
 const mcp = @import("blitzmcp");
+const patch_tools = @import("patches.zig");
 
 const Allocator = std.mem.Allocator;
 const core = issuez.format.core;
@@ -36,7 +37,11 @@ pub const instructions =
     \\default mirror, or a full Provider-ID. Every change is a commit, nothing
     \\is rewritten. Writes take an optional expect_version (an issue's
     \\`version`): if the issue changed since, the write fails instead of
-    \\overwriting. Sync with remotes is not done
+    \\overwriting. Patches are issues that propose a branch's commits, to be
+    \\reviewed and merged: list_patches and show_patch find them, patch_diff
+    \\has the change with the line numbers comment_patch takes, and
+    \\review_patch gives a verdict; the issue tools work on them too. `git
+    \\issue patch merge` merges one. Sync with remotes is not done
     \\here: run `git issue sync <remote>`. Every tool takes an optional repo,
     \\an absolute path to the repository; without it, the server's repository
     \\(the directory the client started it in). Pass repo when working in
@@ -92,6 +97,8 @@ pub const Field = issuez.engine.HostField;
 pub const Issue = struct {
     id: []const u8,
     short_id: []const u8,
+    /// issue, or patch: a change proposed, with `patch`.
+    kind: issuez.format.review.Kind = .issue,
     /// The issue's tip commit. Pass it as `expect_version` to a write.
     version: []const u8,
     title: []const u8,
@@ -144,6 +151,7 @@ pub const Issue = struct {
     problems: []const Problem = &.{},
     /// Null for an issue that isn't done, or was created done.
     closed: ?Closed = null,
+    patch: ?patch_tools.Patch = null,
 };
 
 pub const Comment = struct {
@@ -167,6 +175,10 @@ pub const Comment = struct {
     original_author: ?[]const u8 = null,
     original_id: ?[]const u8 = null,
     reactions: []const Reaction = &.{},
+    /// The comment it answers.
+    reply_to: ?[]const u8 = null,
+    /// The thread it starts is settled.
+    resolved: bool = false,
 };
 
 /// Everyone who reacted with one emoji, by email.
@@ -300,7 +312,7 @@ pub const ListArgs = struct {
     };
 };
 
-const repo_description = "The repository: an absolute path to any directory in it. " ++
+pub const repo_description = "The repository: an absolute path to any directory in it. " ++
     "Default: the server's repository.";
 
 pub const IdArgs = struct {
@@ -411,6 +423,7 @@ pub const MilestoneMode = issuez.format.fields.MilestoneMode;
 pub const CommentArgs = struct {
     id: []const u8,
     text: []const u8,
+    reply_to: ?[]const u8 = null,
     original_author: ?[]const u8 = null,
     original_id: ?[]const u8 = null,
     expect_version: ?[]const u8 = null,
@@ -419,6 +432,7 @@ pub const CommentArgs = struct {
     pub const descriptions = .{
         .id = "The issue ID, a unique prefix, or a forge ID (gh#40).",
         .text = "Markdown. The first line is the subject.",
+        .reply_to = "Answers this comment (its ID or a unique prefix, see show_issue).",
         .original_author = original_author_description,
         .original_id = original_id_description,
         .expect_version = expect_description,
@@ -426,7 +440,7 @@ pub const CommentArgs = struct {
     };
 };
 
-const expect_description = "Fail if the issue's version is no longer this one.";
+pub const expect_description = "Fail if the issue's version is no longer this one.";
 const comment_description = "A comment in the same commit (Markdown, first line the subject).";
 
 pub const EditArgs = struct {
@@ -458,6 +472,9 @@ pub const EditArgs = struct {
     rank: ?[]const u8 = null,
     before: ?[]const u8 = null,
     after: ?[]const u8 = null,
+    draft: ?bool = null,
+    add_reviewers: []const []const u8 = &.{},
+    remove_reviewers: []const []const u8 = &.{},
     fields: []const Field = &.{},
     message: ?[]const u8 = null,
     comment: ?[]const u8 = null,
@@ -497,6 +514,9 @@ pub const EditArgs = struct {
         .before = "Right before this issue (ID or unique prefix) in your order, among the " ++
             "issues of its board column. Not with rank or after.",
         .after = "Right after this issue in your order. Not with rank or before.",
+        .draft = "Of a patch: false makes it ready for review.",
+        .add_reviewers = "Of a patch: emails of those whose review is asked for.",
+        .remove_reviewers = "Of a patch: emails of those whose review isn't asked for anymore.",
         .fields = fields_description,
         .message = "The commit subject. Default: what changed.",
         .comment = comment_description ++ " Not with description or message.",
@@ -713,6 +733,18 @@ pub fn Handler(comptime Repos: type) type {
             policy: ?*issuez.mirror.sender.Policy(B) = null,
             /// `.gitissuez`'s mirrors, for the issues' forge IDs.
             mirrors: []const issuez.repo_config.Mirror = &.{},
+            /// `.gitissuez`'s `[patches]`.
+            patch_config: issuez.repo_config.Patches = .{},
+            /// The one syncs go to, which patches' branches are on.
+            remote: ?[]const u8 = null,
+
+            fn patches(s: Session) issuez.Patches(B) {
+                return .init(s.repo, s.remote);
+            }
+
+            fn drafts(s: Session) issuez.Drafts(B) {
+                return .init(s.repo);
+            }
 
             /// `fail`, with the repo's limits and git's error output.
             fn fail(s: Session, ctx: *mcp.Context, e: anyerror) anyerror {
@@ -759,7 +791,8 @@ pub fn Handler(comptime Repos: type) type {
             // fails at once.
             var policy: ?*issuez.mirror.sender.Policy(B) = null;
             const sender = issuez.mirror.sender;
-            if (issuez.sync.defaultRemote(B, ctx.arena, backend) catch null) |remote| {
+            const default_remote = issuez.sync.defaultRemote(B, ctx.arena, backend) catch null;
+            if (default_remote) |remote| {
                 if (sender.configured(B, backend, ctx.arena, remote) == true) {
                     if (backend.identity(ctx.arena)) |id| {
                         const mine = try ctx.arena.alloc([]const u8, 1);
@@ -780,6 +813,8 @@ pub fn Handler(comptime Repos: type) type {
                 .settings = settings,
                 .policy = policy,
                 .mirrors = if (cfg) |c| c.mirrors else &.{},
+                .patch_config = if (cfg) |c| c.patches else .{},
+                .remote = default_remote,
             };
         }
 
@@ -886,6 +921,8 @@ pub fn Handler(comptime Repos: type) type {
                     .original_author = try optionalText(arena, c.original_author),
                     .original_id = try optionalText(arena, c.original_id),
                     .reactions = try reactionsOn(arena, issue, c.oid),
+                    .reply_to = if (c.reply_to) |r| try oidText(arena, r) else null,
+                    .resolved = c.resolved,
                 });
             }
             return .{
@@ -912,22 +949,7 @@ pub fn Handler(comptime Repos: type) type {
             var target: ?issuez.engine.Oid = null;
             if (args.comment) |prefix| {
                 const issue = s.repo.load(arena, ref) catch |e| return s.fail(ctx, e);
-                for (issue.comments) |c| {
-                    if (c.is_merge) continue;
-                    const hex = c.oid.hex();
-                    if (!std.mem.startsWith(u8, hex.slice(), prefix)) continue;
-                    if (target != null) return ctx.fail(
-                        error.InvalidValue,
-                        "comment '{s}' is ambiguous",
-                        .{prefix},
-                    );
-                    target = c.oid;
-                }
-                if (target == null) return ctx.fail(
-                    error.InvalidValue,
-                    "no comment '{s}' on this issue",
-                    .{prefix},
-                );
+                target = try commentNamed(ctx, issue, prefix);
             }
             const tip = s.repo.react(arena, ref.name, .{
                 .target = target,
@@ -1054,8 +1076,14 @@ pub fn Handler(comptime Repos: type) type {
             defer h.close(s);
 
             const ref = try resolveIssue(ctx, s, args.id);
+            const reply_to = if (args.reply_to) |prefix| try commentNamed(
+                ctx,
+                s.repo.load(arena, ref) catch |e| return s.fail(ctx, e),
+                prefix,
+            ) else null;
             const tip = s.repo.comment(arena, ref.name, .{
                 .text = args.text,
+                .about = .{ .reply_to = reply_to },
                 .original = .{ .author = args.original_author, .id = args.original_id },
                 .expect = try expectVersion(ctx, s.backend, args.expect_version),
             }, .{}) catch |e| return s.fail(ctx, e);
@@ -1091,6 +1119,11 @@ pub fn Handler(comptime Repos: type) type {
                 .message = args.message,
                 .comment = args.comment,
                 .extra = try hostFields(ctx, args.fields),
+                .patch = .{
+                    .draft = args.draft,
+                    .add_reviewers = try people(ctx, null, args.add_reviewers),
+                    .remove_reviewers = args.remove_reviewers,
+                },
                 .expect = try expectVersion(ctx, s.backend, args.expect_version),
             };
             if (args.priority) |p| spec.priority = if (p.len == 0) .clear else .{
@@ -1151,6 +1184,361 @@ pub fn Handler(comptime Repos: type) type {
                 .version = try oidText(arena, result.tip),
                 .changes = changes,
             };
+        }
+
+        /// The patch of this ID, prefix or forge ID.
+        fn resolvePatch(ctx: *mcp.Context, s: Session, prefix: []const u8) !issuez.engine.Issue {
+            const ref = try resolveIssue(ctx, s, prefix);
+            const issue = s.repo.load(ctx.arena, ref) catch |e| return s.fail(ctx, e);
+            if (issue.patch == null) return ctx.fail(
+                error.NotAPatch,
+                "#{s} is an issue, not a patch (see list_patches)",
+                .{uuid.shortId(issue.id)},
+            );
+            return issue;
+        }
+
+        /// The current one without a name.
+        fn revisionNamed(
+            ctx: *mcp.Context,
+            p: *const issuez.model.patch.Patch,
+            name: ?[]const u8,
+        ) !issuez.model.patch.Revision {
+            const wanted = name orelse return p.latest() orelse
+                ctx.fail(error.NoSuchRevision, "the patch has no commits", .{});
+            return p.named(wanted) orelse ctx.fail(
+                error.NoSuchRevision,
+                "no revision '{s}' (it has {d})",
+                .{ wanted, p.revisions.len },
+            );
+        }
+
+        /// What a revision changes, for a diff.
+        fn commitsOf(
+            ctx: *mcp.Context,
+            s: Session,
+            revision: issuez.model.patch.Revision,
+        ) !issuez.backend.diff.Range {
+            const base = revision.base orelse return ctx.fail(
+                error.UnrelatedHistories,
+                "it isn't recorded what that revision is based on",
+                .{},
+            );
+            for ([_]Oid{ base, revision.head }) |oid| {
+                const here = s.patches().commitAt(ctx.arena, oid) catch |e| return s.fail(ctx, e);
+                if (here != null) continue;
+                const hex = oid.hex();
+                return ctx.fail(
+                    error.NoSuchCommit,
+                    "commit {s} isn't here; `git issue sync` fetches it",
+                    .{hex.short()},
+                );
+            }
+            return .{ .base = base, .head = revision.head };
+        }
+
+        /// After a write.
+        fn patchWritten(
+            ctx: *mcp.Context,
+            s: Session,
+            id: []const u8,
+            wrote: bool,
+            comment: ?Oid,
+        ) !patch_tools.PatchWritten {
+            const arena = ctx.arena;
+            const found = s.repo.find(arena, id) catch |e| return s.fail(ctx, e);
+            const issue = found orelse return s.fail(ctx, error.IssueDisappeared);
+            const now = if (issue.patch) |p| p.latest() else null;
+            return .{
+                .id = issue.id,
+                .version = try oidText(arena, issue.tip),
+                .wrote = wrote,
+                .revision = if (now) |r| issue.patch.?.numberOf(r.head) else null,
+                .commit = if (now) |r| try oidText(arena, r.head) else null,
+                .comment_id = if (comment) |c| try oidText(arena, c) else null,
+            };
+        }
+
+        pub fn listPatches(h: *Self, ctx: *mcp.Context, args: patch_tools.ListArgs) !IssueList {
+            const arena = ctx.arena;
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const me = if (args.review_requested) |who| if (std.mem.eql(u8, who, "me"))
+                (s.backend.identity(arena) catch |e| return s.fail(ctx, e)).author.email
+            else
+                who else null;
+            const all = s.repo.loadAll(arena) catch |e| return s.fail(ctx, e);
+            const sorted = try query.list(arena, all, .{ .done = null, .patches = true }, .{});
+            const proj = s.project(arena, all) catch |e| return s.fail(ctx, e);
+            var out: std.ArrayList(Issue) = .empty;
+            var total: usize = 0;
+            for (sorted) |issue| {
+                const p = &issue.patch.?;
+                const status = issuez.model.patch.statusOf(&issue, s.repo.doneStates());
+                const wanted = switch (args.state) {
+                    .open => status == .open or status == .draft,
+                    .merged => status == .merged,
+                    .closed => status == .closed,
+                    .all => true,
+                };
+                if (!wanted) continue;
+                if (args.base) |b| if (!std.mem.eql(u8, p.base orelse "", b)) continue;
+                if (me) |email| if (!p.awaitsReviewOf(email)) continue;
+                total += 1;
+                if (out.items.len < args.limit)
+                    try out.append(arena, try issueResult(arena, s, issue, proj));
+            }
+            return .{ .total = total, .issues = out.items };
+        }
+
+        pub fn showPatch(
+            h: *Self,
+            ctx: *mcp.Context,
+            args: patch_tools.ShowArgs,
+        ) !patch_tools.PatchDetail {
+            const arena = ctx.arena;
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const issue = try resolvePatch(ctx, s, args.id);
+            const p = &issue.patch.?;
+            const all = s.repo.loadAll(arena) catch |e| return s.fail(ctx, e);
+            const proj = s.project(arena, all) catch |e| return s.fail(ctx, e);
+            const read = s.drafts().preview(arena, issue.id) catch |e| return s.fail(ctx, e);
+            var code: issuez.code.Code(B) = .init(arena, s.backend);
+            const placed = if (p.latest()) |now| code.threads(&read.issue, .{ .revision = .{
+                .head = now.head,
+                .base = now.base,
+            } }, null) catch |e| return s.fail(ctx, e) else &.{};
+            const merge = if (s.repo.isDone(issue)) null else try patch_tools.mergeOf(
+                arena,
+                issuez.PatchMerge(B).init(s.repo, s.remote)
+                    .preview(arena, issue.id, s.patch_config.rules()) catch |e|
+                    return s.fail(ctx, e),
+            );
+            return .{
+                .issue = try issueResult(arena, s, issue, proj),
+                .description = try text(arena, issue.description),
+                .merge = merge,
+                .threads = try patch_tools.threadsOf(arena, read, placed),
+            };
+        }
+
+        pub fn patchDiff(
+            h: *Self,
+            ctx: *mcp.Context,
+            args: patch_tools.DiffArgs,
+        ) !patch_tools.PatchDiff {
+            const arena = ctx.arena;
+            if (args.since != null and (args.stat or args.paths.len > 0)) return ctx.fail(
+                error.InvalidValue,
+                "since goes without paths and stat",
+                .{},
+            );
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const issue = try resolvePatch(ctx, s, args.id);
+            const p = &issue.patch.?;
+            const revision = try revisionNamed(ctx, p, args.revision);
+            const range = try commitsOf(ctx, s, revision);
+            var out: patch_tools.PatchDiff = .{
+                .id = issue.id,
+                .revision = p.numberOf(revision.head).?,
+                .commit = try oidText(arena, range.head),
+                .base = try oidText(arena, range.base),
+                .diff = "",
+            };
+            if (args.since) |name| {
+                const old = try commitsOf(ctx, s, try revisionNamed(ctx, p, name));
+                const pairs = s.backend.rangeDiff(arena, old, range) catch |e|
+                    return s.fail(ctx, e);
+                out.commits, const cut = try patch_tools.rangeOf(arena, pairs, args.limit);
+                out.diff = cut.text;
+                out.truncated = cut.truncated;
+                return out;
+            }
+            const d = s.backend.diffCommits(arena, range.base, range.head, .{
+                .hunks = !args.stat,
+                .paths = args.paths,
+            }) catch |e| return s.fail(ctx, e);
+            out.files = try patch_tools.filesOf(arena, d);
+            const cut = try patch_tools.numbered(arena, d, args.limit);
+            out.diff = cut.text;
+            out.truncated = cut.truncated;
+            return out;
+        }
+
+        pub fn createPatch(h: *Self, ctx: *mcp.Context, args: patch_tools.CreateArgs) !Written {
+            const arena = ctx.arena;
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const ps = s.patches();
+            const base = args.base orelse ps.defaultBase(arena, s.patch_config) catch |e|
+                return s.fail(ctx, e);
+            const proposal = ps.propose(arena, base, args.head) catch |e| return s.fail(ctx, e);
+            const all = s.repo.loadAll(arena) catch |e| return s.fail(ctx, e);
+            if (issuez.patches.openPatchOf(all, s.repo.doneStates(), proposal)) |i| return ctx.fail(
+                error.InvalidValue,
+                "patch {s} proposes '{s}' already; update_patch records its new commits",
+                .{ uuid.shortId(i.id), proposal.head.? },
+            );
+            const says = if (args.title == null) (ps.describe(arena, proposal.revision) catch |e|
+                return s.fail(ctx, e)) orelse return ctx.fail(
+                error.InvalidValue,
+                "several commits: give a title",
+                .{},
+            ) else null;
+            var of = proposal.spec();
+            of.draft = args.draft;
+            of.closes = try resolveIssues(ctx, s, args.closes);
+            of.reviewers = try people(ctx, null, args.reviewers);
+            const created = s.repo.create(arena, .{
+                .title = args.title orelse says.?.title,
+                .body = args.description orelse if (says) |x| x.body else "",
+                .labels = args.labels,
+                .patch = of,
+            }, .{}) catch |e| return s.fail(ctx, e);
+            return .{
+                .id = try arena.dupe(u8, created.id),
+                .short_id = try arena.dupe(u8, issuez.shortId(created.id)),
+                .version = try oidText(arena, created.tip),
+            };
+        }
+
+        pub fn updatePatch(
+            h: *Self,
+            ctx: *mcp.Context,
+            args: patch_tools.UpdateArgs,
+        ) !patch_tools.PatchWritten {
+            const arena = ctx.arena;
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const issue = try resolvePatch(ctx, s, args.id);
+            const ps = s.patches();
+            const commit = if (args.head) |head| (ps.propose(
+                arena,
+                args.base orelse issue.patch.?.base orelse return s.fail(ctx, error.NoSuchBase),
+                head,
+            ) catch |e| return s.fail(ctx, e)).revision.head else null;
+            const did = ps.update(arena, issue.id, .{
+                .commit = commit,
+                .base = args.base,
+                .note = args.note,
+                .add_closes = try resolveIssues(ctx, s, args.add_closes),
+                .remove_closes = try resolveIssues(ctx, s, args.remove_closes),
+                .expect = try expectVersion(ctx, s.backend, args.expect_version),
+            }, .{}) catch |e| return s.fail(ctx, e);
+            return patchWritten(ctx, s, issue.id, did.wrote, null);
+        }
+
+        pub fn commentPatch(
+            h: *Self,
+            ctx: *mcp.Context,
+            args: patch_tools.CommentArgs,
+        ) !patch_tools.PatchWritten {
+            const arena = ctx.arena;
+            const bad = error.InvalidValue;
+            if (args.path == null and (args.line != null or args.revision != null))
+                return ctx.fail(bad, "line and revision need a path", .{});
+            if (args.path != null and args.reply_to != null) return ctx.fail(
+                bad,
+                "an answer is where the comment is: reply_to goes without path",
+                .{},
+            );
+            if (args.last_line != null and args.line == null)
+                return ctx.fail(bad, "last_line needs line, the first one", .{});
+            const last = args.last_line orelse args.line;
+            if (args.line) |first| if (first == 0 or last.? < first or
+                last.? > issuez.format.review.max_line)
+                return ctx.fail(bad, "no such lines: {d} to {d}", .{ first, last.? });
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const issue = try resolvePatch(ctx, s, args.id);
+            var about: issuez.engine.About = .{};
+            // A draft can be answered too.
+            if (args.reply_to) |prefix| about.reply_to = try commentNamed(ctx, if (args.draft)
+                (s.drafts().preview(arena, issue.id) catch |e| return s.fail(ctx, e)).issue
+            else
+                issue, prefix);
+            if (args.path) |path| {
+                const revision = try revisionNamed(ctx, &issue.patch.?, args.revision);
+                const range = try commitsOf(ctx, s, revision);
+                var code: issuez.code.Code(B) = .init(arena, s.backend);
+                about.anchor = code.anchor(range.head, range.base, .{
+                    .path = path,
+                    .side = args.side,
+                    .lines = if (args.line) |first| .{ .first = first, .last = last.? } else null,
+                }) catch |e| return s.fail(ctx, e);
+            }
+            if (args.draft) {
+                const oid = s.drafts().add(arena, issue.id, .{
+                    .text = args.text,
+                    .reply_to = about.reply_to,
+                    .anchor = about.anchor,
+                }) catch |e| return s.fail(ctx, e);
+                return patchWritten(ctx, s, issue.id, true, oid);
+            }
+            const did = s.repo.comment(arena, issue.id, .{
+                .text = args.text,
+                .about = about,
+            }, .{}) catch |e| return s.fail(ctx, e);
+            return patchWritten(ctx, s, issue.id, did.wrote, did.tip);
+        }
+
+        pub fn resolveThread(
+            h: *Self,
+            ctx: *mcp.Context,
+            args: patch_tools.ResolveArgs,
+        ) !patch_tools.PatchWritten {
+            const arena = ctx.arena;
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const ref = try resolveIssue(ctx, s, args.id);
+            const issue = s.repo.load(arena, ref) catch |e| return s.fail(ctx, e);
+            const comment = try commentNamed(ctx, issue, args.comment);
+            const did = s.repo.commentEvent(arena, issue.id, .{
+                .target = comment,
+                .event = if (args.undo) .unresolve else .resolve,
+            }, .{}) catch |e| return s.fail(ctx, e);
+            const root = issuez.model.patch.threadRoot(&issue, comment);
+            return patchWritten(ctx, s, issue.id, did.wrote, root);
+        }
+
+        pub fn reviewPatch(
+            h: *Self,
+            ctx: *mcp.Context,
+            args: patch_tools.ReviewArgs,
+        ) !patch_tools.PatchWritten {
+            const arena = ctx.arena;
+            const s = try h.open(ctx, args.repo);
+            defer h.close(s);
+
+            const issue = try resolvePatch(ctx, s, args.id);
+            const revision = try revisionNamed(ctx, &issue.patch.?, args.revision);
+            const drafts = s.drafts();
+            if (args.verdict == .comment and args.text == null) {
+                const mine = drafts.list(arena, issue.id) catch |e| return s.fail(ctx, e);
+                if (mine.len == 0)
+                    return ctx.fail(error.InvalidValue, "nothing to say: no drafts, no text", .{});
+            }
+            const did = drafts.submit(arena, issue.id, .{
+                .verdict = switch (args.verdict) {
+                    .approve => .approve,
+                    .request_changes => .request_changes,
+                    .comment => .comment,
+                },
+                .revision = revision.head,
+                .text = args.text,
+                .expect = try expectVersion(ctx, s.backend, args.expect_version),
+            }, .{}) catch |e| return s.fail(ctx, e);
+            const review = if (did.kind == .review) did.tip else null;
+            return patchWritten(ctx, s, issue.id, did.wrote, review);
         }
 
         pub fn @"resources/list"() mcp.types.ListResourcesResult {
@@ -1369,6 +1757,27 @@ pub fn Handler(comptime Repos: type) type {
             return ids;
         }
 
+        /// The comment whose ID begins with `prefix`.
+        fn commentNamed(ctx: *mcp.Context, issue: issuez.engine.Issue, prefix: []const u8) !Oid {
+            var found: ?Oid = null;
+            for (issue.comments) |c| {
+                if (c.is_merge) continue;
+                const hex = c.oid.hex();
+                if (!std.mem.startsWith(u8, hex.slice(), prefix)) continue;
+                if (found != null) return ctx.fail(
+                    error.InvalidValue,
+                    "comment '{s}' is ambiguous",
+                    .{prefix},
+                );
+                found = c.oid;
+            }
+            return found orelse ctx.fail(
+                error.InvalidValue,
+                "no comment '{s}' on this issue",
+                .{prefix},
+            );
+        }
+
         fn expectVersion(ctx: *mcp.Context, backend: *B, version: ?[]const u8) !?Oid {
             const v = version orelse return null;
             return Oid.parseHex(backend.objectFormat(), v) catch
@@ -1405,6 +1814,8 @@ pub fn Handler(comptime Repos: type) type {
             var out: Issue = .{
                 .id = try text(arena, i.id),
                 .short_id = try text(arena, uuid.shortId(i.id)),
+                .kind = i.kind,
+                .patch = try patch_tools.patchOf(arena, &i),
                 .version = try oidText(arena, i.tip),
                 .title = try text(arena, i.title),
                 .state = try text(arena, i.state.text()),
@@ -1492,7 +1903,8 @@ pub fn Server(comptime Repos: type, comptime version: []const u8) type {
             .{
                 .name = "list_issues",
                 .title = "List issues",
-                .description = "Lists issues, by default those that aren't done, newest first.",
+                .description = "Lists issues, by default those that aren't done, newest first. " ++
+                    "Patches aren't among them: list_patches.",
                 .annotations = read_only,
                 .call = H.listIssues,
             },
@@ -1556,6 +1968,72 @@ pub fn Server(comptime Repos: type, comptime version: []const u8) type {
                     "fails while sub-issues are open.",
                 .annotations = write,
                 .call = H.setIssueState,
+            },
+            .{
+                .name = "list_patches",
+                .title = "List patches",
+                .description = "Patches, changes proposed for a branch, by default the open " ++
+                    "ones, newest first: the issue each is, and its patch.",
+                .annotations = read_only,
+                .call = H.listPatches,
+            },
+            .{
+                .name = "show_patch",
+                .title = "Show a patch",
+                .description = "A patch with its description, revisions and reviews, what is " ++
+                    "in the way of merging it, and its comments as threads with the lines " ++
+                    "they are about, drafts of this clone included.",
+                .annotations = read_only,
+                .call = H.showPatch,
+            },
+            .{
+                .name = "patch_diff",
+                .title = "A patch's diff",
+                .description = "What a revision of a patch changes: the files, and the diff " ++
+                    "with each line after its number in the old and the new file, as " ++
+                    "comment_patch takes them. Or what changed since another revision.",
+                .annotations = read_only,
+                .call = H.patchDiff,
+            },
+            .{
+                .name = "create_patch",
+                .title = "Propose a branch",
+                .description = "Proposes the commits of a branch as a patch, to be reviewed " ++
+                    "and merged. The branch needn't be pushed: the next sync carries them.",
+                .annotations = write,
+                .call = H.createPatch,
+            },
+            .{
+                .name = "update_patch",
+                .title = "Record a patch's new commits",
+                .description = "Records what the patch's branch has now as its next revision, " ++
+                    "rewritten commits too. Without new commits nothing is written. Title, " ++
+                    "labels, draft and reviewers are edit_issue's.",
+                .annotations = write,
+                .call = H.updatePatch,
+            },
+            .{
+                .name = "comment_patch",
+                .title = "Comment on a patch",
+                .description = "A comment on a patch, a file or lines of it, or an answer to " ++
+                    "one; at once, or as a draft for review_patch.",
+                .annotations = write,
+                .call = H.commentPatch,
+            },
+            .{
+                .name = "resolve_thread",
+                .title = "Resolve a thread",
+                .description = "Settles a thread of comments, or opens it again.",
+                .annotations = write,
+                .call = H.resolveThread,
+            },
+            .{
+                .name = "review_patch",
+                .title = "Review a patch",
+                .description = "Submits a review of one revision: the verdict, a summary and " ++
+                    "every draft comment of this clone, all at once.",
+                .annotations = write,
+                .call = H.reviewPatch,
             },
         },
     });
@@ -1655,28 +2133,28 @@ pub fn failWith(
 
 /// Text as a JSON string must be UTF-8; git allows any bytes. Others become
 /// U+FFFD.
-fn text(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+pub fn text(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     if (std.unicode.utf8ValidateSlice(s)) return s;
     return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(s)});
 }
 
 /// Of anyone with an `email`: assignees, those who reacted.
-fn emails(arena: Allocator, list: anytype) Allocator.Error![]const []const u8 {
+pub fn emails(arena: Allocator, list: anytype) Allocator.Error![]const []const u8 {
     const out = try arena.alloc([]const u8, list.len);
     for (list, out) |p, *o| o.* = try text(arena, p.email);
     return out;
 }
 
-fn oidText(arena: Allocator, oid: Oid) Allocator.Error![]const u8 {
+pub fn oidText(arena: Allocator, oid: Oid) Allocator.Error![]const u8 {
     const hex = oid.hex();
     return arena.dupe(u8, hex.slice());
 }
 
-fn optionalText(arena: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
+pub fn optionalText(arena: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
     return if (s) |v| try text(arena, v) else null;
 }
 
-fn texts(arena: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
+pub fn texts(arena: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
     const out = try arena.alloc([]const u8, list.len);
     for (list, out) |s, *o| o.* = try text(arena, s);
     return out;
@@ -1700,11 +2178,11 @@ fn reactionsOn(
     return out.items;
 }
 
-fn person(arena: Allocator, sig: issuez.engine.Signature) Allocator.Error!Person {
+pub fn person(arena: Allocator, sig: issuez.engine.Signature) Allocator.Error!Person {
     return .{ .name = try text(arena, sig.name), .email = try text(arena, sig.email) };
 }
 
-fn time(arena: Allocator, t: i64, tz: i16) Allocator.Error![]const u8 {
+pub fn time(arena: Allocator, t: i64, tz: i16) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(
         arena,
         "{f}",
