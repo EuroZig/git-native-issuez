@@ -378,11 +378,17 @@ pub const Plan = struct {
         dry_run: bool = false,
     } = .{},
     /// The op each field came from, -1 for none.
-    op_of: [32]i64 = @splat(-1),
+    op_of: [field_count]i64 = @splat(-1),
+
+    const field_count = blk: {
+        var n: usize = 0;
+        for (std.enums.values(Field)) |f| n = @max(n, @backingInt(f) + 1);
+        break :blk n;
+    };
 
     fn opOf(p: *const Plan, f: Field) i64 {
         const i = @backingInt(f);
-        return if (i < 32) p.op_of[i] else -1;
+        return if (i < field_count) p.op_of[i] else -1;
     }
 };
 
@@ -480,7 +486,7 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
             continue;
         }
         const field: Field = @fromBackingInt(@intCast(op.target));
-        if (@backingInt(field) < 32) p.op_of[@backingInt(field)] = index;
+        p.op_of[@backingInt(field)] = index;
         if (list == .milestone_create or list == .milestone_update) {
             switch (field) {
                 .name => p.milestone.name = s,

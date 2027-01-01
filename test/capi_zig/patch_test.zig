@@ -163,7 +163,13 @@ fn refused(
     try expect.code(want, got, err);
     const problems = c.issuez_error_problems(err);
     if (field == 0) return;
-    try testing.expectEqual(field, c.issuez_problems_at(problems, 0).*.field);
+    const first = c.issuez_problems_at(problems, 0).*;
+    try testing.expectEqual(field, first.field);
+    // The op it came from, when it came from one.
+    const from: i64 = for (ops, 0..) |op, i| {
+        if (op.target == field) break @intCast(i);
+    } else -1;
+    try testing.expectEqual(from, first.op_index);
 }
 
 // covers: issuez_issue_patch, issuez_issue_revision_count, issuez_issue_revision_at
@@ -226,6 +232,10 @@ test "issuez_set_base: a create with it proposes a branch" {
             c.issuez_q_review_requested(str(who)),
         });
         try testing.expectEqual(1 - k, n);
+        // Only patches have reviewers, so nobody has to ask for both.
+        const ask = c.issuez_q_review_requested(str(who));
+        try testing.expectEqual(1 - k, try fixture.queryCount(h, &.{ask}));
+        try testing.expectEqual(0, try fixture.queryCount(h, &.{ ask, c.issuez_q_patches(0) }));
     }
 
     const base = c.issuez_set_base(str("main"));

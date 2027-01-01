@@ -547,9 +547,9 @@ type Query struct {
 	Parent         string
 	Blocked        Tri
 	// Patches beside issues (TriAny) or alone (TriYes); the default has
-	// none.
+	// none, unless ReviewRequested asks for them.
 	Patches Tri
-	// Patches whose review is asked of one of these, an email or user id.
+	// Patches whose review is asked of one of these emails.
 	ReviewRequested []string
 	UpdatedAfter    time.Time
 	UpdatedBefore   time.Time

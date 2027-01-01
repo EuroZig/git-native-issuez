@@ -871,8 +871,19 @@ const Query = struct {
     ascending: bool = false,
     limit: usize = 100,
     offset: usize = 0,
-    patches: ?bool = false,
+    patches: Patches = .default,
     review_requested: std.ArrayList([]const u8) = .empty,
+
+    /// Not said: none, unless a review is asked for, which only patches
+    /// have.
+    const Patches = union(enum) { default, asked: ?bool };
+
+    fn kindWanted(q: *const Query) ?bool {
+        return switch (q.patches) {
+            .default => q.review_requested.items.len > 0,
+            .asked => |p| p,
+        };
+    }
 };
 
 fn tri(n: i64) ?bool {
@@ -892,7 +903,7 @@ pub fn parseQuery(a: Allocator, ops: []const api.Op, problems: *rt.Problems) !Qu
         switch (@as(api.Opt, @fromBackingInt(@intCast(op.target)))) {
             .q_done => q.done = tri(op.num),
             .q_deleted => q.deleted = tri(op.num),
-            .q_patches => q.patches = tri(op.num),
+            .q_patches => q.patches = .{ .asked = tri(op.num) },
             .q_review_requested => try q.review_requested.append(a, s),
             .q_state => try q.states.append(a, s),
             .q_workflow_state => try q.workflow.append(a, s),
@@ -961,7 +972,7 @@ fn matches(
     a: Allocator,
 ) !bool {
     if (q.deleted) |d| if (issue.deleted != d) return false;
-    if (q.patches) |p| if ((issue.kind == .patch) != p) return false;
+    if (q.kindWanted()) |p| if ((issue.kind == .patch) != p) return false;
     if (q.review_requested.items.len > 0) {
         const p = &(issue.patch orelse return false);
         for (q.review_requested.items) |who| {
