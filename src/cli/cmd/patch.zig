@@ -45,7 +45,7 @@ pub const help =
     \\                       --request-changes or --comment
     \\   drafts [<patch>]    Your comments not submitted yet (--edit, --delete, --clear)
     \\   merge [<patch>]     Merge it: into the branch on the remote, all or nothing,
-    \\                       without touching your work tree
+    \\                       without checking anything out
     \\   reviewers [<patch>]  Who is to review it (--add, --remove)
     \\   ready [<patch>]     Ready for review: no draft any more
     \\   draft [<patch>]     A draft again: it can't be merged
@@ -291,6 +291,12 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         var names = std.mem.splitScalar(u8, u[0], ' ');
         var flag = names.first();
         if (flag.len == 2) flag = names.next() orelse flag;
+        // Flags that set the same thing: the one that was given.
+        if (u[1] == .constant and !std.mem.eql(
+            u8,
+            u[1].constant[0].*.?,
+            u[1].constant[1],
+        )) continue;
         var with: std.Io.Writer.Allocating = .init(arena);
         for (u[2], 0..) |s, i| with.writer.print("{s}{t}", .{
             if (i == 0) "" else if (i + 1 == u[2].len) " and " else ", ",

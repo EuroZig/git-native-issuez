@@ -602,6 +602,102 @@ test "a patch follows its branch on the remote, and is merged by a plain git mer
     try testing.expect(std.mem.find(u8, shown.stdout, "[closed]") != null);
 }
 
+test "a patch from fix/two syncs after fix is merged and gone" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    _ = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const first = try createdPatch(try patchCmd(&sb, &.{"create"}));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    try sb.git(&.{ "checkout", "-q", "main" });
+    const merged = try patchCmd(&sb, &.{ "merge", first, "--delete-branch" });
+    try expectSuccess(merged);
+    try expectHas(merged.stdout, "Deleted branch fix on origin\n");
+
+    // git has no fix/two next to a fix, which a sync once saw.
+    try sb.git(&.{ "checkout", "-q", "-b", "fix/two" });
+    try addLine(&sb, "four\nfive\n", "Add five");
+    try sb.git(&.{ "push", "-q", "origin", "fix/two" });
+    const second = try createdPatch(try patchCmd(&sb, &.{"create"}));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try expectSuccess(try patchCmd(&sb, &.{ "merge", second }));
+}
+
+test "patch: branches in any script, and an issue it closes that is gone" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    _ = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "branch", "-q", "-m", "fix", "ümlaut" });
+    try sb.git(&.{ "branch", "-q", "größe", "main" });
+    try sb.git(&.{ "push", "-q", "origin", "größe", "ümlaut" });
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+    const id = try createdPatch(try patchCmd(&sb, &.{
+        "create",   "--base",
+        "größe",
+        "--closes", bug,
+    }));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    try addLine(&sb, "four\nfive\n", "Add five");
+    try sb.git(&.{ "push", "-q", "origin", "ümlaut" });
+    try expectHas((try gitIssue(&sb, &.{ "sync", "origin" })).stdout, " has a new revision ");
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try expectSuccess(try patchCmd(&sb, &.{ "checkout", id }));
+
+    const full = std.mem.trim(u8, (try sb.run(&.{
+        "git",
+        "for-each-ref",
+        "--format=%(refname:lstrip=2)",
+        try std.fmt.allocPrint(arena, "refs/issues/{s}*", .{bug}),
+    })).stdout, "\n");
+    try expectSuccess(try gitIssue(&sb, &.{ "purge", bug, "--yes" }));
+    try expectSuccess(try patchCmd(&sb, &.{ "update", id, "--no-closes", full[0..12] }));
+    const shown = (try patchCmd(&sb, &.{ "show", id })).stdout;
+    try testing.expect(std.mem.find(u8, shown, full[0..7]) == null);
+
+    try sb.git(&.{ "checkout", "-q", "main" });
+    const merged = try patchCmd(&sb, &.{ "merge", id, "--delete-branch" });
+    try expectSuccess(merged);
+    try expectHas(merged.stdout, "Deleted branch ümlaut\n");
+    try expectHas(merged.stdout, "Deleted branch ümlaut on origin\n");
+}
+
+test "a merge sends the objects git-lfs keeps of the code" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const hub = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "push", "-q", "origin", "main" });
+    try expectSuccess(try sb.run(&.{ "git", "lfs", "install", "--local" }));
+    try expectSuccess(try sb.run(&.{ "git", "lfs", "track", "*.bin" }));
+    try sb.write("big.bin", "many bytes\n");
+    try sb.git(&.{ "add", "." });
+    try sb.git(&.{ "commit", "-q", "-m", "Big" });
+    // Never pushed: the patch brings it.
+    const id = try createdPatch(try patchCmd(&sb, &.{ "create", "--title", "Big" }));
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try expectSuccess(try patchCmd(&sb, &.{ "merge", id }));
+    const url = try std.fmt.allocPrint(sb.arena(), "file://{s}", .{hub});
+    const other = try sb.clone("other", url);
+    for ([_][]const []const u8{
+        &.{ "git", "lfs", "install", "--local" },
+        &.{ "git", "fetch", "-q", "origin" },
+        &.{ "git", "checkout", "-q", "main" },
+    }) |argv| try expectSuccess(try sb.runIn(other, argv));
+    try expectSuccess(try sb.runIn(other, &.{ "grep", "-q", "many bytes", "big.bin" }));
+}
+
+/// The short ID `patch create` printed.
+fn createdPatch(out: Sandbox.Output) ![]const u8 {
+    try expectSuccess(out);
+    const prefix = "Created patch ";
+    try testing.expect(std.mem.startsWith(u8, out.stdout, prefix));
+    return out.stdout[prefix.len..][0..7];
+}
+
 /// A repository with `a.txt` on `main` and one more line of it on `fix`,
 /// which is checked out.
 fn withBranch(sb: *Sandbox) !void {
@@ -646,11 +742,8 @@ test "patch: propose, list, show, update, check out, close" {
     const made = try patchCmd(&sb, &.{
         "create", "--draft", "--closes", bug, "--reviewer", "bob@example.com",
     });
-    try expectSuccess(made);
-    const prefix = "Created patch ";
-    try testing.expect(std.mem.startsWith(u8, made.stdout, prefix));
-    const id = made.stdout[prefix.len..][0..7];
-    try testing.expectEqualStrings(": Add four\n", made.stdout[prefix.len + 7 ..]);
+    const id = try createdPatch(made);
+    try testing.expectEqualStrings(": Add four\n", made.stdout["Created patch ".len + 7 ..]);
     const twice = try patchCmd(&sb, &.{"create"});
     try testing.expectEqual(@as(u8, 1), twice.code);
     try expectHas(twice.stderr, "proposes 'fix' already");
@@ -729,6 +822,7 @@ test "patch: propose, list, show, update, check out, close" {
         .{ &.{"nope"}, "unknown patch subcommand 'nope'" },
         .{ &.{ "ready", "--draft" }, "--draft goes with create, ls and comment" },
         .{ &.{ "show", bug }, "that is an issue, not a patch" },
+        .{ &.{ "create", "--squash" }, "--squash goes with merge" },
         .{ &.{ "checkout", id, "--revision", "9" }, "no revision '9' (it has 3)" },
         .{ &.{ "create", "--base", "nope" }, "the branch to merge into is neither here" },
         .{ &.{ "create", "--head", "main" }, "has these commits already" },
