@@ -59,8 +59,10 @@ type PatchRevision struct {
 	Base OID
 	// The commit of the issue that recorded it first.
 	RecordedIn OID
-	Author     Person
-	At         time.Time
+	// Who recorded it, whoever synced first, and when: the commit says who
+	// wrote it.
+	Author Person
+	At     time.Time
 }
 
 // Review is a verdict on one revision of a patch.

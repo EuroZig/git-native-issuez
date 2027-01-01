@@ -261,6 +261,8 @@ With `show --json`, the issue also has:
 - `revisions` are in the order they were first recorded, `current` the
   `number` of the one proposed now, which needn't be the last. `commit` is
   the head proposed, `base` its merge base with the base branch then.
+  `author` and `date` say who recorded it and when, which is whoever
+  synced first: the commit itself says who wrote it.
 - `approved_by` are the approvals that count (on the current revision, not
   the author's), `changes_requested_by` the change requests that stand.
 - `merge`, in `patch show --json` only, is what merging it would do as far

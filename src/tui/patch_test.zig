@@ -18,11 +18,22 @@ const Files = []const [2][]const u8;
 
 /// A commit of the code with these files, at any depth.
 fn code(sim: *GitSim, a: Allocator, parents: []const Oid, message: []const u8, files: Files) !Oid {
+    return codeBy(sim, a, (try sim.identity(a)).author, parents, message, files);
+}
+
+fn codeBy(
+    sim: *GitSim,
+    a: Allocator,
+    author: object.Signature,
+    parents: []const Oid,
+    message: []const u8,
+    files: Files,
+) !Oid {
     const who = try sim.identity(a);
     const commit: object.Commit = .{
         .tree = try treeOf(sim, a, files, ""),
         .parents = parents,
-        .author = who.author,
+        .author = author,
         .committer = who.committer,
         .message = message,
     };
@@ -348,6 +359,36 @@ test "the diff: the cursor stays on its line when the patch changes" {
     try h.press(K.escape, .{});
     try testing.expect(h.app.state.diff.anchor == null);
     try testing.expectEqual(ui.View.diff, h.app.state.view);
+}
+
+test "a revision is its commit's author's, whoever recorded it" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const a = project.a;
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const bob = try project.person("Bob");
+    const first = h.snap().issues[h.snap().find(id).?].patch.?.latest().?;
+    const tip = try codeBy(&h.sim, a, bob, &.{first.head}, "Calm down\n", &.{
+        .{ "README.md", "# Demo\n" },
+        .{ "src/list.zig", "one\ntwo\nthree!\nfour\nfive\n" },
+    });
+    const patches = issuez.Patches(GitSim).init(h.app.store.repo(), null);
+    _ = try patches.update(a, id, .{ .commit = tip }, .{});
+    try h.app.store.reload();
+    const now = h.snap().issues[h.snap().find(id).?].patch.?.latest().?;
+    try testing.expect(!std.mem.eql(u8, "Bob", now.author.name));
+    h.app.state.openIssue(id);
+    try h.draw();
+    try testing.expect(h.shows("revision 2 of 2"));
+    try testing.expect(h.shows("by Bob"));
+
+    try h.press('D', .{});
+    try h.press('s', .{});
+    const options = h.app.state.modal.?.menu.options;
+    try testing.expect(std.mem.endsWith(u8, options[0].label, " by Bob"));
+    try testing.expect(!std.mem.endsWith(u8, options[1].label, " by Bob"));
+    try testing.expect(std.mem.find(u8, options[1].label, " by ") != null);
 }
 
 /// The comments of a patch and the drafts still kept here.

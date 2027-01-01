@@ -23,6 +23,7 @@ pub const Revision = struct {
     commit: []const u8,
     /// Its merge base with the base branch then.
     base: ?[]const u8 = null,
+    /// Who recorded it, whoever synced first: the commit says who wrote it.
     author: Person,
     date: []const u8,
 };

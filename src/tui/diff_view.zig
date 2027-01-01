@@ -84,10 +84,19 @@ pub const Data = struct {
     threads: []const issuez.code.PlacedThread = &.{},
     /// Instead of the diff, with `Ask.since`.
     range: ?diff_mod.RangeDiff = null,
+    /// Who wrote each revision's commit; null when it isn't here.
+    authors: []const ?[]const u8 = &.{},
 
     pub fn isDraft(d: *const Data, comment: Oid) bool {
         for (d.drafts) |x| if (x.eql(comment)) return true;
         return false;
+    }
+
+    /// Who wrote the revision `head`: whoever synced first recorded it,
+    /// which says nothing about it.
+    fn authorOf(d: *const Data, head: Oid) ?[]const u8 {
+        for (d.issue.patch.?.revisions, d.authors) |r, name| if (r.head.eql(head)) return name;
+        return null;
     }
 
     fn hasDraft(d: *const Data, t: model.Thread) bool {
@@ -1414,9 +1423,11 @@ fn openRevisions(s: *AppState) void {
         const here = d.ask.since == null and shown != null and shown.?.eql(r.head);
         if (here) selected = @intCast(options.items.len);
         const hex = r.head.hex();
+        const by = if (d.data) |*x| x.authorOf(r.head) else null;
         options.append(a, .{
-            .label = std.fmt.allocPrint(a, "revision {d}{s}  {s} by {s}", .{
-                n + 1, if (now) ", the current one" else "", hex.short(), r.author.name,
+            .label = std.fmt.allocPrint(a, "revision {d}{s}  {s}{s}{s}", .{
+                n + 1,                          if (now) ", the current one" else "", hex.short(),
+                if (by != null) " by " else "", by orelse "",
             }) catch "",
             .value = std.fmt.allocPrint(a, "r{f}", .{r.head}) catch "",
             .current = here,

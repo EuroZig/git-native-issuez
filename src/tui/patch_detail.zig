@@ -30,6 +30,9 @@ pub const Info = struct {
     merge: ?issuez.patch_merge.Preview = null,
     /// Comments not submitted yet.
     drafts: usize = 0,
+    /// Who wrote the commit of the current revision; null when it isn't
+    /// here. Whoever synced first recorded it, which says nothing about it.
+    author: ?[]const u8 = null,
     /// Why the rest couldn't be read.
     problem: []const u8 = "",
 
@@ -72,9 +75,8 @@ pub fn drawSection(c: *Canvas, i: u32) Allocator.Error!void {
             const hex = now.head.hex();
             l.word(f.fmt("revision {d} of {d}", .{ p.current.? + 1, p.revisions.len }), .{});
             l.word(f.fmt("{s}", .{hex.short()}), .{ .fg = palette.id });
-            l.word(f.fmt("by {s} {s}", .{
-                now.author.name, ui.ago(f, now.author.time),
-            }), .{ .fg = palette.muted });
+            if (info.author) |name| l.word(f.fmt("by {s}", .{name}), .{ .fg = palette.muted });
+            l.word(ui.ago(f, now.author.time), .{ .fg = palette.muted });
         } else l.word("no commits recorded", .{ .fg = palette.muted });
     }
     for (p.standing) |r| {

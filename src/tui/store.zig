@@ -696,7 +696,13 @@ pub fn Store(comptime B: type) type {
             return self.snap.remote.name;
         }
 
-        /// What the snapshot doesn't have of an open patch, into `out`.
+        fn commitAuthor(self: *Self, a: Allocator, commit: Oid) !?[]const u8 {
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const c = (try patches.commitAt(a, commit)) orelse return null;
+            return c.author.name;
+        }
+
+        /// What the snapshot doesn't have of a patch, into `out`.
         pub fn readPatch(
             self: *Self,
             a: Allocator,
@@ -705,6 +711,9 @@ pub fn Store(comptime B: type) type {
             out: *patch_detail.Info,
         ) !void {
             const i = self.snap.find(id) orelse return error.IssueDisappeared;
+            if (self.snap.issues[i].patch) |p| if (p.latest()) |now| {
+                out.author = try self.commitAuthor(a, now.head);
+            };
             if (self.snap.isDone(i)) return;
             out.drafts = (try issuez.Drafts(B).init(self.repo()).list(a, id)).len;
             const pm = issuez.PatchMerge(B).init(self.repo(), self.patchRemote());
@@ -880,6 +889,9 @@ pub fn Store(comptime B: type) type {
                 .drafts_ref = drafts_ref,
                 .revision = revision,
             };
+            const authors = try a.alloc(?[]const u8, p.revisions.len);
+            for (p.revisions, authors) |r, *name| name.* = try self.commitAuthor(a, r.head);
+            out.authors = authors;
             const ps = issuez.Patches(B).init(self.repo(), self.patchRemote());
             if (try ps.commitAt(a, revision.head) == null) return error.NoSuchCommit;
             if (ask.since) |s| {

@@ -1113,6 +1113,7 @@ typedef struct issuez_patch_revision {
     /* its merge base with the base branch then: what a diff of it starts from; zero when unknown */
     issuez_oid base;
     issuez_oid recorded_in; /* the issue commit that recorded it first */
+    /* who recorded it, whoever synced first: the commit says who wrote it */
     const issuez_person *author;
     issuez_time at;
 } issuez_patch_revision;

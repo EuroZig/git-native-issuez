@@ -1275,6 +1275,7 @@ pub const PatchRevision = extern struct {
     base: Oid,
     /// the issue commit that recorded it first
     recorded_in: Oid,
+    /// who recorded it, whoever synced first: the commit says who wrote it
     author: ?*const Person,
     at: Time,
 
