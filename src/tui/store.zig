@@ -121,9 +121,11 @@ pub const RemoteState = struct {
     }
 };
 
-/// What a patch is made of, besides the branch checked out.
 pub const NewPatch = struct {
     title: []const u8,
+    /// The branch it comes from, or a commit: another may be checked out
+    /// by the time it has a title.
+    head: []const u8,
     /// Its commit's text below the subject.
     body: []const u8,
     base: []const u8,
@@ -786,7 +788,7 @@ pub fn Store(comptime B: type) type {
         pub const Proposed = union(enum) {
             /// The open patch of this branch into that base.
             known: Id,
-            new: struct { title: []const u8, body: []const u8, base: []const u8, head: []const u8 },
+            new: NewPatch,
         };
 
         /// What proposing the branch checked out would make. In the scratch
@@ -806,7 +808,7 @@ pub fn Store(comptime B: type) type {
                 .title = if (says) |x| x.title else "",
                 .body = if (says) |x| x.body else "",
                 .base = base,
-                .head = p.head orelse "these commits",
+                .head = p.head orelse try p.revision.head.hexAlloc(a),
             } };
         }
 
@@ -816,7 +818,7 @@ pub fn Store(comptime B: type) type {
             const made = try self.repo().create(a, .{
                 .title = new.title,
                 .body = new.body,
-                .patch = (try patches.propose(a, new.base, null)).spec(),
+                .patch = (try patches.propose(a, new.base, new.head)).spec(),
             }, .{});
             const id: Id = .of(made.id);
             self.reloadAfterWrite();

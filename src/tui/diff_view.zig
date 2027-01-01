@@ -89,6 +89,11 @@ pub const Data = struct {
         for (d.drafts) |x| if (x.eql(comment)) return true;
         return false;
     }
+
+    fn hasDraft(d: *const Data, t: model.Thread) bool {
+        for (t.replies) |r| if (d.isDraft(d.issue.comments[r].oid)) return true;
+        return d.isDraft(d.issue.comments[t.root].oid);
+    }
 };
 
 pub const Row = union(enum) {
@@ -97,6 +102,9 @@ pub const Row = union(enum) {
     note: struct { file: u32, text: []const u8 },
     hunk: struct { file: u32, hunk: u32 },
     line: struct { file: u32, hunk: u32, line: u32 },
+    /// Before drafts that are on no file: submitted with the rest, so
+    /// seen here too.
+    whole,
     /// Threads that are on no line shown, after the files.
     elsewhere,
     /// A comment's first line: who, when, where.
@@ -271,7 +279,7 @@ pub const State = struct {
     fn keepPlace(d: *State) void {
         const data = &(d.data orelse return);
         d.place = switch (d.current() orelse return) {
-            .gap, .note, .text, .elsewhere => .top,
+            .gap, .note, .text, .whole, .elsewhere => .top,
             .file => |f| .{ .file = data.diff.files[f].path() },
             .hunk => |h| lineAt(data, h.file, h.hunk, 0),
             .line => |l| lineAt(data, l.file, l.hunk, l.line),
@@ -612,6 +620,13 @@ fn build(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
             if (p.diff.len > 0) try b.add(.gap);
         }
     } else {
+        var whole = false;
+        for (data.threads, 0..) |t, i| {
+            if (t.place != null or !data.hasDraft(t.thread)) continue;
+            if (!whole) try b.add(.whole);
+            whole = true;
+            try b.thread(null, @intCast(i));
+        }
         for (0..data.diff.files.len) |n| try b.file(@intCast(n));
         // Counted from the places, whether folded or not.
         var rest = false;
@@ -888,9 +903,13 @@ fn drawRow(
             const line = data.diff.files[x.file].hunks[x.hunk].lines[x.line];
             drawLine(f, row, line, digits, d.shift, bg);
         },
-        .elsewhere => {
+        .whole, .elsewhere => {
             row.fill(.{ .style = .{ .bg = bg } });
-            _ = ui.text(row, 1, 0, "On files this revision doesn't change", .{
+            const text = if (rows.list[n] == .whole)
+                "On the whole patch"
+            else
+                "On files this revision doesn't change";
+            _ = ui.text(row, 1, 0, text, .{
                 .fg = palette.accent,
                 .bg = bg,
                 .bold = true,
@@ -1399,7 +1418,7 @@ fn openRevisions(s: *AppState) void {
             .label = std.fmt.allocPrint(a, "revision {d}{s}  {s} by {s}", .{
                 n + 1, if (now) ", the current one" else "", hex.short(), r.author.name,
             }) catch "",
-            .value = std.fmt.allocPrint(a, "r{d}", .{n}) catch "",
+            .value = std.fmt.allocPrint(a, "r{f}", .{r.head}) catch "",
             .current = here,
         }) catch return s.fail("out of memory", .{});
     }
@@ -1407,7 +1426,7 @@ fn openRevisions(s: *AppState) void {
         if (p.current == i) continue;
         options.append(a, .{
             .label = std.fmt.allocPrint(a, "what changed since revision {d}", .{i + 1}) catch "",
-            .value = std.fmt.allocPrint(a, "s{d}", .{i}) catch "",
+            .value = std.fmt.allocPrint(a, "s{f}", .{r.head}) catch "",
             .current = d.ask.since != null and d.ask.since.?.eql(r.head),
         }) catch return s.fail("out of memory", .{});
     }
@@ -1424,8 +1443,11 @@ pub fn chooseRevision(s: *AppState, value: []const u8) void {
     const d = &s.diff;
     const issue = &s.snap.issues[s.snap.find(d.id.slice()) orelse return];
     const p = &(issue.patch orelse return);
-    const n = std.fmt.parseInt(usize, value[1..], 10) catch return;
-    if (n >= p.revisions.len) return;
+    // By its commit: a sync may have put another one before it meanwhile.
+    const n = for (p.revisions, 0..) |r, i| {
+        const hex = r.head.hex();
+        if (std.mem.eql(u8, hex.slice(), value[1..])) break i;
+    } else return;
     const head = p.revisions[n].head;
     d.show(if (value[0] == 's')
         .{ .since = head }

@@ -510,6 +510,71 @@ test "a thread is settled and opened again, in the diff and the patch" {
     try testing.expect(h.shows("approved #"));
 }
 
+test "a deleted comment says so above its answers, and goes without any" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const bob = try project.person("Bob");
+    const asked = try project.ask(id, bob, "src/list.zig", 3, "A leaked secret");
+    const alone = try project.ask(id, bob, "src/list.zig", 5, "A slip");
+    const repo = h.app.store.repo();
+    _ = try repo.update(project.a, id, .{ .edit = .{
+        .comment = "You are right.",
+        .about = .{ .reply_to = asked },
+    } }, .{});
+    for ([_]Oid{ asked, alone }) |c|
+        _ = try repo.update(project.a, id, .{
+            .comment_event = .{ .target = c, .event = .delete },
+        }, .{});
+    try h.app.store.reload();
+    for ([_]bool{ true, false }) |in_diff| {
+        if (in_diff) h.app.state.openDiff(id, null) else h.app.state.openIssue(id);
+        try h.draw();
+        if (!in_diff) try h.press('G', .{});
+        try testing.expect(h.shows("(deleted)"));
+        try testing.expect(h.shows("You are right."));
+        try testing.expect(!h.shows("A leaked secret"));
+        try testing.expect(!h.shows("A slip"));
+        if (in_diff) try testing.expect(h.shows("1 open thread"));
+    }
+}
+
+test "a draft on no file is seen before it is submitted" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const drafts = issuez.Drafts(GitSim).init(h.app.store.repo());
+    _ = try drafts.add(project.a, id, .{ .text = "From an agent" });
+    h.app.state.openDiff(id, null);
+    try h.draw();
+    try testing.expect(h.shows("On the whole patch"));
+    try testing.expect(h.shows("From an agent"));
+    try testing.expect(h.shows("not submitted"));
+}
+
+test "merged by hand in a repository without a remote: the merge closes it" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    const tip = (try h.sim.resolveRef("refs/heads/fast")).?;
+    try setBranch(&h.sim, project.a, "main", tip);
+    h.app.state.openIssue(id);
+    try h.draw();
+    try h.press('M', .{});
+    try testing.expect(h.shows("Merge #"));
+    try h.press(K.enter, .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.snap().isDone(h.snap().find(id).?));
+    // Opened again, it has nothing new to merge.
+    try h.press('x', .{});
+    try h.draw();
+    try h.press('M', .{});
+    try testing.expect(h.shows("since it was merged: U brings new ones"));
+}
+
 test "a patch is merged from its view, and what is in the way is said" {
     const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{
         .{ .name = "me", .config = &.{.{ .key = "remote.origin.url", .value = "sim:hub" }} },
@@ -648,7 +713,13 @@ test "the branch checked out becomes a patch, once" {
     try testing.expect(h.shows("Propose main into stable"));
     try testing.expect(h.shows("Faster ls"));
     try h.typeText("!");
+    // Another branch now, but this one was named.
+    const were = h.sim.world.clones;
+    var clones = [1]GitSim.World.Clone{were[0]};
+    clones[0].head = "refs/heads/stable";
+    h.sim.world.clones = &clones;
     try h.press(K.enter, .{});
+    h.sim.world.clones = were;
     try testing.expectEqual(ui.View.detail, h.app.state.view);
     try testing.expect(h.shows("Faster ls!"));
     try testing.expect(h.shows("It read everything."));

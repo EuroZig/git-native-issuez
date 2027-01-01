@@ -739,8 +739,12 @@ pub fn openThread(s: *AppState, issue: *const issuez.engine.Issue, at: u32) void
     } });
 }
 
-/// `new` with its title to be changed, from the branch `head`.
-pub fn newPatch(s: *AppState, new: store.NewPatch, head: []const u8) void {
+/// `new` with its title to be changed.
+pub fn newPatch(s: *AppState, new: store.NewPatch) void {
+    const commit = new.head.len >= 40 and for (new.head) |c| {
+        if (!std.ascii.isHex(c)) break false;
+    } else true;
+    const head = if (commit) new.head[0..7] else new.head;
     openPrompt(
         s,
         s.fmtInput("Propose {s} into {s}", .{ head, new.base }),
@@ -751,7 +755,12 @@ pub fn newPatch(s: *AppState, new: store.NewPatch, head: []const u8) void {
     );
     // In the dialog's arena, now that it is open.
     const kept = &s.modal.?.prompt.purpose.new_patch;
-    kept.* = .{ .title = "", .body = dupe(s, new.body), .base = dupe(s, new.base) };
+    kept.* = .{
+        .title = "",
+        .head = dupe(s, new.head),
+        .body = dupe(s, new.body),
+        .base = dupe(s, new.base),
+    };
 }
 
 /// How to merge the patch, unless it can't be.
@@ -1689,7 +1698,9 @@ fn promptSubmit(s: *AppState, p: *Prompt) Action {
         },
         .new_patch => |new| {
             if (t.len == 0) return s.failed("a patch needs a title", .{});
-            return .{ .create_patch = .{ .title = t, .body = new.body, .base = new.base } };
+            var named = new;
+            named.title = t;
+            return .{ .create_patch = named };
         },
         .stage_ms_due => |id| {
             const d: ?Date = if (t.len == 0) null else dateOrFail(s, t) orelse return .none;
@@ -2856,7 +2867,7 @@ const help_lines = [_]HelpLine{
     helpBinding("R", "review: approve, request changes or comment, with the"),
     helpBinding("", "comments you made in the diff"),
     helpBinding("T", "ready for review / a draft"),
-    helpBinding("M", "merge it onto the remote's base; your work tree stays"),
+    helpBinding("M", "merge it, without checking anything out"),
     helpBinding("U", "record the branch's new commits as a revision"),
     helpBinding("B", "check its branch out"),
     helpBinding("i", "reviewers"),

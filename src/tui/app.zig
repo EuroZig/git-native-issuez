@@ -458,11 +458,7 @@ pub fn App(comptime B: type) type {
                         s.openIssue(id.slice());
                         s.info("your branch is this patch already: U records its new commits", .{});
                     },
-                    .new => |p| modal.newPatch(s, .{
-                        .title = p.title,
-                        .body = p.body,
-                        .base = p.base,
-                    }, p.head),
+                    .new => |p| modal.newPatch(s, p),
                 },
                 .create_patch => |p| {
                     const id = st.createPatch(p) catch |e| return self.failed(e);
