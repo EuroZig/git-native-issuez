@@ -3,7 +3,7 @@ url github:EuroZig/git-native-issuez
 host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
-cursor 1798791571
+cursor 1798846643
 lastrun 1798804287
 listed 1798804287
 full 1798804287
@@ -1075,6 +1075,14 @@ issue 087faffd-c54d-4af8-8610-95e3f9fd86e0 123 7415873738
  rtotal 0
  hubreact e3b0c44298fc1c149afbf4c8996fb924
  seen 1798763725 0
+issue 2b41524d-9f93-415d-85bd-a1fd61601054 125 7439220909
+ title e2e833b739dbe8ecd2a2dbcfd6772730
+ body bab1ce4fafb12751bb076ee96697221e
+ state open
+ labels
+ assignees
+ header bc497212d5ced81d537a9e4f2d2eee6a
+ seen 1798846643 0
 img 23f5efec-ae63-4a37-b60e-79136b1cbe37 https://github.com/user-attachments/assets/128c5657-f9fb-4f03-9b93-51b736f3c067
 img 832d885f-a7a1-49ba-abbb-84cd73b6b8a0 https://github.com/user-attachments/assets/ea5d8783-c491-48a4-a733-92957174c24d
 person brodo julian.dax@posteo.de
