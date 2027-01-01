@@ -4,8 +4,9 @@
 # libissuez for every target, signs them for mise (packslip) and publishes
 # the GitHub release with the CHANGELOG.md entry as its notes. After that it
 # installs the release with mise, updates the Homebrew tap, the Nix flake,
-# the Go module and the Codeberg copy, and points this repository's issuez
-# workflow at it. See CONTRIBUTING.md, "Releasing".
+# the AUR package (off for now), the Go module and the Codeberg copy, and
+# points this repository's issuez workflow at it. See CONTRIBUTING.md,
+# "Releasing".
 
 name: release
 
@@ -420,6 +421,83 @@ jobs:
           fi
           git tag -f "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+  # Points the AUR package (git-native-issuez-bin) at the new release, after
+  # it builds, installs and works on Arch Linux. Off, and so skipped, until
+  # the repository variable AUR_PUBLISH is `true`: the package needs an AUR
+  # account first (CONTRIBUTING.md, "Releasing"). That account's key opens
+  # all its packages, so it is in the release environment, which only v*
+  # tags reach. The first push creates the package. A rerun, or an older
+  # release's, finds the package with these archives or past them and pushes
+  # nothing.
+  aur:
+    needs: [check, release]
+    if: ${{ vars.AUR_PUBLISH == 'true' && !contains(needs.check.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Clone the package
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          key="$RUNNER_TEMP/aur-key"
+          (umask 077 && printf '%s\n' "$AUR_SSH_KEY" > "$key")
+          # The AUR's published host key
+          # (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4).
+          known="$RUNNER_TEMP/known_hosts"
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$known"
+          ssh="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$known"
+          GIT_SSH_COMMAND="$ssh" git clone ssh://aur@aur.archlinux.org/git-native-issuez-bin.git package
+          git -C package config core.sshCommand "$ssh"
+
+      # The same version again only if its archives changed: a rerun of the
+      # whole workflow replaces them, and the old checksums then fail.
+      - name: Compare with the release
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$RUNNER_TEMP"
+          # Nothing before the first push.
+          packaged=
+          if [ -f package/PKGBUILD ]; then
+            packaged=$(sed -n 's/^pkgver=//p' package/PKGBUILD)
+          fi
+          newest=$(printf '%s\n%s\n' "$packaged" "$VERSION" | sort -V | tail -1)
+          update=true
+          if [ "$newest" != "$VERSION" ]; then
+            update=false
+          elif [ "$packaged" = "$VERSION" ]; then
+            update=false
+            for arch in x86_64 aarch64; do
+              sum=$(awk -v f="git-native-issuez-$VERSION-full-$arch-linux.tar.gz" '$2 == f { print $1 }' "$RUNNER_TEMP/SHA256SUMS")
+              grep -qF "sha256sums_$arch=('$sum')" package/PKGBUILD || update=true
+            done
+          fi
+          echo "The package is at ${packaged:-no version}; update: $update"
+          echo "update=$update" >> "$GITHUB_OUTPUT"
+
+      - name: Write and test the package
+        if: steps.compare.outputs.update == 'true'
+        run: sh source/tools/aur-package.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" package
+
+      # The AUR takes pushes to master only.
+      - name: Commit and push
+        if: steps.compare.outputs.update == 'true'
+        working-directory: package
+        run: |
+          git add PKGBUILD .SRCINFO
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+            commit -m "git-native-issuez $VERSION"
+          git push origin HEAD:refs/heads/master
 
   # Points this repository's issuez workflow, and the docs' copies of it,
   # at the release once it is out (tools/pin-workflow.sh): before, its runs

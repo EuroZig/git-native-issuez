@@ -134,6 +134,7 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    `NIX_DEPLOY_KEY`; it checks both flavors and tags the flake `vX.Y.Z`)
    and `EuroZig/git-native-issuez-go`, the Go module with the archives
    (`tools/go-module.sh`, deploy key in the secret `GO_MODULE_DEPLOY_KEY`).
+   The `aur` job updates the AUR package once it is switched on (below).
    It also copies the minimal builds and `SHA256SUMS` to the releases of
    codeberg.org/EuroZig/issuez-sync (`git-native-issuez-vX.Y.Z`, binaries
    only), where issuez-sync installs from when GitHub is down
@@ -151,10 +152,10 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    If a job fails after the gate, rerun the failed jobs: `release` takes
    up a release that is already there (it replaces the archives and
    publishes a draft) and keeps a `bindings/go/vX.Y.Z` tag that is already
-   at the tagged commit. If only `go-module`, `homebrew` or `nix` fails, the
-   release is out and rerunning that job is enough. `go-module` also works
-   on an empty `EuroZig/git-native-issuez-go`, so the first release
-   creates its `main`.
+   at the tagged commit. If only `go-module`, `homebrew`, `nix` or `aur`
+   fails, the release is out and rerunning that job is enough. `go-module`
+   also works on an empty `EuroZig/git-native-issuez-go`, so the first
+   release creates its `main`.
 3. Once the release is out, its `pin` job points `version` in
    `.github/workflows/issuez.yml` (this repository's own issues, mirrored
    by issuez-sync) at it, with the copies in `docs/mirror.md` and the
@@ -167,6 +168,34 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    script and push by hand. When issuez-sync has a newer release, move
    its tag (`EuroZig/issuez-sync@vX.Y.Z`) by hand, in the workflow and
    both copies.
+
+The AUR package, `git-native-issuez-bin` (the full flavor, for Arch
+Linux), isn't published yet: that takes an AUR account. Until then the
+`aur` job is skipped. To switch it on:
+
+1. Make a key for it alone, without a passphrase
+   (`ssh-keygen -t ed25519 -N '' -f aur-key`), and add `aur-key.pub` to the
+   AUR account. It opens every package of that account, so the secret goes
+   into the `release` environment, which only `v*` tags reach:
+   `gh secret set AUR_SSH_KEY --env release < aur-key`.
+2. `gh variable set AUR_PUBLISH --body true`. The next release creates the
+   package.
+3. To publish a release that is out already, push it by hand, with that key
+   (`tools/aur-package.sh` needs docker):
+
+   ```sh
+   export GIT_SSH_COMMAND='ssh -i /path/to/aur-key -o IdentitiesOnly=yes'
+   git clone ssh://aur@aur.archlinux.org/git-native-issuez-bin.git /tmp/aur
+   gh release download vX.Y.Z -p SHA256SUMS -D /tmp
+   sh tools/aur-package.sh X.Y.Z /tmp/SHA256SUMS /tmp/aur
+   git -C /tmp/aur add PKGBUILD .SRCINFO
+   git -C /tmp/aur commit -m "git-native-issuez X.Y.Z"
+   git -C /tmp/aur push origin HEAD:refs/heads/master
+   ```
+
+4. Once the package is there, add it to the install instructions in
+   `README.md` and `site/content/docs/installation.smd`, and take this list
+   out.
 
 `zig build release` cross-compiles both flavors for every platform and
 writes the archives and their `SHA256SUMS` to `zig-out/release/`; run it
