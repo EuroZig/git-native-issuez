@@ -110,6 +110,13 @@ git issue keeps to these rules; a plain `git push` to the branch doesn't
 ask. A patch merged that way is closed as merged by the next sync that finds
 its commits in the branch.
 
+# [In the terminal UI]($heading.id('in-the-terminal-ui'))
+
+`git issue tui` has a tab of the patches, `p`, with everything above: a diff
+with the threads under their lines, comments on selected lines, the review
+and the merge. Its keys are in
+[the terminal UI's guide]($link.page('docs/guides/tui').ref('patches')).
+
 # [In an editor]($heading.id('in-an-editor'))
 
 `git issue patch comments --at worktree --json` has every thread with the

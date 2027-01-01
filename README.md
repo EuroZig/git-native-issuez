@@ -180,8 +180,9 @@ tree of sub-issues), a kanban board by workflow state and a detail view
 where every field is edited in place. `M` lists the open milestones with
 their progress to filter by, `?` shows the keys; the mouse works
 everywhere. The list is sortable and filterable
-(`label:ui @ada p:high is:blocked -label:wontfix`). It updates live when
-the CLI, another TUI or an agent writes.
+(`label:ui @ada p:high is:blocked -label:wontfix`). Patches have a tab, with
+their diffs, reviews and merges. It updates live when the CLI, another TUI or
+an agent writes.
 
 Descriptions and comments are rendered as Markdown: headings, emphasis,
 code, lists, quotes, tables and links (clickable where the terminal
