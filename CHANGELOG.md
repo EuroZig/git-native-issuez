@@ -68,6 +68,7 @@ versions may change the library API; the on-disk format only ever grows (see
   your verdict. In a patch's view `M` merges it in the background, onto
   the remote's base and with the strategy you pick, `U` records the
   branch's new commits, `B` checks it out and `i` asks reviewers.
+  `F` has the `[patches]` settings.
 - Filters (`/` in the terminal UI, the views of `.gitissuez`, `filter.zig`)
   leave patches out unless a term asks for them: `is:patch`, `is:draft`,
   `is:merged`, or `review:ada`, those that wait for Ada's review (#73).

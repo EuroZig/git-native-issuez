@@ -599,3 +599,30 @@ test "a patch gets its branch's new commits and its reviewers" {
     try h.press('i', .{});
     try testing.expect(h.shows("only patches (p) have reviewers"));
 }
+
+test "what a merge takes is a setting of the repository" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    h.app.state.openIssue(id);
+    try h.draw();
+    try testing.expect(h.shows("✓ can be merged"));
+    try h.press('F', .{});
+    h.app.state.modal.?.mirror_setup.select(.{ .patch_setting = .required_approvals });
+    try h.press(K.enter, .{});
+    try h.press('u', .{ .ctrl = true });
+    try h.typeText("many");
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("Approvals: not one it takes"));
+    try h.press(K.enter, .{});
+    try h.press('u', .{ .ctrl = true });
+    try h.typeText("1");
+    try h.press(K.enter, .{});
+    try testing.expectEqualStrings(
+        "[patches]\n\trequiredApprovals = 1\n",
+        h.sim.readFile(".gitissuez").?,
+    );
+    try h.press(K.escape, .{});
+    try testing.expect(h.shows("⊘ not to be merged: it has 0 of 1 approvals"));
+}

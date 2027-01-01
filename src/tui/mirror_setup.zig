@@ -1,8 +1,8 @@
 //! F: the forges this repository's issues are mirrored to, and how
 //! (`.gitissuez`: its `[mirror]`s and `[mirrors]` settings), the people
-//! behind the forges' logins (`[person]`), the `[issue]` settings and the
-//! views (`[view]`) everyone shares, with the user's own to share; then
-//! this clone's own: whether it sends to the forge
+//! behind the forges' logins (`[person]`), the `[issue]` and `[patches]`
+//! settings and the views (`[view]`) everyone shares, with the user's own
+//! to share; then this clone's own: whether it sends to the forge
 //! as you (`issue.<remote>.send`). Adding a
 //! forge takes a URL as it is pasted, proposes a name and trusts it in
 //! this clone; the rest is one key each. Everything is written with
@@ -56,6 +56,7 @@ pub const Op = union(enum) {
     /// The view of this name out of `.gitissuez`; the user's own stays.
     view_remove: []const u8,
     issue_set: struct { setting: rc.IssueSetting, value: []const u8 },
+    patch_set: struct { setting: rc.PatchSetting, value: []const u8 },
     /// `issue.<remote>.send`: true, false, or unset (null).
     send: struct { remote: []const u8, value: ?bool },
 };
@@ -86,6 +87,7 @@ pub const Purpose = union(enum) {
     /// The person's logins on the mirror.
     person_logins: struct { person: []const u8, mirror: []const u8 },
     issue_setting: rc.IssueSetting,
+    patch_setting: rc.PatchSetting,
     /// Sending as you, for the remote of this name.
     send: []const u8,
 };
@@ -107,6 +109,7 @@ pub const MirrorSetup = struct {
         add_people,
         add_person,
         issue_setting: IssueSetting,
+        patch_setting: PatchSetting,
         view: View,
         send: Send,
     };
@@ -140,6 +143,9 @@ pub const MirrorSetup = struct {
         /// This clone's git config's, when it says otherwise.
         overridden: ?[]const u8 = null,
     };
+
+    /// With its value; "" for none.
+    pub const PatchSetting = struct { setting: rc.PatchSetting, value: []const u8 };
 
     pub const Mirror = struct {
         name: []const u8,
@@ -190,6 +196,7 @@ pub const MirrorSetup = struct {
         setting: rc.Setting,
         person: []const u8,
         issue_setting: rc.IssueSetting,
+        patch_setting: rc.PatchSetting,
         /// By its slot too: two of the user's can have one name.
         view: struct { name: []const u8, slot: ?u8 },
         send,
@@ -207,6 +214,9 @@ pub const MirrorSetup = struct {
                 p.selected = @intCast(n);
             },
             .issue_setting => |x| if (what == .issue_setting and x.setting == what.issue_setting) {
+                p.selected = @intCast(n);
+            },
+            .patch_setting => |x| if (what == .patch_setting and x.setting == what.patch_setting) {
                 p.selected = @intCast(n);
             },
             .view => |v| if (what == .view and v.slot == what.view.slot and
@@ -375,6 +385,13 @@ pub fn open(s: *AppState, p: *MirrorSetup) Action {
             const value = if (x.value.len > 0) x.value else x.setting.default();
             modal.openPrompt(s, issueLabel(x.setting), hint, value, purpose, true);
         },
+        .patch_setting => |x| {
+            const hint = s.fmtInput("{s}; empty: {s}", .{
+                patchExplain(x.setting), patchDefault(x.setting),
+            });
+            const purpose: modal.Purpose = .{ .mirror = .{ .patch_setting = x.setting } };
+            modal.openPrompt(s, patchLabel(x.setting), hint, x.value, purpose, true);
+        },
         .heading, .empty => {},
     }
     return .none;
@@ -500,6 +517,27 @@ fn openPersonActions(s: *AppState, p: *const MirrorSetup, x: MirrorSetup.Person)
         .options = options.items,
         .purpose = .{ .mirror = .{ .person_actions = a.dupe(u8, key_name) catch "" } },
     } });
+}
+
+pub fn patchLabel(st: rc.PatchSetting) []const u8 {
+    return switch (st) {
+        .required_approvals => "Approvals",
+        .default_base => "Base branch",
+    };
+}
+
+fn patchExplain(st: rc.PatchSetting) []const u8 {
+    return switch (st) {
+        .required_approvals => "how many a merge takes, unless it is forced",
+        .default_base => "where new patches go",
+    };
+}
+
+fn patchDefault(st: rc.PatchSetting) []const u8 {
+    return switch (st) {
+        .required_approvals => "0, none",
+        .default_base => "the remote's default branch",
+    };
 }
 
 pub fn issueLabel(st: rc.IssueSetting) []const u8 {
@@ -704,6 +742,9 @@ pub fn promptSubmit(s: *AppState, purpose: Purpose, t: []const u8) Action {
         .issue_setting => |st| return .{ .mirror_setup = .{
             .issue_set = .{ .setting = st, .value = t },
         } },
+        .patch_setting => |st| return .{ .mirror_setup = .{
+            .patch_set = .{ .setting = st, .value = t },
+        } },
         .pick, .forge, .actions, .person_actions, .send => return .none,
     }
 }
@@ -831,7 +872,7 @@ pub fn menuSubmit(s: *AppState, purpose: Purpose, o: modal.Menu.Option) Action {
             return .{ .mirror_setup = .{ .send = .{ .remote = remote, .value = value } } };
         },
         .input, .name, .url, .alias, .person_new, .person_name, .person_email => return .none,
-        .person_logins, .issue_setting => return .none,
+        .person_logins, .issue_setting, .patch_setting => return .none,
     }
 }
 
@@ -961,6 +1002,20 @@ pub fn draw(f: ui.Frame, win: ui.Window, p: *MirrorSetup) Allocator.Error!void {
                 } else if (sel) {
                     cells.x += 3;
                     cells.text(issueExplain(x.setting), .{ .fg = palette.muted, .bg = rbg });
+                }
+            },
+            .patch_setting => |x| {
+                _ = ui.text(row, 3, 0, patchLabel(x.setting), .{ .bg = rbg, .bold = sel });
+                var cells: ui.Line = .{ .f = f, .win = row, .x = 21 };
+                const default = std.mem.eql(u8, x.value, x.setting.default());
+                cells.text(if (default) patchDefault(x.setting) else x.value, .{
+                    .fg = if (default) palette.medium else .default,
+                    .bg = rbg,
+                    .bold = !default,
+                });
+                if (sel) {
+                    cells.x += 3;
+                    cells.text(patchExplain(x.setting), .{ .fg = palette.muted, .bg = rbg });
                 }
             },
             .view => |v| {

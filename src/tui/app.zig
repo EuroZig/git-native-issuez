@@ -1537,6 +1537,7 @@ pub fn App(comptime B: type) type {
                 .view_share => |slot| self.viewShare(slot),
                 .view_remove => |name| self.viewRemove(name),
                 .issue_set => |x| self.issueSet(x.setting, x.value),
+                .patch_set => |x| self.patchSet(x.setting, x.value),
             }
         }
 
@@ -1550,7 +1551,7 @@ pub fn App(comptime B: type) type {
                 .mirror => |n| .{ .mirror = s.fmtInput("{s}", .{n}) },
                 .person => |n| .{ .person = s.fmtInput("{s}", .{n}) },
                 .view => |v| .{ .view = .{ .name = s.fmtInput("{s}", .{v.name}), .slot = v.slot } },
-                .setting, .issue_setting, .send => f,
+                .setting, .issue_setting, .patch_setting, .send => f,
             } else null;
             s.closeModal();
             const a = s.modalArena();
@@ -1642,6 +1643,11 @@ pub fn App(comptime B: type) type {
                         null,
                 } }) catch {};
             }
+            rows.append(a, .{ .heading = "Patches  [patches]" }) catch {};
+            for (std.enums.values(rc.PatchSetting)) |setting| rows.append(a, .{ .patch_setting = .{
+                .setting = setting,
+                .value = setting.current(a, cfg.patches) catch "",
+            } }) catch {};
             self.viewRows(a, cfg.views, &rows);
             if (st.snap.remote.name) |remote| {
                 const head = std.fmt.allocPrint(a, "This clone  git config issue.{s}.send", .{
@@ -2078,6 +2084,20 @@ pub fn App(comptime B: type) type {
                 mirror_setup.issueLabel(setting),
                 if (edit == .set) value else "the default",
             });
+        }
+
+        fn patchSet(self: *Self, setting: rc.PatchSetting, value_in: []const u8) void {
+            const s = &self.state;
+            const value = s.fmtInput("{s}", .{value_in});
+            const label = mirror_setup.patchLabel(setting);
+            const edit = rc.patchSettingEdit(setting, value) catch {
+                self.openMirrorSetup(.{ .patch_setting = setting });
+                return s.fail("{s}: not one it takes", .{label});
+            };
+            if (!self.editRepoConfig(s.input_arena.allocator(), &.{edit})) return;
+            self.loadTeamViews();
+            self.openMirrorSetup(.{ .patch_setting = setting });
+            s.info("{s}: {s}", .{ label, if (edit == .set) value else "the default" });
         }
 
         /// "5m ago", "3h ago", "2d ago"; the date when older than weeks.
