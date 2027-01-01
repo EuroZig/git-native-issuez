@@ -1197,10 +1197,17 @@ pub fn push(
     assert(refspecs.len > 0);
     defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
+    var code: std.ArrayList(CodePush) = .empty;
+    for (refspecs) |s| {
+        const src, const dst = std.mem.cutScalar(u8, std.mem.trimStart(u8, s, "+"), ':') orelse
+            continue;
+        if (src.len > 0) try code.append(arena, .{ .src = src, .dst = dst });
+    }
+    try gp.pushCodeObjects(arena, remote, code.items, .what_is_here);
     // Hooks run like for any push, so the user's pre-push policies apply.
     // git-lfs's would refuse derived refs whose history points at objects
     // nobody has, e.g. one removed before its first push. Sync uploads
-    // what is needed itself, before the refs.
+    // what is needed itself, before the refs, and so does the code above.
     try gp.env.put("GIT_LFS_SKIP_PUSH", "1");
     defer _ = gp.env.swapRemove("GIT_LFS_SKIP_PUSH");
     try argv.appendSlice(arena, &.{ "git", "push", "--porcelain", "--recurse-submodules=no" });
@@ -1232,6 +1239,9 @@ pub fn pushLeased(
     assert(updates.len > 0);
     defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
+    var code: std.ArrayList(CodePush) = .empty;
+    for (updates) |u| if (u.src) |src| try code.append(arena, .{ .src = src, .dst = u.dst });
+    try gp.pushCodeObjects(arena, remote, code.items, .all);
     try gp.env.put("GIT_LFS_SKIP_PUSH", "1");
     defer _ = gp.env.swapRemove("GIT_LFS_SKIP_PUSH");
     try argv.appendSlice(arena, &.{
@@ -1252,6 +1262,45 @@ pub fn pushLeased(
         try std.fmt.allocPrint(arena, ":{s}", .{u.dst}));
     const result = try gp.runWithin(arena, argv.items, null, gp.timeouts.network);
     return gp.pushResult(arena, result);
+}
+
+const CodePush = struct { src: []const u8, dst: []const u8 };
+
+/// Uploads what git-lfs keeps of the code `pushed` brings (branches and
+/// the commits of patches), as its pre-push hook does for a `git push`.
+/// Where git-lfs isn't set up, no commit made here points at anything.
+/// `what_is_here`: a revision someone else pushed without its objects
+/// doesn't stop a sync; a branch without them is refused.
+fn pushCodeObjects(
+    gp: *GitProcess,
+    arena: Allocator,
+    remote: []const u8,
+    pushed: []const CodePush,
+    which: enum { all, what_is_here },
+) (Error || error{PushFailed})!void {
+    var lines: std.Io.Writer.Allocating = .init(arena);
+    for (pushed) |p| {
+        const is_code = std.mem.startsWith(u8, p.dst, "refs/heads/") or
+            std.mem.startsWith(u8, p.dst, "refs/patches/");
+        if (!is_code) continue;
+        const oid = Oid.parseHex(gp.format, p.src) catch (try gp.commitOf(arena, p.src)) orelse
+            continue;
+        // As git writes them for the hook; what the remote has is asked
+        // from the remote-tracking refs, not from the last column.
+        const zero: [Oid.max_hex_len]u8 = @splat('0');
+        lines.writer.print("{s} {f} {s} {s}\n", .{
+            p.src, oid, p.dst, zero[0..oid.hex().slice().len],
+        }) catch return error.OutOfMemory;
+    }
+    if (lines.written().len == 0) return;
+    if (try gp.configGet(arena, "filter.lfs.clean") == null) return;
+    if (!try gp.lfsAvailable(arena)) return;
+    const r = try gp.runWithin(arena, if (which == .what_is_here) &.{
+        "git", "-c", "lfs.allowincompletepush=true", "lfs", "pre-push", remote,
+    } else &.{ "git", "lfs", "pre-push", remote }, lines.written(), gp.timeouts.transfer);
+    if (r.ok()) return;
+    gp.keepStderr(r.stderr);
+    return error.PushFailed;
 }
 
 fn pushResult(
