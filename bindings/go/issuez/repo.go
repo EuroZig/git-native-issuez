@@ -124,6 +124,13 @@ func WithAttachmentStore(store bool) Option {
 	return opt(op{verb: VerbSet, target: C.ISSUEZ_OPT_ATTACHMENT_STORE, num: b2i(store)})
 }
 
+// WithPatchRemote is the remote the branches of patches are on ("origin"):
+// Edit.SetBase names one there, as last fetched, and MergePatch merges on
+// it. By default they are this repository's own, as a host has them.
+func WithPatchRemote(remote string) Option {
+	return opt(op{verb: VerbSet, target: C.ISSUEZ_OPT_PATCH_REMOTE, str: remote})
+}
+
 // WithLimit sets a library limit by name ("max_labels", ...).
 func WithLimit(name string, value uint64) Option {
 	return opt(op{verb: VerbSet, target: C.ISSUEZ_OPT_LIMIT, name: name, num: int64(value)})
@@ -237,6 +244,9 @@ const (
 	KindTombstone   Kind = C.ISSUEZ_KIND_TOMBSTONE
 	// In push verdicts: refs/patches/<uuid>/<commit>, a patch's revision.
 	KindRevision Kind = C.ISSUEZ_KIND_REVISION
+	// Issue.Kind: an issue that proposes commits. Everywhere else a patch
+	// is a KindIssue.
+	KindPatch Kind = C.ISSUEZ_KIND_PATCH
 )
 
 var refPrefixes = [...]string{

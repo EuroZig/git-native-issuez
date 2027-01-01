@@ -174,6 +174,73 @@ A successful commit closes staging. A failed commit leaves it open for
 retry or `Close`. The target may be closed while staging is alive. Do not
 write to staging concurrently with commit or close.
 
+## Patches
+
+A [patch](format.md#12-patches) is an issue that proposes commits, so a
+host lists, comments on, closes and syncs it like any other. Queries leave
+patches out unless asked (`issuez_q_patches`, `Query.Patches`); `kind` and
+`issuez_issue_patch`, `Issue.Kind` and `Issue.Patch`, tell which is one.
+
+A branch is proposed by creating an issue with a base, and its new commits
+recorded by an update:
+
+```go
+w, err := repo.Create(ctx, new(issuez.Edit).
+    SetTitle("Parse faster").SetBase("main").SetHead("parser"), actor)
+// After a push to parser: the zero OID is what the branch is at now.
+_, err = repo.Update(ctx, w.ID, new(issuez.Edit).SetRevision(issuez.OID{}), actor)
+```
+
+The page that shows it has three parts. The change is the diff from a
+revision's base to its commit, `issuez_diff_commits`; comments are found
+where their lines are now with `issuez_patch_threads`; and
+`issuez_patch_merge_preview` says what a merge would meet. None of them
+moves a ref, asks a remote or needs a work tree.
+
+```go
+issue, err := repo.Load(ctx, id)
+now := issue.Patch.Latest() // nil: nothing is proposed
+diff, err := repo.DiffCommits(ctx, now.Base, now.Commit, issuez.DiffOptions{})
+threads, err := repo.PatchThreads(ctx, id, issuez.ThreadsQuery{})
+ready, err := repo.PreviewMerge(ctx, id, issuez.MergeOptions{})
+```
+
+A review writes its comments and its verdict at once or not at all. Pass
+the revision that was on the page, so that a verdict never lands on
+commits its reviewer hasn't seen:
+
+```go
+_, err = repo.Review(ctx, id, issuez.NewReview{
+    Verdict: issuez.VerdictRequestChanges, Summary: "Nearly.", Revision: now.Commit,
+    Comments: []issuez.ReviewComment{{Path: "src/parse.zig", FirstLine: 12, LastLine: 14,
+        Text: "This runs for every line."}},
+}, actor)
+```
+
+Comments not sent yet are a host's own to keep, a user's each.
+`issuez_patch_draft_add` is for a clone, which has one user.
+
+`issuez_patch_merge` merges into the base branch of the repository it is
+opened on, which may be bare. What stops it is no error but the outcome,
+with the obstacles or the files that conflict:
+
+```go
+m, err := repo.MergePatch(ctx, id, issuez.MergeOptions{Revision: now.Commit}, actor)
+switch {
+case err != nil: // It may be merged all the same: load it to see.
+case m.Outcome == issuez.MergeMerged: // m.Commit brought it into m.Base.
+case m.Outcome == issuez.MergeSuperseded: // Show m.Revision first.
+}
+```
+
+- **Who may merge is the host's to say.** The library checks the patch
+  (approvals, change requests, blockers), not the person, and no hook runs:
+  a host that protects branches checks that before, and tells webhooks, CI
+  and its database after.
+- In a clone, open with `issuez_opt_patch_remote`
+  (`WithPatchRemote("origin")`): the merge is then made on what the remote
+  has now and pushed there together with the closed patch.
+
 ## Views
 
 The views a repository shares in `.gitissuez`

@@ -29,6 +29,15 @@ versions may change the library API; the on-disk format only ever grows (see
   tries. In the library:
   `Patches.headTip`, `Drafts.submit` takes comments that are no drafts, and
   `view.Field` has a patch's fields.
+- The Go binding has patches (#74): `Issue.Patch` with its revisions,
+  reviews, reviewers and the issues it closes, `Edit.SetBase`, `SetHead`,
+  `SetRevision`, `SetDraft`, `AddReviewer` and `AddCloses`,
+  `Query.Patches` and `ReviewRequested`, `Repo.PatchThreads`,
+  `DiffCommits`, `RangeDiff`, `Review`, `AddDraft`, `MergePatch` and
+  `PreviewMerge`, and the option `WithPatchRemote`. On any issue,
+  `Edit.ReplyTo`, `ResolveThread` and `UnresolveThread`, and `Comment` says
+  what it answers and whether it is resolved. See
+  [Embedding in a host](docs/embedding.md#patches).
 - `git issue mcp` has patches (#74): `list_patches`, `show_patch` and
   `patch_diff`, which numbers the lines as `comment_patch` takes them, for
   agents that review (`review_patch`, `resolve_thread`), and `create_patch`

@@ -55,7 +55,7 @@ var handWritten = map[string]map[string]string{
 		"due_date":             "Issue.DueDate (nil for none)",
 		"has_estimate_minutes": "left out: Issue.Estimate 0 is none", "estimate_minutes": "Issue.Estimate",
 		"ref": "Issue.Ref", "original_author": "Issue.OriginalAuthor", "original_id": "Issue.OriginalID",
-		"rewritten": "Issue.Rewritten",
+		"rewritten": "Issue.Rewritten", "kind": "Issue.Kind",
 	},
 	"issuez_forge_id": {
 		"mirror": "ForgeID.Mirror", "label": "ForgeID.Label", "number": "ForgeID.Number",
@@ -97,7 +97,67 @@ var handWritten = map[string]map[string]string{
 		"updated": "Comment.Updated", "text": "Comment.Text", "edited": "Comment.Edited",
 		"deleted": "Comment.Deleted", "attachment_count": "Comment.Attachments",
 		"original_author": "Comment.OriginalAuthor", "original_id": "Comment.OriginalID",
-		"purged": "Comment.Purged",
+		"purged": "Comment.Purged", "reply_to": "Comment.ReplyTo", "resolved": "Comment.Resolved",
+		"anchor": "Comment.Anchor (nil for none)", "verdict": "Comment.Verdict",
+		"reviewed": "Comment.Reviewed", "draft": "Comment.Draft",
+	},
+	"issuez_anchor": {
+		"revision": "Anchor.Revision", "path": "Anchor.Path", "side": "Anchor.Side",
+		"first_line": "Anchor.FirstLine", "last_line": "Anchor.LastLine",
+	},
+	"issuez_patch_info": {
+		"status": "Patch.Status", "base": "Patch.Base", "head": "Patch.Head",
+		"current": "Patch.Current", "merged_revision": "Patch.Merged",
+	},
+	"issuez_patch_revision": {
+		"commit": "PatchRevision.Commit", "base": "PatchRevision.Base",
+		"recorded_in": "PatchRevision.RecordedIn", "author": "PatchRevision.Author",
+		"at": "PatchRevision.At",
+	},
+	"issuez_review": {
+		"comment": "Review.Comment", "revision": "Review.Revision", "verdict": "Review.Verdict",
+		"author": "Review.Author", "at": "Review.At", "counts": "Review.Counts",
+	},
+	"issuez_thread": {
+		"resolved": "Thread.Resolved", "outdated": "Thread.Outdated", "path": "Thread.Path",
+		"side": "Thread.Side", "first_line": "Thread.FirstLine", "last_line": "Thread.LastLine",
+		"comment_count": "Thread.Comments",
+	},
+	"issuez_diff_file": {
+		"status": "DiffFile.Status", "old_path": "DiffFile.OldPath", "new_path": "DiffFile.NewPath",
+		"old_mode": "DiffFile.OldMode", "new_mode": "DiffFile.NewMode",
+		"old_blob": "DiffFile.OldBlob", "new_blob": "DiffFile.NewBlob",
+		"similarity": "DiffFile.Similarity", "binary": "DiffFile.Binary", "added": "DiffFile.Added",
+		"deleted": "DiffFile.Deleted", "hunk_count": "DiffFile.Hunks",
+	},
+	"issuez_diff_hunk": {
+		"old_start": "DiffHunk.OldStart", "old_count": "DiffHunk.OldCount",
+		"new_start": "DiffHunk.NewStart", "new_count": "DiffHunk.NewCount",
+		"section": "DiffHunk.Section", "line_count": "DiffHunk.Lines",
+	},
+	"issuez_diff_line": {
+		"kind": "DiffLine.Kind", "old_line": "DiffLine.Old", "new_line": "DiffLine.New",
+		"text": "DiffLine.Text", "no_newline": "DiffLine.NoNewline",
+	},
+	"issuez_range_pair": {
+		"change": "CommitPair.Change", "old_commit": "CommitPair.Old", "new_commit": "CommitPair.New",
+		"subject": "CommitPair.Subject", "line_count": "CommitPair.Lines",
+	},
+	"issuez_merge_info": {
+		"outcome": "Merge.Outcome", "revision": "Merge.Revision", "commit": "Merge.Commit",
+		"base": "Merge.Base", "found": "Merge.Found", "conflicts_known": "Merge.ConflictsKnown",
+		"local_base": "Merge.LocalBase", "head": "Merge.Head", "head_remote": "Merge.HeadRemote",
+		"head_local": "Merge.HeadLocal", "trouble": "Merge.Trouble (nil for none)",
+		"trouble_message": "Merge.Trouble.Message",
+	},
+	"issuez_obstacle": {
+		"kind": "Obstacle.Kind", "message": "Obstacle.Message", "can_force": "Obstacle.CanForce",
+		"have": "Obstacle.Have", "need": "Obstacle.Need", "person": "Obstacle.Person (nil for none)",
+		"review": "Obstacle.Review", "blocker": "Obstacle.Blocker",
+	},
+	"issuez_closing": {
+		"id": "Closing.ID", "title": "Closing.Title", "result": "Closing.Result",
+		"message": "Closing.Message",
 	},
 	"issuez_change": {
 		"field": "Change.Field", "key": "Change.Key", "op": "Change.Op",

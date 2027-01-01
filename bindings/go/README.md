@@ -14,8 +14,9 @@ page, err := repo.Query(ctx, issuez.Query{Labels: []string{"bug"}, Order: issuez
 ```
 
 See [the embedding guide](../../docs/embedding.md) for exact-tip reads,
-text-version preconditions, external image storage, staged imports, and
-how to handle a committed write whose reload fails.
+text-version preconditions, external image storage, staged imports,
+[patches](../../docs/embedding.md#patches) and their reviews, and how to
+handle a committed write whose reload fails.
 
 ## Archives
 
