@@ -6,6 +6,7 @@
 //! tip, which is how upstream's retry can lose a concurrent edit.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
@@ -1280,9 +1281,106 @@ pub fn Repo(comptime B: type) type {
         }
 
         pub fn load(self: Self, arena: Allocator, ref: IssueRef) LoadError!Issue {
-            const commits = try self.loadCommits(arena, ref.tip);
+            return self.loadWith(arena, ref, null);
+        }
+
+        fn loadWith(
+            self: Self,
+            arena: Allocator,
+            ref: IssueRef,
+            ahead: ?*const Objects,
+        ) LoadError!Issue {
+            const commits = try self.loadCommitsWith(arena, ref.tip, ahead);
             return issue_model.materialize(arena, ref.id(), ref.tip, commits);
         }
+
+        /// Objects read already, by ID.
+        const Objects = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, contract.Object);
+
+        /// Loads each of `refs`, in their order. Where the backend has
+        /// `readObjects`, their commits are read ahead, for many issues at
+        /// once. Only a head start: what isn't there is read when it is
+        /// needed, so an issue fails to load as it does with `Repo.load`.
+        pub const Loader = struct {
+            repo: Self,
+            refs: []const IssueRef,
+            /// Loaded so far.
+            done: usize = 0,
+            /// Read ahead up to here.
+            read: usize = 0,
+            /// What is read ahead, until the next lot.
+            scratch: std.heap.ArenaAllocator,
+            objects: Objects = .empty,
+
+            /// How many issues' commits are in memory at a time.
+            const at_once = 256;
+
+            /// `gpa` may be an arena: what is read ahead reuses its memory.
+            pub fn init(repo: Self, gpa: Allocator, refs_to_load: []const IssueRef) Loader {
+                return .{ .repo = repo, .refs = refs_to_load, .scratch = .init(gpa) };
+            }
+
+            pub fn deinit(l: *Loader) void {
+                l.scratch.deinit();
+                l.* = undefined;
+            }
+
+            /// `Repo.load` for the next of `refs`, also after one that
+            /// failed. The issue keeps `ref`'s name: a copy of the next
+            /// one's, where that doesn't live as long.
+            pub fn load(l: *Loader, arena: Allocator, ref: IssueRef) LoadError!Issue {
+                assert(ref.tip.eql(l.refs[l.done].tip));
+                if ((comptime @hasDecl(B, "readObjects")) and l.done == l.read) try l.readAhead();
+                l.done += 1;
+                return l.repo.loadWith(arena, ref, &l.objects);
+            }
+
+            /// The tips, then their parents, then theirs: at most as many
+            /// commits of each issue as `loadCommits` reads.
+            fn readAhead(l: *Loader) LoadError!void {
+                l.objects = .empty;
+                _ = l.scratch.reset(.retain_capacity);
+                const a = l.scratch.allocator();
+                const format = l.repo.backend.objectFormat();
+                const lot = l.refs[l.read..@min(l.refs.len, l.read + at_once)];
+                l.read += lot.len;
+                const counts = try a.alloc(u32, lot.len);
+                @memset(counts, 0);
+                var asked: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
+                // The commits to read now, and the issue in `lot` of each.
+                var oids: std.ArrayList(Oid) = .empty;
+                var owners: std.ArrayList(u32) = .empty;
+                for (lot, 0..) |r, i| {
+                    if ((try asked.getOrPut(a, r.tip.bytes)).found_existing) continue;
+                    try oids.append(a, r.tip);
+                    try owners.append(a, @intCast(i));
+                    counts[i] = 1;
+                }
+                while (oids.items.len > 0) {
+                    const found = try l.repo.backend.readObjects(a, oids.items);
+                    var parents: std.ArrayList(Oid) = .empty;
+                    var parent_owners: std.ArrayList(u32) = .empty;
+                    for (found, oids.items, owners.items) |maybe, oid, owner| {
+                        const o = maybe orelse continue;
+                        try l.objects.put(a, oid.bytes, o);
+                        if (o.kind != .commit) continue;
+                        const c = object.Commit.parse(a, format, o.data) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => continue,
+                        };
+                        for (c.parents) |p| {
+                            if (counts[owner] >= l.repo.limits.max_commits_per_issue) break;
+                            if ((try asked.getOrPut(a, p.bytes)).found_existing) continue;
+                            counts[owner] += 1;
+                            try parents.append(a, p);
+                            try parent_owners.append(a, owner);
+                        }
+                    }
+                    oids = parents;
+                    owners = parent_owners;
+                }
+            }
+        };
 
         /// The issue a write names (its ref or full UUID); null when there
         /// is none or it doesn't load.
@@ -1318,9 +1416,20 @@ pub fn Repo(comptime B: type) type {
                 return arena.dupe(Issue, kept);
             };
             const issues = try arena.alloc(Issue, all.len);
-            for (all, issues) |r, *i| i.* = try self.load(arena, r);
+            try self.loadEach(arena, all, issues);
             if (listing) |l| l.issues = try arena.dupe(Issue, issues);
             return issues;
+        }
+
+        fn loadEach(
+            self: Self,
+            arena: Allocator,
+            from: []const IssueRef,
+            issues: []Issue,
+        ) LoadError!void {
+            var loader: Loader = .init(self, arena, from);
+            defer loader.deinit();
+            for (from, issues) |r, *i| i.* = try loader.load(arena, r);
         }
 
         /// For guards: issues that can't be loaded are skipped (fsck reports
@@ -1329,8 +1438,10 @@ pub fn Repo(comptime B: type) type {
             const all = try self.refs(arena);
             if (all.len > self.limits.max_guard_scan) return error.GuardScanTooLarge;
             var out: std.ArrayList(Issue) = .empty;
+            var loader: Loader = .init(self, arena, all);
+            defer loader.deinit();
             for (all) |r| {
-                if (try self.loadReadable(arena, r)) |issue| try out.append(arena, issue);
+                if (try readable(loader.load(arena, r))) |issue| try out.append(arena, issue);
             }
             return out.items;
         }
@@ -1409,7 +1520,11 @@ pub fn Repo(comptime B: type) type {
         /// Null when its history can't be read: what guards skip, as fsck
         /// reports it.
         fn loadReadable(self: Self, arena: Allocator, ref: IssueRef) LoadError!?Issue {
-            return self.load(arena, ref) catch |err| switch (err) {
+            return readable(self.load(arena, ref));
+        }
+
+        fn readable(loaded: LoadError!Issue) LoadError!?Issue {
+            return loaded catch |err| switch (err) {
                 error.CorruptIssue,
                 error.HistoryTooLong,
                 error.MissingParent,
@@ -1450,7 +1565,7 @@ pub fn Repo(comptime B: type) type {
             }
             const end = @min(all.len, start + size);
             const issues = try arena.alloc(Issue, end - start);
-            for (all[start..end], issues) |r, *i| i.* = try self.load(arena, r);
+            try self.loadEach(arena, all[start..end], issues);
             return .{
                 .issues = issues,
                 .next = if (end < all.len) all[end - 1].id() else null,
@@ -1466,6 +1581,15 @@ pub fn Repo(comptime B: type) type {
             arena: Allocator,
             tip: Oid,
         ) LoadError![]issue_model.CommitInput {
+            return self.loadCommitsWith(arena, tip, null);
+        }
+
+        fn loadCommitsWith(
+            self: Self,
+            arena: Allocator,
+            tip: Oid,
+            ahead: ?*const Objects,
+        ) LoadError![]issue_model.CommitInput {
             var out: std.ArrayList(issue_model.CommitInput) = .empty;
             var seen: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
             var stack: std.ArrayList(Oid) = .empty;
@@ -1474,10 +1598,11 @@ pub fn Repo(comptime B: type) type {
             const format = self.backend.objectFormat();
             while (stack.pop()) |oid| {
                 if (out.items.len >= self.limits.max_commits_per_issue) return error.HistoryTooLong;
-                const o = (try self.backend.readObject(
-                    arena,
-                    oid,
-                )) orelse return error.CorruptIssue;
+                const read: ?contract.Object = if (ahead) |h| h.get(oid.bytes) else null;
+                const o: contract.Object = if (read) |r|
+                    .{ .kind = r.kind, .data = try arena.dupe(u8, r.data) }
+                else
+                    (try self.backend.readObject(arena, oid)) orelse return error.CorruptIssue;
                 if (o.kind != .commit) return error.CorruptIssue;
                 const c = object.Commit.parse(
                     arena,
@@ -5594,6 +5719,57 @@ test "host fields and provenance" {
             repo.edit(arena, ref, .{ .extra = &.{.{ .key = key, .value = "x" }} }, .{}),
         );
     }
+}
+
+test "many issues read ahead load as each does alone" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, var repo = try fx.open(23);
+    for (0..Repo(GitSim).Loader.at_once + 5) |n| {
+        const title = try std.fmt.allocPrint(arena, "Issue {d}", .{n});
+        _, const ref = try fx.issue(.{ .title = title });
+        for (0..n % 4) |_| _ = try repo.comment(arena, ref, .{ .text = title }, .{});
+    }
+    const all = try repo.refs(arena);
+    // One with a merge, and one whose history is another's too.
+    const who = try repo.identity(arena, null);
+    const left = try repo.writeCommit(arena, &.{all[0].tip}, who, "Left\n");
+    const right = try repo.writeCommit(arena, &.{all[0].tip}, who, "Right\n");
+    const merge = try repo.writeCommit(arena, &.{ left, right }, who, "Merge\n");
+    try sim.updateRefs(&.{
+        .{ .name = all[0].name, .op = .{ .update = .{ .new = merge, .old = all[0].tip } } },
+        .{ .name = all[1].name, .op = .{ .update = .{ .new = merge, .old = all[1].tip } } },
+    });
+
+    const refs = try repo.refs(arena);
+    const issues = try repo.loadAll(arena);
+    try testing.expectEqual(refs.len, issues.len);
+    for (refs, issues) |r, i| try testing.expectEqualDeep(try repo.load(arena, r), i);
+
+    // All of the first lot is there before the first issue is loaded.
+    var loader: Repo(GitSim).Loader = .init(repo, arena, refs);
+    defer loader.deinit();
+    _ = try loader.load(arena, refs[0]);
+    for (refs[0..Repo(GitSim).Loader.at_once]) |r| {
+        for (try repo.loadCommits(arena, r.tip)) |c|
+            try testing.expect(loader.objects.contains(c.oid.bytes));
+    }
+    try testing.expect(!loader.objects.contains(refs[refs.len - 1].tip.bytes));
+
+    // What can't be loaded fails as it does alone, and only that.
+    const blob = try sim.writeObject(.blob, "no issue\n");
+    try sim.updateRefs(&.{
+        .{ .name = refs[2].name, .op = .{ .update = .{ .new = blob, .old = refs[2].tip } } },
+    });
+    try testing.expectError(error.CorruptIssue, repo.loadAll(arena));
+    try testing.expectEqual(refs.len - 1, (try repo.loadForGuards(arena)).len);
+    repo.limits.max_commits_per_issue = 2;
+    var short: usize = 0;
+    for (try repo.refs(arena)) |r| {
+        if (repo.load(arena, r)) |_| short += 1 else |_| {}
+    }
+    try testing.expect(short > 0 and short < refs.len - 1);
+    try testing.expectEqual(short, (try repo.loadForGuards(arena)).len);
 }
 
 test "reactions" {

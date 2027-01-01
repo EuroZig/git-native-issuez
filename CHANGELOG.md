@@ -18,6 +18,12 @@ versions may change the library API; the on-disk format only ever grows (see
 
 - In the terminal UI, `y` during an automatic fetch and merge starts after
   it instead of being refused, and `q` quits without asking about one.
+- Loading all issues (`ls`, `search`, `status`, the terminal UI's start,
+  the MCP server's lists) asks git for many commits at once instead of
+  waiting for each. On a virtual machine, where each wait is dear, `ls -a`
+  over 10,000 issues takes 1.6 s, was 3.7 s.
+- Library: a backend may have `readObjects`, for reading many objects at
+  once; `GitProcess` does. `Repo.Loader` loads a list of issues with it.
 
 ## [0.11.0] - 2027-01-01
 

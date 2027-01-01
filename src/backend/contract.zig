@@ -24,6 +24,13 @@
 //! fn push(self, arena, remote, refspecs, PushOptions) (Error || error{PushFailed})!PushResult
 //! ```
 //!
+//! Optional: many objects at once, in the order asked for, null for each
+//! that is missing. Without it the engine reads them one by one.
+//!
+//! ```
+//! fn readObjects(self, arena, []const Oid) Error![]?Object
+//! ```
+//!
 //! Attachments also need an LFS store. Without it every other operation
 //! still works and attachments fail with AttachmentsUnsupported:
 //!

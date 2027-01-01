@@ -204,14 +204,21 @@ pub fn Store(comptime B: type) type {
             const current = try r.refs(a);
             var keep: std.StringHashMapUnmanaged(void) = .empty;
             var issues: std.ArrayList(Issue) = .empty;
+            // Loaded in this order, below.
+            var moved: std.ArrayList(repo_mod.IssueRef) = .empty;
+            for (current) |ref| {
+                if (!self.isLoaded(ref)) try moved.append(a, ref);
+            }
+            var loader: Repo.Loader = .init(r, self.gpa, moved.items);
+            defer loader.deinit();
             for (current) |ref| {
                 const id = ref.id();
                 try keep.put(a, id, {});
-                if (self.loaded.get(id)) |l| if (l.tip.eql(ref.tip)) {
-                    try issues.append(a, l.issue);
+                if (self.isLoaded(ref)) {
+                    try issues.append(a, self.loaded.get(id).?.issue);
                     continue;
-                };
-                const l = try self.loadOne(r, ref) orelse continue;
+                }
+                const l = try self.loadOne(&loader, ref) orelse continue;
                 try issues.append(a, l.issue);
             }
             // Issues gone from the refs.
@@ -240,10 +247,20 @@ pub fn Store(comptime B: type) type {
             };
         }
 
-        /// Loads `ref` into an entry of its own, replacing the old one;
-        /// null for an issue that can't be loaded (`git issue fsck` says
-        /// why), which is left out.
-        fn loadOne(self: *Self, r: Repo, ref: repo_mod.IssueRef) Repo.LoadError!?*Loaded {
+        /// At the tip it has now.
+        fn isLoaded(self: *const Self, ref: repo_mod.IssueRef) bool {
+            const l = self.loaded.get(ref.id()) orelse return false;
+            return l.tip.eql(ref.tip);
+        }
+
+        /// Loads `ref`, `loader`'s next, into an entry of its own, replacing
+        /// the old one; null for an issue that can't be loaded (`git issue
+        /// fsck` says why), which is left out.
+        fn loadOne(
+            self: *Self,
+            loader: *Repo.Loader,
+            ref: repo_mod.IssueRef,
+        ) Repo.LoadError!?*Loaded {
             const l = try self.gpa.create(Loaded);
             errdefer self.gpa.destroy(l);
             l.* = .{ .tip = ref.tip, .arena = .init(self.gpa), .issue = undefined };
@@ -251,7 +268,7 @@ pub fn Store(comptime B: type) type {
             const la = l.arena.allocator();
             const owned: repo_mod.IssueRef = .{ .name = try la.dupe(u8, ref.name), .tip = ref.tip };
             self.last_loads += 1;
-            l.issue = r.load(la, owned) catch |err| switch (err) {
+            l.issue = loader.load(la, owned) catch |err| switch (err) {
                 error.CorruptIssue, error.HistoryTooLong, error.MissingParent, error.NoRoot => {
                     l.arena.deinit();
                     self.gpa.destroy(l);

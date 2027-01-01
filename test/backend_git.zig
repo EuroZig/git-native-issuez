@@ -275,6 +275,31 @@ test "cat-file session" {
     // The session survives a miss.
     try testing.expectEqualStrings(datas[5], (try git.readObject(arena, oids[5])).?.data);
 
+    // Many at once: more than go out before an answer is read, answers
+    // larger than a pipe holds among them, missing ones, one twice.
+    var many: std.ArrayList(Oid) = .empty;
+    for (0..n) |k| {
+        try many.append(arena, oids[n - 1 - k]);
+        if (k % 50 == 0) try many.appendSlice(arena, &.{ big_oid, missing, big_oid });
+    }
+    const found = try git.readObjects(arena, many.items);
+    try testing.expectEqual(many.items.len, found.len);
+    for (many.items, found) |oid, o| {
+        const one = try git.readObject(arena, oid);
+        try testing.expectEqual(one == null, o == null);
+        if (o) |x| try testing.expectEqualStrings(one.?.data, x.data);
+    }
+    try testing.expect(git.cat_file == session);
+    try testing.expectEqual(0, (try git.readObjects(arena, &.{})).len);
+
+    // Failing halfway leaves no answers for the next read.
+    var failing: testing.FailingAllocator = .init(arena, .{ .fail_index = 40 });
+    try testing.expectError(
+        error.OutOfMemory,
+        git.readObjects(failing.allocator(), many.items),
+    );
+    try testing.expectEqualStrings(datas[7], (try git.readObject(arena, oids[7])).?.data);
+
     // git itself accepts every object we wrote.
     try runGit(gpa, &repo.env, repo.path, &.{ "git", "fsck", "--strict", "--no-dangling" });
 }
@@ -348,6 +373,12 @@ test "cached reads: config and refs read once, again after this backend's own wr
     try testing.expectEqual(object.ObjectKind.commit, kept.kind);
     try testing.expectEqualStrings(try commitBytes(arena, .sha1, &.{}, "one\n"), kept.data);
     try testing.expect(try git.readObject(arena, blob) == null);
+    // Together too: what was read, what is gone, what is new.
+    const c2 = try git.writeObject(.commit, try commitBytes(arena, .sha1, &.{c1}, "two\n"));
+    const both = try git.readObjects(arena, &.{ c1, blob, c2 });
+    try testing.expectEqualStrings(kept.data, both[0].?.data);
+    try testing.expect(both[1] == null);
+    try testing.expect(both[2] != null);
 }
 
 test "cached reads: a command's listing of the issues sees refs written past it" {

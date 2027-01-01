@@ -435,13 +435,45 @@ pub fn readObject(gp: *GitProcess, arena: Allocator, oid: Oid) Error!?contract.O
         gp.cat_file = null;
         return err;
     };
-    // An object never changes: commits and trees (an issue's history, read
-    // again by each step of a command) are kept, blobs aren't (attachments).
-    if (cache) |c| if (found) |o| if (o.kind == .commit or o.kind == .tree) {
-        const a = c.objects_arena.allocator();
-        try c.objects.put(a, oid.bytes, .{ .kind = o.kind, .data = try a.dupe(u8, o.data) });
-    };
+    if (cache) |c| try c.keep(oid, found);
     return found;
+}
+
+/// `readObject` for each of `oids`, asking for many before reading the
+/// first answer: waiting for git once per object costs more than git's
+/// work, several times as much on a virtual machine.
+pub fn readObjects(gp: *GitProcess, arena: Allocator, oids: []const Oid) Error![]?contract.Object {
+    const out = try arena.alloc(?contract.Object, oids.len);
+    const cache = try gp.readCache();
+    var asking: std.ArrayList(usize) = .empty;
+    for (oids, out, 0..) |oid, *o, i| {
+        assert(oid.object_format == gp.format);
+        if (cache) |c| if (c.objects.get(oid.bytes)) |kept| {
+            o.* = .{ .kind = kept.kind, .data = try arena.dupe(u8, kept.data) };
+            continue;
+        };
+        try asking.append(arena, i);
+    }
+    if (asking.items.len == 0) return out;
+    const cf = try gp.catFile();
+    // Answers may be left unread: the next read starts a new session.
+    errdefer {
+        cf.deinit(gp.io, gp.gpa);
+        gp.cat_file = null;
+    }
+    cf.reader.cancel = gp.cancel;
+    var rest = asking.items;
+    while (rest.len > 0) {
+        const now = rest[0..@min(rest.len, CatFile.max_unanswered)];
+        rest = rest[now.len..];
+        for (now) |i| try cf.ask(oids[i]);
+        try cf.send();
+        for (now) |i| {
+            out[i] = try cf.answer(arena, oids[i], gp.deadline(gp.timeouts.request));
+            if (cache) |c| try c.keep(oids[i], out[i]);
+        }
+    }
+    return out;
 }
 
 /// git writes the object, so its permissions, fsync and checks apply. The
@@ -578,6 +610,15 @@ const ReadCache = struct {
     refs: ?[]const contract.RefEntry = null,
     /// `identity`'s, with the time it was read at (in `config_arena`).
     identity: ?contract.Identity = null,
+
+    /// An object never changes: commits and trees (an issue's history, read
+    /// again by each step of a command) are kept, blobs aren't (attachments).
+    fn keep(c: *ReadCache, oid: Oid, found: ?contract.Object) Allocator.Error!void {
+        const o = found orelse return;
+        if (o.kind != .commit and o.kind != .tree) return;
+        const a = c.objects_arena.allocator();
+        try c.objects.put(a, oid.bytes, .{ .kind = o.kind, .data = try a.dupe(u8, o.data) });
+    }
 };
 
 /// A number that changes whenever this backend changed the refs or the
@@ -2013,15 +2054,22 @@ fn catFile(gp: *GitProcess) Error!*CatFile {
     return cf;
 }
 
-/// One request at a time, each response read in full before the next.
-/// Without `--buffer` git flushes after every object, so this can't
-/// deadlock. cat-file reports problems in-band, stderr is dropped.
+/// At most `max_unanswered` requests at a time, their responses read in
+/// full before the next. Without `--buffer` git flushes after every object,
+/// so this can't deadlock. cat-file reports problems in-band, stderr is
+/// dropped.
 const CatFile = struct {
+    /// As many as fit the smallest pipe there is, a page: git may stop
+    /// reading requests while its answers wait for us, and then writing
+    /// one more would wait for git.
+    const max_unanswered = request_bytes / (2 * Oid.max_byte_len + 1);
+    const request_bytes = 4096;
+
     child: std.process.Child,
     format: ObjectFormat,
     writer: Io.File.Writer,
     reader: PipeReader,
-    write_buf: [256]u8,
+    write_buf: [request_bytes]u8,
     read_buf: [64 * 1024]u8,
 
     fn start(gp: *GitProcess) Error!*CatFile {
@@ -2051,11 +2099,22 @@ const CatFile = struct {
     }
 
     fn read(cf: *CatFile, arena: Allocator, oid: Oid, by: Io.Timeout) Error!?contract.Object {
-        cf.reader.by = by;
-        const w = &cf.writer.interface;
-        w.print("{f}\n", .{oid}) catch return error.GitFailed;
-        w.flush() catch return error.GitFailed;
+        try cf.ask(oid);
+        try cf.send();
+        return cf.answer(arena, oid, by);
+    }
 
+    /// Sent with `send`; `answer` in the same order.
+    fn ask(cf: *CatFile, oid: Oid) Error!void {
+        cf.writer.interface.print("{f}\n", .{oid}) catch return error.GitFailed;
+    }
+
+    fn send(cf: *CatFile) Error!void {
+        cf.writer.interface.flush() catch return error.GitFailed;
+    }
+
+    fn answer(cf: *CatFile, arena: Allocator, oid: Oid, by: Io.Timeout) Error!?contract.Object {
+        cf.reader.by = by;
         const r = &cf.reader.interface;
         const line_raw = r.takeDelimiterInclusive('\n') catch return cf.reader.failure();
         const line = line_raw[0 .. line_raw.len - 1];

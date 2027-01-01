@@ -239,6 +239,12 @@ pub fn readObject(sim: *GitSim, arena: Allocator, oid: Oid) Error!?contract.Obje
     return .{ .kind = o.kind, .data = o.data };
 }
 
+pub fn readObjects(sim: *GitSim, arena: Allocator, oids: []const Oid) Error![]?contract.Object {
+    const out = try arena.alloc(?contract.Object, oids.len);
+    for (oids, out) |oid, *o| o.* = try sim.readObject(arena, oid);
+    return out;
+}
+
 pub fn writeObject(sim: *GitSim, kind: ObjectKind, data: []const u8) Error!Oid {
     const format = sim.world.format;
     if (kind == .commit) {
