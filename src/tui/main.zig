@@ -663,6 +663,22 @@ fn savedTheme(
     return user_state.themeOf(state);
 }
 
+/// Whether the TUI fetches and merges as it starts. Not when the state
+/// file can't be read: it may say no.
+fn pullsOnStart(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) bool {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const defaults: user_state.State = .{};
+    const file = user_state.path(a, environ_map) orelse return defaults.pull_on_start;
+    const state = user_state.load(io, a, file) orelse return false;
+    return state.pull_on_start;
+}
+
 /// False when it couldn't be written.
 fn saveTheme(
     io: std.Io,
@@ -1718,6 +1734,10 @@ fn run(
     // What today is where the user is.
     var zone = local_time.load(io, gpa, environ_map);
     defer zone.deinit(gpa);
+
+    // What the remote has by now, in the background: the UI is there
+    // meanwhile, and a remote that can't be reached shows in the badge only.
+    if (pullsOnStart(io, gpa, environ_map)) app.startSync(.merge, true);
 
     // An event loop: runs until the user quits.
     while (true) {

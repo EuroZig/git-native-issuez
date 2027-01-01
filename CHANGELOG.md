@@ -8,6 +8,17 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- The terminal UI fetches and merges what the remote has when it starts,
+  in the background, and pushes nothing. `.pull_on_start = false` in your
+  `git-issue/tui.zon` turns it off.
+
+### Changed
+
+- In the terminal UI, `y` during an automatic fetch and merge starts after
+  it instead of being refused, and `q` quits without asking about one.
+
 ## [0.11.0] - 2027-01-01
 
 Patches: propose a branch, review it line by line and merge it, all in git,

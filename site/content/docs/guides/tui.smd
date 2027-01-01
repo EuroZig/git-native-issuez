@@ -192,6 +192,17 @@ $ git config issue.hoursPerDay 8
 
 The `⇅` badge in the top bar says what isn't pushed (`↑`), what the
 remote's history was refused for (`!`) and what is left in conflict (`✕`).
+When it starts, the UI fetches and merges what the remote has, in the
+background. It pushes nothing, and a remote it can't reach only turns the
+badge red. To turn that off for all your repositories, set
+`.pull_on_start = false` in `git-issue/tui.zon` in your configuration
+folder (`~/.config`, `~/Library/Application Support` on macOS,
+`%LOCALAPPDATA%` on Windows); without such a file, make one:
+
+```zig
+.{ .pull_on_start = false }
+```
+
 `y` syncs in the background: it fetches and merges, sends your issues and
 comments to the forge as you where that's on, runs the
 [mirrors]($link.page('docs/guides/mirror')) where they run on sync

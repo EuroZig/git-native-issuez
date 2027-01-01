@@ -4078,6 +4078,47 @@ test "sync: quitting while one runs asks first" {
     try testing.expect(!try h.app.handle(.{ .key = .{ .codepoint = 'q', .text = "q" } }, h.now_ms));
 }
 
+test "sync: y during an automatic pull runs after it; q doesn't wait for one" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const Fake = struct {
+        var kinds: [4]sync_job.Kind = undefined;
+        var calls: u32 = 0;
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            kind: sync_job.Kind,
+            _: bool,
+            _: bool,
+        ) anyerror!void {
+            kinds[calls] = kind;
+            calls += 1;
+        }
+    };
+    var context: u8 = 0;
+    h.app.runner = .{ .context = &context, .start = Fake.start, .merge = noMerge };
+    h.app.startSync(.merge, true);
+    try testing.expect(h.app.state.quitUnlessSyncing() == .quit);
+
+    try h.press('y', .{});
+    try testing.expectEqual(1, Fake.calls);
+    try testing.expect(h.shows("sync with origin starts after the fetch and merge"));
+    // The user's own waits now: that one is asked about.
+    try testing.expect(h.app.state.quitUnlessSyncing() != .quit);
+
+    // Also when the pull failed: the user's says why.
+    var failed: sync_job.Summary = .{ .kind = .merge, .auto = true };
+    failed.setRemote("origin");
+    failed.fail("fetch and merge with origin failed", .{});
+    h.app.syncDone(failed, 1_700_000_000);
+    try testing.expectEqual(2, Fake.calls);
+    try testing.expectEqual(sync_job.Kind.sync, Fake.kinds[1]);
+    try testing.expect(!h.app.state.sync.auto);
+    // Once.
+    h.app.syncDone(.{ .kind = .sync }, 1_700_000_001);
+    try testing.expectEqual(2, Fake.calls);
+}
+
 test "sync: issue.autoSync fetches and merges on its own, never pushes" {
     const h = try Harness.createRemote();
     defer h.destroy();

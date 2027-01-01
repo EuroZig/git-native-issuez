@@ -257,6 +257,12 @@ config issue.autoSync 10` fetches and merges every 10 minutes (it never
 pushes on its own). git never prompts: it runs without a terminal, ssh in
 batch mode unless you set your own ssh command, so a key needs an agent.
 
+When it starts, the UI fetches and merges what the remote has, in the
+background; it pushes nothing, and a remote it can't reach only shows in
+the badge. `.pull_on_start = false` in `git-issue/tui.zon`, in your
+configuration folder, turns that off for all your repositories (the whole
+file, if there is none yet: `.{ .pull_on_start = false }`).
+
 `C` copies the selected issue's ID, title, `#id title`, a branch name,
 description, links or `git issue show` command; in an issue, ⧉ copies the
 description or a comment as written, and a click copies an `#ID`, a forge

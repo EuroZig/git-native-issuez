@@ -167,6 +167,8 @@ pub const ImportUi = struct {
 pub const SyncUi = struct {
     running: ?sync_job.Kind = null,
     auto: bool = false,
+    /// What the user asked for while an automatic one runs: starts after it.
+    queued: ?sync_job.Kind = null,
     phase: ?issuez.sync.Phase = null,
     last: ?sync_job.Summary = null,
     /// Unix seconds the last one finished.
@@ -730,10 +732,11 @@ pub fn back(s: *State) void {
     s.search_focused = false;
 }
 
-/// Quits, asking once while a sync runs: quitting stops it.
+/// Quits, asking once while a sync runs: quitting stops it. Not for an
+/// automatic one: it sends nothing, and the next start fetches again.
 pub fn quitUnlessSyncing(s: *State) Action {
     const kind = s.sync.running orelse return .quit;
-    if (s.quit_armed) return .quit;
+    if (s.quit_armed or (s.sync.auto and s.sync.queued == null)) return .quit;
     s.quit_armed = true;
     return s.failed(
         "a {s} with {s} is running: q again quits and stops it",

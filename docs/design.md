@@ -392,7 +392,9 @@ hold identical refs: the fuzzer checks exactly that.
   read local refs for the indicators.
 - `sync.defaultRemote` uses `issue.remote`, otherwise the only remote,
   `origin`, or the first remote by name. `issue.autoSync` enables periodic
-  fetch and merge, without pushing. The job runs as a concurrent Io task,
+  fetch and merge, without pushing; the same runs once when the TUI
+  starts, unless the state file says `pull_on_start = false`. A sync the
+  user asks for during an automatic one starts after it. The job runs as a concurrent Io task,
   so quitting cancels it and kills its git. Its git runs without a
   controlling terminal (`GitProcess.OpenOptions.no_terminal`, `setsid` on
   POSIX) and with `SSH_ASKPASS_REQUIRE=never`, so nothing prompts on the
@@ -411,7 +413,7 @@ hold identical refs: the fuzzer checks exactly that.
 - `src/tui/user_state.zig`: what the TUI keeps for the user between
   sessions (when the star notice asked; the user's views per repository,
   keyed by git's common directory with symlinks resolved, so worktrees
-  share them; P's colors, by name), as ZON in
+  share them; P's colors, by name; whether starting fetches), as ZON in
   `git-issue/tui.zon` in the local configuration folder that
   `src/userdir.zig` finds, beside the auth store's `credentials.zon`. Fields are only added, each
   with a default; unknown ones are skipped on reading, so any version

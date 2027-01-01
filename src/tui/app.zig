@@ -849,6 +849,7 @@ pub fn App(comptime B: type) type {
                 return s.fail("mirror couldn't start: {s}", .{self.store.describe(e, &buf)});
             };
             s.sync.running = .sync;
+            s.sync.auto = false;
             s.sync.setRunningRemote(remote orelse "the forges");
             if (remote) |name| s.info("sync with {s}…", .{name}) else s.info("mirroring…", .{});
         }
@@ -1078,6 +1079,14 @@ pub fn App(comptime B: type) type {
         fn startSyncWith(self: *Self, name: []const u8, kind: sync_job.Kind, auto: bool) void {
             const s = &self.state;
             if (s.sync.running) |r| {
+                // Not lost to one the user didn't start.
+                if (!auto and s.sync.auto) {
+                    s.sync.queued = kind;
+                    return s.info(
+                        "{s} with {s} starts after the {s}",
+                        .{ kind.label(), name, r.label() },
+                    );
+                }
                 if (!auto) s.info(
                     "a {s} with {s} is running already",
                     .{ r.label(), s.sync.runningRemote() },
@@ -1222,6 +1231,8 @@ pub fn App(comptime B: type) type {
             const s = &self.state;
             s.sync.running = null;
             s.sync.phase = null;
+            const queued = s.sync.queued;
+            s.sync.queued = null;
             s.sync.last = summary;
             s.sync.last_at = now_s;
             s.sync.failed = !summary.ok;
@@ -1243,6 +1254,7 @@ pub fn App(comptime B: type) type {
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
             // Refused, and the forge says you can't push there: ask.
             if (!summary.auto) self.afterSync(&s.sync.last.?);
+            if (queued) |kind| self.startSync(kind, false);
         }
 
         pub fn offerSend(self: *Self, offer: *const sync_job.Summary) void {

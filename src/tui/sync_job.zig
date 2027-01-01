@@ -33,7 +33,7 @@ pub const Summary = struct {
     remote_buf: [256]u8 = undefined,
     remote_len: u16 = 0,
     kind: Kind = .sync,
-    /// Started by `issue.autoSync`, not by the user.
+    /// Started by `issue.autoSync` or with the TUI, not by the user.
     auto: bool = false,
     ok: bool = true,
     /// It fetched from the remote and merged, even if a push after failed.
