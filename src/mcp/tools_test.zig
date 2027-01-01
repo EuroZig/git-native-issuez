@@ -811,6 +811,9 @@ test "a patch is proposed, reviewed, updated and approved" {
     }) |bad| try expectSays(bad[0], try h.failed("comment_patch", try args(h,
         \\{{"id":"{s}","text":"x",{s}}}
     , .{ id, bad[1] })));
+    try expectSays("is a draft", try h.failed("comment_patch", try args(h,
+        \\{{"id":"{s}","reply_to":"{s}","text":"x","draft":true}}
+    , .{ id, str(draft, "comment_id") })));
     shown = try h.ok("show_patch", by_id);
     try testing.expectEqual(2, listOf(shown, "threads").len);
     const reviewed = try h.ok("review_patch", try args(h,
@@ -902,8 +905,9 @@ test "a patch is proposed, reviewed, updated and approved" {
     try testing.expectEqual(0, listOf(patch, "changes_requested_by").len);
     try testing.expectEqual(0, listOf(shown.get("merge").?.object, "obstacles").len);
 
+    // The word alone merges nothing.
     _ = try h.ok("set_issue_state", try args(h,
-        \\{{"id":"{s}","state":"closed","reason":"not-planned"}}
+        \\{{"id":"{s}","state":"closed","reason":"merged"}}
     , .{id}));
     for ([_][]const u8{ "open", "merged", "closed", "all" }, [_]i64{ 0, 0, 1, 1 }) |state, n| {
         const found = try h.ok("list_patches", try args(h, "{{\"state\":\"{s}\"}}", .{state}));

@@ -1463,11 +1463,14 @@ pub fn Handler(comptime Repos: type) type {
 
             const issue = try resolvePatch(ctx, s, args.id);
             var about: issuez.engine.About = .{};
-            // A draft can be answered too.
-            if (args.reply_to) |prefix| about.reply_to = try commentNamed(ctx, if (args.draft)
-                (s.drafts().preview(arena, issue.id) catch |e| return s.fail(ctx, e)).issue
-            else
-                issue, prefix);
+            if (args.reply_to) |prefix| {
+                // It has another ID once it is submitted.
+                const drafts = s.drafts().list(arena, issue.id) catch |e| return s.fail(ctx, e);
+                for (drafts) |d| if (std.mem.startsWith(u8, d.oid.hex().slice(), prefix))
+                    return ctx.fail(bad, "'{s}' is a draft: it can be answered once " ++
+                        "review_patch submitted it", .{prefix});
+                about.reply_to = try commentNamed(ctx, issue, prefix);
+            }
             if (args.path) |path| {
                 const revision = try revisionNamed(ctx, &issue.patch.?, args.revision);
                 const range = try commitsOf(ctx, s, revision);
