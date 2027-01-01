@@ -703,3 +703,16 @@ test "the diff: o opens the file where the line is in the work tree" {
     try h.press('o', .{});
     try testing.expectEqual(1, fake.line);
 }
+
+test "a patch isn't offered as a sub-issue" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    _ = try project.patch("Faster ls", "fast", changed, .{});
+    const issue = try h.app.store.create(.{ .title = "An issue" });
+    _ = try h.app.store.create(.{ .title = "Another" });
+    h.app.state.openIssue(issue.slice());
+    try h.draw();
+    try h.press('A', .{});
+    try testing.expectEqual(1, h.app.state.modal.?.picker.items.len);
+}

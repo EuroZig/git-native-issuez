@@ -1414,7 +1414,9 @@ pub fn openAdoptPicker(s: *AppState, i: u32) void {
     var order: std.ArrayList(u32) = .empty;
     for (snap.issues, 0..) |issue, n| {
         const k: u32 = @intCast(n);
-        if (issue.deleted or k == i or snap.proj.parent[k] == i or isAncestor(snap, k, i)) continue;
+        // A patch has no parent.
+        if (issue.deleted or issue.kind == .patch or k == i or
+            snap.proj.parent[k] == i or isAncestor(snap, k, i)) continue;
         order.append(a, k) catch {};
     }
     // Open first, then the most recently touched.
