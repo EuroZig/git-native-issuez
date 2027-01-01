@@ -52,6 +52,8 @@ pub const NaiveIssue = struct {
     /// `X-Locked` and `X-Lock-Reason` as written, "" when unset.
     locked: []const u8 = "",
     lock_reason: []const u8 = "",
+    /// `Reason` as written, "" when unset.
+    reason: []const u8 = "",
     /// The newest `X-Ref` when it is a ref name among `refs`, "" when none
     /// of them is one.
     ref: []const u8 = "",
@@ -704,6 +706,7 @@ const Dag = struct {
             .number = (try d.scalar("X-Number")) orelse "",
             .locked = (try d.scalar("X-Locked")) orelse "",
             .lock_reason = (try d.scalar("X-Lock-Reason")) orelse "",
+            .reason = (try d.scalar("Reason")) orelse "",
             .ref = if (ref_is_one) newest_ref else "",
             .refs = refs,
             .ref_any = !ref_is_one and any_ref,
@@ -1356,6 +1359,7 @@ pub fn isUuidShape(s: []const u8) bool {
 /// In order.
 pub fn expectedEditTrailers(
     arena: Allocator,
+    b: Clone,
     a: command.Edit,
     x: ExtResolved,
     previous: NaiveIssue,
@@ -1364,7 +1368,9 @@ pub fn expectedEditTrailers(
     if (a.state) |st| {
         try list.append(arena, .{ .key = "State", .value = st });
         if (a.fixed_by) |v| try list.append(arena, .{ .key = "Fixed-By", .value = v });
-        if (a.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
+        if (a.reason) |v| {
+            try list.append(arena, .{ .key = "Reason", .value = v });
+        } else if (unmerged(b, previous, st)) |t| try list.append(arena, t);
     }
     if (a.title) |t| try list.append(arena, .{ .key = "Title", .value = t });
     const no_labels = a.ext.cleared("labels");
@@ -1598,15 +1604,39 @@ pub fn textLines(arena: Allocator, message: []const u8) Allocator.Error![]const 
     return contentLines(arena, try std.mem.join(arena, "\n", lines.items));
 }
 
+/// format.md §12: closing a patch whose `Reason` still says "merged", from
+/// before it was opened again, gives another one.
+fn unmerged(b: Clone, previous: NaiveIssue, state: []const u8) ?trailers.Trailer {
+    if (!previous.isPatch() or !std.mem.eql(u8, previous.reason, "merged")) return null;
+    if (isDone(b, previous.state) or !isDone(b, state)) return null;
+    return .{ .key = "Reason", .value = "not-planned" };
+}
+
+/// `closed`, or one of `issue.doneStates`.
+pub fn isDone(c: Clone, state: []const u8) bool {
+    if (std.mem.eql(u8, state, "closed")) return true;
+    for (c.clone.config) |e| if (std.mem.eql(u8, e.key, "issue.doneStates")) {
+        var it = std.mem.splitScalar(u8, e.value, ',');
+        while (it.next()) |s|
+            if (std.mem.eql(u8, std.mem.trim(u8, s, " \t"), state)) return true;
+        return false;
+    };
+    return containsText(&issuez.format.core.default_done_states, state);
+}
+
 pub fn expectedStateTrailers(
     arena: Allocator,
+    b: Clone,
     a: command.State,
+    previous: NaiveIssue,
 ) Allocator.Error![]const trailers.Trailer {
     var list: std.ArrayList(trailers.Trailer) = .empty;
     try list.append(arena, .{ .key = "State", .value = a.state });
     if (a.fixed_by) |v| try list.append(arena, .{ .key = "Fixed-By", .value = v });
     if (a.release) |v| try list.append(arena, .{ .key = "Release", .value = v });
-    if (a.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
+    if (a.reason) |v| {
+        try list.append(arena, .{ .key = "Reason", .value = v });
+    } else if (unmerged(b, previous, a.state)) |t| try list.append(arena, t);
     if (a.comment.len > 0) try list.append(arena, comment_marker);
     return list.items;
 }

@@ -937,7 +937,9 @@ commits they say nothing, and an `X-Revision` there records no revision.
   newest commits with the review last, and deletes the ref in the same
   transaction. The ref never leaves the clone.
 - **Merged** is `State: closed` with `Reason: merged`, `Fixed-By` the
-  commit that merged it and `X-Merged-Revision`.
+  commit that merged it and `X-Merged-Revision`. A `Reason` without that
+  trailer merges nothing. Writers that close a patch which was merged and
+  opened again without merging it write another `Reason` (`not-planned`).
 - **Planning.** A patch is work on other issues, not work of its own: it
   has no parent and no sub-issues (an `X-Parent` on a patch, or naming one,
   counts as none and is reported), and may be in a milestone but doesn't

@@ -303,16 +303,7 @@ fn baseOf(n: NaiveIssue, head: []const u8) ?[]const u8 {
     return null;
 }
 
-/// `closed`, or one of `issue.doneStates`.
-fn isDone(c: Clone, state: []const u8) bool {
-    if (eql(u8, state, "closed")) return true;
-    for (c.clone.config) |e| if (eql(u8, e.key, "issue.doneStates")) {
-        var it = std.mem.splitScalar(u8, e.value, ',');
-        while (it.next()) |s| if (eql(u8, std.mem.trim(u8, s, " \t"), state)) return true;
-        return false;
-    };
-    return commands.containsText(&issuez.format.core.default_done_states, state);
-}
+const isDone = commands.isDone;
 
 fn isActive(c: Clone, n: NaiveIssue) bool {
     return !isDone(c, n.state) and !eql(u8, n.deleted, "true");

@@ -1914,13 +1914,24 @@ pub fn Repo(comptime B: type) type {
                 .closed => "Close issue",
                 .other => |s| try std.fmt.allocPrint(arena, "Change state to {s}", .{s}),
             };
-            const split = splitMessage(givenMessage(spec.message) orelse default_subject);
-            const message = try trailers.build(arena, split.subject, split.body, list.items);
             return self.appendCommit(arena, ref_name, spec.author, spec.expect, StateBuilder{
                 .repo = self,
-                .text = message,
+                .said = splitMessage(givenMessage(spec.message) orelse default_subject),
+                .list = list.items,
                 .closed = state.isDone(self.doneStates()),
+                .reason = spec.reason != null,
             });
+        }
+
+        /// The `Reason` of closing a patch that was merged before and
+        /// opened again: it isn't merged this time, and says so.
+        fn unmergedReason(self: Self, current: Issue, closed: bool) ?[]const u8 {
+            if (current.patch == null or !closed or self.isDone(current)) return null;
+            const before = current.field("Reason") orelse return null;
+            return if (std.mem.eql(u8, before, patch_model.merged_reason))
+                patch_model.unmerged_reason
+            else
+                null;
         }
 
         const StateBuilder = struct {
@@ -1928,10 +1939,19 @@ pub fn Repo(comptime B: type) type {
             pub const skip_unchanged = true;
 
             repo: Self,
-            text: []const u8,
+            said: SplitMessage,
+            list: []const trailers.Trailer,
             closed: bool,
+            /// Whether one is given.
+            reason: bool,
 
-            pub const message = fixedText;
+            pub fn message(b: StateBuilder, arena: Allocator, current: Issue) Error![]const u8 {
+                var list: std.ArrayList(trailers.Trailer) = .empty;
+                try list.appendSlice(arena, b.list);
+                if (!b.reason) if (b.repo.unmergedReason(current, b.closed)) |v|
+                    try list.append(arena, .{ .key = "Reason", .value = v });
+                return trailers.build(arena, b.said.subject, b.said.body, list.items);
+            }
 
             pub fn guard(
                 b: StateBuilder,
@@ -3304,7 +3324,9 @@ pub fn Repo(comptime B: type) type {
                         .{ .key = "Fixed-By", .value = v },
                     );
                     if (spec.release) |v| try list.append(arena, .{ .key = "Release", .value = v });
-                    if (spec.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
+                    const closed = parsed.isDone(b.repo.doneStates());
+                    const reason = spec.reason orelse b.repo.unmergedReason(current, closed);
+                    if (reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
                 }
                 if (spec.title) |t| try list.append(arena, .{ .key = "Title", .value = t });
                 const labels_changed = spec.set_labels != null or spec.add_labels.len > 0 or
@@ -4357,6 +4379,7 @@ pub fn Repo(comptime B: type) type {
             );
         }
 
+        /// Internal: the library's own plumbing, not API; it may change.
         /// Records what a write refused, for `diagnostics`, and returns `err`.
         fn refuse(
             self: Self,
@@ -4561,9 +4584,12 @@ pub fn checkNotBlank(text: []const u8) error{EmptyText}!void {
 }
 
 /// Internal: the library's own plumbing, not API; it may change.
+pub const SplitMessage = struct { subject: []const u8, body: []const u8 };
+
+/// Internal: the library's own plumbing, not API; it may change.
 /// First paragraph is the subject, the rest the body, so `-m a -m b` gives
 /// subject "a" and body "b".
-pub fn splitMessage(text: []const u8) struct { subject: []const u8, body: []const u8 } {
+pub fn splitMessage(text: []const u8) SplitMessage {
     const trimmed = std.mem.trim(u8, text, "\n");
     var i: usize = 0;
     while (std.mem.findScalarPos(u8, trimmed, i, '\n')) |nl| {

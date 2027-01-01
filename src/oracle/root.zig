@@ -1562,12 +1562,14 @@ pub fn checkState(
     a: commands.Clone,
     x: command.State,
     report: *Report,
-) Allocator.Error!void {
+) (Allocator.Error || error{NoRule})!void {
     if (x.comment.len > 0 and x.message != null) return report.fail(
         "state with -c and -m succeeded",
         .{},
     );
-    const want = try commands.expectedStateTrailers(arena, x);
+    const name = (try targetRef(b, x.id, report, "state")) orelse return;
+    const previous = try b.naive(b.ref(name).?);
+    const want = try commands.expectedStateTrailers(arena, b, x, previous);
     if (x.comment.len == 0 and try checkSkipped(arena, b, a, "state", x.id, want, report)) return;
     const c = (try appendCommit(arena, world, b, a, "state", x.id, report)) orelse return;
     const block = try commands.trailersOf(arena, c.message);
@@ -1623,7 +1625,7 @@ fn checkEdit(
         const previous = try b.naive(b.ref(name).?);
         const resolved = (try commands.resolveExt(arena, b, x.ext, x.milestone, previous)) orelse
             return report.fail("edit succeeded with values the oracle rejects", .{});
-        const want = try commands.expectedEditTrailers(arena, x, resolved, previous);
+        const want = try commands.expectedEditTrailers(arena, b, x, resolved, previous);
         _ = try checkSkipped(arena, b, a, "edit", x.id, want, report);
         return;
     }
@@ -1645,7 +1647,7 @@ fn checkEdit(
         report,
         "edit",
         try commands.trailersOf(arena, c.message),
-        try commands.expectedEditTrailers(arena, x, resolved, previous),
+        try commands.expectedEditTrailers(arena, b, x, resolved, previous),
     );
 }
 
@@ -2090,7 +2092,7 @@ fn checkDescription(
             return report.fail("edit succeeded with values the oracle rejects", .{});
         try want.appendSlice(
             arena,
-            try commands.expectedEditTrailers(arena, x, resolved, previous),
+            try commands.expectedEditTrailers(arena, b, x, resolved, previous),
         );
     }
     try want.append(arena, .{ .key = "X-Event", .value = "description-edit" });

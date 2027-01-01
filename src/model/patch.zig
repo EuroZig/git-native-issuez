@@ -205,9 +205,14 @@ pub fn statusOf(issue: *const Issue, done_states: []const []const u8) Status {
 
 /// `Reason` of a merged patch.
 pub const merged_reason = "merged";
+/// And of one that was merged, opened again and closed by hand: the field
+/// keeps what it said otherwise.
+pub const unmerged_reason = "not-planned";
 
+/// A `Reason` alone is a word anyone can type: what was merged is said too.
 pub fn isMerged(issue: *const Issue) bool {
-    return issue.kind == .patch and issue.state.isDone(&.{}) and
+    const p = &(issue.patch orelse return false);
+    return p.merged_revision != null and issue.state.isDone(&.{}) and
         std.mem.eql(u8, issue.field("Reason") orelse "", merged_reason);
 }
 
