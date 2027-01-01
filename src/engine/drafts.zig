@@ -180,6 +180,11 @@ pub fn Drafts(comptime B: type) type {
             /// The summary. A verdict needs none, and neither does a plain
             /// `comment` with drafts: those are all it says then.
             text: ?[]const u8 = null,
+            /// Comments that are no drafts, after those: an embedder's that
+            /// keeps its users' pending reviews itself.
+            comments: []const Draft = &.{},
+            /// False leaves the drafts as they are.
+            drafts: bool = true,
             author: ?object.Signature = null,
             expect: ?Oid = null,
         };
@@ -207,10 +212,21 @@ pub fn Drafts(comptime B: type) type {
                 .about = .{ .review = .{ .verdict = spec.verdict, .revision = judged } },
             };
             try me.checkPolicyOf(arena, issue.id, .{ .edit = review });
+            if (spec.comments.len > max_drafts) return error.TooManyDrafts;
+            const comments = try arena.alloc([]const u8, spec.comments.len);
+            const abouts = try arena.alloc(repo_mod.About, 1 + spec.comments.len);
+            abouts[0] = review.about;
+            for (spec.comments, comments, abouts[1..]) |c, *m, *about| {
+                about.* = .{ .reply_to = c.reply_to, .anchor = c.anchor };
+                const edit_spec: repo_mod.EditSpec = .{ .comment = c.text, .about = about.* };
+                try me.checkPolicyOf(arena, issue.id, .{ .edit = edit_spec });
+                m.* = try me.commentMessage(arena, edit_spec);
+            }
             const tip = try me.appendSeries(arena, issue.id, spec.author, spec.expect, Submitted{
                 .drafts = self,
-                .ref = try pins_mod.draftRefName(arena, issue.id),
-                .about = review.about,
+                .ref = if (spec.drafts) try pins_mod.draftRefName(arena, issue.id) else null,
+                .comments = comments,
+                .abouts = abouts,
                 .review = if (reviews) try me.commentMessage(arena, review) else null,
             });
             return .{
@@ -223,8 +239,10 @@ pub fn Drafts(comptime B: type) type {
 
         const Submitted = struct {
             drafts: Self,
-            ref: []const u8,
-            about: repo_mod.About,
+            /// Null: not the drafts.
+            ref: ?[]const u8,
+            comments: []const []const u8,
+            abouts: []const repo_mod.About,
             review: ?[]const u8,
 
             pub fn series(
@@ -232,18 +250,22 @@ pub fn Drafts(comptime B: type) type {
                 arena: Allocator,
                 current: issue_model.Issue,
             ) R.Error!R.Series {
-                try s.about.check(current);
-                const now = try s.drafts.read(arena, s.ref);
+                for (s.abouts) |about| try about.check(current);
+                const now: Now = if (s.ref) |ref|
+                    try s.drafts.read(arena, ref)
+                else
+                    .{ .tip = null, .oids = &.{} };
                 var out: std.ArrayList([]const u8) = .empty;
                 for (now.oids) |oid|
                     try out.append(arena, (try s.drafts.commit(arena, oid)).message);
+                try out.appendSlice(arena, s.comments);
                 if (s.review) |text| try out.append(arena, text);
                 if (out.items.len == 0) return error.EmptyText;
                 const tip = now.tip orelse return .{ .messages = out.items };
                 return .{
                     .messages = out.items,
                     .ops = try arena.dupe(contract.RefUpdate, &.{
-                        .{ .name = s.ref, .op = .{ .delete = tip } },
+                        .{ .name = s.ref.?, .op = .{ .delete = tip } },
                     }),
                 };
             }
@@ -407,6 +429,29 @@ test "drafts: kept here, with IDs that last, submitted at once" {
         error.EmptyText,
         drafts.submit(arena, p.id, .{ .verdict = .comment }, .{}),
     );
+
+    // Comments given with it go after the drafts, or without them.
+    _ = try drafts.add(arena, p.id, .{ .text = "Kept" });
+    const given: []const Drafts(GitSim).Draft = &.{
+        .{ .text = "Here", .anchor = anchor },
+        .{ .text = "And there", .reply_to = asked.tip },
+    };
+    _ = try drafts.submit(arena, p.id, .{
+        .verdict = .approve,
+        .comments = given,
+        .drafts = false,
+    }, .{});
+    try testing.expectEqual(@as(usize, 1), (try drafts.list(arena, p.id)).len);
+    _ = try drafts.submit(arena, p.id, .{ .verdict = .comment, .comments = given }, .{});
+    issue = (try repo.find(arena, p.id)).?;
+    const last = issue.comments[issue.comments.len - 6 ..];
+    for ([_][]const u8{ "Here", "And there", "Approve", "Kept", "Here", "And there" }, last) |t, c|
+        try testing.expectEqualStrings(t, c.subject);
+    try testing.expectEqualDeep(@as(?patch_model.Anchor, anchor), last[4].anchor);
+    try testing.expectError(error.CommentNotFound, drafts.submit(arena, p.id, .{
+        .verdict = .approve,
+        .comments = &.{.{ .text = "x", .reply_to = head }},
+    }, .{}));
 
     const bug = try repo.create(arena, .{ .title = "Bug" }, .{});
     try testing.expectError(error.NotAPatch, drafts.add(arena, bug.id, .{ .text = "x" }));
