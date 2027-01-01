@@ -453,9 +453,18 @@ fn checkUpdate(k: Call) Error!void {
     }
     if (x.closes.len > 0 or x.no_closes.len > 0) {
         const drops = try arena.alloc([]const u8, x.no_closes.len);
-        for (x.no_closes, drops) |prefix, *d| d.* = (try k.issue(prefix)) orelse return;
-        var next: std.ArrayList([]const u8) = .empty;
         const had = try closesOf(arena, t.n);
+        // One of those it closes, which needn't be here, before any other.
+        for (x.no_closes, drops) |prefix, *d| {
+            var named: ?[]const u8 = null;
+            var n: usize = 0;
+            for (had) |id| if (std.ascii.startsWithIgnoreCase(id, prefix)) {
+                named = id;
+                n += 1;
+            };
+            d.* = if (n == 1) named.? else (try k.issue(prefix)) orelse return;
+        }
+        var next: std.ArrayList([]const u8) = .empty;
         const adds = try arena.alloc([]const u8, x.closes.len);
         for (x.closes, adds) |prefix, *d| {
             d.* = (try k.issue(prefix)) orelse return;

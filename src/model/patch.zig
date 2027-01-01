@@ -107,6 +107,17 @@ pub const Patch = struct {
         return found;
     }
 
+    /// The issue it closes whose ID begins with `prefix`: one that isn't
+    /// here any more too. Null when there is none, or several.
+    pub fn closesNamed(p: *const Patch, prefix: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        for (p.closes) |id| if (prefix.len > 0 and std.ascii.startsWithIgnoreCase(id, prefix)) {
+            if (found != null) return null;
+            found = id;
+        };
+        return found;
+    }
+
     /// The verdict comment `commit` gave.
     pub fn reviewIn(p: *const Patch, commit: Oid) ?Review {
         for (p.reviews) |r| if (r.commit.eql(commit)) return r;

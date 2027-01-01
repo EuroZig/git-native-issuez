@@ -1424,12 +1424,15 @@ pub fn Handler(comptime Repos: type) type {
                 args.base orelse issue.patch.?.base orelse return s.fail(ctx, error.NoSuchBase),
                 head,
             ) catch |e| return s.fail(ctx, e)).revision.head else null;
+            const gone = try arena.alloc([]const u8, args.remove_closes.len);
+            for (args.remove_closes, gone) |prefix, *id| id.* =
+                issue.patch.?.closesNamed(prefix) orelse (try resolveIssue(ctx, s, prefix)).id();
             const did = ps.update(arena, issue.id, .{
                 .commit = commit,
                 .base = args.base,
                 .note = args.note,
                 .add_closes = try resolveIssues(ctx, s, args.add_closes),
-                .remove_closes = try resolveIssues(ctx, s, args.remove_closes),
+                .remove_closes = gone,
                 .expect = try expectVersion(ctx, s.backend, args.expect_version),
             }, .{}) catch |e| return s.fail(ctx, e);
             return patchWritten(ctx, s, issue.id, did.wrote, null);

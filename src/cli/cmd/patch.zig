@@ -586,12 +586,15 @@ fn Run(comptime B: type) type {
                 g.base orelse issue.patch.?.base orelse return error.NoSuchBase,
                 h,
             )).revision.head else null;
+            const gone = try arena.alloc([]const u8, g.no_closes.items.len);
+            for (g.no_closes.items, gone) |prefix, *id|
+                id.* = issue.patch.?.closesNamed(prefix) orelse try r.issueId(prefix);
             const did = try p.update(arena, issue.id, .{
                 .commit = commit,
                 .base = g.base,
                 .note = try g.text(arena),
                 .add_closes = try r.issueIds(g.closes.items),
-                .remove_closes = try r.issueIds(g.no_closes.items),
+                .remove_closes = gone,
             }, .{});
             if (g.json) return r.wrote(issue.id, did.wrote, null);
             const now = ((try r.repo.find(arena, issue.id)) orelse
