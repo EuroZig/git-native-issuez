@@ -312,7 +312,8 @@ pub fn isValidRemoteName(name: []const u8) bool {
 }
 
 /// A strict subset of `git check-ref-format`: enough for every ref we
-/// write, and nothing that could inject into line-based plumbing.
+/// write and the branches patches name, in any script, and nothing that
+/// could inject into line-based plumbing.
 pub fn isValidRefName(name: []const u8) bool {
     if (!std.mem.startsWith(u8, name, "refs/")) return false;
     if (name.len > 1024) return false;
@@ -320,7 +321,7 @@ pub fn isValidRefName(name: []const u8) bool {
     if (std.mem.find(u8, name, "..") != null) return false;
     if (std.mem.find(u8, name, "//") != null) return false;
     for (name) |c| switch (c) {
-        0...0x20, 0x7f...0xff, '~', '^', ':', '?', '*', '[', '\\' => return false,
+        0...0x20, 0x7f, '~', '^', ':', '?', '*', '[', '\\' => return false,
         else => {},
     };
     return true;
@@ -348,6 +349,7 @@ test isValidRefName {
     const t = std.testing;
     try t.expect(isValidRefName("refs/issues/a7f3b2c1-4e5d-4a8b-9c1e-2f3a4b5c6d7e"));
     try t.expect(isValidRefName("refs/issuez-sync/origin/merged/issues/x"));
+    try t.expect(isValidRefName("refs/heads/größe"));
     try t.expect(!isValidRefName("HEAD"));
     try t.expect(!isValidRefName("refs/issues/a b"));
     try t.expect(!isValidRefName("refs/issues/a\nupdate refs/heads/main x"));

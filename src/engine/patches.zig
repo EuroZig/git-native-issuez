@@ -235,13 +235,21 @@ pub fn Patches(comptime B: type) type {
             return error.NoSuchBase;
         }
 
-        /// What `branch` is on the remote, as last fetched, else here.
+        /// What `branch` is on the remote, as last fetched, else here. A
+        /// `git fetch` and a sync keep it in refs of their own: the one
+        /// that is ahead counts, and git's when they went separate ways.
         pub fn tipOf(self: Self, arena: Allocator, branch: []const u8) Error!?Oid {
             if (self.remote) |r| if (branchName(branch)) |name| {
-                const theirs = try std.fmt.allocPrint(arena, "refs/remotes/{s}/{s}", .{ r, name });
-                if (try self.b().commitOf(arena, theirs)) |tip| return tip;
-                if (try seenBranchRef(arena, r, name)) |ref|
-                    if (try self.b().resolveRef(ref)) |tip| return tip;
+                const ref = try std.fmt.allocPrint(arena, "refs/remotes/{s}/{s}", .{ r, name });
+                const git = try self.b().commitOf(arena, ref);
+                const seen = if (try seenBranchRef(arena, r, name)) |own|
+                    try self.b().resolveRef(own)
+                else
+                    null;
+                const a = git orelse seen orelse
+                    return self.b().commitOf(arena, try branchRef(arena, branch));
+                const c = seen orelse return a;
+                return if (!a.eql(c) and try self.b().isAncestor(a, c)) c else a;
             };
             return self.b().commitOf(arena, try branchRef(arena, branch));
         }
@@ -419,8 +427,8 @@ pub fn Patches(comptime B: type) type {
                 try self.b().checkout(arena, .{ .detached = commit });
                 return .{ .commit = commit, .branch = null };
             }
-            const name = if (p.head) |h| branchName(h) orelse
-                try ownBranch(arena, issue.id) else try ownBranch(arena, issue.id);
+            const name = (try self.checkoutBranch(arena, p)) orelse
+                try ownBranch(arena, issue.id);
             const ref = try branchRef(arena, name);
             const tip = (try self.b().commitOf(arena, ref)) orelse {
                 try self.b().checkout(arena, .{ .create = .{ .name = name, .at = commit } });
@@ -445,6 +453,40 @@ pub fn Patches(comptime B: type) type {
             /// Changes in the work tree it is checked out in are in the way.
             BranchInUse,
         };
+
+        /// The branch the patch comes from, when it can have that name
+        /// here. Whoever proposes picks it: never one that is someone
+        /// else's here, the base or the repository's main one, say, which
+        /// would move to commits nobody has looked at.
+        fn checkoutBranch(
+            self: Self,
+            arena: Allocator,
+            p: *const patch_model.Patch,
+        ) Error!?[]const u8 {
+            const name = branchName(p.head orelse return null) orelse return null;
+            for ([_][]const u8{ branchName(p.base orelse "") orelse "", "main", "master" }) |other|
+                if (std.mem.eql(u8, name, other)) return null;
+            const standard = self.defaultBase(arena, .{}) catch |e| switch (e) {
+                error.NoSuchBase => "",
+                else => |x| return x,
+            };
+            if (std.mem.eql(u8, name, standard)) return null;
+            // One here with none of the patch's commits is another branch
+            // of that name.
+            const tip = (try self.b().commitOf(arena, try branchRef(arena, name))) orelse
+                return name;
+            for (p.revisions) |r| {
+                if (tip.eql(r.head)) return name;
+                if (try self.commitAt(arena, r.head) == null) continue;
+                if (try self.b().isAncestor(r.head, tip)) return name;
+                const from = r.base orelse continue;
+                if (try self.commitAt(arena, from) == null) continue;
+                // Part of them.
+                if (try self.b().isAncestor(tip, r.head) and
+                    !try self.b().isAncestor(tip, from)) return name;
+            }
+            return null;
+        }
 
         fn ownBranch(arena: Allocator, id: []const u8) Allocator.Error![]const u8 {
             return std.fmt.allocPrint(arena, "patch/{s}", .{id[0..7]});
@@ -525,6 +567,45 @@ pub fn Patches(comptime B: type) type {
             return out.items;
         }
 
+        /// The branches a sync once saw whose refs leave no room for those
+        /// `specs` fetch: git has no `fix/two` next to a `fix`. That one is
+        /// gone on the remote then, and no open patch follows it, or the
+        /// fetch would prune it.
+        pub fn inTheWay(
+            self: Self,
+            arena: Allocator,
+            remote_key: []const u8,
+            specs: []const []const u8,
+        ) R.Error![]const contract.RefUpdate {
+            const dir = try std.fmt.allocPrint(
+                arena,
+                "refs/issuez-sync/{s}/seen/heads/",
+                .{remote_key},
+            );
+            var wanted: std.ArrayList([]const u8) = .empty;
+            var nested = false;
+            for (specs) |s| {
+                const at = std.mem.findScalar(u8, s, ':') orelse continue;
+                const ref = std.mem.trimEnd(u8, s[at + 1 ..], "*");
+                if (!std.mem.startsWith(u8, ref, dir)) continue;
+                try wanted.append(arena, ref);
+                nested = nested or std.mem.findScalar(u8, ref[dir.len..], '/') != null;
+            }
+            if (!nested) return &.{};
+            var out: std.ArrayList(contract.RefUpdate) = .empty;
+            for (try self.b().listRefs(arena, dir)) |e| {
+                var blocks = false;
+                for (wanted.items) |w| {
+                    // Fetched itself: pruned when it is gone.
+                    if (std.mem.startsWith(u8, e.name, w)) break;
+                    blocks = blocks or (std.mem.startsWith(u8, w, e.name) and
+                        w[e.name.len] == '/');
+                } else if (blocks)
+                    try out.append(arena, .{ .name = e.name, .op = .{ .delete = e.oid } });
+            }
+            return out.items;
+        }
+
         /// Brings the open patches in line with their branches on the
         /// remote: a branch that moved is a new revision, and a patch whose
         /// commits are in its base is merged. `fetched` are the `refspecs`
@@ -574,9 +655,51 @@ pub fn Patches(comptime B: type) type {
             issue: Issue,
             out: *std.ArrayList(Followed),
         ) Error!void {
+            const news = (try self.look(arena, remote_key, issue)) orelse return;
+            if (news.revision) |r| {
+                _ = try self.repo.update(arena, issue.id, .{ .edit = .{
+                    .patch = .{ .revision = r },
+                } }, .{});
+                try out.append(arena, .{
+                    .id = issue.id,
+                    .title = issue.title,
+                    .what = .{ .revision = r.head },
+                });
+            }
+            if (news.record) |seen| self.b().updateRefs(&.{seen}) catch |e| switch (e) {
+                // Another sync's, which looked at the same.
+                error.RefConflict => {},
+                else => |x| return x,
+            };
+            const m = news.merged orelse return;
+            _ = try self.markMerged(arena, issue.id, m.revision, m.by, .{});
+            const closed = try self.closeIssues(arena, issue.id, m.by);
+            try out.append(arena, .{
+                .id = issue.id,
+                .title = issue.title,
+                .what = .{ .merged = .{ .by = m.by, .closed = closed } },
+            });
+        }
+
+        /// What the last fetch brought for an open patch.
+        pub const News = struct {
+            revision: ?NewRevision = null,
+            /// What to remember of the branch it comes from.
+            record: ?contract.RefUpdate = null,
+            merged: ?struct { revision: Oid, by: Oid } = null,
+        };
+
+        /// Writes nothing. Null without its base branch or a revision.
+        pub fn look(
+            self: Self,
+            arena: Allocator,
+            remote_key: []const u8,
+            issue: Issue,
+        ) Error!?News {
             const p = &issue.patch.?;
-            const base = (try self.seenTip(arena, remote_key, p.base)) orelse return;
-            var now = p.latest() orelse return;
+            const base = (try self.seenTip(arena, remote_key, p.base)) orelse return null;
+            const now = p.latest() orelse return null;
+            var out: News = .{};
             if (try self.seenTip(arena, remote_key, p.head)) |head| {
                 const record = try std.fmt.allocPrint(
                     arena,
@@ -584,36 +707,19 @@ pub fn Patches(comptime B: type) type {
                     .{ remote_key, issue.id },
                 );
                 const last = try self.b().resolveRef(record);
-                if (try self.newerRevision(arena, p, now, head, last, base)) |r| {
-                    _ = try self.repo.update(arena, issue.id, .{ .edit = .{
-                        .patch = .{ .revision = r },
-                    } }, .{});
-                    try out.append(arena, .{
-                        .id = issue.id,
-                        .title = issue.title,
-                        .what = .{ .revision = r.head },
-                    });
-                    now.head = r.head;
-                }
-                if (last == null or !last.?.eql(head)) self.b().updateRefs(&.{.{
-                    .name = record,
-                    .op = repo_mod.moveOp(last, head),
-                }}) catch |e| switch (e) {
-                    // Another sync's, which looked at the same.
-                    error.RefConflict => {},
-                    else => |x| return x,
-                };
+                out.revision = try self.newerRevision(arena, p, now, head, last, base);
+                if (last == null or !last.?.eql(head))
+                    out.record = .{ .name = record, .op = repo_mod.moveOp(last, head) };
             }
-            if (try self.commitAt(arena, now.head) == null) return;
-            if (!try self.b().isAncestor(now.head, base)) return;
-            const by = try self.mergedBy(arena, now.head, base);
-            _ = try self.markMerged(arena, issue.id, now.head, by.commit, .{});
-            const closed = try self.closeIssues(arena, issue.id, by.commit);
-            try out.append(arena, .{
-                .id = issue.id,
-                .title = issue.title,
-                .what = .{ .merged = .{ .by = by.commit, .closed = closed } },
-            });
+            const head = if (out.revision) |r| r.head else now.head;
+            // Merged before and open again: its merge was reverted, say.
+            // The base has these commits for good, so they say nothing.
+            if (p.merged_revision) |m| if (m.eql(head)) return out;
+            if (try self.commitAt(arena, head) == null) return out;
+            if (!try self.b().isAncestor(head, base)) return out;
+            const by = try self.mergedBy(arena, head, base);
+            out.merged = .{ .revision = head, .by = by.commit };
+            return out;
         }
 
         fn seenTip(
@@ -1012,4 +1118,124 @@ test "follow: a patch whose commits are in its base is merged, and closes its is
     const j = try a.patch(q.id);
     try testing.expect(patch_model.isMerged(&j));
     try testing.expectEqualStrings(try three.hexAlloc(arena), j.field("Fixed-By").?);
+
+    // Opened again, after a revert say: main has its commits for good, so
+    // only new ones close it.
+    _ = try repo.setState(arena, q.id, .{ .state = .open }, .{});
+    _ = try a.sync.sync(arena, "origin", .{});
+    try testing.expect((try a.patch(q.id)).state == .open);
+    const better = try a.code(&.{three}, "three, better\n");
+    try a.publish("next", better);
+    try a.publish("main", try a.code(&.{ try a.code(&.{three}, "four\n"), better }, "Merge\n"));
+    _ = try a.sync.sync(arena, "origin", .{});
+    const k = try a.patch(q.id);
+    try testing.expect(patch_model.isMerged(&k));
+    try testing.expect(k.patch.?.merged_revision.?.eql(better));
+    // Opened again and given up: closed, not merged.
+    _ = try repo.setState(arena, q.id, .{ .state = .open }, .{});
+    _ = try repo.setState(arena, q.id, .{ .state = .closed }, .{});
+    const given_up = try a.patch(q.id);
+    try testing.expect(given_up.state == .closed and !patch_model.isMerged(&given_up));
+}
+
+test "the remote's tip is the newer of what git and a sync fetched" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var hub: Hub = .init(arena);
+    const a = try hub.on(0);
+    const one = try a.code(&.{}, "one\n");
+    const two = try a.code(&.{one}, "two\n");
+    const other = try a.code(&.{one}, "other\n");
+    const git = "refs/remotes/origin/main";
+    const seen = "refs/issuez-sync/origin/seen/heads/main";
+    try a.set("refs/heads/main", other);
+    try testing.expect((try a.patches.tipOf(arena, "main")).?.eql(other));
+    try a.set(seen, one);
+    try testing.expect((try a.patches.tipOf(arena, "main")).?.eql(one));
+    try a.set(git, two);
+    try testing.expect((try a.patches.tipOf(arena, "main")).?.eql(two));
+    try a.set(git, one);
+    try a.set(seen, two);
+    try testing.expect((try a.patches.tipOf(arena, "main")).?.eql(two));
+    // Force-pushed in between: git's, which the user sees.
+    try a.set(git, other);
+    try testing.expect((try a.patches.tipOf(arena, "main")).?.eql(other));
+}
+
+test "checkout: never onto a branch here that isn't the patch's" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var hub: Hub = .init(arena);
+    const a = try hub.on(0);
+    const old = try a.code(&.{}, "old\n");
+    const dev = try a.code(&.{old}, "dev\n");
+    const fix = try a.code(&.{dev}, "fix\n");
+    const more = try a.code(&.{fix}, "more\n");
+    try a.set("refs/heads/dev", dev);
+    const Case = struct { head: []const u8, here: ?Oid, own: bool };
+    for ([_]Case{
+        .{ .head = "fix", .here = null, .own = false },
+        .{ .head = "fix", .here = fix, .own = false },
+        // Part of it, and one commit more.
+        .{ .head = "fix", .here = more, .own = false },
+        // Whoever proposed it came from their main, or has a name the one
+        // who looks at it uses for something else.
+        .{ .head = "main", .here = old, .own = true },
+        .{ .head = "main", .here = null, .own = true },
+        .{ .head = "dev", .here = dev, .own = true },
+        .{ .head = "wip", .here = old, .own = true },
+    }) |c| {
+        const p: patch_model.Patch = .{
+            .author = undefined,
+            .base = "dev",
+            .head = c.head,
+            .revisions = &.{.{
+                .head = fix,
+                .base = dev,
+                .recorded_in = undefined,
+                .author = undefined,
+            }},
+            .current = 0,
+        };
+        const ref = try branchRef(arena, c.head);
+        if (c.here) |to| try a.set(ref, to);
+        const got = try a.patches.checkoutBranch(arena, &p);
+        try testing.expectEqual(c.own, got == null);
+        if (c.here != null and !std.mem.eql(u8, c.head, "dev"))
+            try a.sim.updateRefs(&.{.{ .name = ref, .op = .{ .delete = c.here.? } }});
+    }
+}
+
+test "a branch gone from the remote makes way for one below its name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var hub: Hub = .init(arena);
+    const a = try hub.on(0);
+    const one = try a.code(&.{}, "one\n");
+    const dir = "refs/issuez-sync/origin/seen/heads/";
+    for ([_][]const u8{ "fix", "fixes", "a/b", "main" }) |name|
+        try a.set(try std.mem.concat(arena, u8, &.{ dir, name }), one);
+    const spec = "+refs/heads/{s}*:" ++ dir ++ "{s}*";
+    const Case = struct { wants: []const []const u8, goes: []const []const u8 };
+    for ([_]Case{
+        .{ .wants = &.{ "main", "fix" }, .goes = &.{} },
+        .{ .wants = &.{"fix/two"}, .goes = &.{"fix"} },
+        .{ .wants = &.{ "a/b/c/d", "fix/two/x" }, .goes = &.{ "a/b", "fix" } },
+        // Fetched too, so git prunes it.
+        .{ .wants = &.{ "fix/two", "fix" }, .goes = &.{} },
+        .{ .wants = &.{"a/bc"}, .goes = &.{} },
+    }) |c| {
+        var specs: std.ArrayList([]const u8) = .empty;
+        for (c.wants) |w|
+            try specs.append(arena, try std.fmt.allocPrint(arena, spec, .{ w, w }));
+        const got = try a.patches.inTheWay(arena, "origin", specs.items);
+        try testing.expectEqual(c.goes.len, got.len);
+        for (c.goes, got) |name, u| {
+            try testing.expectEqualStrings(name, u.name[dir.len..]);
+            try testing.expect(u.op.delete.eql(one));
+        }
+    }
 }

@@ -62,6 +62,9 @@ $ git issue patch review --request-changes -m "Nearly."
 Requested changes on revision 1 of patch c6b4984 (1 comment)
 ```
 
+`checkout` puts you on the patch's branch, or on `patch/<id>` where a branch
+of that name here has nothing to do with the patch, your `main` say.
+
 A comment is on the whole patch, on a file (`--path`), on lines of it
 (`--line 12-14`), or an answer (`--reply-to <comment-id>`). `--draft` keeps
 it in this clone until `review` submits all of them at once, with

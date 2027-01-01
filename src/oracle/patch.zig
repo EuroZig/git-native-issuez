@@ -167,21 +167,25 @@ pub fn branch(c: Clone, name: []const u8) Allocator.Error!?[]const u8 {
 
 /// What `name` is on the remote, as last fetched by anyone, else here.
 fn baseTip(c: Clone, name: []const u8) Allocator.Error!?[]const u8 {
-    if (branchName(name)) |short| {
-        for ([_][]const u8{
-            "refs/remotes/" ++ remote ++ "/",
-            "refs/issuez-sync/" ++ remote ++ "/seen/heads/",
-        }) |dir| if (c.ref(try std.mem.concat(c.arena, u8, &.{ dir, short }))) |tip| return tip;
-    }
-    return branch(c, name);
+    const short = branchName(name) orelse return branch(c, name);
+    const synced = c.ref(
+        try std.mem.concat(c.arena, u8, &.{ sync_prefix, "seen/heads/", short }),
+    );
+    const fetched = c.ref(try std.mem.concat(c.arena, u8, &.{ tracking_prefix, short })) orelse
+        return synced orelse branch(c, name);
+    const ahead = if (synced) |x| try root.isAncestorIn(c, fetched, x) else false;
+    return if (ahead) synced else fetched;
 }
+
+const sync_prefix = "refs/issuez-sync/" ++ remote ++ "/";
+const tracking_prefix = "refs/remotes/" ++ remote ++ "/";
 
 /// The commit `head` names, and the branch it is, if one.
 fn proposed(c: Clone, head: ?[]const u8) Allocator.Error!?struct { []const u8, ?[]const u8 } {
     const name = head orelse
         return .{ c.ref(c.clone.head) orelse return null, branchName(c.clone.head) };
     if (try branch(c, name)) |tip| return .{ tip, branchName(name) };
-    const theirs = try std.mem.concat(c.arena, u8, &.{ "refs/remotes/" ++ remote ++ "/", name });
+    const theirs = try std.mem.concat(c.arena, u8, &.{ tracking_prefix, name });
     if (c.ref(theirs)) |tip| return .{ tip, name };
     return if (c.commit(name) != null) .{ name, null } else null;
 }
@@ -939,6 +943,8 @@ fn checkMerged(
     const new = (try branch(s.after(), n.patch[1])) orelse
         return s.fail("merged {s} and its base is gone", .{m.id});
     if (try root.isAncestorIn(s.after(), head, old)) {
+        // Opened again with what its base has: only something new closes it.
+        if (eql(u8, n.patch[5], head)) try s.fail("merged {s} of {s} again", .{ head, m.id });
         const first = try firstWith(s.after(), head, old);
         if (!eql(u8, first, by)) try s.fail(
             "{s} was merged by {s}, not {s}",
@@ -1126,7 +1132,8 @@ fn checkLeftBehind(s: Step) Error!void {
         const now = currentOf(n) orelse continue;
         if (s.la.commit(now) == null) continue;
         const tip = (try branch(rb, n.patch[1])) orelse continue;
-        if (try root.isAncestorIn(s.la, now, tip))
+        // Merged with it before and opened again: a new one counts.
+        if (!eql(u8, n.patch[5], now) and try root.isAncestorIn(s.la, now, tip))
             try s.fail("left {s} open, whose base has {s}", .{ id, now });
         if (n.patch[2].len == 0) continue;
         const head = (try branch(rb, n.patch[2])) orelse continue;

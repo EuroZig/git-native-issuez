@@ -552,7 +552,9 @@ The branches of open patches are fetched too, their `X-Base` and `X-Head`
 in the remote's `refs/heads/`, into `.../seen/heads/<branch>`. After the
 merge, a patch whose head branch moved there gets a revision, and one whose
 current revision is reachable from its base branch is closed as merged
-(§12), by whoever syncs first. Local branches say nothing here: what they
+(§12), by whoever syncs first; not one merged with that revision before
+(`X-Merged-Revision`) and opened again, after a revert say, until it has
+another. Local branches say nothing here: what they
 have isn't published. A branch seen for the first time counts as moved only
 when it continues the current revision, and one still behind a revision
 recorded here (`git issue patch update` before the push) doesn't.

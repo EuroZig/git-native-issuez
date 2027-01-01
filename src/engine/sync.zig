@@ -430,6 +430,15 @@ pub fn Sync(comptime B: type) type {
                 branches = try std.mem.concat(arena, []const u8, &.{
                     options.also_fetch, branches,
                 });
+                if ((comptime patches_mod.supported(B)) and branches.len > 0) {
+                    const gone = try patches_mod.Patches(B).init(self.repo, null)
+                        .inTheWay(arena, remote, branches);
+                    if (gone.len > 0) self.b().updateRefs(gone) catch |e| switch (e) {
+                        // Another sync's, which saw the same.
+                        error.RefConflict => {},
+                        else => |x| return x,
+                    };
+                }
                 try self.fetchSeen(arena, remote, branches);
             }
             Progress.report(options.progress, .merging);
