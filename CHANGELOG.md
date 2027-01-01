@@ -10,6 +10,14 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Added
 
+- `git issue mcp` has patches (#74): `list_patches`, `show_patch` and
+  `patch_diff`, which numbers the lines as `comment_patch` takes them, for
+  agents that review (`review_patch`, `resolve_thread`), and `create_patch`
+  and `update_patch` for those that propose. `edit_issue` takes `draft`,
+  `add_reviewers` and `remove_reviewers` for a patch, `comment_issue`
+  `reply_to`; issues say their `kind` and a patch's `patch`. Merging stays
+  on the command line, as sync does. In the library:
+  `patches.openPatchOf`.
 - `git issue patch` (#72): `create` proposes the branch checked out, with a
   single commit's own message unless you give a title; `ls`, `show`,
   `update` (record new commits as a revision), `checkout`, `reviewers`,

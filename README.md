@@ -305,8 +305,8 @@ the keys a view takes.
 
 `git issue mcp` serves the issues over the
 [Model Context Protocol](https://modelcontextprotocol.io) on stdio: tools to
-list, show, search, create, comment on, edit and close issues, and resources
-that notify subscribers of changes. Choose your client (user-wide by
+list, show, search, create, comment on, edit and close issues, and to propose
+and review patches, and resources that notify subscribers of changes. Choose your client (user-wide by
 default):
 
 ```sh
@@ -342,6 +342,10 @@ forge's issues.
 - Close an issue (`set_issue_state`, reason `completed`, `fixed_by` the
   commit) once its work is committed and verified. Commit messages name
   the issue by its short ID.
+- Propose finished work as a patch when asked for a review: commit to a
+  branch, `create_patch` with the issues it `closes`, and `update_patch`
+  after changes. To review one: `show_patch`, `patch_diff`,
+  `comment_patch`, `review_patch`. Don't merge it unless asked.
 - Pass `expect_version` when editing an issue you read earlier, so a
   change made meanwhile isn't overwritten.
 - Don't sync: `git issue sync origin` shares the issues, only when asked,

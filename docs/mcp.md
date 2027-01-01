@@ -145,6 +145,20 @@ To try it, run `npx @modelcontextprotocol/inspector git issue mcp`.
 | `edit_issue` | Title, description and fields (a host's own `X-` fields too) in one commit; an empty value clears a field; `before` or `after` another issue places it in your order, among the issues of that one's board column |
 | `react_issue` | An emoji reaction on an issue or a comment, or taking it back |
 | `set_issue_state` | Close, reopen or set another state, with reason, fixing commit and release |
+| `list_patches` | Patches (issues that propose a change), by default the open ones; filters for merged or closed ones, the base branch and whose review is asked for (`me`: yours) |
+| `show_patch` | One patch: its revisions, reviews and reviewers, what is in the way of merging it, and its comments as threads with the lines they are about in the current revision, your drafts included |
+| `patch_diff` | What a revision changes: files and text with the line numbers `comment_patch` takes; only some files, only the counts, or what changed since another revision |
+| `create_patch` | Proposes a branch, with what it closes, reviewers, labels, or as a draft |
+| `update_patch` | Records the branch's new commits as the next revision; another base, a note, more or fewer issues it closes |
+| `comment_patch` | A comment on a patch, a file or lines of it, or an answer to one; at once, or as a draft for the review |
+| `resolve_thread` | Settles a thread of comments, or opens it again |
+| `review_patch` | Approves, requests changes or comments on one revision, with a summary and every draft of this clone |
+
+A patch is an issue, so the issue tools work on it too: `edit_issue` its
+title, labels, `draft` and reviewers, `set_issue_state` closes it without
+merging, `comment_issue` and `react_issue` as on any. `list_issues` leaves
+patches out, `search_issues` has them; every issue says what it is in
+`kind`. See [Patches](#patches).
 
 Purging stays out on purpose: it can't be undone, so it is
 `git issue purge --yes` or the library's, not one agent call away.
@@ -180,6 +194,36 @@ what to do. Arguments a tool doesn't know are ignored, except `number`:
 issues have no numbers of their own since 0.8.0, so `create_issue` and
 `edit_issue` refuse it and say to pass a forge ID as `id`.
 
+## Patches
+
+An agent as the author commits to a branch, calls `create_patch`, and
+`update_patch` once it has committed what the review asked for. It answers
+comments with `comment_patch`'s `reply_to` and settles them with
+`resolve_thread`.
+
+As the reviewer it finds what waits for it with `list_patches`
+(`review_requested`: `me`), reads `show_patch` and `patch_diff`, and comments
+on lines. In the diff each line comes after its number in the old and the new
+file:
+
+```
+src/login.zig
+@@ -1,4 +1,5 @@
+    1     1  pub fn login(user: []const u8) !void {
+          2 +    if (user.len == 0) return error.NoUser;
+    2     3      const session = try open(user);
+```
+
+`line` is the right number, or with `side`: `old` the left one, for lines the
+patch deletes. With `draft` a comment stays in this clone until
+`review_patch` submits all of them with the verdict. An approval counts for
+the revision it is given for, so pass the `revision` you read.
+
+A patch's `patch` has the field names of `git issue patch --json`
+([json.md](json.md#patch)). Reviews are the git identity's: an agent that
+reviews what was proposed under the same identity can comment and request
+changes, but its approval doesn't count.
+
 ## Resources and live updates
 
 The server's repository (`--repo`, else the current directory) is also
@@ -208,7 +252,9 @@ least every 400 ms during a burst. Up to 128 subscriptions.
 
 ## Not in the server
 
-Sync with remotes (`git issue sync <remote>`), attachments, milestone
+Merging a patch (`git issue patch merge`) pushes to the base branch, and
+sync (`git issue sync <remote>`) shares the issues: both are for you to run,
+or to ask an agent for. Taking back or editing a draft, attachments, milestone
 changes, deletion and quarantine stay on the command line for now.
 
 The tools are built on the library (`Repo`, `query`, `projection`,
