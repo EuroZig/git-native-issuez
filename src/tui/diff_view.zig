@@ -503,7 +503,9 @@ const Builder = struct {
     }
 
     fn body(b: *Builder, comment: usize) Allocator.Error!void {
-        const text = try copy_mod.commentText(b.a, b.data.issue.comments[comment]);
+        const cm = b.data.issue.comments[comment];
+        if (cm.deleted) return;
+        const text = try copy_mod.commentText(b.a, cm);
         const w = b.width -| (text_indent + 2);
         if (w == 0) return;
         const doc = try md_view.layout(b.a, text, w, b.measure, b.images) orelse return;
@@ -1023,6 +1025,7 @@ fn drawComment(
     if (root) l.word(if (folded) "▸" else "▾", .{ .fg = palette.muted });
     if (!root) l.word("↳", .{ .fg = palette.faint });
     l.word(cm.author.name, .{ .bold = true });
+    if (cm.deleted) l.word("(deleted)", .{ .fg = palette.faint });
     if (data.isDraft(cm.oid)) {
         l.word(" not submitted ", .{ .fg = palette.on_color, .bg = palette.medium });
     } else l.word(ui.ago(f, cm.author.time), .{ .fg = palette.muted });

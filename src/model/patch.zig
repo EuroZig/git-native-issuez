@@ -223,6 +223,14 @@ pub const Thread = struct {
     /// Oldest first, replies to replies included.
     replies: []const usize,
     resolved: bool,
+
+    /// Whether anything in it is left to show: a deleted comment stays as
+    /// the place its answers belong to.
+    pub fn isLive(t: Thread, issue: *const Issue) bool {
+        if (!issue.comments[t.root].deleted) return true;
+        for (t.replies) |r| if (!issue.comments[r].deleted) return true;
+        return false;
+    }
 };
 
 /// The comments that are no reply, each with its replies, in the order of

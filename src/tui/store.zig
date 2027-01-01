@@ -894,10 +894,12 @@ pub fn Store(comptime B: type) type {
             }
             out.diff = try self.backend.diffCommits(a, revision.base, revision.head, .{});
             var code: issuez.code.Code(B) = .init(a, self.backend);
-            out.threads = try code.threads(&out.issue, .{ .revision = .{
+            var live: std.ArrayList(issuez.code.PlacedThread) = .empty;
+            for (try code.threads(&out.issue, .{ .revision = .{
                 .head = revision.head,
                 .base = revision.base,
-            } }, null);
+            } }, null)) |t| if (t.thread.isLive(&out.issue)) try live.append(a, t);
+            out.threads = live.items;
             return out;
         }
 

@@ -621,9 +621,8 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         else
             &.{};
         for (issue.comments, 0..) |cm, at| {
-            if (cm.deleted) continue;
             if (issue.patch == null) {
-                try drawComment(c, &issue, at, 2, null);
+                if (!cm.deleted) try drawComment(c, &issue, at, 2, null);
                 continue;
             }
             const t = for (threads) |t| {
@@ -632,6 +631,7 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
                 if (cm.kind == .update) try drawComment(c, &issue, at, 2, null);
                 continue;
             };
+            if (!t.isLive(&issue)) continue;
             try drawComment(c, &issue, at, 2, t);
             for (t.replies) |r| {
                 if (!issue.comments[r].deleted) try drawComment(c, &issue, r, 6, null);
@@ -680,15 +680,17 @@ fn drawComment(
             l.word(f.fmt("(via {s})", .{a}), .{ .fg = palette.faint });
         }
         if (cm.edited) l.word("(edited)", .{ .fg = palette.faint });
+        if (cm.deleted) l.word("(deleted)", .{ .fg = palette.faint });
         if (cm.purged) l.word("(purged)", .{ .fg = palette.err });
         if (cm.state_change) |st| {
             l.word(f.fmt("→ {s}", .{st.text()}), .{ .fg = palette.done });
         }
-        if (!cm.purged) {
+        if (!cm.purged and !cm.deleted) {
             try c.copyButton(row, 0, l.x, .{ .comment = @intCast(at) }, bg);
         }
     }
     if (span) |x| try c.end(x);
+    if (cm.deleted) return;
     // The subject is the text's first paragraph.
     try markdown(
         c,

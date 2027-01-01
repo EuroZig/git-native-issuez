@@ -360,10 +360,7 @@ pub fn threads(
     var first = true;
     for (t.threads) |x| {
         const root = all[x.thread.root];
-        const shown = !root.deleted or for (x.thread.replies) |r| {
-            if (!all[r].deleted) break true;
-        } else false;
-        if (!shown) continue;
+        if (!x.thread.isLive(t.issue)) continue;
         if (!first) try w.writeByte('\n');
         first = false;
         const hex = root.oid.hex();

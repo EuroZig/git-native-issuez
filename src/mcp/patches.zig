@@ -95,6 +95,7 @@ pub const ThreadComment = struct {
     /// Only in this clone, until review_patch submits it.
     draft: bool = false,
     edited: bool = false,
+    /// Without its text: only there for the answers to it.
     deleted: bool = false,
     reply_to: ?[]const u8 = null,
     /// A review's.
@@ -394,15 +395,16 @@ pub fn threadsOf(
     placed: []const issuez.code.PlacedThread,
 ) Allocator.Error![]const Thread {
     const issue: *const issuez.engine.Issue = &read.issue;
-    const out = try arena.alloc(Thread, placed.len);
-    for (placed, out) |x, *o| {
+    var out: std.ArrayList(Thread) = .empty;
+    for (placed) |x| {
+        if (!x.thread.isLive(issue)) continue;
         const root = issue.comments[x.thread.root];
-        const comments = try arena.alloc(ThreadComment, 1 + x.thread.replies.len);
-        comments[0] = try commentOf(arena, issue, read.drafts, root);
-        for (x.thread.replies, comments[1..]) |r, *c|
-            c.* = try commentOf(arena, issue, read.drafts, issue.comments[r]);
-        o.* = .{
-            .id = comments[0].id,
+        var comments: std.ArrayList(ThreadComment) = .empty;
+        try comments.append(arena, try commentOf(arena, issue, read.drafts, root));
+        for (x.thread.replies) |r| if (!issue.comments[r].deleted)
+            try comments.append(arena, try commentOf(arena, issue, read.drafts, issue.comments[r]));
+        try out.append(arena, .{
+            .id = comments.items[0].id,
             .resolved = x.thread.resolved,
             .outdated = if (x.place) |at| at == .outdated else false,
             .place = if (x.place) |at| switch (at) {
@@ -413,10 +415,10 @@ pub fn threadsOf(
                 .revision = try oidText(arena, a.revision),
                 .place = try placeOf(arena, a.path, a.side, a.lines),
             } else null,
-            .comments = comments,
-        };
+            .comments = comments.items,
+        });
     }
-    return out;
+    return out.items;
 }
 
 fn placeOf(
@@ -443,7 +445,8 @@ fn commentOf(
         .id = try oidText(arena, c.oid),
         .author = try tools.person(arena, c.author),
         .date = try tools.time(arena, c.author.time, c.author.tz_offset_minutes),
-        .text = try text(arena, try c.currentText(arena)),
+        // Left out, as `show_issue` leaves out the comment.
+        .text = if (c.deleted) "" else try text(arena, try c.currentText(arena)),
         .draft = for (drafts) |d| {
             if (d.eql(c.oid)) break true;
         } else false,

@@ -868,6 +868,23 @@ test "a patch is proposed, reviewed, updated and approved" {
     }
     try testing.expectEqual(1, resolved);
 
+    // Deleted: its place stays for the answer, its text doesn't.
+    const sim_repo: issuez.Repo(GitSim) = .init(&h.sim);
+    const oid = try Oid.parseHex(.sha1, question);
+    _ = try sim_repo.update(h.arena, id, .{
+        .comment_event = .{ .target = oid, .event = .delete },
+    }, .{});
+    for (listOf(try h.ok("show_patch", by_id), "threads")) |t| {
+        if (!std.mem.eql(u8, str(t.object, "id"), question)) continue;
+        const first_said = listOf(t.object, "comments")[0].object;
+        try testing.expect(first_said.get("deleted").?.bool);
+        try testing.expectEqualStrings("", str(first_said, "text"));
+        try testing.expectEqual(2, listOf(t.object, "comments").len);
+    }
+    _ = try sim_repo.update(h.arena, id, .{
+        .comment_event = .{ .target = oid, .event = .restore },
+    }, .{});
+
     diff = try h.ok("patch_diff", try args(h, "{{\"id\":\"{s}\",\"since\":\"1\"}}", .{id}));
     try testing.expectEqual(2, listOf(diff, "commits").len);
     try testing.expectEqualStrings("added", str(listOf(diff, "commits")[1].object, "change"));
