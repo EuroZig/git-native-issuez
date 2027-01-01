@@ -17,6 +17,7 @@ const trailers = @import("../format/trailers.zig");
 const uuid_fmt = @import("../format/uuid.zig");
 const repo_mod = @import("repo.zig");
 const issue_model = @import("../model/issue.zig");
+const pins_mod = @import("pins.zig");
 
 const Oid = object.Oid;
 const Signature = object.Signature;
@@ -129,7 +130,7 @@ pub const Rewritten = struct {
     map: []const Moved,
 };
 
-const Index = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize);
+pub const Index = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize);
 
 /// The ID a commit had before any purge: its `X-Rewritten-From`, or its own.
 /// Tombstones name comments by it, so a purge recorded after another one
@@ -137,7 +138,7 @@ const Index = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize);
 /// Anyone can write the trailer: one that names a commit still in the
 /// history (the root, another's comment) is ignored, or purging this
 /// commit would purge that one too. A rewrite replaces what it names.
-fn firstId(
+pub fn firstId(
     format: object.ObjectFormat,
     oid: Oid,
     block: trailers.Block,
@@ -164,7 +165,7 @@ fn targetId(
     return if (containsOid(recorded, named)) named else first;
 }
 
-fn indexOf(arena: Allocator, commits: []const issue_model.CommitInput) Allocator.Error!Index {
+pub fn indexOf(arena: Allocator, commits: []const issue_model.CommitInput) Allocator.Error!Index {
     var index: Index = .empty;
     for (commits, 0..) |c, i| try index.put(arena, c.oid.bytes, i);
     return index;
@@ -258,8 +259,9 @@ fn rewriteOnce(
     // The commits as rewritten, for what a merge's new parents hold.
     var lineage: Lineage = .empty;
 
-    // A commit is ready once its parents and its `X-Comment` target are.
-    // Events never target events, so every pass makes progress.
+    // A commit is ready once its parents, its `X-Comment` target and the
+    // comment it answers are. Events never target events, and a reply names
+    // a commit that was there before it, so every pass makes progress.
     var remaining = n;
     var passes: usize = 0;
     while (remaining > 0) : (passes += 1) {
@@ -278,6 +280,12 @@ fn rewriteOnce(
                 null;
             const target_index: ?usize = if (target) |t| index.get(t.bytes) else null;
             if (target_index) |ti| if (ti != i and new[ti] == null) continue;
+            const answers: ?Oid = if (trailers.lastValue(block, reply_key)) |h|
+                Oid.parseHex(format, h) catch null
+            else
+                null;
+            const answers_index: ?usize = if (answers) |t| index.get(t.bytes) else null;
+            if (answers_index) |ai| if (ai != i and new[ai] == null) continue;
 
             const parents = try arena.alloc(Oid, c.parents.len);
             var changed = false;
@@ -312,9 +320,18 @@ fn rewriteOnce(
                         first,
                     );
                 } else if (!new[ti].?.eql(target.?)) {
-                    message = try retarget(arena, message, target.?, new[ti].?);
+                    message = try retarget(
+                        arena,
+                        message,
+                        comment_key,
+                        target.?,
+                        new[ti].?,
+                    );
                 }
             }
+            if (answers_index) |ai| if (ai != i and !new[ai].?.eql(answers.?)) {
+                message = try retarget(arena, message, reply_key, answers.?, new[ai].?);
+            };
             if (changed and !is_purged[i] and isOwnMerge(c)) {
                 stamped = true;
                 message = try restatedMerge(arena, &lineage, parents, c, block, first);
@@ -456,9 +473,18 @@ fn sortedCopy(arena: Allocator, set: []const []const u8) Allocator.Error![]const
     return out;
 }
 
-/// The message with its `X-Comment: <old>` trailer lines pointing at
-/// `new`. Nothing else changes, not even a subject that names `old`.
-fn retarget(arena: Allocator, message: []const u8, old: Oid, new: Oid) ![]const u8 {
+const comment_key = "X-Comment";
+const reply_key = "X-Reply-To";
+
+/// The message with its `<key>: <old>` trailer lines pointing at `new`.
+/// Nothing else changes, not even a subject that names `old`.
+fn retarget(
+    arena: Allocator,
+    message: []const u8,
+    key: []const u8,
+    old: Oid,
+    new: Oid,
+) ![]const u8 {
     const old_hex = old.hex();
     const new_hex = new.hex();
     var out: std.ArrayList(u8) = .empty;
@@ -469,12 +495,12 @@ fn retarget(arena: Allocator, message: []const u8, old: Oid, new: Oid) ![]const 
         first = false;
         const sep = trailers.separatorPos(line);
         const is_target = if (sep) |p|
-            std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..p], " \t"), "X-Comment") and
+            std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..p], " \t"), key) and
                 std.mem.eql(u8, std.mem.trim(u8, line[p + 1 ..], " \t\r"), old_hex.slice())
         else
             false;
         if (is_target) {
-            try out.print(arena, "X-Comment: {s}", .{new_hex.slice()});
+            try out.print(arena, "{s}: {s}", .{ key, new_hex.slice() });
         } else {
             try out.appendSlice(arena, line);
         }
@@ -726,7 +752,7 @@ pub fn Purge(comptime B: type) type {
                     }
                 }
                 // Every other local ref that still reaches the old history.
-                for (try self.staleRefs(arena, id)) |r|
+                for (try self.staleRefs(arena, id, whole)) |r|
                     try ops.append(arena, .{ .name = r.name, .op = .{ .delete = r.oid } });
 
                 const who = try self.repo.identity(arena, spec.author);
@@ -769,10 +795,13 @@ pub fn Purge(comptime B: type) type {
         /// rebuilt from scratch, so its history forgets the images too.
         /// Sync's `seen/` refs stay: they are the remote's refs, which the
         /// next push replaces leased on them, and the next fetch updates.
+        /// With the `whole` issue go a patch's pins and drafts: a comment's
+        /// purge leaves the revisions as they are.
         fn staleRefs(
             self: Self,
             arena: Allocator,
             id: []const u8,
+            whole: bool,
         ) Error![]const contract.RefEntry {
             const backend = self.repo.backend;
             var out: std.ArrayList(contract.RefEntry) = .empty;
@@ -783,9 +812,17 @@ pub fn Purge(comptime B: type) type {
             );
             for ([_][]const u8{ "refs/remotes/", "refs/issuez-sync/" }) |p| {
                 for (try backend.listRefs(arena, p)) |r| {
-                    if (namesIssue(r.name, id) and !isSeen(r.name)) try out.append(arena, r);
+                    if (isSeen(r.name)) continue;
+                    if (names(r.name, "/issues/", id) or names(r.name, "/attachments/", id) or
+                        (whole and names(r.name, "/patches/", id))) try out.append(arena, r);
                 }
             }
+            if (!whole) return out.items;
+            const pins = try std.fmt.allocPrint(arena, "{s}{s}/", .{ pins_mod.ref_prefix, id });
+            try out.appendSlice(arena, try backend.listRefs(arena, pins));
+            const drafts = try pins_mod.draftRefName(arena, id);
+            if (try backend.resolveRef(drafts)) |oid|
+                try out.append(arena, .{ .name = drafts, .oid = oid });
             return out.items;
         }
 
@@ -840,7 +877,7 @@ pub fn Purge(comptime B: type) type {
                     }
                 }
                 const whole_or_moved = t.issue or new_tip != null;
-                if (whole_or_moved) for (try self.staleRefs(arena, id)) |r|
+                if (whole_or_moved) for (try self.staleRefs(arena, id, t.issue)) |r|
                     try ops.append(arena, .{ .name = r.name, .op = .{ .delete = r.oid } });
                 if (ops.items.len == 0) return false;
                 backend.updateRefs(ops.items) catch |err| switch (err) {
@@ -890,16 +927,14 @@ pub fn unionOf(arena: Allocator, a: Tombstone, b: Tombstone) Allocator.Error!Tom
     };
 }
 
-/// `.../issues/<id>`, `.../attachments/<id>`, or one of sync's
-/// `.../issues/<id>/<tip>` refs.
-fn namesIssue(name: []const u8, id: []const u8) bool {
-    for ([_][]const u8{ "/issues/", "/attachments/" }) |ns| {
-        var at: usize = 0;
-        while (std.mem.findPos(u8, name, at, ns)) |i| : (at = i + 1) {
-            const rest = name[i + ns.len ..];
-            if (!std.mem.startsWith(u8, rest, id)) continue;
-            if (rest.len == id.len or rest[id.len] == '/') return true;
-        }
+/// `...<ns><id>`, or a ref under it: sync's `.../issues/<id>/<tip>`, a
+/// patch's `.../patches/<id>/<revision>`.
+fn names(name: []const u8, ns: []const u8, id: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, name, at, ns)) |i| : (at = i + 1) {
+        const rest = name[i + ns.len ..];
+        if (!std.mem.startsWith(u8, rest, id)) continue;
+        if (rest.len == id.len or rest[id.len] == '/') return true;
     }
     return false;
 }
@@ -1334,4 +1369,38 @@ test "purge: a dry run rewrites in memory and writes nothing" {
     );
     const obj = (try sim.readObject(arena, done.tombstone)).?;
     try std.testing.expect(std.mem.find(u8, obj.data, ada) != null);
+}
+
+test "purging a comment keeps its thread: replies follow it" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(9);
+    _, const ref = try fx.issue(.{ .title = "T" });
+    const code = "1111111111111111111111111111111111111111";
+    const bad = try fx.append(ref, "Abuse\n\nX-Review-Revision: " ++ code ++
+        "\nX-Review-Path: src/a.zig\nX-Review-Lines: 3\n");
+    const reply = try fx.append(ref, try std.fmt.allocPrint(
+        arena,
+        "No\n\nX-Reply-To: {s}\n",
+        .{try bad.hexAlloc(arena)},
+    ));
+    _ = try fx.append(ref, try std.fmt.allocPrint(
+        arena,
+        "Please\n\nX-Reply-To: {s}\n",
+        .{try reply.hexAlloc(arena)},
+    ));
+    _ = try fx.append(ref, try std.fmt.allocPrint(
+        arena,
+        "Resolve thread\n\nX-Event: thread-resolve\nX-Comment: {s}\n",
+        .{try bad.hexAlloc(arena)},
+    ));
+    const r = try Purge(GitSim).fromRepo(repo).comment(arena, ref, bad, .{}, .{});
+    const issue = try repo.load(arena, .{ .name = ref, .tip = r.tip.? });
+    const c = issue.comments;
+    try std.testing.expectEqual(@as(usize, 3), c.len);
+    try std.testing.expect(c[0].purged and c[0].resolved);
+    try std.testing.expectEqualStrings("src/a.zig", c[0].anchor.?.path);
+    try std.testing.expect(c[1].reply_to.?.eql(c[0].oid));
+    try std.testing.expect(c[2].reply_to.?.eql(c[1].oid));
+    try std.testing.expectEqual(@as(usize, 0), issue.invalid_fields.len);
 }

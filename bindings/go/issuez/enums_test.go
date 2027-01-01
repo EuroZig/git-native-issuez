@@ -37,7 +37,10 @@ func TestEnumsGenerated(t *testing.T) {
 // covers: AuthorPolicy_String, ChangeKind_String, EntryKind_String, FsckKind_String, Kind_String
 // covers: LogLevel_String, MilestoneStatus_String, Priority_String, ProblemKind_String
 // covers: PushAction_String, RevisionKind_String, Sort_String
-// covers: Tri_String, Verb_String
+// covers: Tri_String, Verb_String, PatchStatus_String, Verdict_String, Side_String
+// covers: FileStatus_String, LineKind_String, CommitChange_String, MergeStrategy_String
+// covers: MergeOutcome_String, BranchMove_String, BranchDelete_String, ObstacleKind_String
+// covers: ClosingResult_String
 func TestEnumNames(t *testing.T) {
 	for _, c := range []struct {
 		v    fmt.Stringer
@@ -59,6 +62,19 @@ func TestEnumNames(t *testing.T) {
 		{SortDueDate, "due_date"},
 		{TriAny, "any"},
 		{VerbInherit, "inherit"},
+		{KindPatch, "patch"},
+		{PatchMerged, "merged"},
+		{VerdictRequestChanges, "request_changes"},
+		{SideOld, "old"},
+		{FileTypeChanged, "type_changed"},
+		{LineContext, "context"},
+		{CommitChanged, "changed"},
+		{StrategyFFOnly, "ff_only"},
+		{MergeSuperseded, "superseded"},
+		{BaseInUse, "in_use"},
+		{HeadDeleted, "deleted"},
+		{ObstacleBlockedBy, "blocked_by"},
+		{ClosingMissing, "missing"},
 	} {
 		if got := c.v.String(); got != c.want || fmt.Sprint(c.v) != c.want {
 			t.Errorf("%T: String() = %q, %%v = %q, want %q", c.v, got, fmt.Sprint(c.v), c.want)

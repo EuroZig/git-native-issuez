@@ -27,6 +27,7 @@ pub const Command = union(enum) {
     attach: Attach,
     react: React,
     purge: Purge,
+    patch: Patch,
     /// `fsck --repair`.
     repair,
 
@@ -37,6 +38,9 @@ pub const Command = union(enum) {
             .comment_event => "comment",
             .attach => |a| if (a.sub == .comment) "comment" else "attach",
             .repair => "fsck",
+            .patch => |p| switch (p.sub) {
+                inline else => |s| "patch " ++ @tagName(s),
+            },
             else => @tagName(c),
         };
     }
@@ -45,6 +49,8 @@ pub const Command = union(enum) {
     pub fn writes(c: Command) bool {
         return switch (c) {
             .read, .init, .merge, .push, .sync, .quarantine, .repair => false,
+            // It syncs first, which takes whatever the remote has.
+            .patch => |p| p.sub != .merge,
             else => true,
         };
     }
@@ -69,6 +75,7 @@ pub const Command = union(enum) {
             .attach => |x| try x.render(&out),
             .react => |x| try x.render(&out),
             .purge => |x| try x.render(&out),
+            .patch => |x| try x.render(&out),
             .repair => try out.words(&.{ "fsck", "--repair" }),
         }
         return out.list.items;
@@ -423,6 +430,99 @@ pub const Attach = struct {
         }
         try out.opt("-m", x.text);
         try out.opt("--name", x.name);
+    }
+};
+
+/// `patch <sub>`. The subcommands that only print are reads.
+pub const Patch = struct {
+    sub: Sub,
+    /// Every one but create.
+    id: []const u8 = "",
+    title: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    base: ?[]const u8 = null,
+    head: ?[]const u8 = null,
+    /// create and comment.
+    as_draft: bool = false,
+    /// `--closes` and `--no-closes` each.
+    closes: []const []const u8 = &.{},
+    no_closes: []const []const u8 = &.{},
+    /// create's `--reviewer`, or `--add` and `--remove`.
+    reviewers: []const []const u8 = &.{},
+    no_reviewers: []const []const u8 = &.{},
+    path: ?[]const u8 = null,
+    lines: ?[]const u8 = null,
+    old_side: bool = false,
+    /// A revision's commit.
+    revision: ?[]const u8 = null,
+    /// A prefix of a comment's commit ID, or for drafts a draft's:
+    /// `--reply-to`, and what resolve, unresolve and drafts are about.
+    /// Drafts without one drops them all.
+    target: ?[]const u8 = null,
+    verdict: enum { approve, @"request-changes", comment } = .comment,
+    /// merge only, from here on.
+    strategy: Strategy = .merge,
+    force: bool = false,
+    no_remote: bool = false,
+    delete_branch: bool = false,
+    dry_run: bool = false,
+
+    pub const Sub = enum {
+        create,
+        update,
+        comment,
+        resolve,
+        unresolve,
+        review,
+        drafts,
+        reviewers,
+        ready,
+        draft,
+        close,
+        reopen,
+        merge,
+    };
+    pub const Strategy = enum { merge, squash, rebase, @"ff-only" };
+
+    fn render(x: Patch, out: *Argv) Allocator.Error!void {
+        try out.words(&.{ "patch", @tagName(x.sub) });
+        if (x.sub != .create) try out.word(x.id);
+        switch (x.sub) {
+            .resolve, .unresolve => return out.word(x.target orelse ""),
+            .drafts => {
+                const flag = if (x.text != null) "--edit" else "--delete";
+                if (x.target) |t| try out.words(&.{ flag, t }) else try out.word("--clear");
+            },
+            .comment => try out.opt("--reply-to", x.target),
+            .review => try out.word(switch (x.verdict) {
+                inline else => |v| "--" ++ @tagName(v),
+            }),
+            .merge => {
+                try out.word(switch (x.strategy) {
+                    inline else => |s| "--" ++ @tagName(s),
+                });
+                for ([_]struct { bool, []const u8 }{
+                    .{ x.force, "--force" },
+                    .{ x.no_remote, "--no-remote" },
+                    .{ x.delete_branch, "--delete-branch" },
+                    .{ x.dry_run, "--dry-run" },
+                }) |f| if (f[0]) try out.word(f[1]);
+            },
+            else => {},
+        }
+        try out.opt("-t", x.title);
+        try out.opt("-m", x.text);
+        try out.opt("--base", x.base);
+        try out.opt("--head", x.head);
+        if (x.as_draft) try out.word("--draft");
+        try out.each("--closes", x.closes);
+        try out.each("--no-closes", x.no_closes);
+        try out.each(if (x.sub == .create) "--reviewer" else "--add", x.reviewers);
+        try out.each("--remove", x.no_reviewers);
+        try out.opt("--path", x.path);
+        try out.opt("--line", x.lines);
+        if (x.old_side) try out.words(&.{ "--side", "old" });
+        try out.opt("--revision", x.revision);
     }
 };
 

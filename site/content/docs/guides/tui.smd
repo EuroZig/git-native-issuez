@@ -120,6 +120,39 @@ In flow every editor selection works too, so it is also a way to copy any
 part of a description: open it with `e`, select and copy, close without
 saving.
 
+# [Patches]($heading.id('patches'))
+
+`p` is the tab of the [patches]($link.page('docs/guides/patches')), which are in none of
+the other views unless a filter asks for them (`is:patch`). Each says where
+it stands: a draft, waiting for your review, changes requested, approved.
+The tab counts those that wait for you. `n` proposes the branch you are on.
+
+A patch opens like an issue, with its branches, reviews and comments, and
+what is in the way of merging it:
+
+- `D` shows what it changes, `R` reviews it.
+- `M` merges it, after asking how and saying what it closes; in the tab,
+  the selected one. It is merged onto the branch as the remote has it, and
+  your work tree stays as it is.
+- `U` records the branch's new commits, `B` checks it out, `i` says who
+  should review it, and `T` makes a draft ready.
+
+In the diff (`D`), the threads are under the lines they are about:
+
+- `]` and `[` go from file to file, `n` and `N` from change to change, `m`
+  and `M` from thread to thread; `⏎` folds a file or a thread.
+- `c` comments on the line, the file, or the lines selected with `v`, `J`
+  and `K` or the mouse. `r` answers a thread, `x` settles it.
+- What you write stays in this clone, where `e` edits and `d` drops it,
+  until `R` submits all of it with your verdict. It is the same review as
+  `git issue patch comment --draft` adds to.
+- `s` picks another revision, or what changed since one.
+- `o` opens the file at the line in flow
+  (see [the editor integration]($link.ref('editor-integration'))).
+
+`F` has the `[patches]` settings: the approvals a merge takes and the branch
+new patches go into.
+
 # [Copying]($heading.id('copying'))
 
 `C` offers the selected issue's ID, title, `#id title`, a branch name, its
@@ -159,6 +192,17 @@ $ git config issue.hoursPerDay 8
 
 The `⇅` badge in the top bar says what isn't pushed (`↑`), what the
 remote's history was refused for (`!`) and what is left in conflict (`✕`).
+When it starts, the UI fetches and merges what the remote has, in the
+background. It pushes nothing, and a remote it can't reach only turns the
+badge red. To turn that off for all your repositories, set
+`.pull_on_start = false` in `git-issue/tui.zon` in your configuration
+folder (`~/.config`, `~/Library/Application Support` on macOS,
+`%LOCALAPPDATA%` on Windows); without such a file, make one:
+
+```zig
+.{ .pull_on_start = false }
+```
+
 `y` syncs in the background: it fetches and merges, sends your issues and
 comments to the forge as you where that's on, runs the
 [mirrors]($link.page('docs/guides/mirror')) where they run on sync

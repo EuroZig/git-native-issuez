@@ -14,6 +14,7 @@ const uuid_fmt = @import("../format/uuid.zig");
 const repo_mod = @import("repo.zig");
 const purge_mod = @import("purge.zig");
 const attachments_mod = @import("attachments.zig");
+const pins_mod = @import("pins.zig");
 const issue_model = @import("../model/issue.zig");
 const ic = @import("../import/contract.zig");
 const labels_fmt = @import("../format/labels.zig");
@@ -69,6 +70,8 @@ pub const Kind = enum {
     milestone,
     attachments,
     tombstone,
+    /// `refs/patches/<uuid>/<oid>`: a patch's revision, pinned.
+    revision,
     /// `refs/issuez-*` other than tombstones, and names under our
     /// prefixes that aren't UUIDs.
     invalid,
@@ -77,9 +80,10 @@ pub const Kind = enum {
 pub const Action = enum { ignored, create, fast_forward, rewrite, delete };
 
 pub const ProblemKind = enum {
-    /// A local-only ref (guards, sync bookkeeping, caches).
+    /// A local-only ref (guards, sync bookkeeping, caches, drafts).
     local_ref,
-    /// Not a canonical UUID under one of our prefixes.
+    /// Not a canonical UUID under one of our prefixes, or not a UUID and a
+    /// commit ID under `refs/patches/`.
     bad_ref_name,
     non_fast_forward,
     deleted,
@@ -103,6 +107,9 @@ pub const ProblemKind = enum {
     not_a_purge,
     /// An attachments commit that isn't what §7 derives.
     not_derived,
+    /// A pin on another commit than its name says, or on one that is no
+    /// revision of its patch.
+    not_a_revision,
 };
 
 pub const Problem = struct {
@@ -141,10 +148,20 @@ pub const prefixes = struct {
     pub const milestones = "refs/milestones/";
     pub const attachments = attachments_mod.ref_prefix;
     pub const tombstones = purge_mod.ref_prefix;
+    pub const patches = pins_mod.ref_prefix;
     pub const local = "refs/issuez-";
 };
 
-fn classify(ref: []const u8) struct { kind: Kind, id: []const u8 } {
+fn classify(
+    format: object.ObjectFormat,
+    ref: []const u8,
+) struct { kind: Kind, id: []const u8 } {
+    if (std.mem.startsWith(u8, ref, prefixes.patches)) {
+        const rest = ref[prefixes.patches.len..];
+        const pin = pins_mod.Pin.parse(format, rest) orelse
+            return .{ .kind = .invalid, .id = rest };
+        return .{ .kind = .revision, .id = pin.id };
+    }
     const ours = [_]struct { []const u8, Kind }{
         .{ prefixes.issues, .issue },
         .{ prefixes.milestones, .milestone },
@@ -279,6 +296,9 @@ pub fn PushCheck(comptime B: type) type {
             /// Every tombstone's purged commits, whatever issue it names:
             /// true for a purged issue's root.
             purged: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, bool) = .empty,
+            /// The issues whose pins the push changes, as it leaves them:
+            /// null when there is none that reads.
+            patches: std.StringHashMapUnmanaged(?issue_model.Issue) = .empty,
 
             fn b(r: *Run) *B {
                 return r.check.repo.backend;
@@ -312,7 +332,7 @@ pub fn PushCheck(comptime B: type) type {
                 try run.tombs.put(arena, id, t);
             }
             for (updates, verdicts) |u, *v| {
-                const c = classify(u.ref);
+                const c = classify(run.format(), u.ref);
                 if (c.kind != .tombstone) continue;
                 v.* = try tombstone(&run, u, c.id);
                 if (!v.accept) continue;
@@ -331,7 +351,7 @@ pub fn PushCheck(comptime B: type) type {
                 for (t.roots) |oid| try run.purged.put(arena, oid.bytes, true);
             }
             for (updates, verdicts) |u, *v| {
-                const c = classify(u.ref);
+                const c = classify(run.format(), u.ref);
                 v.* = switch (c.kind) {
                     .tombstone => continue,
                     .other => .{
@@ -345,6 +365,7 @@ pub fn PushCheck(comptime B: type) type {
                     .invalid => try invalid(&run, u, c.id),
                     .issue, .milestone => try issueOrMilestone(&run, u, c.kind, c.id),
                     .attachments => try attachments(&run, u, c.id),
+                    .revision => try revision(&run, u, c.id),
                 };
             }
             try pushedNumbers(&run, verdicts);
@@ -397,7 +418,10 @@ pub fn PushCheck(comptime B: type) type {
                 !std.mem.startsWith(u8, u.ref, prefixes.tombstones))
                 try problems.add(.local_ref, "a local-only ref")
             else
-                try problems.add(.bad_ref_name, "not a UUID");
+                try problems.add(.bad_ref_name, if (std.mem.startsWith(u8, u.ref, prefixes.patches))
+                    "not a UUID and a commit ID"
+                else
+                    "not a UUID");
             return verdictOf(u, .invalid, id, try actionOf(r, u, null), &problems);
         }
 
@@ -716,7 +740,7 @@ pub fn PushCheck(comptime B: type) type {
         fn deleteVerdict(r: *Run, u: Update, kind: Kind, id: []const u8) Error!Verdict {
             var problems: Problems = .{ .arena = r.arena };
             const purged = if (r.tombs.get(id)) |t| t.issue else false;
-            const purgeable = kind == .issue or kind == .attachments;
+            const purgeable = kind == .issue or kind == .attachments or kind == .revision;
             if (!(purgeable and purged)) {
                 try problems.add(.deleted, "deletes a ref");
             } else if (!r.policy.allow_purge) {
@@ -1067,6 +1091,51 @@ pub fn PushCheck(comptime B: type) type {
             var v = verdictOf(u, .attachments, id, action, &problems);
             v.new_commits = fresh;
             return v;
+        }
+
+        /// A pin is on the commit it names, a revision of its patch once the
+        /// push is in. The commits it brings are the code's: anyone who may
+        /// push a branch may push those.
+        fn revision(r: *Run, u: Update, id: []const u8) Error!Verdict {
+            const new = u.new orelse return deleteVerdict(r, u, .revision, id);
+            var problems: Problems = .{ .arena = r.arena };
+            const action: Action = if (u.old) |old|
+                (if (old.eql(new)) .fast_forward else .rewrite)
+            else
+                .create;
+            const pin = pins_mod.Pin.parse(r.format(), u.ref[prefixes.patches.len..]).?;
+            const purged = if (r.tombs.get(id)) |t| t.issue else false;
+            if (purged) {
+                try problems.add(.purged, "the patch is purged");
+            } else if (!pin.revision.eql(new)) {
+                try problems.at(.not_a_revision, new, "not the commit the ref names");
+            } else {
+                const patch = try patchAfter(r, id);
+                const known = if (patch) |*p| pins_mod.isRevision(p, new) else false;
+                if (!known) {
+                    try problems.at(.not_a_revision, new, "no revision of the patch");
+                } else {
+                    const o = try r.b().readObject(r.arena, new);
+                    if (o == null or o.?.kind != .commit)
+                        try problems.at(.not_a_revision, new, "not a commit");
+                }
+            }
+            return verdictOf(u, .revision, id, action, &problems);
+        }
+
+        /// Issue `id` once the push is in, read once a push.
+        fn patchAfter(r: *Run, id: []const u8) Error!?issue_model.Issue {
+            const e = try r.patches.getOrPut(r.arena, id);
+            if (e.found_existing) return e.value_ptr.*;
+            e.value_ptr.* = null;
+            const tip = (try issueTipAfter(r, id)) orelse return null;
+            const name = try std.fmt.allocPrint(r.arena, "{s}{s}", .{ prefixes.issues, id });
+            e.value_ptr.* = r.check.repo.load(r.arena, .{ .name = name, .tip = tip }) catch |err|
+                switch (err) {
+                    error.CorruptIssue, error.HistoryTooLong => null,
+                    else => |x| return x,
+                };
+            return e.value_ptr.*;
         }
 
         /// A commit §7 writes for issue `id`, for some issue tip: its
@@ -1778,6 +1847,66 @@ test "rewrites: a new X-Rewritten-From names no commit of the history" {
         "Moved\n\nX-Rewritten-From: 0123456789abcdef0123456789abcdef01234567\n",
     );
     try testing.expect((try s.check(&.{.{ .ref = ref, .old = tip, .new = fine }}, .{}))[0].accept);
+}
+
+test "pins: a revision of the patch, on the commit it names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const s = try TestServer.init(arena, 16);
+    const T = @import("test_repo.zig");
+    const base = try T.code(s.repo, arena, &.{}, "base\n");
+    const head = try T.code(s.repo, arena, &.{base}, "head\n");
+    const p = try T.rawPatch(s.repo, arena, head, base, false);
+    const pin = try pins_mod.refName(arena, p.id, head);
+
+    // With the patch in the same push, or there already.
+    try s.set(p.ref, null);
+    const alone = try s.check(&.{.{ .ref = pin, .old = null, .new = head }}, .{});
+    try testing.expect(!alone[0].accept and hasProblem(alone[0], .not_a_revision));
+    const both = try s.check(&.{
+        .{ .ref = pin, .old = null, .new = head },
+        .{ .ref = p.ref, .old = null, .new = p.tip },
+    }, .{});
+    try testing.expect(both[0].accept and both[1].accept);
+    try testing.expectEqual(Kind.revision, both[0].kind);
+    try testing.expectEqualStrings(p.id, both[0].id);
+    try s.set(p.ref, p.tip);
+    const later = try s.check(&.{.{ .ref = pin, .old = null, .new = head }}, .{});
+    try testing.expect(later[0].accept);
+
+    // Another commit than it names, one the patch never proposed, an
+    // object that is no commit, an issue that is no patch.
+    const plain = try s.repo.create(arena, .{ .title = "Plain" }, .{});
+    const blob = try s.sim.writeObject(.blob, "x");
+    const odd = try T.rawPatch(s.repo, arena, blob, base, false);
+    for ([_]Update{
+        .{ .ref = pin, .old = null, .new = base },
+        .{ .ref = try pins_mod.refName(arena, p.id, base), .old = null, .new = base },
+        .{ .ref = try pins_mod.refName(arena, odd.id, blob), .old = null, .new = blob },
+        .{ .ref = try pins_mod.refName(arena, plain.id, head), .old = null, .new = head },
+    }) |u| {
+        const v = try s.check(&.{u}, .{});
+        try testing.expect(!v[0].accept and hasProblem(v[0], .not_a_revision));
+    }
+    const short = try std.fmt.allocPrint(arena, "{s}{s}/abc", .{ prefixes.patches, p.id });
+    const misnamed = try s.check(&.{.{ .ref = short, .old = null, .new = head }}, .{});
+    try testing.expect(!misnamed[0].accept and hasProblem(misnamed[0], .bad_ref_name));
+    const drafts = try pins_mod.draftRefName(arena, p.id);
+    const local = try s.check(&.{.{ .ref = drafts, .old = null, .new = head }}, .{});
+    try testing.expect(!local[0].accept and hasProblem(local[0], .local_ref));
+
+    // It goes with a purge of the patch only, and stays away.
+    try s.set(pin, head);
+    const gone = try s.check(&.{.{ .ref = pin, .old = head, .new = null }}, .{});
+    try testing.expect(!gone[0].accept and hasProblem(gone[0], .deleted));
+    _ = try purge_mod.Purge(GitSim).fromRepo(s.repo).issue(arena, p.ref, .{}, .{});
+    const purged = try s.check(&.{.{ .ref = pin, .old = head, .new = null }}, .{
+        .allow_purge = true,
+    });
+    try testing.expect(purged[0].accept);
+    const back = try s.check(&.{.{ .ref = pin, .old = null, .new = head }}, .{});
+    try testing.expect(!back[0].accept and hasProblem(back[0], .purged));
 }
 
 test "attachments refs must be derived" {

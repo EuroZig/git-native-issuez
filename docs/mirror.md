@@ -228,6 +228,16 @@ commit to it, and none when nothing changed, so a cron job every few
 minutes doesn't grow it (or the remote it is pushed to) by itself. Its
 time of the last run is that of the last run that changed something.
 
+An issue linked to a forge without such a snapshot was sent as you, or
+imported, since the last run, or the state was lost. There a difference
+alone doesn't say which side changed. So the first run takes in what the
+forge says was changed there: the fields its timeline names, a close, a
+lock never set here, and a text that no version here has. The later change
+wins, by the times both sides give; everything else is this repository's
+and goes there. Of labels and assignees only adds come in, and a copy the
+mirror wrote counts as edited only where the forge names someone else as
+its editor (GitHub).
+
 A run lists only the issues updated on each forge since the last listing
 (with ten minutes of overlap, for clocks a little apart): a run with
 nothing to do reads one page of each forge's issues instead of one per
@@ -247,7 +257,9 @@ first reads, and fetches only when they did: a sync with nothing to do
 takes under a second. `--no-mirror`, or a sync that runs no mirror, asks
 a trusted one the same about the issue refs alone, and runs nothing on
 the forge. Over `gh` or `gt`, without a token the forge takes, or with
-any other remote, it fetches as before.
+any other remote, it fetches as before. A token store it doesn't use
+(others may read it) is said once a sync, and a token from elsewhere
+(`GH_TOKEN`) still asks.
 
 A listing of every issue reads each one's comments (when the listing
 counts some), reactions and links (Forgejo has no counts of them to skip
@@ -524,8 +536,10 @@ it), why the
 run stopped or failed (`stopped`, `problem`), the forge a token would
 have done more with (`sign_in`: `forge`, `host`, and `for`: `send`,
 `push`, `mirror` or `as_you`; else null), and the git remote's part
-(`remote`: `name`, `merged` by outcome, `pushed`; null with
-`--no-remote`).
+(`remote`: `name`, `merged` by outcome, `pushed`, and `patches` whose
+branches moved there, each its `id` with the new `revision`, or
+`merged_by` and what it `closes`: `id`, `title`, `result` `closed`, `done`,
+`missing` or `refused` with the `problem`; null with `--no-remote`).
 
 Codeberg allows few new issues in a short time (17 in 5 minutes): the
 first run of a big repository stops with 75 and the next ones go on.
@@ -728,7 +742,7 @@ covers the forge the workflow runs on.
 
 | Input | Default | What |
 | --- | --- | --- |
-| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.10.2`), or `HEAD` (main, built and cached by commit) |
+| `version` | `latest` | git-native-issuez to run: `latest`, a release (`0.11.0`), or `HEAD` (main, built and cached by commit) |
 | `ref` | `main` | with `version: HEAD`, the branch to build |
 | `mode` | (required with `sync`) | `incremental` (what changed), `full` (every issue) or `issue` (the issues in `issue`) |
 | `issue` | | mode `issue`: URLs on a mirror's forge, `<mirror>#<n>`, or issues here (ID prefix, `#n`) |

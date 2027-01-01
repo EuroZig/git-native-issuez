@@ -28,6 +28,8 @@ const K = vaxis.Key;
 const palette = &ui.palette;
 const fields_fmt = issuez.format.fields;
 const Date = fields_fmt.Date;
+const review_fmt = issuez.format.review;
+const diff_view = @import("diff_view.zig");
 const core = issuez.format.core;
 const shortId = issuez.format.uuid.shortId;
 
@@ -36,6 +38,8 @@ pub const Field = enum {
     workflow,
     priority,
     assignee,
+    /// Of a patch.
+    reviewers,
     labels,
     milestone,
     parent,
@@ -51,6 +55,7 @@ pub const Field = enum {
             .workflow => "Workflow",
             .priority => "Priority",
             .assignee => "Assignee",
+            .reviewers => "Reviewers",
             .labels => "Labels",
             .milestone => "Milestone",
             .parent => "Parent",
@@ -120,6 +125,22 @@ pub const Purpose = union(enum) {
     context: @import("context_menu.zig").At,
     /// The colors (P).
     theme,
+    /// Which revision of a patch the diff view shows.
+    diff_revision,
+    /// A comment on a patch, kept here until the review is submitted.
+    draft: diff_view.Draft,
+    /// An answer to a comment, at once.
+    reply: struct { id: Id, to: issuez.engine.Oid },
+    /// What a thread that is on no code can be told.
+    thread: struct { id: Id, comment: issuez.engine.Oid },
+    /// The title of a new patch; strings in the modal arena.
+    new_patch: store.NewPatch,
+    /// How to merge a patch.
+    merge: Id,
+    /// Which verdict on this revision.
+    verdict: struct { id: Id, revision: issuez.engine.Oid },
+    /// What to say with it.
+    review: diff_view.Review,
 
     pub const MilestonePart = struct { id: Id, tip: issuez.engine.Oid, what: enum { name, due } };
 
@@ -135,6 +156,7 @@ pub const Purpose = union(enum) {
             .milestone_block, .milestone_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
             .import_source, .import, .token, .mirror, .copy, .context, .theme => null,
+            .diff_revision, .draft, .reply, .thread, .new_patch, .merge, .verdict, .review => null,
         };
     }
 };
@@ -176,6 +198,9 @@ pub const Editor = struct {
                 .{shortId(id.slice())},
             ),
             .comment => |id| std.fmt.allocPrint(a, "ISSUE_COMMENT-{s}.md", .{shortId(id.slice())}),
+            .reply => |r| std.fmt.allocPrint(a, "PATCH_COMMENT-{s}.md", .{shortId(r.id.slice())}),
+            .draft => |d| std.fmt.allocPrint(a, "PATCH_COMMENT-{s}.md", .{shortId(d.id.slice())}),
+            .review => |r| std.fmt.allocPrint(a, "PATCH_REVIEW-{s}.md", .{shortId(r.id.slice())}),
             else => unreachable,
         };
     }
@@ -643,6 +668,227 @@ pub fn addComment(s: *AppState, i: u32) Action {
     return .external_edit;
 }
 
+/// An `Editor` for `text`; in the user's own, if they have one.
+fn openEditor(
+    s: *AppState,
+    purpose: Purpose,
+    text: []const u8,
+    comptime title: []const u8,
+    args: anytype,
+) Action {
+    // It may name what the open dialog has in its arena.
+    const name = s.fmtInput(title, args);
+    s.closeModal();
+    var e: Editor = .{
+        .title = dupe(s, name),
+        .original = dupe(s, text),
+        .purpose = purpose,
+    };
+    e.input.set(s.gpa, text) catch {};
+    s.openModal(.{ .editor = e });
+    return .external_edit;
+}
+
+/// A comment on lines of a patch, or a file, kept until submitted.
+pub fn draftComment(s: *AppState, issue: *const issuez.engine.Issue, at: diff_view.Where) Action {
+    const old = if (at.side == .old) " (old)" else "";
+    const lines = if (at.lines) |l| s.fmtInput(":{f}", .{l}) else "";
+    const act = openEditor(s, .{ .draft = .{ .id = .of(issue.id), .on = .{
+        .place = at,
+    } } }, "", "Comment on {s}{s}{s}", .{ at.path, lines, old });
+    const place = &s.modal.?.editor.purpose.draft.on.place;
+    place.path = dupe(s, at.path);
+    return act;
+}
+
+pub fn answerDraft(s: *AppState, id: Id, to: issuez.engine.Oid, who: []const u8) Action {
+    return openEditor(
+        s,
+        .{ .draft = .{ .id = id, .on = .{ .reply_to = to } } },
+        "",
+        "Answer {s}",
+        .{who},
+    );
+}
+
+pub fn editDraft(s: *AppState, id: Id, draft: issuez.engine.Oid, text: []const u8) Action {
+    return openEditor(
+        s,
+        .{ .draft = .{ .id = id, .on = .{ .edit = draft } } },
+        text,
+        "Your comment, not submitted yet",
+        .{},
+    );
+}
+
+/// What to do with a thread that is on no code: `at` is its first comment.
+pub fn openThread(s: *AppState, issue: *const issuez.engine.Issue, at: u32) void {
+    const c = &issue.comments[at];
+    s.closeModal();
+    const options = s.modalArena().dupe(Menu.Option, &.{
+        .{ .label = "Answer", .value = "answer" },
+        if (c.resolved)
+            .{ .label = "Open again", .value = "unresolve" }
+        else
+            .{ .label = "Resolve", .value = "resolve" },
+    }) catch return s.fail("out of memory", .{});
+    s.openModal(.{ .menu = .{
+        .title = print(s, "{s}'s comment", .{c.author.name}),
+        .options = options,
+        .purpose = .{ .thread = .{ .id = .of(issue.id), .comment = c.oid } },
+    } });
+}
+
+/// `new` with its title to be changed.
+pub fn newPatch(s: *AppState, new: store.NewPatch) void {
+    const commit = new.head.len >= 40 and for (new.head) |c| {
+        if (!std.ascii.isHex(c)) break false;
+    } else true;
+    const head = if (commit) new.head[0..7] else new.head;
+    openPrompt(
+        s,
+        s.fmtInput("Propose {s} into {s}", .{ head, new.base }),
+        "its title; the description can come after",
+        new.title,
+        .{ .new_patch = new },
+        true,
+    );
+    // In the dialog's arena, now that it is open.
+    const kept = &s.modal.?.prompt.purpose.new_patch;
+    kept.* = .{
+        .title = "",
+        .head = dupe(s, new.head),
+        .body = dupe(s, new.body),
+        .base = dupe(s, new.base),
+    };
+}
+
+/// How to merge the patch, unless it can't be.
+pub fn openMerge(s: *AppState, i: u32) void {
+    const issue = &s.snap.issues[i];
+    const p = &(issue.patch orelse return);
+    const info = &s.patch_info;
+    const status = issuez.model.patch.statusOf(issue, s.snap.settings.done_states);
+    if (status == .merged) return s.fail("it is merged already", .{});
+    if (status == .closed) return s.fail("it is closed: x reopens it", .{});
+    if (p.draft) return s.fail("it is a draft: T makes it ready for review", .{});
+    if (p.latest() == null) return s.fail("it has no commits", .{});
+    if (info.merge) |m| {
+        // Without a remote no sync closes it, but this does.
+        const again = if (p.merged_revision) |r| r.eql(p.latest().?.head) else false;
+        if (m.contained and again) return s.fail(
+            "{s} has had these commits since it was merged: U brings new ones",
+            .{p.base orelse "its base"},
+        );
+        if (m.contained and s.snap.remote.name != null) return s.fail(
+            "{s} has these commits already: y closes it",
+            .{p.base orelse "its base"},
+        );
+        if (m.conflicts) |paths| if (paths.len > 0) return s.fail("both sides changed {s}: " ++
+            "merge {s} into the branch, then U", .{ paths[0], p.base orelse "the base" });
+    }
+    s.closeModal();
+    const options = s.modalArena().dupe(Menu.Option, &.{
+        .{ .label = "A merge commit", .value = "merge" },
+        .{ .label = "Squash: one commit", .value = "squash" },
+        .{ .label = "Rebase: its commits on top", .value = "rebase" },
+        .{ .label = "Fast-forward only", .value = "ff-only" },
+    }) catch return s.fail("out of memory", .{});
+    s.openModal(.{ .menu = .{
+        .title = print(s, "Merge #{s} into {s}", .{ shortId(issue.id), p.base orelse "?" }),
+        .options = options,
+        .purpose = .{ .merge = .of(issue.id) },
+    } });
+}
+
+/// Before the merge: what is in the way, and what else it does.
+fn confirmMerge(
+    s: *AppState,
+    id: Id,
+    strategy: issuez.patch_merge.Strategy,
+) Allocator.Error!void {
+    const issue = &s.snap.issues[s.snap.find(id.slice()) orelse return s.closeModal()];
+    const p = &(issue.patch orelse return s.closeModal());
+    const now = p.latest() orelse return s.closeModal();
+    s.closeModal();
+    const a = s.modalArena();
+    const base = p.base orelse "?";
+    var lines: std.ArrayList([]const u8) = .empty;
+    var ask: @import("merge_job.zig").Ask = .{
+        .id = id,
+        .revision = now.head,
+        .strategy = strategy,
+        .rules = s.patch_config.rules(),
+    };
+    try lines.append(a, print(s, "{s}, revision {d}: {s}", .{
+        issue.title, p.current.? + 1,
+        switch (strategy) {
+            .merge => "a merge commit",
+            .squash => "squashed into one commit",
+            .rebase => "its commits on top of the base",
+            .ff_only => "the base moves to it, or nothing is merged",
+        },
+    }));
+    try lines.append(a, if (s.snap.remote.name) |r|
+        print(s, "Fetches {s} from {s} and pushes both.", .{ base, r })
+    else
+        print(s, "Into {s} here: there is no remote.", .{base}));
+    if (s.patch_info.id.eql(id.slice())) if (s.patch_info.merge) |m| {
+        for (m.closes) |c| if (c.result == .closed)
+            try lines.append(a, print(s, "Closes #{s} {s}", .{ shortId(c.id), c.title }));
+        for (m.obstacles) |o| {
+            ask.force = true;
+            try lines.append(a, print(s, "In the way: {f}", .{o}));
+        }
+    };
+    var with = ask;
+    with.delete_head = true;
+    var choices: std.ArrayList(Confirm.Choice) = .empty;
+    const word = if (ask.force) "Merge anyway" else "Merge";
+    const cancel: Confirm.Choice = .{ .label = "Cancel", .action = .none };
+    if (ask.force) try choices.append(a, cancel);
+    try choices.append(a, .{ .label = word, .action = .{ .merge_patch = ask } });
+    if (p.head) |h| try choices.append(a, .{
+        .label = print(s, "{s}, delete {s}", .{ word, h }),
+        .action = .{ .merge_patch = with },
+    });
+    if (!ask.force) try choices.append(a, cancel);
+    openConfirm(s, print(s, "Merge into {s}", .{base}), lines.items, choices.items);
+}
+
+/// The verdicts on `revision`, with your `drafts`.
+pub fn openReview(
+    s: *AppState,
+    id: Id,
+    issue: *const issuez.engine.Issue,
+    revision: issuez.engine.Oid,
+    drafts: usize,
+) void {
+    const p = &(issue.patch orelse return);
+    s.closeModal();
+    const own = s.snap.me.len > 0 and std.ascii.eqlIgnoreCase(s.snap.me, p.author.email);
+    const options = s.modalArena().dupe(Menu.Option, &.{
+        .{
+            .label = if (own) "Approve (your own: it won't count)" else "Approve",
+            .value = review_fmt.Verdict.approve.text(),
+        },
+        .{ .label = "Request changes", .value = review_fmt.Verdict.request_changes.text() },
+        .{ .label = "Comment only", .value = review_fmt.Verdict.comment.text() },
+    }) catch return s.fail("out of memory", .{});
+    const with = if (drafts == 0) "" else print(s, ", with {d} {s}", .{
+        drafts, if (drafts == 1) "comment" else "comments",
+    });
+    s.openModal(.{
+        .menu = .{
+            .title = print(s, "Review revision {d}{s}", .{ p.numberOf(revision) orelse 0, with }),
+            .options = options,
+            // Whoever reviews their own has something to say, not to approve.
+            .selected = if (own) 2 else 0,
+            .purpose = .{ .verdict = .{ .id = id, .revision = revision } },
+        },
+    });
+}
+
 pub fn editField(s: *AppState, i: u32, field: Field) void {
     const snap = s.snap;
     const issue = snap.issues[i];
@@ -652,6 +898,14 @@ pub fn editField(s: *AppState, i: u32, field: Field) void {
     const hint: []const u8, const value: []const u8 = switch (field) {
         .state, .workflow, .priority, .milestone => return openFieldMenu(s, i, field, purpose),
         .assignee => .{ "an email; empty unassigns", issue.field("Assignee") orelse "" },
+        .reviewers => blk: {
+            var out: std.ArrayList([]const u8) = .empty;
+            if (issue.patch) |p| for (p.reviewers) |r| out.append(a, r.email) catch {};
+            break :blk .{
+                "emails, comma-separated; empty asks nobody",
+                std.mem.join(a, ", ", out.items) catch "",
+            };
+        },
         .labels => .{
             "comma-separated; empty removes all",
             std.mem.join(a, ", ", issue.labels) catch "",
@@ -1190,7 +1444,8 @@ pub fn editedElsewhere(s: *AppState, result: EditorResult) Allocator.Error!Actio
     e.waiting = false;
     switch (result) {
         .saved => |t| {
-            if (std.mem.eql(u8, t, e.original)) return unchanged(s);
+            // A verdict needs no words.
+            if (std.mem.eql(u8, t, e.original) and e.purpose != .review) return unchanged(s);
             try e.input.set(s.gpa, t);
             return submit(s);
         },
@@ -1246,6 +1501,21 @@ fn submit(s: *AppState) Action {
                     }
                     return .{ .comment = .{ .id = id, .text = t } };
                 },
+                .draft, .reply => {
+                    if (std.mem.trim(u8, t, " \t\n").len == 0) {
+                        return s.failed("a comment needs some text", .{});
+                    }
+                    if (std.mem.eql(u8, t, e.original)) return unchanged(s);
+                    return if (e.purpose == .draft)
+                        .{ .draft_comment = .{ .to = e.purpose.draft, .text = t } }
+                    else
+                        .{ .reply = .{
+                            .id = e.purpose.reply.id,
+                            .to = e.purpose.reply.to,
+                            .text = t,
+                        } };
+                },
+                .review => |r| return .{ .review = .{ .of = r, .text = t } },
                 else => unreachable,
             }
         },
@@ -1330,6 +1600,40 @@ fn menuSubmit(s: *AppState, mn: *Menu) Action {
             return .none;
         },
         .copy => @import("copy.zig").chosen(s, o),
+        .diff_revision => diff_view.chooseRevision(s, o.value),
+        .thread => |t| {
+            if (std.mem.eql(u8, o.value, "answer")) return openEditor(
+                s,
+                .{ .reply = .{ .id = t.id, .to = t.comment } },
+                "",
+                "Answer on #{s}",
+                .{shortId(t.id.slice())},
+            );
+            return .{ .resolve_thread = .{
+                .id = t.id,
+                .comment = t.comment,
+                .resolved = std.mem.eql(u8, o.value, "resolve"),
+            } };
+        },
+        .merge => |id| {
+            confirmMerge(s, id, issuez.patch_merge.Strategy.parse(o.value).?) catch
+                s.fail("out of memory", .{});
+            return .none;
+        },
+        .verdict => |v| {
+            const verdict = review_fmt.Verdict.parse(o.value).?;
+            return openEditor(
+                s,
+                .{ .review = .{ .id = v.id, .verdict = verdict, .revision = v.revision } },
+                "",
+                "{s} #{s}: what to say, if anything",
+                .{ switch (verdict) {
+                    .approve => "Approve",
+                    .request_changes => "Request changes on",
+                    .comment => "Comment on",
+                }, shortId(v.id.slice()) },
+            );
+        },
         .context => |at| @import("context_menu.zig").chosen(s, at, o),
         .theme => s.chooseTheme(std.meta.stringToEnum(user_state.Theme, o.value).?),
         .view_key => |name| return .{ .save_view = .{
@@ -1391,6 +1695,12 @@ fn promptSubmit(s: *AppState, p: *Prompt) Action {
             return .{ .stage = .{
                 .dates = if (sd.start) .{ .id = sd.id, .start = d } else .{ .id = sd.id, .due = d },
             } };
+        },
+        .new_patch => |new| {
+            if (t.len == 0) return s.failed("a patch needs a title", .{});
+            var named = new;
+            named.title = t;
+            return .{ .create_patch = named };
         },
         .stage_ms_due => |id| {
             const d: ?Date = if (t.len == 0) null else dateOrFail(s, t) orelse return .none;
@@ -1500,6 +1810,30 @@ fn fieldAction(s: *AppState, a: Allocator, id: Id, field: Field, t: []const u8) 
             };
             const list = a.dupe(fields_fmt.Assignee, &.{one}) catch return .none;
             return edit(id, .{ .set_assignees = list });
+        },
+        .reviewers => {
+            const i = s.snap.find(id.slice()) orelse return .none;
+            const had = (s.snap.issues[i].patch orelse return .none).reviewers;
+            const want = splitLabels(a, t) catch return .none;
+            var add: std.ArrayList(fields_fmt.Assignee) = .empty;
+            var remove: std.ArrayList([]const u8) = .empty;
+            for (want) |email| {
+                const one = fields_fmt.Assignee.parse(email) orelse
+                    return s.failed("'{s}' isn't an email", .{email});
+                const known = for (had) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.email, one.email)) break true;
+                } else false;
+                if (!known) add.append(a, one) catch return .none;
+            }
+            for (had) |h| {
+                for (want) |email| {
+                    if (std.ascii.eqlIgnoreCase(h.email, email)) break;
+                } else remove.append(a, h.email) catch return .none;
+            }
+            return edit(id, .{ .patch = .{
+                .add_reviewers = add.items,
+                .remove_reviewers = remove.items,
+            } });
         },
         .labels => return edit(id, .{ .set_labels = splitLabels(a, t) catch return .none }),
         .milestone => return .{ .milestone = .{ .id = id, .name = t } },
@@ -2463,6 +2797,7 @@ const help_what_col = 20;
 const help_lines = [_]HelpLine{
     helpSection("Views"),
     helpBinding("1 2 3 4  tab", "list, board, milestones, timeline"),
+    helpBinding("p", "patches (in an issue: its priority)"),
     helpBinding("5 … 9 0", "your views: a saved filter and sort of one of the four"),
     helpBinding("V", "save the filter and sort shown as a view"),
     helpBinding("X", "delete one of your views"),
@@ -2476,7 +2811,7 @@ const help_lines = [_]HelpLine{
     helpBinding("s  S", "sort by… / reverse"),
     helpBinding("b  B", "then by…: order within the sort's groups / reverse"),
     helpBinding("f", "open, done, all"),
-    helpBinding("M", "milestones"),
+    helpBinding("M", "milestones (patches: merge)"),
     helpBinding("F", "forges, people, settings, shared views (below)"),
     helpBinding("P", "colors (not in an issue)"),
     helpBinding("C", "copy from the selected issue"),
@@ -2525,6 +2860,35 @@ const help_lines = [_]HelpLine{
     helpBinding("", "ID, title, branch…; or select text from that line"),
     helpNote("Editor integration: flow in a Flow Control terminal."),
     .gap,
+    helpSection("Patch"),
+    helpNote("An issue that proposes a change: the issue's keys, and"),
+    helpBinding("D", "what it changes (also in the list)"),
+    helpBinding("⏎", "on a comment: the lines it is on; answer or resolve it"),
+    helpBinding("R", "review: approve, request changes or comment, with the"),
+    helpBinding("", "comments you made in the diff"),
+    helpBinding("T", "ready for review / a draft"),
+    helpBinding("M", "merge it onto its base (also in the list)"),
+    helpBinding("U", "record the branch's new commits as a revision"),
+    helpBinding("B", "check its branch out"),
+    helpBinding("i", "reviewers"),
+    .gap,
+    helpSection("A patch's diff (D)"),
+    helpBinding("↑↓  j k", "line by line, over comments' text"),
+    helpBinding("] [", "next / previous file"),
+    helpBinding("n N", "next / previous change"),
+    helpBinding("m M", "next / previous thread"),
+    helpBinding("⏎  space", "fold or unfold a file or thread"),
+    helpBinding("v  J K", "select lines (or drag over them)"),
+    helpBinding("c  ⏎", "comment on the line, the lines selected or the file:"),
+    helpBinding("", "kept here until R submits it"),
+    helpBinding("r  x", "answer the thread / settle it, or open it again"),
+    helpBinding("e  d", "edit / drop a comment not submitted"),
+    helpBinding("R", "review: submit them with your verdict"),
+    helpBinding("o", "open the file at the line, in flow"),
+    helpBinding("s", "another revision, or what changed since one"),
+    helpBinding("← →", "scroll long lines"),
+    helpBinding("esc", "back"),
+    .gap,
     helpSection("Repository (F)"),
     helpNote("Forges, people, settings, views (.gitissuez), this clone's Send as you."),
     helpBinding("↑↓  j k  tab", "select a forge, person, setting or view"),
@@ -2548,7 +2912,8 @@ const help_lines = [_]HelpLine{
     helpNote("A refused push asks whether to send as you instead."),
     helpNote("What wants a token asks for one, saves it as `auth login`, runs again."),
     helpNote("git config issue.remote <name> picks the remote; issue.autoSync"),
-    helpNote("<minutes> fetches and merges on its own (never pushes)."),
+    helpNote("<minutes> fetches and merges on its own (never pushes). So does"),
+    helpNote("starting, unless git-issue/tui.zon has .pull_on_start = false."),
     .gap,
     helpSection("Sync panel (Y)"),
     helpBinding("↑↓  j k  tab", "select a row"),
@@ -2635,6 +3000,8 @@ const help_lines = [_]HelpLine{
     helpBinding("parent:ID", "the issue's sub-issues"),
     helpBinding("is:", "blocked child root parent unassigned"),
     helpBinding("", "conflict problem unpushed quarantined"),
+    helpBinding("", "patch draft merged (patches show only then)"),
+    helpBinding("review:", "patches waiting for this person's review"),
     helpBinding("-", "negates: -label:wontfix"),
     helpBinding("\"…\"", "a value with spaces: m:\"v1.0 Launch\""),
     helpBinding("↓↑  ctrl+n p", "while typing: pick what the list offers"),

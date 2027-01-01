@@ -140,6 +140,11 @@ fn render(
             "note: {s}: refs/attachments/{s} is {s} (run 'git issue fsck --repair')\n",
             .{ uuid.shortId(d.id), d.id, if (d.missing) "missing" else "out of date" },
         ) catch {},
+        .revision_unpinned => |r| err.print(
+            "note: {s}: {f}\n",
+            .{ uuid.shortId(r.id), e },
+        ) catch {},
+        .stray_pin => err.print("note: {f}\n", .{e}) catch {},
         .repaired => |id| ctx.out.print("repaired refs/attachments/{s}\n", .{id}) catch {},
         .attachments_failed => |f| common.reportRepoError(B, ctx, f.err),
         .bytes_unchecked => err.writeAll(

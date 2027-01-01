@@ -837,15 +837,22 @@ test "sync --no-mirror: the forge's API says the remote's refs are as fetched, n
     try Sandbox.expectSuccess(try sb.run(&.{ exe, "sync", "origin", "--no-mirror" }));
     try testing.expect(try has(&sb, exe, "Fourth"));
 
-    // A token store others may read: the probe says nothing of it (no
-    // probe then), the mirror once.
+    // A token store others may read: said once, also when no mirror runs;
+    // the token is GH_TOKEN's, so the API is asked all the same.
     const creds = try std.fmt.allocPrint(a, "{s}/credentials.zon", .{sb.repo});
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = creds, .data = ".{}\n" });
     try Sandbox.expectSuccess(try sb.run(&.{ "chmod", "644", creds }));
     try sb.env.put("GIT_ISSUE_CREDENTIALS", creds);
+    const probed_before = server.seen.items.len;
     var out = try sb.run(&.{ exe, "sync", "origin", "--no-mirror" });
     try Sandbox.expectSuccess(out);
-    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.stderr, "warning: not using"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: not using"));
+    var probed = false;
+    for (server.seen.items[probed_before..]) |x| {
+        if (std.mem.startsWith(u8, x.target, "/repos/octo/demo/git/matching-refs/issues"))
+            probed = true;
+    }
+    try testing.expect(probed);
     try sb.git(&.{ "config", "issue.mirror.github.allowPublic", "true" });
     out = try sb.run(&.{ exe, "sync", "origin", "--mirror", "github" });
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "warning: not using"));

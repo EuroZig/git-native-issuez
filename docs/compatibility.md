@@ -109,6 +109,8 @@ are installed.
   any state unless `--state` is given.
 - Deleted issues are left out. `--deleted` lists only them. Upstream doesn't
   know about deletion and lists them.
+- Patches ([format.md](format.md) §12) are left out. `--kind patch` lists
+  them, `--kind all` both. To upstream they are issues, and listed.
 
 ## show
 
@@ -187,7 +189,11 @@ are installed.
 - A second refspec, `+refs/milestones/*:refs/remotes/<remote>/milestones/*`,
   fetches milestones the same way, and a third,
   `+refs/attachments/*:refs/remotes/<remote>/attachments/*`, the derived
-  attachment refs.
+  attachment refs. A fourth, since 0.11,
+  `+refs/patches/*:refs/remotes/<remote>/issuez-patches/*`, has the commits
+  of patches' revisions (not `.../patches/`, which a branch of that name
+  would collide with); a remote set up before gets it with another
+  `git issue init <remote>`.
 - Several remotes as arguments are refused. Upstream takes the last one.
 
 ## merge
@@ -244,6 +250,11 @@ are installed.
   refused when an open or completed milestone has the name (byte for byte);
   `fsck` notes two that came together in a merge ([format.md](format.md)
   §6).
+- `patch create|ls|show|update|diff|checkout|comment|comments|resolve|
+  unresolve|review|drafts|merge|reviewers|ready|draft|close|reopen`:
+  propose a branch's commits, follow them through revisions, review and
+  merge them ([format.md](format.md) §12). To upstream a patch is an issue with
+  fields it doesn't know.
 - `attach add|ls|cat|rename|rm|fetch`: images on issues
   ([attachments.md](attachments.md)). `cat` writes the bytes to stdout and
   downloads them first when they are missing; `fetch` downloads missing

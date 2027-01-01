@@ -45,8 +45,8 @@ tui, mcp ──► watch (live updates)
 
 | Layer     | Files                 | Does                                                                                                      |
 | --------- | --------------------- | --------------------------------------------------------------------------------------------------------- |
-| `format`  | `src/format/`         | trailers exactly as git parses them, labels, UUIDs, hex, upstream's value rules, extension field grammars, dates as typed (`dates`), attachment trailers and image types |
-| `model`   | `src/model/issue.zig` | one issue from its commit DAG: fields, comments, events, attachments, conflicts                           |
+| `format`  | `src/format/`         | trailers exactly as git parses them, labels, UUIDs, hex, upstream's value rules, extension field grammars, patches' (`review`), dates as typed (`dates`), attachment trailers and image types |
+| `model`   | `src/model/`          | one issue from its commit DAG (`issue.zig`): fields, comments, events, attachments, conflicts; what a patch adds (`patch.zig`): revisions, reviews, threads, what stands in a merge's way |
 | `engine`  | `src/engine/`         | `Repo` (read, create, comment, edit, state, delete, check, guards), `Catalog`, `Attachments`, `Sync`, `query`, `projection`, `schedule`, `settings`, `errors`, `local_time` |
 | `backend` | `src/backend/`        | the contract, `GitProcess`, `GitSim`, git objects                                                         |
 | `cli`     | `src/cli/`            | argument parsing, output, exit codes                                                                      |
@@ -75,11 +75,18 @@ set of plumbing operations:
   and optionally the size without reading) and LFS transfer (push and
   fetch objects). Where transfers keep copies is the backend's business:
   the git backend goes through git-lfs's store. A backend without a store
-  works for everything but attachments.
+  works for everything but attachments;
+- optionally, the code itself, for patches: the commits of a range, diffs
+  of two commits, range-diffs, and merges that write a tree and touch
+  neither refs nor a work tree (`git diff-tree`, `range-diff`,
+  `merge-tree`). Results are typed (`src/backend/diff.zig`), and
+  `src/engine/code.zig` finds a comment's lines in another revision with
+  them. `GitSim` has a line diff of its own and merges file by file; a
+  test compares both backends' diffs with git's, byte for byte.
 
 | Backend      | Use                                                                                                                                                                                                                                                                                                                   |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GitProcess` | Runs `git` from PATH with a fixed environment and `--` separators. Reads objects, and resolves single refs, through one long-lived `cat-file --batch`, and writes objects through one long-lived `hash-object -w --no-filters --stdin-paths` per type, so git still checks them and applies its permissions (and no attributes or filters). Output is bounded, and so is time: each call has a deadline (`Timeouts`), after which git is stopped. LFS objects are files under the git dir; transfers run `git lfs push` and `git lfs fetch` when git-lfs is installed.                                                    |
+| `GitProcess` | Runs `git` from PATH with a fixed environment and `--` separators. Reads objects, and resolves single refs, through one long-lived `cat-file --batch` (`readObjects` asks it for up to 63 objects before reading the answers, as many requests as fit any pipe; `Repo.Loader` reads the commits of 256 issues ahead with it), and writes objects through one long-lived `hash-object -w --no-filters --stdin-paths` per type, so git still checks them and applies its permissions (and no attributes or filters). Output is bounded, and so is time: each call has a deadline (`Timeouts`), after which git is stopped. LFS objects are files under the git dir; transfers run `git lfs push` and `git lfs fetch` when git-lfs is installed.                                                    |
 | `GitSim`     | An in-memory world of clones, serialised as ZON. Objects hash exactly like git, so OIDs are real. A remote is another clone of the world (`remote.<name>.url = sim:<clone>`). Clock and randomness come from the world. Each clone has both LFS stores, LFS transfers copy objects between clones, and like git-lfs a fetch fails on an unknown ref or an object the remote lacks. `sim.lfs = false` makes a clone without git-lfs. Breaking a protocol rule (a commit pointing at a missing object, an invalid ref name) panics. |
 | your own     | Wrap or replace either one. `examples/custom_backend.zig` logs every ref change and push, and refuses writes outside the issue and bookkeeping refs.                                                                                                                                                                  |
 
@@ -241,6 +248,30 @@ changed, like an HTTP ETag.
    the attachments' records go on their own), and report every issue's
    outcome.
 
+The pins of patches' revisions (`src/engine/pins.zig`, format.md §12) are
+only ever added: after the merge those the merged patches name, in a push
+with the patch that records them. Their commits are the code's, so a push
+of a patch sends as much as a push of its branch.
+
+Open patches follow their branches on the remote (`src/engine/patches.zig`,
+`follow`): the merge's fetch brings those branches too, and after it a moved
+head branch is recorded as a revision and a patch its base branch has is
+closed as merged, with the issues it closes. They go to `seen/heads/`
+rather than `refs/remotes/`, whose values `git push --force-with-lease`
+trusts the user to have looked at.
+
+Merging a patch (`src/engine/patch_merge.zig`) needs no work tree either.
+It fetches, builds the merge on the base branch as the remote has it
+(`git merge-tree`; a rebase is one such merge per commit), sends what the
+patch still lacks there, and pushes the base branch and the patch, closed
+as merged, in one atomic push leased on what was fetched. A remote that
+moved meanwhile is fetched and merged again, one that refuses (a protected
+branch, a hook) has changed nothing, here neither. Only after that the
+refs here follow: the patch, the base branch when it can be fast-forwarded
+without losing anything, the issues the patch closes, and the branch it
+came from when that should go. The commits it writes aren't signed, and
+hooks of the clone don't run.
+
 The bookkeeping refs are a cache: they make rewound remotes detectable and
 `status` cheap, and losing them only costs a slower next sync. Nothing is
 force-pushed or deleted. Quarantine keeps the local issue, and resolving it
@@ -361,7 +392,9 @@ hold identical refs: the fuzzer checks exactly that.
   read local refs for the indicators.
 - `sync.defaultRemote` uses `issue.remote`, otherwise the only remote,
   `origin`, or the first remote by name. `issue.autoSync` enables periodic
-  fetch and merge, without pushing. The job runs as a concurrent Io task,
+  fetch and merge, without pushing; the same runs once when the TUI
+  starts, unless the state file says `pull_on_start = false`. A sync the
+  user asks for during an automatic one starts after it. The job runs as a concurrent Io task,
   so quitting cancels it and kills its git. Its git runs without a
   controlling terminal (`GitProcess.OpenOptions.no_terminal`, `setsid` on
   POSIX) and with `SSH_ASKPASS_REQUIRE=never`, so nothing prompts on the
@@ -380,7 +413,7 @@ hold identical refs: the fuzzer checks exactly that.
 - `src/tui/user_state.zig`: what the TUI keeps for the user between
   sessions (when the star notice asked; the user's views per repository,
   keyed by git's common directory with symlinks resolved, so worktrees
-  share them; P's colors, by name), as ZON in
+  share them; P's colors, by name; whether starting fetches), as ZON in
   `git-issue/tui.zon` in the local configuration folder that
   `src/userdir.zig` finds, beside the auth store's `credentials.zon`. Fields are only added, each
   with a default; unknown ones are skipped on reading, so any version

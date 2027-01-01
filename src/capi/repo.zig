@@ -181,6 +181,67 @@ pub const Backend = struct {
         return self.traced("git.push", GitProcess.pushLeased, .{ arena, remote, updates });
     }
 
+    // The code and the branches, for patches.
+    pub fn revList(
+        self: *Self,
+        arena: Allocator,
+        base: ?contract.Oid,
+        head: contract.Oid,
+        max: u32,
+    ) Error![]contract.Oid {
+        return self.traced("git.rev-list", GitProcess.revList, .{ arena, base, head, max });
+    }
+    pub fn diffCommits(
+        self: *Self,
+        arena: Allocator,
+        old: ?contract.Oid,
+        new: contract.Oid,
+        options: contract.diff.Options,
+    ) Error!contract.diff.Diff {
+        return self.traced("git.diff", GitProcess.diffCommits, .{ arena, old, new, options });
+    }
+    pub fn rangeDiff(
+        self: *Self,
+        arena: Allocator,
+        old: contract.diff.Range,
+        new: contract.diff.Range,
+    ) Error!contract.diff.RangeDiff {
+        return self.traced("git.range-diff", GitProcess.rangeDiff, .{ arena, old, new });
+    }
+    pub fn mergeCommits(
+        self: *Self,
+        arena: Allocator,
+        merge: contract.Merge,
+    ) (Error || error{MergeUnsupported})!contract.MergeResult {
+        return self.traced("git.merge-tree", GitProcess.mergeCommits, .{ arena, merge });
+    }
+    pub fn commitOf(self: *Self, arena: Allocator, name: []const u8) Error!?contract.Oid {
+        return self.traced("git.rev-parse", GitProcess.commitOf, .{ arena, name });
+    }
+    pub fn symbolicRef(self: *Self, arena: Allocator, ref: []const u8) Error!?[]const u8 {
+        return self.traced("git.symbolic-ref", GitProcess.symbolicRef, .{ arena, ref });
+    }
+    pub fn fastForward(
+        self: *Self,
+        arena: Allocator,
+        branch_ref: []const u8,
+        to: contract.Oid,
+    ) Error!contract.FastForward {
+        return self.traced("git.fast-forward", GitProcess.fastForward, .{ arena, branch_ref, to });
+    }
+    pub fn deleteBranch(
+        self: *Self,
+        arena: Allocator,
+        branch_ref: []const u8,
+        at: contract.Oid,
+    ) Error!contract.DeleteBranch {
+        return self.traced("git.delete-branch", GitProcess.deleteBranch, .{
+            arena,
+            branch_ref,
+            at,
+        });
+    }
+
     // Attachments: the issuez store, and git-lfs for transfers.
     pub fn lfsRead(self: *Self, arena: Allocator, sha256: []const u8) Error!?[]const u8 {
         return self.traced("lfs.read", GitProcess.lfsRead, .{ arena, sha256 });
@@ -217,11 +278,13 @@ pub const Backend = struct {
     comptime {
         contract.assertBackend(Self);
         assert(contract.hasLfsTransport(Self));
+        assert(issuez.patches.supported(Self));
     }
 };
 
 pub const IssueRepo = issuez.Repo(Backend);
 pub const Catalog = issuez.Catalog(Backend);
+pub const Patches = issuez.Patches(Backend);
 
 // ─── The repo ──────────────────────────────────────────────────────────
 
@@ -250,6 +313,8 @@ pub const RepoObj = struct {
     extra_prefixes: []const []const u8 = &.{"X-Forgejo-"},
     /// false: the caller keeps attachment bytes (ISSUEZ_OPT_ATTACHMENT_STORE).
     store_attachments: bool = true,
+    /// ISSUEZ_OPT_PATCH_REMOTE.
+    patch_remote: ?[]const u8 = null,
     import_state: ?*GitProcess.Import = null,
     import_target: ?*RepoObj = null,
     /// The effective settings.
@@ -468,6 +533,10 @@ pub const Call = struct {
         return e;
     }
 
+    pub fn patches(c: *Call) Patches {
+        return .init(c.engine(), c.repo.patch_remote);
+    }
+
     pub fn catalog(c: *Call) Catalog {
         return .fromRepo(c.engine());
     }
@@ -556,6 +625,11 @@ fn applyOptions(r: *RepoObj, arena: Allocator, ops: []const api.Op, problems: *r
                 r.cache.max = @intCast(op.num);
             },
             .attachment_store => r.store_attachments = op.num != 0,
+            .patch_remote => if (!contract.isValidRemoteName(s)) {
+                try check.addValue(.bad_format, s, "not the name of a remote");
+            } else {
+                r.patch_remote = try arena.dupe(u8, s);
+            },
             .limit => if (!setLimit(&r.limits, op.name.slice(), op.num)) {
                 try problems.append(arena, .{
                     .kind = .unknown_target,
@@ -719,6 +793,7 @@ fn importOptions(a: Allocator, r: *RepoObj, env: *const std.process.Environ.Map)
         });
     }
     try ops.add(.set, .attachment_store, .{ .num = @intFromBool(r.store_attachments) });
+    if (r.patch_remote) |v| try ops.add(.set, .patch_remote, .{ .str = Str.of(v) });
     try ops.add(.set, .pool_size, .{ .num = r.pool_size });
     try ops.add(.set, .cache_issues, .{ .num = @intCast(r.cache.max) });
     try ops.add(.set, .timeout_local_ms, .{ .num = r.timeouts.command.toMilliseconds() });

@@ -65,6 +65,13 @@ pub const Field = enum {
     reactions,
     name,
     milestone_status,
+    // A patch's.
+    base,
+    head,
+    draft,
+    revision,
+    reviewers,
+    closes,
     /// A host field or another trailer the library doesn't know.
     extra,
 
@@ -85,7 +92,10 @@ pub const Field = enum {
             .{ "Release", .release },                 .{ "Reason", .reason },
             .{ "X-Attachment", .attachments },        .{ "X-Reaction", .reactions },
             .{ "Name", .name },                       .{ "X-Milestone-Status", .milestone_status },
-            .{ "X-Rank", .rank },
+            .{ "X-Rank", .rank },                     .{ "X-Base", .base },
+            .{ "X-Head", .head },                     .{ "X-Draft", .draft },
+            .{ "X-Revision", .revision },             .{ "X-Reviewers", .reviewers },
+            .{ "X-Closes", .closes },
         };
         inline for (keys) |k| if (std.ascii.eqlIgnoreCase(k[0], key)) return k[1];
         return .extra;
@@ -104,7 +114,7 @@ pub const Change = struct {
     old: ?[]const u8,
     /// A cleared title is the root's subject again.
     new: ?[]const u8,
-    /// `assignees`: the member, parsed.
+    /// `assignees`, `reviewers`: the member, parsed.
     old_person: ?fields_fmt.Assignee = null,
     new_person: ?fields_fmt.Assignee = null,
     /// `start_date`, `due_date`: parsed.
@@ -174,7 +184,7 @@ pub fn changes(
                 o.old_done = core_fmt.State.parse(was).isDone(cx.done_states);
                 o.new_done = core_fmt.State.parse(c.new orelse "open").isDone(cx.done_states);
             },
-            .assignees => {
+            .assignees, .reviewers => {
                 if (c.old) |v| o.old_person = fields_fmt.Assignee.parse(v);
                 if (c.new) |v| o.new_person = fields_fmt.Assignee.parse(v);
             },
@@ -212,6 +222,8 @@ pub const Entry = struct {
         comment_restore,
         reaction,
         merge,
+        thread_resolve,
+        thread_unresolve,
     };
 };
 
@@ -254,6 +266,8 @@ pub fn entries(
                     .comment_delete => .comment_delete,
                     .comment_restore => .comment_restore,
                     .reaction => .reaction,
+                    .thread_resolve => .thread_resolve,
+                    .thread_unresolve => .thread_unresolve,
                 };
                 if (ev.target) |t| for (issue.comments, 0..) |c, k| {
                     if (c.oid.eql(t)) e.comment = k;

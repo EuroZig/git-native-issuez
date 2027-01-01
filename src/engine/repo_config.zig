@@ -9,6 +9,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const gitconfig = @import("../format/gitconfig.zig");
 const contract = @import("../backend/contract.zig");
+const fields_fmt = @import("../format/fields.zig");
+const patch_model = @import("../model/patch.zig");
 const ic = @import("../import/contract.zig");
 const settings_mod = @import("settings.zig");
 const filter_mod = @import("filter.zig");
@@ -191,9 +193,25 @@ pub const Mirrors = struct {
     commit_numbers_written: ?[]const u8 = null,
 };
 
+/// `[patches]`: what is asked of a patch before it is merged, and where
+/// one goes.
+pub const Patches = struct {
+    /// Approvals of the current revision, not the author's; null: it
+    /// isn't said, so none.
+    required_approvals: ?u32 = null,
+    /// The branch a new patch is to be merged into; null: the one the
+    /// remote's `HEAD` names.
+    default_base: ?[]const u8 = null,
+
+    pub fn rules(p: Patches) patch_model.Rules {
+        return .{ .required_approvals = p.required_approvals orelse 0 };
+    }
+};
+
 pub const RepoConfig = struct {
     mirrors: []const Mirror = &.{},
     settings: Mirrors = .{},
+    patches: Patches = .{},
     people: []const Person = &.{},
     views: []const View = &.{},
     /// The `[issue]` settings it may set, as git config entries
@@ -278,7 +296,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
     // Keys that name a mirror, checked once every mirror is known.
     var names: std.ArrayList(gitconfig.Entry) = .empty;
     for (p.entries) |e| {
-        const Section = enum { mirror, mirrors, person, view, issue };
+        const Section = enum { mirror, mirrors, person, view, issue, patches };
         const section = std.meta.stringToEnum(Section, e.section) orelse {
             try unknown(arena, &problems, e);
             continue;
@@ -299,6 +317,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!RepoConfig {
             .person => try personKey(arena, &people, e),
             .view => try views.append(arena, e),
             .issue => try issueKey(arena, &problems, &issue, e),
+            .patches => try patchesKey(arena, &problems, &out.patches, e),
         }
     }
     try invalidNames(arena, &problems, &mirrors);
@@ -448,6 +467,23 @@ fn duplicateAliases(
             m.alias = null;
             break;
         }
+    }
+}
+
+fn patchesKey(
+    arena: Allocator,
+    problems: *Problems,
+    p: *Patches,
+    e: gitconfig.Entry,
+) Allocator.Error!void {
+    const Key = enum { requiredapprovals, defaultbase };
+    switch (std.meta.stringToEnum(Key, e.key) orelse return unknown(arena, problems, e)) {
+        .requiredapprovals => p.required_approvals = number(e.value) orelse
+            return bad(arena, problems, e, "a number"),
+        .defaultbase => {
+            if (!fields_fmt.isWritableRef(e.value)) return bad(arena, problems, e, "a branch");
+            p.default_base = e.value;
+        },
     }
 }
 
@@ -1238,6 +1274,53 @@ pub fn issueSettingEdit(
     return .{ .set = .{ .section = "issue", .key = s.key(), .value = value } };
 }
 
+/// A `[patches]` setting.
+pub const PatchSetting = enum {
+    required_approvals,
+    default_base,
+
+    pub fn key(s: PatchSetting) []const u8 {
+        return switch (s) {
+            .required_approvals => "requiredApprovals",
+            .default_base => "defaultBase",
+        };
+    }
+
+    /// The value when unset; "" for the branch the remote's `HEAD` names.
+    pub fn default(s: PatchSetting) []const u8 {
+        return switch (s) {
+            .required_approvals => "0",
+            .default_base => "",
+        };
+    }
+
+    /// Its value now, as text ("" for none).
+    pub fn current(s: PatchSetting, arena: Allocator, p: Patches) Allocator.Error![]const u8 {
+        return switch (s) {
+            .required_approvals => std.fmt.allocPrint(
+                arena,
+                "{d}",
+                .{p.required_approvals orelse 0},
+            ),
+            .default_base => p.default_base orelse "",
+        };
+    }
+};
+
+/// The `[patches]` setting as `value`: unset when empty or the default,
+/// else set. InvalidValue: not one it takes.
+pub fn patchSettingEdit(s: PatchSetting, value_in: []const u8) error{InvalidValue}!Edit {
+    const value = std.mem.trim(u8, value_in, " \t");
+    if (value.len == 0 or std.mem.eql(u8, value, s.default()))
+        return .{ .unset = .{ .section = "patches", .key = s.key() } };
+    const valid = switch (s) {
+        .required_approvals => number(value) != null,
+        .default_base => fields_fmt.isWritableRef(value),
+    };
+    if (!valid) return error.InvalidValue;
+    return .{ .set = .{ .section = "patches", .key = s.key(), .value = value } };
+}
+
 /// A `[person]` for `name`, its section named after the first word
 /// (lowercase, free).
 pub fn addPerson(
@@ -1890,6 +1973,36 @@ test "issueSettingEdit, people: defaults unset, bad values refused, sections nam
     try testing.expectEqual(@as(usize, 1), (try parse(a, out)).people.len);
 }
 
+test "[patches]: approvals and the base, checked when read and written" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none = try parse(arena, "[issue]\n\thoursPerDay = 6\n");
+    try testing.expectEqual(@as(u32, 0), none.patches.rules().required_approvals);
+    try testing.expect(none.patches.default_base == null);
+    const c = try parse(arena, "[patches]\n\trequiredApprovals = 2\n\tdefaultBase = dev\n");
+    try testing.expectEqual(@as(usize, 0), c.problems.len);
+    try testing.expectEqual(@as(u32, 2), c.patches.rules().required_approvals);
+    try testing.expectEqualStrings("dev", c.patches.default_base.?);
+    const wrong = try parse(arena, "[patches]\n\trequiredApprovals = two\n" ++
+        "\tdefaultBase = a..b\n\tci = yes\n");
+    try testing.expectEqual(@as(usize, 3), wrong.problems.len);
+    try testing.expect(wrong.patches.required_approvals == null);
+    try testing.expect(wrong.patches.default_base == null);
+
+    const set = try patchSettingEdit(.required_approvals, " 1 ");
+    try testing.expectEqualStrings("1", set.set.value);
+    try testing.expectEqualStrings("requiredApprovals", set.set.key);
+    try testing.expect(try patchSettingEdit(.required_approvals, "0") == .unset);
+    try testing.expect(try patchSettingEdit(.default_base, "") == .unset);
+    try testing.expectError(error.InvalidValue, patchSettingEdit(.required_approvals, "-1"));
+    try testing.expectError(error.InvalidValue, patchSettingEdit(.default_base, "a b"));
+    try testing.expectEqualStrings(
+        "2",
+        try PatchSetting.current(.required_approvals, arena, c.patches),
+    );
+}
+
 test "parseAddress: a web URL, forge:host/owner/repo, an unknown host" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2009,7 +2122,8 @@ test "parse: a view's bad values are problems, the view's defaults in their plac
         .{ 15, "view.tree is not for a milestones view" },
         .{ 19, "a view's name is one line of at most 32 bytes" },
         .{ 21, "view.filter is wrong: unknown is:overdue, try blocked, child, root, parent, " ++
-            "unassigned, conflict, problem, unpushed, quarantined, open, done, closed" },
+            "unassigned, conflict, problem, unpushed, quarantined, patch, draft, merged, " ++
+            "open, done, closed" },
     };
     try testing.expectEqual(want.len, c.problems.len);
     for (want, c.problems) |w, p| {

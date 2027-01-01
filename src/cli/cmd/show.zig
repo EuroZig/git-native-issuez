@@ -14,14 +14,15 @@ const uuid = issuez.format.uuid;
 const attach = @import("attach.zig");
 const ext_flags = @import("../ext_flags.zig");
 const json = @import("../json.zig");
+const patch_output = @import("../patch_output.zig");
 const build_options = @import("build_options");
 const term = if (build_options.markdown) @import("markdown-term") else struct {};
 
 pub const help =
     \\usage: git issue show <issue-id>
     \\
-    \\Show an issue with its comments and updates. Deleted comments are left
-    \\out; edited ones show their current text.
+    \\Show an issue or a patch with its comments and updates. Deleted comments
+    \\are left out; edited ones show their current text.
     \\
     \\   <issue-id>    Full UUID or a unique prefix, or a forge ID (gh#40)
     \\   --ids         Show each update's comment ID (for comment --edit, ...)
@@ -43,7 +44,6 @@ const rule_light = "------------------------------------------------------------
 const header_fields = [_][]const u8{ "Assignee", "Priority" };
 
 pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8) u8 {
-    const arena = ctx.arena;
     var issue_prefix: ?[]const u8 = null;
     var ids = false;
     var with_history = false;
@@ -62,19 +62,53 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             .{ "--color", .{ .text = &color_mode } },
         },
     })) |exit| return exit;
-    const color = std.meta.stringToEnum(Color, color_mode orelse "auto") orelse
-        return common.fail(ctx.err, "error: --color takes auto, always or never\n");
+    const color = Color.parse(ctx.err, color_mode) orelse return common.exit_error;
     const prefix = issue_prefix orelse
         return common.missing(ctx.err, "show", "issue ID is required");
 
     const repo = common.openRepo(B, ctx) orelse return common.exit_fatal;
-    const ref = common.resolveOne(B, repo, arena, ctx.err, prefix) orelse return common.exit_error;
+    const ref = common.resolveOne(B, repo, ctx.arena, ctx.err, prefix) orelse
+        return common.exit_error;
+    return print(B, ctx, repo, ref, .{
+        .ids = ids,
+        .history = with_history,
+        .json = as_json,
+        .raw = raw,
+        .color = color,
+    });
+}
+
+pub const Options = struct {
+    ids: bool = false,
+    history: bool = false,
+    json: bool = false,
+    raw: bool = false,
+    color: Color = .auto,
+};
+
+/// For `patch show` too.
+pub fn print(
+    comptime B: type,
+    ctx: *context.Context(B),
+    repo: issuez.engine.Repo(B),
+    ref: issuez.engine.IssueRef,
+    options: Options,
+) u8 {
+    const arena = ctx.arena;
+    const ids = options.ids;
+    const with_history = options.history;
     const issue = repo.load(arena, ref) catch |e| return common.repoFailed(B, ctx, e);
+    // What merging it would do.
+    const merge = if (issue.patch != null and !issue.deleted and !repo.isDone(issue))
+        patch_output.preview(B, ctx, repo, issue.id) catch |e|
+            return common.repoFailed(B, ctx, e)
+    else
+        null;
     // Sent through the forge, not back yet.
     const waiting_all = common.waiting(B, ctx, repo);
     const waiting = if (waiting_all) |w| w.of(issue.id) else null;
 
-    if (as_json) {
+    if (options.json) {
         const proj = ext_flags.projectAround(B, ctx, repo, ref) orelse return common.exit_error;
         var s = json.begin(ctx.out);
         json.issue(&s, arena, issue, .{
@@ -85,18 +119,23 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 .{ .site = if (waiting != null) w.site else null }
             else
                 null,
+            .merge = merge,
         }) catch |e|
             return json.failed(ctx.err, e);
         json.end(&s) catch |e| return json.failed(ctx.err, e);
         return common.exit_ok;
     }
     const w = ctx.out;
-    const style = styleFor(B, ctx, raw, color);
+    const style = styleFor(B, ctx, options.raw, options.color);
     w.print(
-        "Issue {s} [{s}]{s}\n{s}\n",
+        "{s} {s} [{s}]{s}\n{s}\n",
         .{
+            if (issue.patch != null) "Patch" else "Issue",
             uuid.shortId(issue.id),
-            issue.state.text(),
+            if (issue.patch != null)
+                @tagName(issuez.model.patch.statusOf(&issue, repo.doneStates()))
+            else
+                issue.state.text(),
             if (issue.deleted) " (deleted)" else "",
             rule_heavy,
         },
@@ -132,6 +171,11 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     for (header_fields) |key| {
         if (issue.field(key)) |v| w.print("{s}: {s}\n", .{ key, v }) catch {};
     }
+    if (issue.patch) |*p| patch_output.summary(arena, w, .{
+        .issue = &issue,
+        .patch = p,
+        .merge = merge,
+    }) catch |e| return json.failed(ctx.err, e);
     // Problems come from other issues too, and the milestone from a parent.
     const proj = ext_flags.projectAround(B, ctx, repo, ref);
     const at = if (proj) |*p| p.find(issue.id) else null;
@@ -151,9 +195,14 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     }
     for (issue.fields) |f| {
         if (isHeaderField(f.key) or isExtensionField(f.key)) continue;
+        if (issue.patch != null and patch_output.shows(f.key)) continue;
         w.print("{s}: {s}\n", .{ f.key, f.value }) catch {};
     }
     printExtensions(B, repo, arena, w, issue);
+    if (issue.patch) |*p| for (p.closes, 0..) |id, i| w.print("{s}{s}\n", .{
+        if (i == 0) "Closes:  " else "         ",
+        reference(B, repo, arena, id),
+    }) catch {};
     for (issue.conflicts) |c| {
         w.print(
             "Conflict: {f} was edited concurrently; kept '{s}', not '{s}'\n",
@@ -213,10 +262,12 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 },
             ) catch {};
             if (c.state_change) |s| w.print("  [State changed to: {s}]\n", .{s.text()}) catch {};
+            patch_output.about(w, &issue, c) catch {};
             // Rendered: the subject and body as Markdown, then the lone
             // trailer paragraph upstream shows (`X-Workflow-State: ready`)
             // as written.
-            const rest = if (style) |st| blk: {
+            const block = @min(c.body.len, c.text.len);
+            const start, const rest = if (style) |st| blk: {
                 var text: std.ArrayList(u8) = .empty;
                 // The text's first paragraph, line breaks kept.
                 text.appendSlice(arena, c.head) catch {};
@@ -228,14 +279,16 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
                 }
                 render(ctx, w, text.items, st, 2);
                 // `body` is `text` without its trailer block.
-                break :blk c.text[@min(c.body.len, c.text.len)..];
+                break :blk .{ block, c.text[block..] };
             } else blk: {
                 w.print("  {s}\n", .{c.subject}) catch {};
-                break :blk c.text;
+                break :blk .{ 0, c.text };
             };
-            for (rest) |line| {
+            for (rest, start..) |line, i| {
                 if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
                 if (isPurgeLine(line)) continue;
+                const said = i >= block and issue.patch != null and patch_output.says(line);
+                if (said and !options.raw) continue;
                 w.print("  {s}\n", .{line}) catch {};
             }
             for (c.attachments) |id| {
@@ -256,7 +309,33 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     return common.exit_ok;
 }
 
-const Color = enum { auto, always, never };
+pub const Color = enum {
+    auto,
+    always,
+    never,
+
+    /// `--color`'s value, null without one. Null after saying what it takes.
+    pub fn parse(err: *std.Io.Writer, value: ?[]const u8) ?Color {
+        return std.meta.stringToEnum(Color, value orelse return .auto) orelse {
+            err.writeAll("error: --color takes auto, always or never\n") catch {};
+            return null;
+        };
+    }
+
+    /// Whether to write colors to stdout: `auto` on a terminal without
+    /// NO_COLOR.
+    pub fn on(color: Color, ctx: anytype) bool {
+        return switch (color) {
+            .always => true,
+            .never => false,
+            .auto => std.Io.File.stdout().isTty(ctx.io) catch false and !noColor(ctx),
+        };
+    }
+};
+
+fn noColor(ctx: anytype) bool {
+    return if (ctx.environ_map.get("NO_COLOR")) |v| v.len > 0 else false;
+}
 
 /// How the description and comments are rendered: null for as they are.
 const Style = struct { width: u16, color: bool };
@@ -270,13 +349,12 @@ fn styleFor(comptime B: type, ctx: anytype, raw: bool, color: Color) ?Style {
     const stdout = std.Io.File.stdout();
     const tty = stdout.isTty(ctx.io) catch false;
     if (!tty and color != .always) return null;
-    const no_color = if (ctx.environ_map.get("NO_COLOR")) |v| v.len > 0 else false;
     return .{
         .width = terminalWidth(ctx, stdout) orelse 80,
         .color = switch (color) {
             .always => true,
             .never => false,
-            .auto => !no_color,
+            .auto => !noColor(ctx),
         },
     };
 }

@@ -12,6 +12,7 @@ const rt = @import("rt.zig");
 const repo_mod = @import("repo.zig");
 const read = @import("read.zig");
 const more = @import("more.zig");
+const patch = @import("patch.zig");
 const issuez = @import("issuez");
 const MilestoneEdit = issuez.engine.MilestoneEdit;
 
@@ -44,6 +45,22 @@ const add_remove: []const Verb = &.{ .add, .remove };
 fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
     const update = list == .issue_update;
     const milestone = list == .milestone_create or list == .milestone_update;
+    if (list == .patch_review) return switch (target) {
+        @backingInt(Field.comment), @backingInt(Field.revision) => set_only,
+        @backingInt(Opt.expect), @backingInt(Opt.drafts) => set_only,
+        else => null,
+    };
+    if (list == .patch_merge) return switch (target) {
+        @backingInt(Field.revision),
+        @backingInt(Opt.merge_strategy),
+        @backingInt(Opt.merge_message),
+        @backingInt(Opt.required_approvals),
+        @backingInt(Opt.force),
+        @backingInt(Opt.delete_head),
+        @backingInt(Opt.dry_run),
+        => set_only,
+        else => null,
+    };
     if (target >= 0x100) return switch (@as(Opt, @fromBackingInt(@intCast(target)))) {
         // A new commit has no tip to expect, and its subject is the title.
         .expect, .subject => if (list == .issue_create or list == .milestone_create)
@@ -58,6 +75,9 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
         .delete_comment,
         .restore_comment,
         .reaction_target,
+        .reply_to,
+        .resolve_thread,
+        .unresolve_thread,
         => if (update) set_only else null,
         else => null,
     };
@@ -78,6 +98,9 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
         .milestone => &.{ .set, .clear, .inherit },
         .attachments => add_remove,
         .reactions => if (update) add_remove else null,
+        .base, .draft, .revision => set_only,
+        .head => if (update) set_clear else set_only,
+        .reviewers, .closes => if (update) add_remove else &.{.add},
         else => null,
     };
 }
@@ -132,6 +155,13 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
                 s,
                 "workflow states are lowercase letters, digits and '-'",
             ),
+            .base, .head => if (!fields_fmt.isWritableRef(s)) {
+                try check.addValue(.bad_format, s, "not the name of a branch");
+            },
+            .closes => if (!uuid_fmt.isCanonical(s))
+                try check.addValue(.bad_format, s, "references are full UUIDs"),
+            .revision => if (op.oid.len != 0 and rt.oidFrom(op.oid) == null)
+                try check.add(.bad_format, "not an object ID"),
             .ref => if (!fields_fmt.isRefName(s)) {
                 try check.addValue(.bad_format, s, "not a branch or tag name");
             } else if (std.mem.findScalar(u8, s, ',') != null) {
@@ -148,7 +178,7 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
                 try check.addValue(.bad_format, s, "labels must not contain commas or newlines"),
             .blocked_by, .parent, .milestone => if (!uuid_fmt.isCanonical(s))
                 try check.addValue(.bad_format, s, "references are full UUIDs"),
-            .assignees => {
+            .assignees, .reviewers => {
                 const email = op.person.email.slice();
                 if (core_fmt.checkEmail(email) != null)
                     try check.addValue(.bad_format, email, "not an email address");
@@ -198,8 +228,16 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
             op.target == @backingInt(Opt.edit_comment) or
             op.target == @backingInt(Opt.delete_comment) or
             op.target == @backingInt(Opt.restore_comment) or
-            op.target == @backingInt(Opt.reaction_target);
+            op.target == @backingInt(Opt.reaction_target) or
+            op.target == @backingInt(Opt.reply_to) or
+            op.target == @backingInt(Opt.resolve_thread) or
+            op.target == @backingInt(Opt.unresolve_thread);
         if (oid_opt and rt.oidFrom(op.oid) == null) try check.add(.bad_format, "not an object ID");
+        if (op.target == @backingInt(Opt.merge_strategy) and (op.num < 1 or op.num > 4))
+            try check.add(.bad_format, "not a merge strategy");
+        if (op.target == @backingInt(Opt.required_approvals) and
+            (op.num < 0 or op.num > std.math.maxInt(u32)))
+            try check.add(.bad_format, "not a number of approvals");
     }
 }
 
@@ -230,7 +268,13 @@ pub fn issuez_ops_validate(
     var problems: Problems = .empty;
     const slice = rt.sliceOf(api.Op, ops, n);
     switch (list) {
-        .issue_create, .issue_update, .milestone_create, .milestone_update => validate(
+        .issue_create,
+        .issue_update,
+        .milestone_create,
+        .milestone_update,
+        .patch_review,
+        .patch_merge,
+        => validate(
             a,
             list,
             slice,
@@ -238,6 +282,8 @@ pub fn issuez_ops_validate(
         ) catch return rt.oom(err),
         .query => _ = read.parseQuery(a, slice, &problems) catch return rt.oom(err),
         .open => repo_mod.validateOpen(a, slice, &problems) catch return rt.oom(err),
+        .patch_threads => _ = patch.parseThreads(a, slice, &problems) catch return rt.oom(err),
+        .diff => _ = patch.parseDiff(a, slice, &problems) catch return rt.oom(err),
         .push_check => _ = more.parsePushOps(a, slice, &problems) catch return rt.oom(err),
         else => return rt.badArgument(err, "not an issuez_op_list"),
     }
@@ -268,7 +314,7 @@ fn SetEdit(comptime Item: type) type {
 }
 
 /// What an op list asks for, with the op each part came from.
-const Plan = struct {
+pub const Plan = struct {
     comment: ?[]const u8 = null,
     state: ?[]const u8 = null,
     fixed_by: ?[]const u8 = null,
@@ -301,19 +347,48 @@ const Plan = struct {
     edit_comment: ?Oid = null,
     /// ISSUEZ_OPT_EXPECT_EDITS: the edits the text it edits has had.
     expect_edits: ?i64 = null,
-    /// ISSUEZ_OPT_DELETE_COMMENT / RESTORE_COMMENT.
-    comment_event: ?struct { target: Oid, delete: bool } = null,
+    /// ISSUEZ_OPT_DELETE_COMMENT, RESTORE_COMMENT, RESOLVE_THREAD, UNRESOLVE_THREAD.
+    comment_event: @FieldType(issuez.Update, "comment_event") = null,
+    /// BASE, HEAD, REVISION, ...: what a create proposes, or an update changes of a patch.
+    patch: struct {
+        base: ?[]const u8 = null,
+        head: ?[]const u8 = null,
+        clear_head: bool = false,
+        draft: ?bool = null,
+        /// REVISION was given; null: what HEAD is now.
+        revision: ?struct { commit: ?Oid } = null,
+        reviewers: SetEdit(fields_fmt.Assignee) = .{},
+        closes: SetEdit([]const u8) = .{},
+        touched: bool = false,
+    } = .{},
     /// REACTIONS ADD or REMOVE, on REACTION_TARGET or the issue.
     reaction: ?struct { emoji: []const u8, present: bool } = null,
     reaction_target: ?Oid = null,
     /// ISSUEZ_OPT_RANK_BEFORE / RANK_AFTER: placed beside this issue.
     beside: ?struct { id: []const u8, after: bool } = null,
+    /// ISSUEZ_OPT_DRAFTS, of a review.
+    drafts: bool = false,
+    /// How to merge a patch.
+    merge: struct {
+        strategy: issuez.patch_merge.Strategy = .default,
+        message: ?[]const u8 = null,
+        required_approvals: ?u32 = null,
+        force: bool = false,
+        delete_head: bool = false,
+        dry_run: bool = false,
+    } = .{},
     /// The op each field came from, -1 for none.
-    op_of: [32]i64 = @splat(-1),
+    op_of: [field_count]i64 = @splat(-1),
+
+    const field_count = blk: {
+        var n: usize = 0;
+        for (std.enums.values(Field)) |f| n = @max(n, @backingInt(f) + 1);
+        break :blk n;
+    };
 
     fn opOf(p: *const Plan, f: Field) i64 {
         const i = @backingInt(f);
-        return if (i < 32) p.op_of[i] else -1;
+        return if (i < field_count) p.op_of[i] else -1;
     }
 };
 
@@ -368,12 +443,34 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                         try check.add(.bad_format, "invalid prepared attachment metadata");
                     }
                 },
-                .delete_comment, .restore_comment => if (rt.oidFrom(op.oid)) |t| {
-                    p.comment_event = .{
-                        .target = t,
-                        .delete = op.target == @backingInt(Opt.delete_comment),
-                    };
+                .delete_comment,
+                .restore_comment,
+                .resolve_thread,
+                .unresolve_thread,
+                => |event| if (rt.oidFrom(op.oid)) |t| {
+                    p.comment_event = .{ .target = t, .event = switch (event) {
+                        .delete_comment => .delete,
+                        .restore_comment => .restore,
+                        .resolve_thread => .resolve,
+                        else => .unresolve,
+                    } };
                 },
+                .drafts => p.drafts = op.num != 0,
+                .merge_strategy => p.merge.strategy = switch (@as(
+                    api.MergeStrategy,
+                    @fromBackingInt(@intCast(op.num)),
+                )) {
+                    .squash => .squash,
+                    .rebase => .rebase,
+                    .ff_only => .ff_only,
+                    else => .merge,
+                },
+                .merge_message => p.merge.message = s,
+                .required_approvals => p.merge.required_approvals = @intCast(op.num),
+                .force => p.merge.force = op.num != 0,
+                .delete_head => p.merge.delete_head = op.num != 0,
+                .dry_run => p.merge.dry_run = op.num != 0,
+                .reply_to => p.edit.about.reply_to = rt.oidFrom(op.oid),
                 .reaction_target => p.reaction_target = rt.oidFrom(op.oid),
                 .rank_before, .rank_after => {
                     const check = whole.on(.rank, index);
@@ -389,7 +486,7 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
             continue;
         }
         const field: Field = @fromBackingInt(@intCast(op.target));
-        if (@backingInt(field) < 32) p.op_of[@backingInt(field)] = index;
+        p.op_of[@backingInt(field)] = index;
         if (list == .milestone_create or list == .milestone_update) {
             switch (field) {
                 .name => p.milestone.name = s,
@@ -415,6 +512,10 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         switch (field) {
             .comment, .deleted, .reactions => {},
             .state, .fixed_by, .release, .reason => p.has_state = true,
+            .base, .head, .draft, .revision, .reviewers, .closes => {
+                p.has_fields = true;
+                p.patch.touched = true;
+            },
             else => p.has_fields = true,
         }
         switch (field) {
@@ -433,13 +534,22 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
             .workflow_state => setText(&p.edit.workflow, &p.create.workflow, verb, s),
             .labels => try p.labels.apply(a, verb, s, s),
             .blocked_by => try p.blockers.apply(a, verb, s, s),
+            .base => p.patch.base = s,
+            .head => {
+                p.patch.head = if (verb == .clear) null else s;
+                p.patch.clear_head = verb == .clear;
+            },
+            .draft => p.patch.draft = op.num != 0,
+            .revision => p.patch.revision = .{ .commit = rt.oidFrom(op.oid) },
+            .reviewers => {
+                const who = assigneeOf(op.person);
+                try p.patch.reviewers.apply(a, verb, who, who.email);
+            },
+            .closes => try p.patch.closes.apply(a, verb, s, s),
             .assignees => {
                 const email = op.person.email.slice();
                 const uid = op.person.user_id.slice();
-                const who: fields_fmt.Assignee = .{
-                    .uuid = if (uid.len > 0) uid else null,
-                    .email = email,
-                };
+                const who = assigneeOf(op.person);
                 const key = if (verb == .remove and uid.len > 0) try who.text(a) else email;
                 try p.assignees.apply(a, verb, who, key);
             },
@@ -514,6 +624,11 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         if (p.create.title.len == 0)
             try whole.on(.title, -1).add(.missing_value, "a new issue needs a title");
         if (p.deleted != null) try deleted.add(.incompatible, "a new issue isn't deleted");
+        if (p.patch.touched and p.patch.base == null)
+            try whole.on(.base, -1).add(.missing_value, "a patch needs a branch to merge into");
+        if (p.patch.touched and p.patch.head == null and
+            (p.patch.revision == null or p.patch.revision.?.commit == null))
+            try whole.on(.revision, -1).add(.missing_value, "a patch needs HEAD or a commit");
     }
     if (list == .issue_update) {
         if (p.deleted != null and (p.has_state or p.has_fields or p.comment != null))
@@ -522,6 +637,8 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         if (p.comment != null and p.edit.description != null)
             try whole.on(.comment, p.opOf(.comment)).add(.incompatible, "a description edit " ++
                 "can't carry a comment: its text is the description");
+        if (p.edit.about.reply_to != null and (p.comment == null or p.edit_comment != null))
+            try whole.on(.comment, -1).add(.missing_value, "an answer needs a COMMENT of its own");
         if (p.comment_event != null or p.reaction != null) {
             // A commit of its own: only EXPECT and SUBJECT (and the
             // reaction's target) go with it.
@@ -550,6 +667,53 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
         }
     }
     return p;
+}
+
+fn assigneeOf(person: api.Person) fields_fmt.Assignee {
+    const uid = person.user_id.slice();
+    return .{ .uuid = if (uid.len > 0) uid else null, .email = person.email.slice() };
+}
+
+/// The patch a create proposes; null for an issue.
+fn patchSpec(c: *Call, p: *const Plan) !?issuez.engine.PatchSpec {
+    if (!p.patch.touched) return null;
+    const a = c.arena();
+    const commit = if (p.patch.revision) |r| r.commit else null;
+    const named = if (commit) |oid| try oid.hexAlloc(a) else p.patch.head.?;
+    var spec = (try c.patches().propose(a, p.patch.base.?, named)).spec();
+    if (p.patch.head) |head| if (commit != null) {
+        spec.head = head;
+    };
+    spec.draft = p.patch.draft orelse false;
+    spec.closes = p.patch.closes.add.items;
+    spec.reviewers = p.patch.reviewers.add.items;
+    return spec;
+}
+
+/// What an update changes of a patch. Another base has another merge base,
+/// so it records the commits proposed again.
+fn patchEdit(c: *Call, p: *const Plan, id: []const u8) !issuez.engine.PatchEdit {
+    if (!p.patch.touched) return .{};
+    const a = c.arena();
+    const x = &p.patch;
+    var out: issuez.engine.PatchEdit = .{
+        .base = x.base,
+        .head = if (x.clear_head) .clear else if (x.head) |h| .{ .set = h } else null,
+        .draft = x.draft,
+        .add_closes = x.closes.add.items,
+        .remove_closes = x.closes.remove.items,
+        .add_reviewers = x.reviewers.add.items,
+        .remove_reviewers = x.reviewers.remove.items,
+    };
+    if (x.revision == null and x.base == null) return out;
+    const issue = (try c.engine().find(a, id)) orelse return error.IssueDisappeared;
+    const now = &(issue.patch orelse return error.NotAPatch);
+    const commit = if (x.revision) |r| r.commit orelse
+        (try c.patches().headTip(a, x.head orelse now.head orelse return error.NoSuchCommit)) orelse
+        return error.NoSuchCommit else (now.latest() orelse return error.NoSuchCommit).head;
+    const base = x.base orelse now.base orelse return error.NoSuchBase;
+    out.revision = try c.patches().revisionOf(a, commit, base);
+    return out;
 }
 
 /// The attachments to add, validated and hashed; their bytes stored
@@ -630,7 +794,7 @@ fn copyPerson(a: Allocator, p: ?*const api.Person) Allocator.Error!?*const api.P
 
 /// A write's receipt, allocated before its commit: one whose commit
 /// landed returns OK, whatever memory is left then.
-fn reserveWrite(c: *Call) Allocator.Error!*WriteObj {
+pub fn reserveWrite(c: *Call) Allocator.Error!*WriteObj {
     const arena = try rt.newArena();
     errdefer rt.freeArena(arena);
     const w = try arena.allocator().create(WriteObj);
@@ -640,7 +804,7 @@ fn reserveWrite(c: *Call) Allocator.Error!*WriteObj {
 
 /// Fills a reserved receipt, which can't fail: the entry's changes and
 /// author are left out when there is no memory for them.
-fn makeWrite(
+pub fn makeWrite(
     c: *Call,
     w: *WriteObj,
     kind: api.Kind,
@@ -758,7 +922,7 @@ pub fn issuez_write_load_milestone(
 
 /// The actor's signature; its `user_id`, a UUID, goes on the call's
 /// commits as `X-Author-Id`. Null with an error set when it can't be one.
-fn signatureOf(
+pub fn signatureOf(
     c: *Call,
     actor: ?*const api.Actor,
     out: *?Signature,
@@ -775,7 +939,7 @@ fn signatureOf(
 }
 
 /// Format problems first, then the plan's; INVALID_VALUE with all of them.
-fn checked(
+pub fn checked(
     a: Allocator,
     list: api.OpList,
     slice: []const api.Op,
@@ -806,18 +970,18 @@ fn checked(
 }
 
 /// What every write starts from: its plan, who writes it, and its receipt.
-const Begun = struct {
+pub const Begun = struct {
     plan: Plan,
     author: ?Signature,
     who: Signature,
     /// Freed with the call unless the write hands it out.
     receipt: ?*WriteObj,
 
-    fn discard(b: *Begun) void {
+    pub fn discard(b: *Begun) void {
         if (b.receipt) |w| rt.freeArena(w.arena);
     }
 
-    fn give(b: *Begun, out: *?*api.Write, w: *WriteObj) Code {
+    pub fn give(b: *Begun, out: *?*api.Write, w: *WriteObj) Code {
         assert(b.receipt == w);
         b.receipt = null;
         out.* = @ptrCast(w);
@@ -826,7 +990,7 @@ const Begun = struct {
 };
 
 /// The start of a write: `out` is set, or the failure's code comes back.
-fn beginWrite(
+pub fn beginWrite(
     c: *Call,
     out: *Begun,
     list: api.OpList,
@@ -872,6 +1036,15 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.InvalidLabel, error.TooManyLabels => .labels,
         error.TooManyBlockers, error.BlocksItself, error.BlockerCycle => .blocked_by,
         error.ParentIsSelf, error.ParentCycle, error.TooDeep, error.ParentDeleted => .parent,
+        error.PatchInHierarchy => .parent,
+        error.NoSuchBase => .base,
+        error.NoSuchCommit,
+        error.NothingToMerge,
+        error.UnrelatedHistories,
+        error.PatchClosed,
+        => .revision,
+        error.ClosesPatch => .closes,
+        error.NoSuchFile, error.NoSuchLines => .comment,
         error.UnknownWorkflowState, error.InvalidWorkflowStates => .workflow_state,
         error.MilestoneCompleted,
         error.MilestoneRetired,
@@ -905,7 +1078,7 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
     };
 }
 
-fn writeFailed(c: *Call, err: ?*?*api.Error, e: anyerror, p: *const Plan, id: []const u8) Code {
+pub fn writeFailed(c: *Call, err: ?*?*api.Error, e: anyerror, p: *const Plan, id: []const u8) Code {
     const code = rt.codeOf(e);
     switch (code) {
         .e_invalid_value, .e_guard, .e_limit => {
@@ -1050,6 +1223,7 @@ pub fn issuez_issue_create(
     p.create.reason = p.reason;
     p.create.attachments = prepareAttachments(&c, p) catch |e|
         return writeFailed(&c, err, e, p, "");
+    p.create.patch = patchSpec(&c, p) catch |e| return writeFailed(&c, err, e, p, "");
     const created = c.engine().create(a, p.create, .{}) catch |e|
         return writeFailed(&c, err, e, p, "");
     const id = created.id;
@@ -1131,16 +1305,12 @@ pub fn issuez_issue_update(
     p.edit.message = p.subject;
     p.edit.author = w.author;
     p.edit.expect = expect;
-    const comment_event: @FieldType(issuez.Update, "comment_event") = if (p.edit_comment) |t|
-        .{ .target = t, .event = .edit }
-    else if (p.comment_event) |ce|
-        .{ .target = ce.target, .event = if (ce.delete) .delete else .restore }
-    else
-        null;
+    p.edit.patch = patchEdit(&c, p, ident) catch |e| return writeFailed(&c, err, e, p, ident);
+    if (p.edit_comment) |t| p.comment_event = .{ .target = t, .event = .edit };
     if (p.beside) |b| return besideWrite(&c, &w, o, err, p, ident, ref_name, old_tip, b);
     const receipt = engine.update(a, ref_name, .{
         .edit = p.edit,
-        .comment_event = comment_event,
+        .comment_event = p.comment_event,
         .deleted = p.deleted,
         .reaction = if (p.reaction) |rx|
             .{ .target = p.reaction_target, .emoji = rx.emoji, .present = rx.present }
@@ -1150,7 +1320,9 @@ pub fn issuez_issue_update(
     c.retries = receipt.retries;
     c.skipped = !receipt.wrote;
     const entry_kind: api.EntryKind = switch (receipt.kind) {
-        .comment => .comment,
+        .comment, .review => .comment,
+        .thread_resolve => .thread_resolve,
+        .thread_unresolve => .thread_unresolve,
         .description_edit => .description_edit,
         .comment_edit => .comment_edit,
         .comment_delete => .comment_delete,

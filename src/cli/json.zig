@@ -22,6 +22,12 @@ pub const milestones = lib.milestones;
 pub const milestone = lib.milestone;
 pub const milestoneDetail = lib.milestoneDetail;
 pub const problem = lib.problem;
+pub const oid = lib.oid;
+pub const threads = lib.threads;
+pub const diff = lib.diff;
+pub const rangeDiff = lib.rangeDiff;
+pub const obstacles = lib.obstacles;
+pub const closes = lib.closes;
 
 /// Why a `--json` command failed: what it said on `err` (`kept` has a
 /// copy) from its first `error: ` or `fatal: ` on, without that. Null

@@ -183,6 +183,7 @@ const (
 	ProblemNotDerived         ProblemKind = C.ISSUEZ_PROBLEM_NOT_DERIVED
 	ProblemMilestoneBlocked   ProblemKind = C.ISSUEZ_PROBLEM_MILESTONE_BLOCKED
 	ProblemMilestoneNameTaken ProblemKind = C.ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN
+	ProblemNotARevision       ProblemKind = C.ISSUEZ_PROBLEM_NOT_A_REVISION
 )
 
 // Problem is one thing wrong with a value, a write or stored data.

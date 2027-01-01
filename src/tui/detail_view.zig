@@ -16,6 +16,7 @@ const md_view = @import("markdown.zig");
 const modal = @import("modal.zig");
 const AppState = @import("State.zig");
 const copy_mod = @import("copy.zig");
+const patch_detail = @import("patch_detail.zig");
 
 const Id = store.Id;
 const Snapshot = store.Snapshot;
@@ -39,6 +40,19 @@ pub const Item = union(enum) {
     /// Existing issues as sub-issues.
     add_existing,
     toggle,
+    // A patch's.
+    /// What it changes.
+    diff,
+    /// Your verdict.
+    review,
+    merge,
+    /// Records the branch's new commits.
+    update,
+    checkout,
+    /// A draft made ready for review, or one ready a draft.
+    ready,
+    /// A comment and its answers, by its index in the issue's comments.
+    thread: u32,
     /// Another issue, by snapshot index.
     open: u32,
 };
@@ -143,6 +157,10 @@ pub const State = struct {
         return snap.find(d.stack[d.depth - 1].slice());
     }
 
+    pub fn isPatch(d: *const State, snap: *const Snapshot) bool {
+        return snap.issues[d.issue(snap) orelse return false].patch != null;
+    }
+
     pub fn scrollBy(d: *State, delta: i32) void {
         const max: i64 = @intCast(d.content_rows -| d.visible);
         d.scroll = @intCast(std.math.clamp(@as(i64, d.scroll) + delta, 0, max));
@@ -180,7 +198,7 @@ pub const State = struct {
 
 /// Content drawn on virtual rows, of which only those in view reach the
 /// screen.
-const Canvas = struct {
+pub const Canvas = struct {
     s: *AppState,
     f: ui.Frame,
     win: ui.Window,
@@ -219,14 +237,14 @@ const Canvas = struct {
     }
 
     /// The next row, if in view.
-    fn line(c: *Canvas) ?ui.Window {
+    pub fn line(c: *Canvas) ?ui.Window {
         defer c.y += 1;
         if (c.y < c.scroll or c.y - c.scroll >= c.win.height) return null;
         return c.win.child(.{ .y_off = @intCast(c.y - c.scroll), .height = 1 });
     }
 
     /// The next row with one text on it, if in view.
-    fn text(c: *Canvas, indent: u16, s: []const u8, style: ui.Style) void {
+    pub fn text(c: *Canvas, indent: u16, s: []const u8, style: ui.Style) void {
         if (c.line()) |l| _ = ui.text(l, indent, 0, s, style);
     }
 
@@ -239,12 +257,12 @@ const Canvas = struct {
         _ = ui.text(l, 2, 0, s, st);
     }
 
-    fn skip(c: *Canvas, n: u32) void {
+    pub fn skip(c: *Canvas, n: u32) void {
         c.y += n;
     }
 
     /// Starts an item; its rows follow until `end`.
-    fn begin(c: *Canvas, it: Item) Allocator.Error!Span {
+    pub fn begin(c: *Canvas, it: Item) Allocator.Error!Span {
         const d = &c.s.detail;
         const index: u16 = @intCast(d.items.items.len);
         try d.items.append(c.s.gpa, it);
@@ -273,7 +291,7 @@ const Canvas = struct {
         }
     }
 
-    fn end(c: *Canvas, span: Span) Allocator.Error!void {
+    pub fn end(c: *Canvas, span: Span) Allocator.Error!void {
         if (span.focused) {
             c.focus_top = span.top;
             c.focus_bottom = c.y;
@@ -288,7 +306,7 @@ const Canvas = struct {
         try c.f.hit(w, .{ .item = span.index });
     }
 
-    const Span = struct { index: u16, top: u32, focused: bool };
+    pub const Span = struct { index: u16, top: u32, focused: bool };
 };
 
 pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
@@ -355,25 +373,39 @@ fn drawActions(s: *AppState, f: ui.Frame, bar: ui.Window, i: u32) Allocator.Erro
     const d = &s.detail;
     const done = s.snap.isDone(i);
     bar.fill(.{ .style = .{ .bg = palette.panel_bg } });
-    const buttons = [_]struct { Item, []const u8 }{
+    const Button = struct { Item, []const u8 };
+    const toggle: Button = .{ .toggle, if (done) "↺ Reopen  x" else "✓ Close  x" };
+    const patch = s.snap.issues[i].patch;
+    const buttons: []const Button = if (patch) |p| &.{
+        .{ .back, "‹ Back" },
+        .{ .diff, "± Diff  D" },
+        .{ .review, "✓ Review  R" },
+        .{ .merge, "⇢ Merge  M" },
+        .{ .comment, "✉ Comment  c" },
+        .{ .ready, if (p.draft) "◉ Ready  T" else "○ Draft  T" },
+        toggle,
+        .{ .update, "↑ Update  U" },
+        .{ .checkout, "⎇ Check out  B" },
+        .{ .description, "✎ Description  e" },
+    } else &.{
         .{ .back, "‹ Back" },
         .{ .title, "✎ Title  t" },
         .{ .description, "✎ Description  e" },
         .{ .comment, "✉ Comment  c" },
         .{ .add_child, "+ Sub-issue  a" },
         .{ .add_existing, "+ Existing  A" },
-        .{ .toggle, if (done) "↺ Reopen  x" else "✓ Close  x" },
+        toggle,
     };
     var l: ui.Line = .{ .f = f, .win = bar, .x = 1 };
     for (buttons) |b| {
         const index: u16 = @intCast(d.items.items.len);
         try d.items.append(s.gpa, b[0]);
-        try l.button(b[1], .{ .item = index }, ui.buttonStyle(b[0] == .add_child));
+        try l.button(b[1], .{ .item = index }, ui.buttonStyle(b[0] == .add_child or b[0] == .diff));
         l.x += 1;
     }
 }
 
-fn itemStyle(span: Canvas.Span) ui.Style {
+pub fn itemStyle(span: Canvas.Span) ui.Style {
     return if (span.focused) .{ .bg = palette.select_bg } else .{};
 }
 
@@ -398,9 +430,15 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
     }
     if (c.line()) |row| {
         var l: ui.Line = .{ .f = f, .win = row };
-        const badge_bg: vaxis.Color = if (done) palette.done else palette.open;
+        const status = if (issue.patch != null)
+            issuez.model.patch.statusOf(&issue, snap.settings.done_states)
+        else
+            null;
+        const badge_bg: vaxis.Color = if (status == .draft or status == .closed)
+            palette.muted
+        else if (done) palette.done else palette.open;
         l.word(
-            f.fmt(" {s} ", .{issue.state.text()}),
+            f.fmt(" {s} ", .{if (status) |x| @tagName(x) else issue.state.text()}),
             .{ .fg = palette.on_color, .bg = badge_bg, .bold = true },
         );
         if (snap.proj.workflow(i)) |wf| l.word(wf, .{ .fg = palette.accent });
@@ -463,6 +501,11 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
     try drawFields(c, i);
     c.skip(1);
 
+    if (issue.patch != null) {
+        try patch_detail.drawSection(c, i);
+        c.skip(1);
+    }
+
     // Where it stands with the remote.
     if (snap.remote.name) |remote| {
         if (snap.remote.isQuarantined(issue.id)) {
@@ -523,8 +566,8 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
     }
     c.skip(1);
 
-    // Sub-issues.
-    {
+    // Sub-issues; a patch has none.
+    if (issue.patch == null) {
         const kids = try sortedChildren(f.arena, snap, i);
         const span = try c.begin(.add_child);
         const title = if (snap.proj.progress(i)) |p|
@@ -547,8 +590,8 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
             .{ .fg = if (existing.focused) palette.accent else palette.muted },
         );
         try c.end(existing);
+        c.skip(1);
     }
-    c.skip(1);
 
     // Relations.
     const blockers = snap.proj.blockers[i];
@@ -571,49 +614,93 @@ fn drawContent(c: *Canvas, i: u32) Allocator.Error!void {
         }
         try sectionHeader(c, span, f.fmt("Activity  {d}", .{n}), "✉ comment  c");
         try c.end(span);
+        // A patch's replies under what they answer; an issue's comments in
+        // their order.
+        const threads: []const issuez.model.patch.Thread = if (issue.patch != null)
+            try issuez.model.patch.threads(f.arena, &issue)
+        else
+            &.{};
         for (issue.comments, 0..) |cm, at| {
-            if (cm.deleted) continue;
-            const when = ui.ago(f, cm.author.time);
-            if (cm.kind == .update) {
-                if (c.line()) |row| {
-                    var l: ui.Line = .{ .f = f, .win = row, .x = 2 };
-                    l.word("·", .{ .fg = palette.faint });
-                    l.word(cm.author.name, .{ .fg = palette.muted });
-                    l.word(cm.subject, .{ .fg = palette.muted });
-                    l.word(when, .{ .fg = palette.faint });
-                }
+            if (issue.patch == null) {
+                if (!cm.deleted) try drawComment(c, &issue, at, 2, null);
                 continue;
             }
-            c.skip(1);
-            if (c.line()) |row| {
-                var l: ui.Line = .{ .f = f, .win = row, .x = 2 };
-                l.word(cm.author.name, .{ .bold = true });
-                l.word(when, .{ .fg = palette.muted });
-                if (cm.original_author) |a| {
-                    l.word(f.fmt("(via {s})", .{a}), .{ .fg = palette.faint });
-                }
-                if (cm.edited) l.word("(edited)", .{ .fg = palette.faint });
-                if (cm.purged) l.word("(purged)", .{ .fg = palette.err });
-                if (cm.state_change) |st| {
-                    l.word(f.fmt("→ {s}", .{st.text()}), .{ .fg = palette.done });
-                }
-                if (!cm.purged) {
-                    try c.copyButton(row, 0, l.x, .{ .comment = @intCast(at) }, .default);
-                }
+            const t = for (threads) |t| {
+                if (t.root == at) break t;
+            } else {
+                if (cm.kind == .update) try drawComment(c, &issue, at, 2, null);
+                continue;
+            };
+            if (!t.isLive(&issue)) continue;
+            try drawComment(c, &issue, at, 2, t);
+            for (t.replies) |r| {
+                if (!issue.comments[r].deleted) try drawComment(c, &issue, r, 6, null);
             }
-            // The subject is the text's first paragraph.
-            try markdown(
-                c,
-                try copy_mod.commentText(f.arena, cm),
-                &issue,
-                4,
-                .{ .comment = @intCast(at) },
-            );
-            const rx = try reactionsText(f, issue, cm.oid);
-            if (rx.len > 0) c.text(4, rx, .{ .fg = palette.muted });
         }
     }
     c.skip(1);
+}
+
+/// A comment, or a commit that only changed fields, `indent` columns in.
+/// `thread`: the one it starts in a patch, an item to act on.
+fn drawComment(
+    c: *Canvas,
+    issue: *const issuez.engine.Issue,
+    at: usize,
+    indent: u16,
+    thread: ?issuez.model.patch.Thread,
+) Allocator.Error!void {
+    const f = c.f;
+    const cm = issue.comments[at];
+    const when = ui.ago(f, cm.author.time);
+    if (cm.kind == .update and thread == null) {
+        if (c.line()) |row| {
+            var l: ui.Line = .{ .f = f, .win = row, .x = indent };
+            l.word("·", .{ .fg = palette.faint });
+            l.word(cm.author.name, .{ .fg = palette.muted });
+            l.word(cm.subject, .{ .fg = palette.muted });
+            l.word(when, .{ .fg = palette.faint });
+        }
+        return;
+    }
+    c.skip(1);
+    const span: ?Canvas.Span = if (thread != null)
+        try c.begin(.{ .thread = @intCast(at) })
+    else
+        null;
+    if (c.line()) |row| {
+        const bg = if (span) |x| itemStyle(x).bg else .default;
+        if (span) |x| row.fill(.{ .style = itemStyle(x) });
+        var l: ui.Line = .{ .f = f, .win = row, .x = indent, .bg = bg };
+        l.word(cm.author.name, .{ .bold = true });
+        l.word(when, .{ .fg = palette.muted });
+        patch_detail.drawAbout(&l, issue, at);
+        if (thread) |t| if (t.resolved) l.word("✓ resolved", .{ .fg = palette.ok });
+        if (cm.original_author) |a| {
+            l.word(f.fmt("(via {s})", .{a}), .{ .fg = palette.faint });
+        }
+        if (cm.edited) l.word("(edited)", .{ .fg = palette.faint });
+        if (cm.deleted) l.word("(deleted)", .{ .fg = palette.faint });
+        if (cm.purged) l.word("(purged)", .{ .fg = palette.err });
+        if (cm.state_change) |st| {
+            l.word(f.fmt("→ {s}", .{st.text()}), .{ .fg = palette.done });
+        }
+        if (!cm.purged and !cm.deleted) {
+            try c.copyButton(row, 0, l.x, .{ .comment = @intCast(at) }, bg);
+        }
+    }
+    if (span) |x| try c.end(x);
+    if (cm.deleted) return;
+    // The subject is the text's first paragraph.
+    try markdown(
+        c,
+        try copy_mod.commentText(f.arena, cm),
+        issue,
+        indent + 2,
+        .{ .comment = @intCast(at) },
+    );
+    const rx = try reactionsText(f, issue.*, cm.oid);
+    if (rx.len > 0) c.text(indent + 2, rx, .{ .fg = palette.muted });
 }
 
 /// `github:acme/app#12` as `https://github.com/acme/app/issues/12`, and
@@ -636,7 +723,7 @@ fn reactionsText(
     return std.mem.join(f.arena, "  ", parts.items);
 }
 
-fn sectionHeader(
+pub fn sectionHeader(
     c: *Canvas,
     span: Canvas.Span,
     title: []const u8,
@@ -807,7 +894,7 @@ fn progressBar(l: ui.Window, p: issuez.projection.Progress) void {
     }
 }
 
-fn issueLine(c: *Canvas, k: u32, prefix: []const u8) Allocator.Error!void {
+pub fn issueLine(c: *Canvas, k: u32, prefix: []const u8) Allocator.Error!void {
     const snap = c.s.snap;
     const issue = snap.issues[k];
     const done = snap.isDone(k);
@@ -864,24 +951,39 @@ fn sortedChildren(arena: Allocator, snap: *const Snapshot, i: u32) Allocator.Err
     return out.items;
 }
 
-const field_order = std.enums.values(Field);
+const issue_fields = fieldsWithout(.reviewers);
+/// A patch can't have a parent.
+const patch_fields = fieldsWithout(.parent);
+
+fn fieldsWithout(comptime field: Field) [std.enums.values(Field).len - 1]Field {
+    const all = std.enums.values(Field);
+    var out: [all.len - 1]Field = undefined;
+    var n: usize = 0;
+    for (all) |f| if (f != field) {
+        out[n] = f;
+        n += 1;
+    };
+    return out;
+}
 
 fn drawFields(c: *Canvas, i: u32) Allocator.Error!void {
     const two = c.win.width >= 90;
     const col_w: u16 = if (two) c.win.width / 2 else c.win.width;
+    const patch = c.s.snap.issues[i].patch != null;
+    const order: []const Field = if (patch) &patch_fields else &issue_fields;
     var n: usize = 0;
-    while (n < field_order.len) {
+    while (n < order.len) {
         const per_row: usize = if (two) 2 else 1;
         // Both fields of a row are items on the same line.
         const y = c.y;
         var spans: [2]Canvas.Span = undefined;
         var m: usize = 0;
-        while (m < per_row and n + m < field_order.len) : (m += 1) {
-            spans[m] = try c.begin(.{ .field = field_order[n + m] });
+        while (m < per_row and n + m < order.len) : (m += 1) {
+            spans[m] = try c.begin(.{ .field = order[n + m] });
         }
         const l = c.line();
         for (spans[0..m], 0..) |span, k| {
-            const field = field_order[n + k];
+            const field = order[n + k];
             const x: u16 = @intCast(k * col_w);
             if (l) |row| {
                 const cell = row.child(.{ .x_off = x, .width = col_w -| 1 });
@@ -934,6 +1036,12 @@ fn drawField(c: *Canvas, cell: ui.Window, i: u32, field: Field, focused: bool) v
                 std.mem.join(f.arena, ", ", emails.items) catch ""
             else
                 issue.field("Assignee") orelse "";
+            _ = fieldValue(v, if (shown.len > 0) shown else null, plain, empty);
+        },
+        .reviewers => {
+            var emails: std.ArrayList([]const u8) = .empty;
+            if (issue.patch) |p| for (p.reviewers) |a| emails.append(f.arena, a.email) catch {};
+            const shown = std.mem.join(f.arena, ", ", emails.items) catch "";
             _ = fieldValue(v, if (shown.len > 0) shown else null, plain, empty);
         },
         .labels => {
@@ -1040,6 +1148,18 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         return activate(s, i, .add_existing);
     } else if (k.matches('x', .{})) {
         return activate(s, i, .toggle);
+    } else if (k.matches('D', .{})) {
+        return activate(s, i, .diff);
+    } else if (k.matches('R', .{})) {
+        return activate(s, i, .review);
+    } else if (k.matches('M', .{})) {
+        return activate(s, i, .merge);
+    } else if (k.matches('U', .{})) {
+        return activate(s, i, .update);
+    } else if (k.matches('B', .{})) {
+        return activate(s, i, .checkout);
+    } else if (k.matches('T', .{})) {
+        return activate(s, i, .ready);
     } else if (k.matches('r', .{})) {
         d.raw = !d.raw;
     } else if (k.matches('v', .{})) {
@@ -1055,7 +1175,7 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         const shortcuts = [_]struct { u21, Field }{
             .{ 's', .state },  .{ 'w', .workflow },  .{ 'p', .priority }, .{ 'u', .assignee },
             .{ 'l', .labels }, .{ 'm', .milestone }, .{ 'P', .parent },   .{ 'b', .blocked_by },
-            .{ 'S', .start },  .{ 'd', .due },       .{ 'E', .estimate },
+            .{ 'S', .start },  .{ 'd', .due },       .{ 'E', .estimate }, .{ 'i', .reviewers },
         };
         for (shortcuts) |sc| if (k.matches(sc[0], .{})) return activate(s, i, .{ .field = sc[1] });
     }
@@ -1239,6 +1359,20 @@ pub fn click(s: *AppState, index: u16) AppState.Action {
 }
 
 fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
+    const patch = s.snap.issues[i].patch;
+    switch (it) {
+        .add_child, .add_existing => if (patch != null)
+            return s.noted("a patch has no sub-issues", .{}),
+        .field => |field| {
+            if (field == .parent and patch != null)
+                return s.noted("a patch has no parent", .{});
+            if (field == .reviewers and patch == null)
+                return s.noted("only patches (p) have reviewers", .{});
+        },
+        .diff, .review, .merge, .update, .checkout, .ready, .thread => if (patch == null)
+            return s.noted("that is for patches (p): this is an issue", .{}),
+        else => {},
+    }
     switch (it) {
         .back => s.back(),
         .title => modal.editTitle(s, i),
@@ -1248,6 +1382,26 @@ fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
         .add_child => s.newIssue(i),
         .add_existing => openAdoptPicker(s, i),
         .toggle => return s.toggleAction(i),
+        .diff => s.openDiff(s.snap.issues[i].id, null),
+        .review => {
+            const issue = &s.snap.issues[i];
+            const now = issue.patch.?.latest() orelse
+                return s.noted("no commits to review yet", .{});
+            modal.openReview(s, .of(issue.id), issue, now.head, s.patch_info.drafts);
+        },
+        .merge => modal.openMerge(s, i),
+        .update => return .{ .update_patch = .of(s.snap.issues[i].id) },
+        .checkout => return .{ .checkout_patch = .of(s.snap.issues[i].id) },
+        // On code: there. Else what can be done with it.
+        .thread => |n| {
+            const issue = &s.snap.issues[i];
+            const c = &issue.comments[n];
+            if (c.anchor != null) s.openDiff(issue.id, c.oid) else modal.openThread(s, issue, n);
+        },
+        .ready => return .{ .draft = .{
+            .id = .of(s.snap.issues[i].id),
+            .draft = !patch.?.draft,
+        } },
         .open => |k| s.openIssue(s.snap.issues[k].id),
     }
     return .none;
@@ -1262,7 +1416,9 @@ pub fn openAdoptPicker(s: *AppState, i: u32) void {
     var order: std.ArrayList(u32) = .empty;
     for (snap.issues, 0..) |issue, n| {
         const k: u32 = @intCast(n);
-        if (issue.deleted or k == i or snap.proj.parent[k] == i or isAncestor(snap, k, i)) continue;
+        // A patch has no parent.
+        if (issue.deleted or issue.kind == .patch or k == i or
+            snap.proj.parent[k] == i or isAncestor(snap, k, i)) continue;
         order.append(a, k) catch {};
     }
     // Open first, then the most recently touched.

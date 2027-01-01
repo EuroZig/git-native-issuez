@@ -24,6 +24,7 @@ const cmd_tree = @import("cmd/tree.zig");
 const cmd_delete = @import("cmd/delete.zig");
 const cmd_close = @import("cmd/close.zig");
 const cmd_milestone = @import("cmd/milestone.zig");
+const cmd_patch = @import("cmd/patch.zig");
 const cmd_quarantine = @import("cmd/quarantine.zig");
 const cmd_attach = @import("cmd/attach.zig");
 const cmd_react = @import("cmd/react.zig");
@@ -75,6 +76,7 @@ pub const Command = enum {
     close,
     reopen,
     milestone,
+    patch,
     attach,
     react,
     purge,
@@ -280,6 +282,7 @@ fn command(comptime B: type, ctx: *context.Context(B), inv: Invocation) u8 {
         .close => cmd_close.main(B, ctx, inv.args, true),
         .reopen => cmd_close.main(B, ctx, inv.args, false),
         .milestone => cmd_milestone.main(B, ctx, inv.args),
+        .patch => cmd_patch.main(B, ctx, inv.args),
         .attach => cmd_attach.main(B, ctx, inv.args),
         .quarantine => cmd_quarantine.main(B, ctx, inv.args),
         .react => cmd_react.main(B, ctx, inv.args),

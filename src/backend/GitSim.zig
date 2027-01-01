@@ -53,6 +53,8 @@ pub const World = struct {
         refs: []const Ref = &.{},
         objects: []const StoredObject = &.{},
         lfs: []const LfsObject = &.{},
+        /// The branch checked out, as its ref.
+        head: []const u8 = "refs/heads/main",
     };
 
     /// Like GitProcess: `issuez` is the store, `git_lfs` git-lfs's copy
@@ -120,6 +122,8 @@ refs: std.array_hash_map.String(Oid),
 config: std.ArrayList(World.ConfigEntry),
 lfs: std.ArrayList(World.LfsObject),
 prng: std.Random.DefaultPrng,
+/// Moves on with each change to the refs (`readGeneration`).
+generation: u64 = 0,
 
 pub const Error = error{OutOfMemory};
 
@@ -235,6 +239,12 @@ pub fn readObject(sim: *GitSim, arena: Allocator, oid: Oid) Error!?contract.Obje
     return .{ .kind = o.kind, .data = o.data };
 }
 
+pub fn readObjects(sim: *GitSim, arena: Allocator, oids: []const Oid) Error![]?contract.Object {
+    const out = try arena.alloc(?contract.Object, oids.len);
+    for (oids, out) |oid, *o| o.* = try sim.readObject(arena, oid);
+    return out;
+}
+
 pub fn writeObject(sim: *GitSim, kind: ObjectKind, data: []const u8) Error!Oid {
     const format = sim.world.format;
     if (kind == .commit) {
@@ -251,6 +261,11 @@ pub fn writeObject(sim: *GitSim, kind: ObjectKind, data: []const u8) Error!Oid {
         gop.value_ptr.* = .{ .kind = kind, .data = try sim.arena.dupe(u8, data) };
     }
     return oid;
+}
+
+/// As `GitProcess.readGeneration`.
+pub fn readGeneration(sim: *const GitSim) ?u64 {
+    return sim.generation;
 }
 
 pub fn resolveRef(sim: *GitSim, name: []const u8) Error!?Oid {
@@ -297,6 +312,7 @@ pub fn updateRefs(
         if (new) |n| if (!sim.objects.contains(n))
             protocolViolation("ref '{s}' would point at missing object {f}", .{ u.name, n });
     }
+    sim.generation += 1;
     for (updates) |u| switch (u.op) {
         .create => |n| try sim.refs.put(sim.arena, try sim.arena.dupe(u8, u.name), n),
         .update => |x| sim.refs.getPtr(u.name).?.* = x.new,
@@ -341,6 +357,376 @@ pub fn mergeBases(sim: *GitSim, arena: Allocator, a: Oid, b: Oid) Error![]Oid {
     return bases.toOwnedSlice(arena);
 }
 
+// ─── The code, for patches ─────────────────────────────────────────────
+
+/// Parents before children, the first parent's side first.
+pub fn revList(sim: *GitSim, arena: Allocator, base: ?Oid, head: Oid, max: u32) Error![]Oid {
+    var seen = if (base) |b| try sim.ancestorSet(b) else @as(OidSet, .empty);
+    var out: std.ArrayList(Oid) = .empty;
+    var stack: std.ArrayList(Oid) = .empty;
+    try stack.append(sim.arena, head);
+    while (stack.items.len > 0) {
+        const oid = stack.items[stack.items.len - 1];
+        if (seen.contains(oid)) {
+            _ = stack.pop();
+            continue;
+        }
+        const parents = try sim.parentsOf(oid);
+        const next = for (parents) |p| {
+            if (!seen.contains(p)) break p;
+        } else null;
+        if (next) |p| {
+            try stack.append(sim.arena, p);
+            continue;
+        }
+        _ = stack.pop();
+        try seen.put(sim.arena, oid, {});
+        try out.append(arena, oid);
+    }
+    return out.items[out.items.len -| max..];
+}
+
+const TreeFile = struct { mode: u32, oid: Oid };
+const TreeFiles = std.array_hash_map.String(TreeFile);
+
+/// Every file of a commit's tree by path, sorted; of nothing, none.
+fn filesOf(sim: *GitSim, commit_oid: ?Oid) Error!TreeFiles {
+    var out: TreeFiles = .empty;
+    const oid = commit_oid orelse return out;
+    const data = (sim.objects.get(oid) orelse
+        protocolViolation("diff of missing commit {f}", .{oid})).data;
+    const c = object.Commit.parse(sim.arena, sim.world.format, data) catch
+        protocolViolation("{f} is no commit", .{oid});
+    try sim.addFiles(&out, "", c.tree);
+    const Context = struct {
+        keys: []const []const u8,
+        pub fn lessThan(x: @This(), a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, x.keys[a], x.keys[b]);
+        }
+    };
+    out.sort(Context{ .keys = out.keys() });
+    return out;
+}
+
+fn addFiles(sim: *GitSim, out: *TreeFiles, dir: []const u8, tree: Oid) Error!void {
+    const o = sim.objects.get(tree) orelse {
+        if (tree.eql(object.emptyTree(sim.world.format))) return;
+        protocolViolation("missing tree {f}", .{tree});
+    };
+    const entries = object.Tree.parse(sim.arena, sim.world.format, o.data) catch
+        protocolViolation("tree {f} does not decode", .{tree});
+    for (entries) |e| {
+        const path = try std.mem.concat(sim.arena, u8, &.{ dir, e.name });
+        if (e.isDir()) {
+            try sim.addFiles(out, try std.mem.concat(sim.arena, u8, &.{ path, "/" }), e.oid);
+        } else try out.put(sim.arena, path, .{ .mode = e.mode, .oid = e.oid });
+    }
+}
+
+fn blobOf(sim: *GitSim, side: ?contract.diff.File.Side) []const u8 {
+    const s = side orelse return "";
+    return if (sim.objects.get(s.oid)) |o| o.data else "";
+}
+
+/// Like git's, but for its heuristics: only files moved as they were are
+/// renames, and a hunk has no section.
+pub fn diffCommits(
+    sim: *GitSim,
+    arena: Allocator,
+    old: ?Oid,
+    new: Oid,
+    options: contract.diff.Options,
+) Error!contract.diff.Diff {
+    const File = contract.diff.File;
+    const a = try sim.filesOf(old);
+    const b = try sim.filesOf(new);
+    const wanted = struct {
+        fn wanted(paths: []const []const u8, path: []const u8) bool {
+            for (paths) |p| if (std.mem.eql(u8, p, path)) return true;
+            return paths.len == 0;
+        }
+    }.wanted;
+    var files: std.ArrayList(File) = .empty;
+    for (a.keys(), a.values()) |path, x| {
+        if (!wanted(options.paths, path)) continue;
+        const before: File.Side = .{ .path = path, .mode = x.mode, .oid = x.oid };
+        const y = b.get(path) orelse {
+            try files.append(arena, .{ .status = .deleted, .old = before, .new = null });
+            continue;
+        };
+        if (x.mode == y.mode and x.oid.eql(y.oid)) continue;
+        const kind_bits = 0o170000;
+        try files.append(arena, .{
+            .status = if ((x.mode ^ y.mode) & kind_bits != 0) .type_changed else .modified,
+            .old = before,
+            .new = .{ .path = path, .mode = y.mode, .oid = y.oid },
+        });
+    }
+    for (b.keys(), b.values()) |path, y| {
+        if (!wanted(options.paths, path) or a.contains(path)) continue;
+        const after: File.Side = .{ .path = path, .mode = y.mode, .oid = y.oid };
+        for (files.items) |*f| {
+            if (f.status != .deleted or !f.old.?.oid.eql(y.oid)) continue;
+            f.* = .{ .status = .renamed, .old = f.old, .new = after, .similarity = 100 };
+            break;
+        } else try files.append(arena, .{ .status = .added, .old = null, .new = after });
+    }
+    stableSort(File, files.items, {}, struct {
+        fn lt(_: void, x: File, y: File) bool {
+            return std.mem.lessThan(u8, x.path(), y.path());
+        }
+    }.lt);
+    for (files.items) |*f| {
+        const before = sim.blobOf(f.old);
+        const after = sim.blobOf(f.new);
+        if (contract.diff.isBinary(before) or contract.diff.isBinary(after)) {
+            f.binary = f.status != .renamed;
+            continue;
+        }
+        const Hunk = contract.diff.Hunk;
+        const hunks = if (f.status == .type_changed) try std.mem.concat(arena, Hunk, &.{
+            try contract.diff.ofFile(arena, before, "", options.context),
+            try contract.diff.ofFile(arena, "", after, options.context),
+        }) else try contract.diff.ofFile(arena, before, after, options.context);
+        for (hunks) |h| for (h.lines) |l| switch (l.kind) {
+            .added => f.added += 1,
+            .deleted => f.deleted += 1,
+            .context => {},
+        };
+        if (options.hunks) f.hunks = hunks;
+    }
+    return .{ .files = files.items };
+}
+
+/// Pairs commits whose diffs are the same, then those of one subject.
+pub fn rangeDiff(
+    sim: *GitSim,
+    arena: Allocator,
+    old: contract.diff.Range,
+    new: contract.diff.Range,
+) Error!contract.diff.RangeDiff {
+    const RangeDiff = contract.diff.RangeDiff;
+    const Member = struct {
+        commit: RangeDiff.Commit,
+        subject: []const u8,
+        text: []const u8,
+        used: bool = false,
+    };
+    var sides: [2][]Member = undefined;
+    for ([_]contract.diff.Range{ old, new }, &sides) |range, *side| {
+        const oids = try sim.revList(arena, range.base, range.head, std.math.maxInt(u32));
+        side.* = try arena.alloc(Member, oids.len);
+        for (oids, side.*, 1..) |oid, *m, i| {
+            const data = sim.objects.get(oid).?.data;
+            const c = object.Commit.parse(arena, sim.world.format, data) catch unreachable;
+            const parent = if (c.parents.len > 0) c.parents[0] else null;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            const d = try sim.diffCommits(arena, parent, oid, .{});
+            contract.diff.write(d, &text.writer) catch return error.OutOfMemory;
+            m.* = .{
+                .commit = .{ .number = @intCast(i), .oid = oid },
+                .subject = std.mem.sliceTo(c.message, '\n'),
+                .text = text.written(),
+            };
+        }
+    }
+    const partner = try arena.alloc(?*Member, sides[1].len);
+    @memset(partner, null);
+    for ([_]bool{ true, false }) |exact| for (sides[1], partner) |n, *p| {
+        if (p.* != null) continue;
+        for (sides[0]) |*o| {
+            if (o.used or !std.mem.eql(u8, o.subject, n.subject)) continue;
+            if (exact and !std.mem.eql(u8, o.text, n.text)) continue;
+            o.used = true;
+            p.* = o;
+            break;
+        }
+    };
+    var pairs: std.ArrayList(RangeDiff.Pair) = .empty;
+    for (sides[0]) |o| if (!o.used) try pairs.append(arena, .{
+        .change = .deleted,
+        .old = o.commit,
+        .new = null,
+        .subject = o.subject,
+    });
+    for (sides[1], partner) |n, p| {
+        const o = p orelse {
+            try pairs.append(arena, .{
+                .change = .added,
+                .old = null,
+                .new = n.commit,
+                .subject = n.subject,
+            });
+            continue;
+        };
+        const same = std.mem.eql(u8, o.text, n.text);
+        var diff: std.ArrayList([]const u8) = .empty;
+        if (!same) for (try contract.diff.ofFile(arena, o.text, n.text, 3)) |h| {
+            try diff.append(arena, "@@");
+            for (h.lines) |l| {
+                const line = try std.mem.concat(arena, u8, &.{ &.{l.kind.sign()}, l.text });
+                try diff.append(arena, line);
+            }
+        };
+        try pairs.append(arena, .{
+            .change = if (same) .same else .changed,
+            .old = o.commit,
+            .new = n.commit,
+            .subject = n.subject,
+            .diff = diff.items,
+        });
+    }
+    return .{ .pairs = pairs.items };
+}
+
+/// File by file: one that both sides changed, not to the same, is a
+/// conflict, where git looks at its lines.
+pub fn mergeCommits(
+    sim: *GitSim,
+    arena: Allocator,
+    merge: contract.Merge,
+) (Error || error{MergeUnsupported})!contract.MergeResult {
+    const base = merge.base orelse blk: {
+        const bases = try sim.mergeBases(arena, merge.ours, merge.theirs);
+        break :blk if (bases.len > 0) bases[0] else null;
+    };
+    const was = try sim.filesOf(base);
+    const ours = try sim.filesOf(merge.ours);
+    const theirs = try sim.filesOf(merge.theirs);
+    const same = struct {
+        fn same(a: ?TreeFile, b: ?TreeFile) bool {
+            const x = a orelse return b == null;
+            const y = b orelse return false;
+            return x.mode == y.mode and x.oid.eql(y.oid);
+        }
+    }.same;
+    var merged: TreeFiles = .empty;
+    var conflicts: std.ArrayList([]const u8) = .empty;
+    for ([_]TreeFiles{ ours, theirs }) |side| for (side.keys()) |path| {
+        const w = was.get(path);
+        const o = ours.get(path);
+        const t = theirs.get(path);
+        const result = if (same(o, t) or same(w, t)) o else if (same(w, o)) t else {
+            for (conflicts.items) |c| {
+                if (std.mem.eql(u8, c, path)) break;
+            } else try conflicts.append(arena, path);
+            continue;
+        };
+        if (result) |r| try merged.put(sim.arena, path, r);
+    };
+    // A file where the other side has a directory.
+    for (merged.keys()) |path| {
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, path, at, '/')) |i| : (at = i + 1)
+            if (merged.contains(path[0..i])) try conflicts.append(arena, path[0..i]);
+    }
+    if (conflicts.items.len > 0) {
+        stableSort([]const u8, conflicts.items, {}, stringLessThan);
+        return .{ .conflicts = conflicts.items };
+    }
+    return .{ .tree = try sim.writeFiles(merged, "") };
+}
+
+/// The tree of the files under `dir`, with those below it.
+fn writeFiles(sim: *GitSim, files: TreeFiles, dir: []const u8) Error!Oid {
+    var entries: std.array_hash_map.String(object.Tree.Entry) = .empty;
+    for (files.keys(), files.values()) |path, f| {
+        if (!std.mem.startsWith(u8, path, dir)) continue;
+        const rest = path[dir.len..];
+        const slash = std.mem.findScalar(u8, rest, '/');
+        const name = rest[0 .. slash orelse rest.len];
+        if (entries.contains(name)) continue;
+        const entry: object.Tree.Entry = if (slash == null)
+            .{ .name = name, .oid = f.oid, .mode = f.mode }
+        else
+            .{
+                .name = name,
+                .oid = try sim.writeFiles(files, path[0 .. dir.len + name.len + 1]),
+                .mode = object.Tree.Entry.dir_mode,
+            };
+        try entries.put(sim.arena, name, entry);
+    }
+    if (entries.count() == 0) return object.emptyTree(sim.world.format);
+    return sim.writeObject(.tree, try object.Tree.serializeAlloc(sim.arena, entries.values()));
+}
+
+/// The branches, tags and IDs git would find, `HEAD` with them; none of
+/// its operators (`~`, `^`, `@{}`).
+pub fn commitOf(sim: *GitSim, arena: Allocator, name: []const u8) Error!?Oid {
+    if (std.mem.eql(u8, name, "HEAD")) return sim.refs.get(sim.mine().head);
+    for ([_][]const u8{ "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/" }) |prefix| {
+        const ref = try std.mem.concat(arena, u8, &.{ prefix, name });
+        if (sim.refs.get(ref)) |oid| return sim.asCommit(oid);
+    }
+    if (name.len < 4) return null;
+    var found: ?Oid = null;
+    var it = sim.objects.keyIterator();
+    while (it.next()) |oid| {
+        const hex = oid.hex();
+        if (!std.ascii.startsWithIgnoreCase(hex.slice(), name)) continue;
+        if (sim.asCommit(oid.*) == null) continue;
+        if (found != null) return null;
+        found = oid.*;
+    }
+    return found;
+}
+
+fn asCommit(sim: *const GitSim, oid: Oid) ?Oid {
+    const o = sim.objects.get(oid) orelse return null;
+    return if (o.kind == .commit) oid else null;
+}
+
+fn mine(sim: *const GitSim) World.Clone {
+    return sim.world.clones[sim.clone_index];
+}
+
+/// `HEAD`, and a remote's: its clone's.
+pub fn symbolicRef(sim: *GitSim, arena: Allocator, ref: []const u8) Error!?[]const u8 {
+    if (std.mem.eql(u8, ref, "HEAD")) return sim.mine().head;
+    const prefix = "refs/remotes/";
+    if (!std.mem.startsWith(u8, ref, prefix) or !std.mem.endsWith(u8, ref, "/HEAD")) return null;
+    const remote = ref[prefix.len .. ref.len - "/HEAD".len];
+    const idx = (try sim.remoteClone(arena, remote)) orelse return null;
+    const head = sim.world.clones[idx].head;
+    if (!std.mem.startsWith(u8, head, "refs/heads/")) return null;
+    return try std.fmt.allocPrint(
+        arena,
+        "{s}{s}/{s}",
+        .{ prefix, remote, head["refs/heads/".len..] },
+    );
+}
+
+/// There is no work tree to keep.
+pub fn fastForward(
+    sim: *GitSim,
+    arena: Allocator,
+    branch_ref: []const u8,
+    to: Oid,
+) Error!contract.FastForward {
+    _ = arena;
+    const old = sim.refs.get(branch_ref) orelse return .absent;
+    if (try sim.isAncestor(to, old)) return .current;
+    if (!try sim.isAncestor(old, to)) return .diverged;
+    try sim.refs.put(sim.arena, branch_ref, to);
+    sim.generation += 1;
+    return .moved;
+}
+
+pub fn deleteBranch(
+    sim: *GitSim,
+    arena: Allocator,
+    branch_ref: []const u8,
+    at: Oid,
+) Error!contract.DeleteBranch {
+    const tip = sim.refs.get(branch_ref) orelse return .absent;
+    if (!tip.eql(at)) return .moved;
+    const head = (try sim.symbolicRef(arena, "HEAD")) orelse "";
+    if (std.mem.eql(u8, head, branch_ref)) return .in_use;
+    _ = sim.refs.orderedRemove(branch_ref);
+    sim.generation += 1;
+    return .deleted;
+}
+
 pub fn configGet(sim: *GitSim, arena: Allocator, key: []const u8) Error!?[]const u8 {
     _ = arena;
     var found: ?[]const u8 = null;
@@ -357,6 +743,7 @@ pub fn configGetAll(sim: *GitSim, arena: Allocator, key: []const u8) Error![]con
 }
 
 pub fn configAdd(sim: *GitSim, key: []const u8, value: []const u8) Error!void {
+    sim.generation += 1;
     try sim.config.append(sim.arena, .{
         .key = try sim.arena.dupe(u8, key),
         .value = try sim.arena.dupe(u8, value),
@@ -364,6 +751,7 @@ pub fn configAdd(sim: *GitSim, key: []const u8, value: []const u8) Error!void {
 }
 
 pub fn configUnsetValue(sim: *GitSim, key: []const u8, value: []const u8) Error!void {
+    sim.generation += 1;
     var i: usize = 0;
     while (i < sim.config.items.len) {
         const e = sim.config.items[i];
@@ -701,6 +1089,7 @@ pub fn fetch(
     const remote_clone = sim.world.clones[idx];
     const format = sim.world.format;
     const remote_objects = try objectsOf(arena, format, remote_clone);
+    sim.generation += 1;
     // Like `git fetch --prune`: a ref under a glob destination goes when no
     // refspec maps a remote ref to it any more (all refspecs together).
     if (options.prune) {
@@ -914,8 +1303,10 @@ fn parentsOf(sim: *GitSim, oid: Oid) Error![]const Oid {
     return c.parents;
 }
 
-fn ancestorSet(sim: *GitSim, start: Oid) Error!std.HashMapUnmanaged(Oid, void, OidContext, 80) {
-    var seen: std.HashMapUnmanaged(Oid, void, OidContext, 80) = .empty;
+const OidSet = std.HashMapUnmanaged(Oid, void, OidContext, 80);
+
+fn ancestorSet(sim: *GitSim, start: Oid) Error!OidSet {
+    var seen: OidSet = .empty;
     var stack: std.ArrayList(Oid) = .empty;
     try stack.append(sim.arena, start);
     while (stack.pop()) |oid| {

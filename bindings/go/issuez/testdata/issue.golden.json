@@ -1,5 +1,6 @@
 {
   "ID": "<issue>",
+  "Kind": 1,
   "Tip": "<oid>",
   "Number": 0,
   "ForgeIDs": null,
@@ -53,6 +54,7 @@
   "Extra": {
     "X-Forgejo-Project": "3"
   },
+  "Patch": null,
   "Reactions": null,
   "Comments": [
     {
@@ -109,7 +111,13 @@
           "Previous": "A comment"
         }
       ],
-      "Edits": 1
+      "Edits": 1,
+      "ReplyTo": "",
+      "Resolved": false,
+      "Anchor": null,
+      "Verdict": 0,
+      "Reviewed": "",
+      "Draft": false
     }
   ],
   "Attachments": null,

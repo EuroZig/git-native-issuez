@@ -30,7 +30,7 @@ fn date(s: []const u8) issuez.engine.EditSpec.DateEdit {
     return .{ .set = D.parse(s).? };
 }
 
-const Harness = struct {
+pub const Harness = struct {
     arena_state: std.heap.ArenaAllocator,
     world: GitSim.World,
     sim: GitSim,
@@ -38,15 +38,15 @@ const Harness = struct {
     screen: vaxis.Screen,
     now_ms: i64 = 1_700_000_000_000,
 
-    const cols = 140;
-    const rows = 40;
+    pub const cols = 140;
+    pub const rows = 40;
 
-    fn create() !*Harness {
+    pub fn create() !*Harness {
         return createWorld(.{ .clones = &.{.{ .name = "local" }} });
     }
 
     /// With a remote, `origin`, which is clone 1 of the world.
-    fn createRemote() !*Harness {
+    pub fn createRemote() !*Harness {
         return createWorld(.{ .seed = 5, .clones = &.{
             .{ .name = "local", .config = &.{.{ .key = "remote.origin.url", .value = "sim:hub" }} },
             .{ .name = "hub" },
@@ -54,7 +54,7 @@ const Harness = struct {
     }
 
     /// The remote as another process sees it: write, then `commit`.
-    fn hub(h: *Harness) !*GitSim {
+    pub fn hub(h: *Harness) !*GitSim {
         const sim = try h.arena_state.allocator().create(GitSim);
         sim.* = try GitSim.init(h.arena_state.allocator(), &h.world, 1);
         // Clones share the world's seed: other UUIDs than ours.
@@ -65,13 +65,13 @@ const Harness = struct {
 
     /// After another clone committed: this one sees the world anew, as
     /// a new process would. Commit its own writes before the other's.
-    fn reopen(h: *Harness) !void {
+    pub fn reopen(h: *Harness) !void {
         h.sim = try GitSim.init(h.arena_state.allocator(), &h.world, 0);
         try h.app.store.reload();
         try h.draw();
     }
 
-    fn createWorld(world: GitSim.World) !*Harness {
+    pub fn createWorld(world: GitSim.World) !*Harness {
         const h = try testing.allocator.create(Harness);
         errdefer testing.allocator.destroy(h);
         h.arena_state = .init(testing.allocator);
@@ -90,7 +90,7 @@ const Harness = struct {
         return h;
     }
 
-    fn destroy(h: *Harness) void {
+    pub fn destroy(h: *Harness) void {
         h.screen.deinit(testing.allocator);
         h.app.deinit();
         h.arena_state.deinit();
@@ -98,11 +98,11 @@ const Harness = struct {
     }
 
     /// Both of an issue's dates, `YYYY-MM-DD`.
-    fn setDates(h: *Harness, id: []const u8, start: []const u8, due: []const u8) !void {
+    pub fn setDates(h: *Harness, id: []const u8, start: []const u8, due: []const u8) !void {
         try h.app.store.edit(id, .{ .start_date = date(start), .due_date = date(due) });
     }
 
-    fn win(h: *Harness) ui.Window {
+    pub fn win(h: *Harness) ui.Window {
         return .{
             .x_off = 0,
             .y_off = 0,
@@ -114,17 +114,17 @@ const Harness = struct {
         };
     }
 
-    fn draw(h: *Harness) !void {
+    pub fn draw(h: *Harness) !void {
         try h.app.draw(h.win(), @divFloor(h.now_ms, 1000));
     }
 
-    fn input(h: *Harness, in: State.Input) !void {
+    pub fn input(h: *Harness, in: State.Input) !void {
         h.now_ms += 50;
         try testing.expect(try h.app.handle(in, h.now_ms));
         try h.draw();
     }
 
-    fn press(h: *Harness, cp: u21, mods: K.Modifiers) !void {
+    pub fn press(h: *Harness, cp: u21, mods: K.Modifiers) !void {
         var buf: [4]u8 = undefined;
         const printable = cp >= 0x20 and cp < 0x7f and !mods.ctrl;
         const n = if (printable) std.unicode.utf8Encode(cp, &buf) catch 0 else 0;
@@ -139,17 +139,17 @@ const Harness = struct {
         );
     }
 
-    fn typeText(h: *Harness, s: []const u8) !void {
+    pub fn typeText(h: *Harness, s: []const u8) !void {
         for (s) |c| try h.press(c, .{});
     }
 
     /// A click in the middle of the first hit with this target, which
     /// must be the one on top there.
-    fn click(h: *Harness, target: ui.Target) !void {
+    pub fn click(h: *Harness, target: ui.Target) !void {
         return h.clickWith(target, .{});
     }
 
-    fn clickWith(h: *Harness, target: ui.Target, mods: vaxis.Mouse.Modifiers) !void {
+    pub fn clickWith(h: *Harness, target: ui.Target, mods: vaxis.Mouse.Modifiers) !void {
         const hit = for (h.app.state.hits.items.items) |x| {
             if (x.target.eql(target)) break x;
         } else return error.NoSuchTarget;
@@ -168,11 +168,11 @@ const Harness = struct {
         try h.input(.{ .mouse = up });
     }
 
-    fn snap(h: *Harness) *const store_mod.Snapshot {
+    pub fn snap(h: *Harness) *const store_mod.Snapshot {
         return &h.app.store.snap;
     }
 
-    fn byTitle(h: *Harness, title: []const u8) ?u32 {
+    pub fn byTitle(h: *Harness, title: []const u8) ?u32 {
         for (h.snap().issues, 0..) |issue, i| {
             if (std.mem.eql(u8, issue.title, title)) return @intCast(i);
         }
@@ -181,13 +181,13 @@ const Harness = struct {
 
     /// Whether the screen shows the text on some row.
     /// The cell `needle` starts on, on the first row showing it.
-    fn cellOf(h: *Harness, needle: []const u8) ?vaxis.Cell {
+    pub fn cellOf(h: *Harness, needle: []const u8) ?vaxis.Cell {
         const p = h.posOf(needle) orelse return null;
         return h.screen.readCell(p.x, p.y);
     }
 
     /// A right click on the screen cell `x`, `y`.
-    fn rightClick(h: *Harness, x: u16, y: u16) !void {
+    pub fn rightClick(h: *Harness, x: u16, y: u16) !void {
         const m: vaxis.Mouse = .{
             .col = @intCast(x),
             .row = @intCast(y),
@@ -201,8 +201,19 @@ const Harness = struct {
         try h.input(.{ .mouse = up });
     }
 
+    /// The screen, to look at while writing a test.
+    pub fn dump(h: *Harness) void {
+        for (0..rows) |y| {
+            for (0..cols) |x| {
+                const cell = h.screen.readCell(@intCast(x), @intCast(y)) orelse continue;
+                std.debug.print("{s}", .{cell.char.grapheme});
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+
     /// Where `needle` starts on the screen.
-    fn posOf(h: *Harness, needle: []const u8) ?struct { x: u16, y: u16 } {
+    pub fn posOf(h: *Harness, needle: []const u8) ?struct { x: u16, y: u16 } {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(testing.allocator);
         var starts: std.ArrayList(u16) = .empty;
@@ -222,7 +233,7 @@ const Harness = struct {
         return null;
     }
 
-    fn shows(h: *Harness, needle: []const u8) bool {
+    pub fn shows(h: *Harness, needle: []const u8) bool {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(testing.allocator);
         for (0..rows) |y| {
@@ -1364,6 +1375,11 @@ test "ctrl+c asks again when text would be lost" {
     // Nothing typed: quits at once.
     h.app.state.closeModal();
     try testing.expect(!try h.app.handle(ctrl_c, h.now_ms));
+}
+
+/// Of the runners that only sync.
+fn noMerge(_: *anyopaque, _: ?[]const u8, _: *const @import("merge_job.zig").Ask) anyerror!void {
+    unreachable;
 }
 
 /// Stands in for flow: notes what it was given, the test answers.
@@ -3892,6 +3908,40 @@ test "menus: a letter jumps by its first character, j and k still move" {
     try testing.expectEqual(at, h.app.state.modal.?.menu.selected);
 }
 
+test "sync: the badge is in the bar at every width, and no view button takes its place" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Made here" });
+    try h.draw();
+    var big = try vaxis.Screen.init(
+        testing.allocator,
+        .{ .rows = 24, .cols = 200, .x_pixel = 0, .y_pixel = 0 },
+    );
+    defer big.deinit(testing.allocator);
+    for (90..201) |width| {
+        errdefer std.debug.print("{d} columns\n", .{width});
+        const w: ui.Window = .{
+            .x_off = 0,
+            .y_off = 0,
+            .parent_x_off = 0,
+            .parent_y_off = 0,
+            .width = @intCast(width),
+            .height = 24,
+            .screen = &big,
+        };
+        try h.app.draw(w, @divFloor(h.now_ms, 1000));
+        var bar: std.ArrayList(u8) = .empty;
+        defer bar.deinit(testing.allocator);
+        for (0..width) |x| {
+            const cell = big.readCell(@intCast(x), 0) orelse continue;
+            try bar.appendSlice(testing.allocator, cell.char.grapheme);
+        }
+        try testing.expect(std.mem.find(u8, bar.items, "⇅ origin ↑1") != null);
+        if (std.mem.find(u8, bar.items, "+ View") != null)
+            try testing.expect(std.mem.find(u8, bar.items, "+ New") != null);
+    }
+}
+
 test "sync: y brings in what the remote has and pushes ours; the badge counts" {
     const h = try Harness.createRemote();
     defer h.destroy();
@@ -4026,6 +4076,47 @@ test "sync: quitting while one runs asks first" {
     try testing.expect(h.shows("q again quits and stops it"));
     h.now_ms += 50;
     try testing.expect(!try h.app.handle(.{ .key = .{ .codepoint = 'q', .text = "q" } }, h.now_ms));
+}
+
+test "sync: y during an automatic pull runs after it; q doesn't wait for one" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    const Fake = struct {
+        var kinds: [4]sync_job.Kind = undefined;
+        var calls: u32 = 0;
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            kind: sync_job.Kind,
+            _: bool,
+            _: bool,
+        ) anyerror!void {
+            kinds[calls] = kind;
+            calls += 1;
+        }
+    };
+    var context: u8 = 0;
+    h.app.runner = .{ .context = &context, .start = Fake.start, .merge = noMerge };
+    h.app.startSync(.merge, true);
+    try testing.expect(h.app.state.quitUnlessSyncing() == .quit);
+
+    try h.press('y', .{});
+    try testing.expectEqual(1, Fake.calls);
+    try testing.expect(h.shows("sync with origin starts after the fetch and merge"));
+    // The user's own waits now: that one is asked about.
+    try testing.expect(h.app.state.quitUnlessSyncing() != .quit);
+
+    // Also when the pull failed: the user's says why.
+    var failed: sync_job.Summary = .{ .kind = .merge, .auto = true };
+    failed.setRemote("origin");
+    failed.fail("fetch and merge with origin failed", .{});
+    h.app.syncDone(failed, 1_700_000_000);
+    try testing.expectEqual(2, Fake.calls);
+    try testing.expectEqual(sync_job.Kind.sync, Fake.kinds[1]);
+    try testing.expect(!h.app.state.sync.auto);
+    // Once.
+    h.app.syncDone(.{ .kind = .sync }, 1_700_000_001);
+    try testing.expectEqual(2, Fake.calls);
 }
 
 test "sync: issue.autoSync fetches and merges on its own, never pushes" {
@@ -4185,7 +4276,11 @@ test "sync: a sync that can't start says why; an automatic one only in the badge
         }
     };
     var context: u8 = 0;
-    h.app.runner = .{ .context = &context, .start = Fake.start };
+    h.app.runner = .{
+        .context = &context,
+        .start = Fake.start,
+        .merge = noMerge,
+    };
     try h.press('y', .{});
     try testing.expect(h.app.state.sync.running == null);
     try testing.expect(h.shows("sync with origin couldn't start"));
@@ -4231,7 +4326,11 @@ test "sync: a push the forge says you can't make asks whether to send through it
         }
     };
     var context: u8 = 0;
-    h.app.runner = .{ .context = &context, .start = Fake.start };
+    h.app.runner = .{
+        .context = &context,
+        .start = Fake.start,
+        .merge = noMerge,
+    };
     try h.press('y', .{});
     var refused: sync_job.Summary = .{ .kind = .sync };
     refused.setRemote("origin");
@@ -4280,7 +4379,11 @@ test "sync: what wants a token asks for it, then runs again; as you, once a sess
     };
     Fake.calls = 0;
     var context: u8 = 0;
-    h.app.runner = .{ .context = &context, .start = Fake.start };
+    h.app.runner = .{
+        .context = &context,
+        .start = Fake.start,
+        .merge = noMerge,
+    };
     var sign_in: FakeSignIn = .{ .h = h };
     sign_in.install();
 
@@ -4746,7 +4849,7 @@ test "custom views: saved from a default view, on their key, kept apart from it"
     try h.typeText("label:ui");
     try h.press(K.enter, .{});
     try h.click(.{ .sort = .priority });
-    try testing.expect(h.shows("4 Timeline   + View"));
+    try testing.expect(h.shows("p Patches   + View"));
     try h.click(.{ .command = .save_view });
     try testing.expect(h.shows("Save this view"));
     try h.typeText("UI work");

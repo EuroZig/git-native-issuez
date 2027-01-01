@@ -69,6 +69,11 @@ pub fn printMerge(
             .{ short, c.target, c.value, c.lost },
         ) catch {};
     }
+    if (report.revisions > 0) out.print(
+        "Fetched the commits of {d} patch revision(s)\n",
+        .{report.revisions},
+    ) catch {};
+    for (report.patches) |p| printFollowed(out, err, p);
     const up_to_date = report.count(.up_to_date) + report.count(.local_ahead);
     const counts = .{
         report.count(.created),
@@ -99,6 +104,66 @@ pub fn printMerge(
     }
 }
 
+/// What a sync did to a patch whose branches moved.
+fn printFollowed(out: *std.Io.Writer, err: *std.Io.Writer, p: issuez.patches.Followed) void {
+    const short = uuid.shortId(p.id);
+    switch (p.what) {
+        .revision => |head| out.print(
+            "Patch {s} has a new revision {s}: {s}\n",
+            .{ short, head.hex().short(), p.title },
+        ) catch {},
+        .merged => |m| {
+            out.print(
+                "Patch {s} is merged in {s}: {s}\n",
+                .{ short, m.by.hex().short(), p.title },
+            ) catch {};
+            printClosed(out, err, m.closed);
+        },
+    }
+}
+
+/// The issues a merged patch closed, and those it couldn't.
+pub fn printClosed(
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    closed: []const issuez.patches.Closing,
+) void {
+    for (closed) |c| {
+        const short = uuid.shortId(c.id);
+        switch (c.result) {
+            .closed => out.print("Closed {s}: {s}\n", .{ short, c.title }) catch {},
+            .done => {},
+            .missing => err.print("warning: issue {s}, which it closes, isn't here\n", .{
+                short,
+            }) catch {},
+            .refused => |e| err.print("warning: {s} stays open: {s}\n", .{
+                short, issuez.errors.describe(e) orelse @errorName(e),
+            }) catch {},
+        }
+    }
+}
+
+/// `{id, revision}`, or `{id, merged_by, closes: [{id, title, result, problem}]}`.
+pub fn followedJson(s: *std.json.Stringify, p: issuez.patches.Followed) !void {
+    try s.beginObject();
+    try s.objectField("id");
+    try s.write(p.id);
+    switch (p.what) {
+        .revision => |head| {
+            try s.objectField("revision");
+            const hex = head.hex();
+            try s.write(hex.slice());
+        },
+        .merged => |m| {
+            try s.objectField("merged_by");
+            const hex = m.by.hex();
+            try s.write(hex.slice());
+            try issuez.json.closes(s, m.closed);
+        },
+    }
+    try s.endObject();
+}
+
 pub fn printPush(
     out: *std.Io.Writer,
     err: *std.Io.Writer,
@@ -109,10 +174,15 @@ pub fn printPush(
         out.print("The remote had new issue changes; merged them first:\n", .{}) catch {};
         printMerge(out, err, remote, m, false);
     }
-    if (report.pushed == 0 and report.attachment_refs == 0) {
+    if (report.pushed == 0 and report.attachment_refs == 0 and report.revisions == 0) {
         out.writeAll("Everything up-to-date\n") catch {};
     } else if (report.pushed > 0) {
         out.print("Pushed {d} issue(s) to {s}.\n", .{ report.pushed, remote }) catch {};
+    } else if (report.revisions > 0) {
+        out.print(
+            "Pushed the commits of {d} patch revision(s) to {s}.\n",
+            .{ report.revisions, remote },
+        ) catch {};
     } else {
         out.print(
             "Pushed {d} attachment ref(s) to {s}.\n",

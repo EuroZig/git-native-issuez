@@ -58,7 +58,11 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var s = json.begin(ctx.out);
     if (as_json) s.beginArray() catch |e| return json.failed(ctx.err, e);
 
-    const filter: issuez.query.Filter = .{ .state = state_filter, .done = null };
+    const filter: issuez.query.Filter = .{
+        .state = state_filter,
+        .done = null,
+        .patches = null,
+    };
     for (issues) |issue| {
         if (!filter.matches(issue)) continue;
         const lines = issuez.query.searchLines(arena, issue, needle, .{
@@ -71,8 +75,13 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
             continue;
         }
         ctx.out.print(
-            "{s} [{s}] {s}\n",
-            .{ uuid.shortId(issue.id), issue.state.text(), issue.title },
+            "{s} [{s}] {s}{s}\n",
+            .{
+                uuid.shortId(issue.id),
+                issue.state.text(),
+                issue.title,
+                if (issue.kind == .patch) " (patch)" else "",
+            },
         ) catch {};
         for (lines[0..@min(lines.len, max_shown)], 1..) |line, n| {
             ctx.out.print("       {d}:{s}\n", .{ n, line }) catch {};

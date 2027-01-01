@@ -29,7 +29,7 @@ const min_width = 40;
 pub fn update(s: *AppState, f: ui.Frame) Allocator.Error!void {
     s.completion = .{};
     s.completion_drawn = false;
-    if (!s.search_focused or s.modal != null or s.view == .detail) return;
+    if (!s.search_focused or s.modal != null or s.view == .detail or s.view == .diff) return;
     const box = s.searchBox();
     s.completion = switch (s.view) {
         .milestones => try milestone_filter.complete(
@@ -39,7 +39,7 @@ pub fn update(s: *AppState, f: ui.Frame) Allocator.Error!void {
             box.cursor,
             max_rows,
         ),
-        else => try filter.complete(f.arena, s.snap.source(), box.text(), box.cursor, max_rows),
+        else => try filter.complete(f.arena, s.source(), box.text(), box.cursor, max_rows),
     };
     if (s.completion.start == s.completion.end and !s.completion_open) s.completion.items = &.{};
     if (s.completion_sel) |n| if (n >= s.completion.items.len) {

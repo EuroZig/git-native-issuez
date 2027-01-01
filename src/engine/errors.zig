@@ -103,6 +103,32 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.ActiveChildren => "the issue has sub-issues that aren't deleted; delete or move " ++
             "them first",
         error.ParentDeleted => "that parent is deleted; restore it first",
+        error.PatchInHierarchy => "a patch is no parent or sub-issue; a patch names the issues " ++
+            "it closes",
+        error.NotAPatch => "that is an issue, not a patch",
+        error.PatchClosed => "the patch is closed; reopen it first",
+        error.NoSuchRevision => "that commit is no revision of the patch",
+        error.ClosesPatch => "merging a patch closes issues, not patches",
+        error.NoSuchCommit => "no such branch or commit here",
+        error.NoSuchFile => "the revision has no such file",
+        error.NoSuchLines => "the file isn't that long",
+        error.CorruptCode => "the code's commits or trees are damaged (run `git fsck`)",
+        error.NoSuchBase => "the branch to merge into is neither here nor on the remote",
+        error.NothingToMerge => "the branch to merge into has these commits already",
+        error.UnrelatedHistories => "the branch and the one to merge into have no commit " ++
+            "in common",
+        error.MergeUnsupported => "merging needs git 2.40 or newer",
+        error.NotFastForward => "the branch to merge into has moved on, so it can't just be " ++
+            "fast-forwarded; merge it another way or rebase it",
+        error.PatchQuarantined => "the remote's copy of the patch is quarantined; see " ++
+            "`git issue status`",
+        error.BaseInUse => "changes in the work tree of the branch to merge into are in the way",
+        error.TooManyCommits => "the patch has too many commits to rebase",
+        error.NoWorkTree => "there is no work tree here",
+        error.BranchDiverged => "your branch of that name has other commits",
+        error.BranchInUse => "changes in the work tree of the patch's branch are in the way",
+        error.TooManyDrafts => "the review has too many drafts; submit it or drop some",
+        error.DraftNotFound => "no such draft",
         error.CommentNotFound => "that isn't a comment of this issue",
         error.DuplicateEdit => "the same issue or milestone is edited twice in one batch",
         // Milestones.

@@ -797,7 +797,7 @@ pub fn Catalog(comptime B: type) type {
                 const issues = try c.catalog.repo.loadForGuards(arena);
                 const proj = try c.catalog.projectWith(arena, issues, known, null);
                 for (proj.issues, proj.milestone, 0..) |issue, m, i| {
-                    if (issue.deleted) continue;
+                    if (!proj.isWork(@intCast(i))) continue;
                     if (!std.mem.eql(u8, m orelse continue, c.id)) continue;
                     if (!proj.isDone(@intCast(i))) return error.OpenWorkInMilestone;
                     try verify.append(arena, .{
@@ -1743,4 +1743,53 @@ test "WriteOptions: milestone writes and batches take a dry run and an author ID
     const done = try cat.editBatch(arena, &.{}, &dues, .{ .author_id = ada });
     const obj = (try sim.readObject(arena, done.milestones[0])).?;
     try testing.expect(std.mem.find(u8, obj.data, ada) != null);
+}
+
+test "patches in guards: no parent, no sub-issue, no work of a milestone" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(58);
+    const cat = Catalog(GitSim).init(sim);
+    const m = (try cat.create(arena, .{ .name = "m" }, .{})).id;
+    const patch, const ref = try fx.issue(.{ .title = "Patch", .milestone = .linked(m) });
+    _ = try fx.append(ref, "Make it a patch\n\nX-Kind: patch\n");
+    const task, const task_ref = try fx.issue(.{ .title = "Task" });
+
+    try testing.expectError(
+        error.PatchInHierarchy,
+        repo.edit(arena, ref, .{ .parent = .{ .set = task.id } }, .{}),
+    );
+    try testing.expectError(
+        error.PatchInHierarchy,
+        repo.edit(arena, task_ref, .{ .parent = .{ .set = patch.id } }, .{}),
+    );
+    try testing.expectError(
+        error.PatchInHierarchy,
+        repo.create(arena, .{ .title = "Sub", .parent = patch.id }, .{}),
+    );
+    // Another tool made it one anyway: it holds the patch up in nothing.
+    _ = try fx.append(task_ref, try std.fmt.allocPrint(
+        arena,
+        "Move\n\nX-Parent: {s}\n",
+        .{patch.id},
+    ));
+    _ = try repo.setState(arena, ref, .{ .state = .closed }, .{});
+    _ = try repo.edit(arena, task_ref, .{ .title = "Still open" }, .{});
+    _ = try repo.setState(arena, task_ref, .{ .state = .closed }, .{});
+    _ = try repo.setState(arena, task_ref, .{ .state = .open }, .{});
+
+    // Open, it doesn't stop its milestone, and opens in a completed one.
+    _ = try repo.setState(arena, ref, .{ .state = .open }, .{});
+    _ = try cat.edit(arena, m, .{ .status = .completed }, .{});
+    _ = try repo.setState(arena, ref, .{ .state = .closed }, .{});
+    _ = try repo.setState(arena, ref, .{ .state = .open }, .{});
+    _ = try repo.setDeleted(arena, ref, .{ .deleted = true }, .{});
+    _ = try repo.setDeleted(arena, ref, .{ .deleted = false }, .{});
+
+    // Blockers work both ways.
+    _ = try repo.edit(arena, ref, .{ .add_blocked_by = &.{task.id} }, .{});
+    try testing.expectError(
+        error.BlockerCycle,
+        repo.edit(arena, task_ref, .{ .add_blocked_by = &.{patch.id} }, .{}),
+    );
 }

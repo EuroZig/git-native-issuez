@@ -15,6 +15,8 @@ ignored. Text output is unchanged (and upstream-compatible where it was).
 | `git issue attach ls <id> --json` | array of [attachments](#attachment) with `availability` |
 | `git issue milestone ls --json` | array of [milestones](#milestone) |
 | `git issue milestone show <m> --json` | [milestone](#milestone) with `progress` and `issues` |
+| `git issue patch ls --json`, `patch show <id> --json` | [issues](#patch) with their `patch` |
+| `git issue patch comments <id> --json`, `patch diff <id> --json` | [threads, the change](#patch) |
 | `git issue import --json`, `export --json` | the [plan or result](#import) |
 | `git issue sync --json` | the forges' and the remote's part ([mirror.md](mirror.md#from-cron)) |
 
@@ -72,6 +74,8 @@ Conventions:
   "attachments": [],
   "reactions": [{ "comment": null, "emoji": ":+1:", "users": ["ada@example.com"] }],
   "closed": null,
+  "kind": "issue",
+  "patch": null,
   "effective_milestone_id": "95586de8-b8e3-47c9-ba85-887af6b78eba",
   "effective_milestone": "v1.0",
   "effective_workflow": "in-progress",
@@ -120,7 +124,10 @@ Conventions:
 - `waiting` is there only in a clone that sends through the forge instead
   of pushing (`issue.<remote>.send`, mirror.md): the forge's repository
   (`"octo/demo"`) while what was sent isn't mirrored back yet, else `null`.
-  It comes after `closed`.
+  It comes after `patch`.
+- `kind` is `issue`, `patch` (a proposed change, format.md §12) or `other`
+  (a kind this version doesn't know), and `patch` a patch's part, see
+  [Patch](#patch); `null` for an issue.
 - `progress` counts the issue's leaves; it is `null` for an issue without
   sub-issues that aren't deleted. `closed` counts done leaves (`closed` and
   `issue.doneStates`).
@@ -154,6 +161,10 @@ With `show --json`, the issue also has:
       "purged": false,
       "attachments": ["720964d9-80f3-4953-bf91-3b32b2897504"],
       "changes": [ { "key": "Labels", "op": "add", "old": null, "new": "ui" } ],
+      "reply_to": null,
+      "resolved": false,
+      "anchor": null,
+      "review": null,
       "history": [
         {
           "id": "1c0e3933b900007b3e513b8b33fb15245148e165",
@@ -200,6 +211,173 @@ With `show --json`, the issue also has:
   delete and restore keep the text they hide and show. After concurrent
   edits the current text is the one §4 of format.md resolves to, which
   needn't be the last version.
+
+- `reply_to` is the ID of the comment it answers, and `resolved` says that
+  the thread it starts is settled.
+- `anchor` is where in a patch a comment was made: `{ "revision", "path",
+  "side", "lines" }`, `revision` a commit, `side` `new` or `old` (the file
+  before the change), `lines` `{ "first", "last" }` from 1 or `null` for
+  the whole file.
+- `review` is a review's `{ "verdict", "revision" }`: `approve`,
+  `request-changes` or `comment`.
+
+## Patch
+
+`git issue patch ls --json` and `patch show --json` print
+[issues](#issue) whose `patch` is:
+
+```json
+{
+  "base": "main",
+  "head": "fix-login",
+  "draft": false,
+  "merged": false,
+  "merged_revision": null,
+  "current": 2,
+  "revisions": [
+    { "number": 1, "commit": "1c0e39…", "base": "9a8b7c…", "recorded_in": "77aa01…",
+      "author": { "name": "Ada", "email": "ada@example.com" },
+      "date": "2026-10-20T20:55:58+05:30" }
+  ],
+  "closes": ["bd787fc5-d633-489d-b44f-c93a8f1dba8a"],
+  "reviewers": ["bob@example.com"],
+  "approved_by": [],
+  "changes_requested_by": ["bob@example.com"],
+  "merge": {
+    "obstacles": [
+      { "kind": "changes_requested", "description": "Bob requested changes",
+        "have": null, "need": null, "by": "bob@example.com", "id": null }
+    ],
+    "contained": false,
+    "conflicts": [],
+    "closes": [
+      { "id": "bd787fc5-…", "title": "Login broken", "result": "closed", "problem": null }
+    ]
+  }
+}
+```
+
+- `base` and `head` are branch names, `head` null for commits on no branch.
+- `revisions` are in the order they were first recorded, `current` the
+  `number` of the one proposed now, which needn't be the last. `commit` is
+  the head proposed, `base` its merge base with the base branch then.
+  `author` and `date` say who recorded it and when, which is whoever
+  synced first: the commit itself says who wrote it.
+- `approved_by` are the approvals that count (on the current revision, not
+  the author's), `changes_requested_by` the change requests that stand.
+- `merge`, in `patch show --json` only, is what merging it would do as far
+  as this clone knows. `obstacles` are the reasons not to: `done`,
+  `draft`, `no_revision`, `approvals` (`have` of `need`),
+  `changes_requested` (`by`) and `blocked_by` (`id`). `contained`: the
+  base branch has the commits already. `conflicts` are the files both
+  sides changed, null when it can't be told here. `closes` are the issues
+  merging closes: `result` `closed`, `done` (closed already), `missing`
+  or `refused` with the `problem`.
+
+The subcommands that write print, with `--json`, what the patch is after:
+
+```json
+{ "id": "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c", "wrote": true,
+  "revision": 2, "commit": "1c0e39…", "comment": null }
+```
+
+- `wrote` is false when nothing had to change. `revision` and `commit` are
+  the current ones, `comment` the ID of the comment written.
+- `patch checkout --json` prints `{ "id", "commit", "branch", "created" }`:
+  `branch` null when on none, `created` when it wasn't here before.
+
+`git issue patch comments --json` prints the threads where they are now:
+
+```json
+{
+  "id": "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+  "at": "worktree",
+  "threads": [
+    {
+      "id": "5186cff79af42ee5c6a80d822eec95a842832b34",
+      "resolved": false,
+      "outdated": false,
+      "place": { "path": "src/login.zig", "side": "new", "lines": { "first": 12, "last": 14 } },
+      "comments": [
+        { "id": "5186cff7…", "author": { … }, "date": "…", "text": "Why?",
+          "draft": false, "edited": false, "deleted": false, "purged": false,
+          "reply_to": null, "resolved": false,
+          "anchor": { "revision": "1c0e39…", "path": "src/login.zig", "side": "new",
+            "lines": { "first": 10, "last": 12 } },
+          "review": null }
+      ]
+    }
+  ]
+}
+```
+
+- `at` is `worktree` or the commit the places are for (`--at`).
+- `place` is where the thread's lines are there, `null` for one that is on
+  no file or `outdated`: its lines changed or are gone, and `anchor` says
+  where they were. The first of `comments` starts the thread, the rest
+  answer it, oldest first; `text` is the whole text.
+- `draft` comments are in this clone only, until the review is submitted.
+
+`git issue patch diff --json` prints the change as git sees it:
+
+```json
+{
+  "id": "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+  "revision": 2, "commit": "1c0e39…", "base": "9a8b7c…",
+  "added": 1, "deleted": 1, "too_long": false,
+  "files": [
+    { "status": "modified", "path": "src/login.zig", "old_path": null,
+      "old_mode": "100644", "new_mode": "100644", "similarity": 0, "binary": false,
+      "added": 1, "deleted": 1,
+      "hunks": [
+        { "old_start": 10, "old_count": 3, "new_start": 10, "new_count": 3,
+          "section": "fn login() void {",
+          "lines": [ { "kind": "deleted", "old": 11, "new": null, "text": "…" } ] }
+      ] }
+  ]
+}
+```
+
+- `status` is `added`, `deleted`, `modified`, `renamed`, `copied` or
+  `type_changed`; `old_path` is the name before a rename or copy, else
+  null, and the mode of the side a file isn't on is null. Lines are `context`, `added` or `deleted`, numbered from 1.
+- With `--stat` there are no `hunks`. `too_long`: the change is too big to
+  print, and has none either; ask for single files.
+- With `--range n..m` it prints `{ "id", "from", "to", "commits" }`, what
+  became of each commit: `{ "change", "old", "new", "subject", "diff" }`,
+  `change` `same`, `changed`, `added` or `deleted`, `old` and `new`
+  commits, `diff` the lines of the diff between the two.
+
+`git issue patch merge --json` prints what it did, or why it didn't (and
+exits with 1 then):
+
+```json
+{
+  "id": "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+  "outcome": "merged", "dry_run": false, "strategy": "merge",
+  "remote": "origin", "base": "main",
+  "revision": "1c0e39…", "by": "44d5e6…", "found": false,
+  "local": "moved",
+  "obstacles": [], "conflicts": [],
+  "closes": [ { "id": "bd787fc5-…", "title": "…", "result": "closed", "problem": null } ],
+  "head_branch": { "name": "fix-login", "remote": "deleted", "here": "in_use" },
+  "problem": null
+}
+```
+
+- `outcome` is `merged`, `refused` (see `obstacles`), `conflicts` (the
+  files) or `superseded`: the patch has another `revision` by now.
+- `by` is the merge, or the last commit written; null in a dry run.
+  `found`: the base branch had the commits already.
+- `remote` is null when merged into the branch here. `local` is what
+  became of that branch otherwise: `moved`, `current` (it had them),
+  `absent`, `diverged` (it has other commits and stays) or `in_use`
+  (changes in its work tree are in the way); null when it wasn't touched.
+- `head_branch` is null without `--delete-branch`; `remote` and `here` are
+  `deleted`, `absent`, `moved` (it has other commits and stays), `in_use`
+  or `needed` (another open patch comes from it or goes into it).
+- `problem`: it is merged, but something after that failed; the next sync
+  does it.
 
 ## Node
 
@@ -387,5 +565,6 @@ budget, 1 otherwise).
 after the ones that block it.
 
 `milestone show --json` adds `"progress": { "closed", "total" }` (the leaf
-issues) and `"issues"`, the IDs of every issue in the milestone. That
+issues) and `"issues"`, the IDs of every issue in the milestone (no patches,
+format.md §12). That
 includes inherited ones and excludes deleted ones.

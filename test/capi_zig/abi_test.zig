@@ -29,7 +29,7 @@ const Layout = struct {
 
 /// Macros C can use and Zig can't translate.
 fn untranslatable(name: []const u8) bool {
-    return std.mem.eql(u8, name, "ISSUEZ_OP_INIT");
+    return std.mem.endsWith(u8, name, "_INIT");
 }
 
 /// Every `issuez_*` struct in the translated header.

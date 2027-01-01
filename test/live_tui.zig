@@ -14,6 +14,7 @@ const Screen = @import("tui_e2e/Screen.zig");
 
 const io = testing.io;
 const expectSuccess = Sandbox.expectSuccess;
+const userdir = @import("issuez").userdir;
 
 const rows = 30;
 const cols = 120;
@@ -355,7 +356,15 @@ fn isolateSsh(sb: *Sandbox) !void {
     );
 }
 
-test "y syncs with a real remote; a dead one fails without a prompt" {
+/// The user's settings say not to fetch when the TUI starts.
+fn dontPullOnStart(sb: *Sandbox) !void {
+    const file = (try userdir.configFile(sb.arena(), &sb.env, "tui.zon")).?;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, std.fs.path.dirname(file).?);
+    try cwd.writeFile(io, .{ .sub_path = file, .data = ".{ .pull_on_start = false }\n" });
+}
+
+test "starting fetches what the remote has; y syncs with it, a dead one fails without a prompt" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();
     try isolateSsh(&sb);
@@ -374,10 +383,12 @@ test "y syncs with a real remote; a dead one fails without a prompt" {
     try tui.start(&sb, "tui");
     defer tui.deinit();
     const all = [_]*Tui{&tui};
+    // With no key pressed; nothing is pushed.
+    try expectShows(&all, &tui, "fetched from origin: 1 in, 0 out", "starting");
+    try expectShows(&all, &tui, "Made by Bob", "starting");
     try expectShows(&all, &tui, "⇅ origin ↑1", "starting");
     try tui.type("y");
-    try expectShows(&all, &tui, "synced with origin: 1 in, 1 out", "y");
-    try expectShows(&all, &tui, "Made by Bob", "y");
+    try expectShows(&all, &tui, "synced with origin: 0 in, 1 out", "y");
     try expectShows(&all, &tui, "⇅ origin ✓", "y");
 
     try expectSuccess(try sb.runIn(bob, &.{ exe, "merge", "origin" }));
@@ -470,6 +481,8 @@ test "quitting while a sync runs stops it; the user's own ssh runs without the t
     // No probing of what kind of ssh it is: that would hang too.
     try sb.git(&.{ "config", "ssh.variant", "ssh" });
     _ = try gitIssue(&sb, &.{ "create", "Made here" });
+    // Else the ssh runs before the y. With it, the badge has the ↑1 below.
+    try dontPullOnStart(&sb);
 
     const log_path = try std.fmt.allocPrint(a, "{s}/stderr", .{dir});
     const log = try std.Io.Dir.cwd().createFile(io, log_path, .{});

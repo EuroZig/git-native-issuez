@@ -1,5 +1,5 @@
 //! Setting a remote up for issues (`git issue init`): fetch refspecs that
-//! bring its issues, milestones and attachment refs into
+//! bring its issues, milestones, attachment refs and patches' commits into
 //! `refs/remotes/<remote>/`, where a merge takes them from, instead of
 //! upstream's forced direct refspec that can drop unpushed issue commits.
 
@@ -22,6 +22,15 @@ fn milestoneRefspec(arena: Allocator, remote: []const u8) Allocator.Error![]cons
 
 fn attachmentRefspec(arena: Allocator, remote: []const u8) Allocator.Error![]const u8 {
     const spec = "+refs/attachments/*:refs/remotes/{s}/attachments/*";
+    return std.fmt.allocPrint(arena, spec, .{remote});
+}
+
+/// The commits of patches under a name no branch of the code has by
+/// chance: `patches` would be in the way of a branch called that.
+pub const staged_patches = "issuez-patches";
+
+fn patchRefspec(arena: Allocator, remote: []const u8) Allocator.Error![]const u8 {
+    const spec = "+refs/patches/*:refs/remotes/{s}/" ++ staged_patches ++ "/*";
     return std.fmt.allocPrint(arena, spec, .{remote});
 }
 
@@ -60,8 +69,8 @@ pub const Setup = struct {
     unsafe: bool = false,
 };
 
-/// Adds the fetch refspecs for issues, milestones and attachment refs to
-/// `remote`, those it lacks. Idempotent.
+/// Adds the fetch refspecs for issues, milestones, attachment refs and
+/// patches to `remote`, those it lacks. Idempotent.
 pub fn configure(
     comptime B: type,
     arena: Allocator,
@@ -78,14 +87,17 @@ pub fn configure(
     const staging = try stagingRefspec(arena, remote);
     const milestones = try milestoneRefspec(arena, remote);
     const attachments = try attachmentRefspec(arena, remote);
+    const patches = try patchRefspec(arena, remote);
     var has_staging = false;
     var has_milestones = false;
     var has_attachments = false;
+    var has_patches = false;
     var has_unsafe = false;
     for (try backend.configGetAll(arena, key)) |spec| {
         if (std.mem.eql(u8, spec, staging)) has_staging = true;
         if (std.mem.eql(u8, spec, milestones)) has_milestones = true;
         if (std.mem.eql(u8, spec, attachments)) has_attachments = true;
+        if (std.mem.eql(u8, spec, patches)) has_patches = true;
         const forced = std.mem.trimStart(u8, spec, "+");
         if (std.mem.eql(u8, forced, unsafe_refspec[1..])) has_unsafe = true;
     }
@@ -98,6 +110,7 @@ pub fn configure(
     }
     if (!has_milestones) try backend.configAdd(key, milestones);
     if (!has_attachments) try backend.configAdd(key, attachments);
+    if (!has_patches) try backend.configAdd(key, patches);
     if (!has_staging) try backend.configAdd(key, staging);
     out.unsafe = has_unsafe;
     return out;
@@ -121,7 +134,7 @@ test "configure: the refspecs once, the unsafe one on request" {
     const again = try configure(GitSim, arena, &sim, "origin", .{ .fix_unsafe = true });
     try testing.expect(!again.configured and again.removed_unsafe and !again.unsafe);
     try testing.expectEqual(
-        @as(usize, 3),
+        @as(usize, 4),
         (try sim.configGetAll(arena, "remote.origin.fetch")).len,
     );
     try testing.expectError(error.NoSuchRemote, configure(GitSim, arena, &sim, "upstream", .{}));

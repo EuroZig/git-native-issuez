@@ -7,6 +7,8 @@ const tools = @import("tools.zig");
 
 const testing = std.testing;
 const GitSim = issuez.backend.GitSim;
+const object = issuez.backend.object;
+const Oid = issuez.engine.Oid;
 
 const SimRepos = struct {
     sim: *GitSim,
@@ -561,7 +563,9 @@ test "tools/list" {
     const names = [_][]const u8{
         "list_issues",     "show_issue",    "search_issues", "list_milestones",
         "create_issue",    "comment_issue", "edit_issue",    "react_issue",
-        "set_issue_state",
+        "set_issue_state", "list_patches",  "show_patch",    "patch_diff",
+        "create_patch",    "update_patch",  "comment_patch", "resolve_thread",
+        "review_patch",
     };
     try testing.expectEqual(names.len, list.len);
     for (names, list) |n, t| {
@@ -655,4 +659,258 @@ test "server/discover before initialize: an error clients fall back on" {
     try testing.expect(response.get("result") == null);
     const code = response.get("error").?.object.get("code").?.integer;
     try testing.expect(code < -32022 or code > -32020);
+}
+
+/// A commit of the code with these files, and the branch on it.
+fn push(
+    h: *Harness,
+    branch: []const u8,
+    parents: []const Oid,
+    message: []const u8,
+    files: []const [2][]const u8,
+) !Oid {
+    const entries = try h.arena.alloc(object.Tree.Entry, files.len);
+    for (files, entries) |f, *e|
+        e.* = .{ .name = f[0], .oid = try h.sim.writeObject(.blob, f[1]) };
+    const who = try h.sim.identity(h.arena);
+    const commit: object.Commit = .{
+        .tree = try h.sim.writeObject(.tree, try object.Tree.serializeAlloc(h.arena, entries)),
+        .parents = parents,
+        .author = who.author,
+        .committer = who.committer,
+        .message = message,
+    };
+    const oid = try h.sim.writeObject(.commit, try commit.serializeAlloc(h.arena));
+    const ref = try issuez.patches.branchRef(h.arena, branch);
+    const old = try h.sim.resolveRef(ref);
+    try h.sim.updateRefs(&.{.{ .name = ref, .op = if (old) |o|
+        .{ .update = .{ .new = oid, .old = o } }
+    else
+        .{ .create = oid } }});
+    return oid;
+}
+
+fn iAm(h: *Harness, name: []const u8) !void {
+    h.world.identity = .{
+        .name = name,
+        .email = try std.fmt.allocPrint(h.arena, "{s}@example.invalid", .{name}),
+    };
+}
+
+fn args(h: *Harness, comptime fmt: []const u8, values: anytype) ![]const u8 {
+    return std.fmt.allocPrint(h.arena, fmt, values);
+}
+
+fn expectSays(part: []const u8, all: []const u8) !void {
+    if (std.mem.find(u8, all, part) != null) return;
+    std.debug.print("'{s}' isn't in:\n{s}\n", .{ part, all });
+    return error.TestUnexpectedResult;
+}
+
+fn listOf(o: std.json.ObjectMap, key: []const u8) []const std.json.Value {
+    return o.get(key).?.array.items;
+}
+
+test "a patch is proposed, reviewed, updated and approved" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const base = try push(h, "main", &.{}, "Start\n", &.{
+        .{ "a.txt", "one\ntwo\nthree\n" },
+        .{ "b.txt", "b\n" },
+    });
+    const first = try push(h, "fix", &.{base}, "Shout\n\nLoudly.\n", &.{
+        .{ "a.txt", "one\nTWO\nthree\n" },
+        .{ "b.txt", "b\nc\n" },
+    });
+    const bug = str(try h.ok("create_issue", "{\"title\":\"Too quiet\"}"), "id");
+
+    const made = try h.ok("create_patch", try args(h,
+        \\{{"head":"fix","closes":["{s}"],"reviewers":["bob@example.invalid"],"draft":true}}
+    , .{bug}));
+    const id = str(made, "id");
+    try expectSays(
+        "proposes 'fix' already; update_patch",
+        try h.failed("create_patch", "{\"head\":\"fix\"}"),
+    );
+
+    // An issue among issues only by its kind.
+    try testing.expectEqual(1, (try h.ok("list_issues", "{}")).get("total").?.integer);
+    try testing.expectEqual(1, (try h.ok("list_patches", "{}")).get("total").?.integer);
+    const mine = "{\"review_requested\":\"me\"}";
+    try testing.expectEqual(0, (try h.ok("list_patches", mine)).get("total").?.integer);
+    const by_id = try args(h, "{{\"id\":\"{s}\"}}", .{id});
+    const no_patch = try args(h, "{{\"id\":\"{s}\"}}", .{bug});
+    try expectSays("not a patch", try h.failed("show_patch", no_patch));
+
+    var shown = try h.ok("show_patch", by_id);
+    var issue = shown.get("issue").?.object;
+    try testing.expectEqualStrings("Shout", str(issue, "title"));
+    try testing.expectEqualStrings("patch", str(issue, "kind"));
+    try testing.expectEqualStrings("Loudly.", str(shown, "description"));
+    var patch = issue.get("patch").?.object;
+    try testing.expectEqualStrings("main", str(patch, "base"));
+    try testing.expectEqualStrings("fix", str(patch, "head"));
+    try testing.expectEqualStrings(bug, listOf(patch, "closes")[0].string);
+    try testing.expectEqualStrings("bob@example.invalid", listOf(patch, "reviewers")[0].string);
+    const merge = shown.get("merge").?.object;
+    try testing.expectEqualStrings("draft", str(listOf(merge, "obstacles")[0].object, "kind"));
+    try testing.expectEqualStrings("closed", str(listOf(merge, "closes")[0].object, "result"));
+
+    _ = try h.ok("edit_issue", try args(h, "{{\"id\":\"{s}\",\"draft\":false}}", .{id}));
+    try testing.expect((try h.failed("edit_issue", try args(h,
+        \\{{"id":"{s}","draft":false}}
+    , .{bug}))).len > 0);
+
+    // Bob reads the diff, by its numbers.
+    try iAm(h, "bob");
+    try testing.expectEqual(1, (try h.ok("list_patches", mine)).get("total").?.integer);
+    var diff = try h.ok("patch_diff", by_id);
+    const hex = first.hex();
+    try testing.expectEqualStrings(hex.slice(), str(diff, "commit"));
+    try testing.expectEqualStrings(
+        \\a.txt
+        \\@@ -1,3 +1,3 @@
+        \\    1     1  one
+        \\    2       -two
+        \\          2 +TWO
+        \\    3     3  three
+        \\b.txt
+        \\@@ -1,1 +1,2 @@
+        \\    1     1  b
+        \\          2 +c
+        \\
+    , str(diff, "diff"));
+    diff = try h.ok("patch_diff", try args(h,
+        \\{{"id":"{s}","paths":["b.txt"],"limit":1}}
+    , .{id}));
+    try testing.expectEqual(1, listOf(diff, "files").len);
+    try testing.expect(diff.get("truncated").?.bool);
+    diff = try h.ok("patch_diff", try args(h, "{{\"id\":\"{s}\",\"stat\":true}}", .{id}));
+    try testing.expectEqual(2, listOf(diff, "files").len);
+    try testing.expectEqualStrings("", str(diff, "diff"));
+
+    // One comment at once, one as a draft with the verdict.
+    const asked = try h.ok("comment_patch", try args(h,
+        \\{{"id":"{s}","path":"b.txt","line":2,"text":"Why c?"}}
+    , .{id}));
+    const question = str(asked, "comment_id");
+    const before = str(asked, "version");
+    const draft = try h.ok("comment_patch", try args(h,
+        \\{{"id":"{s}","path":"a.txt","line":2,"side":"old","text":"Keep it","draft":true}}
+    , .{id}));
+    try testing.expectEqualStrings(before, str(draft, "version"));
+    for ([_][2][]const u8{
+        .{ "a path", "\"line\":2" },
+        .{ "without path", try args(h, "\"path\":\"a.txt\",\"reply_to\":\"{s}\"", .{question}) },
+        .{ "needs line", "\"path\":\"a.txt\",\"last_line\":2" },
+        .{ "no such lines", "\"path\":\"a.txt\",\"line\":3,\"last_line\":2" },
+        .{ "no revision", "\"path\":\"a.txt\",\"revision\":\"7\"" },
+        .{ "no comment", "\"reply_to\":\"ffffffff\"" },
+        .{ "", "\"path\":\"a.txt\",\"line\":9" },
+        .{ "", "\"path\":\"gone.txt\"" },
+    }) |bad| try expectSays(bad[0], try h.failed("comment_patch", try args(h,
+        \\{{"id":"{s}","text":"x",{s}}}
+    , .{ id, bad[1] })));
+    try expectSays("is a draft", try h.failed("comment_patch", try args(h,
+        \\{{"id":"{s}","reply_to":"{s}","text":"x","draft":true}}
+    , .{ id, str(draft, "comment_id") })));
+    shown = try h.ok("show_patch", by_id);
+    try testing.expectEqual(2, listOf(shown, "threads").len);
+    const reviewed = try h.ok("review_patch", try args(h,
+        \\{{"id":"{s}","verdict":"request_changes","text":"Nearly","expect_version":"{s}"}}
+    , .{ id, before }));
+    try testing.expect(reviewed.get("comment_id") != null);
+    try expectSays("nothing to say", try h.failed("review_patch", try args(h,
+        \\{{"id":"{s}","verdict":"comment"}}
+    , .{id})));
+
+    // Ada answers, and records what the branch has now.
+    try iAm(h, "ada");
+    _ = try h.ok("comment_patch", try args(h,
+        \\{{"id":"{s}","reply_to":"{s}","text":"After b"}}
+    , .{ id, question }));
+    _ = try h.ok("resolve_thread", try args(h,
+        \\{{"id":"{s}","comment":"{s}"}}
+    , .{ id, question }));
+    var updated = try h.ok("update_patch", by_id);
+    try testing.expect(!updated.get("wrote").?.bool);
+    _ = try push(h, "fix", &.{first}, "Two lines\n", &.{
+        .{ "a.txt", "zero\none\nTWO\nthree\n" },
+        .{ "b.txt", "a\nb\nc\n" },
+    });
+    updated = try h.ok("update_patch", try args(h,
+        \\{{"id":"{s}","note":"On top"}}
+    , .{id}));
+    try testing.expect(updated.get("wrote").?.bool);
+    try testing.expectEqual(2, updated.get("revision").?.integer);
+
+    shown = try h.ok("show_patch", by_id);
+    issue = shown.get("issue").?.object;
+    patch = issue.get("patch").?.object;
+    try testing.expectEqual(2, patch.get("current").?.integer);
+    try testing.expectEqualStrings(
+        "bob@example.invalid",
+        listOf(patch, "changes_requested_by")[0].string,
+    );
+    // The question's line moved down by one.
+    const thread = for (listOf(shown, "threads")) |t| {
+        if (std.mem.eql(u8, str(t.object, "id"), question)) break t.object;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(thread.get("resolved").?.bool and !thread.get("outdated").?.bool);
+    try testing.expectEqual(3, thread.get("place").?.object.get("first_line").?.integer);
+    const written = thread.get("made_on").?.object;
+    try testing.expectEqualStrings(hex.slice(), str(written, "revision"));
+    try testing.expectEqual(2, written.get("place").?.object.get("first_line").?.integer);
+    const answer = listOf(thread, "comments")[1].object;
+    try testing.expectEqualStrings("After b", str(answer, "text"));
+    try testing.expectEqualStrings(question, str(answer, "reply_to"));
+    // show_issue's comments say it too.
+    var resolved: usize = 0;
+    for (listOf(try h.ok("show_issue", by_id), "comments")) |c| {
+        if (c.object.get("resolved").?.bool) resolved += 1;
+    }
+    try testing.expectEqual(1, resolved);
+
+    // Deleted: its place stays for the answer, its text doesn't.
+    const sim_repo: issuez.Repo(GitSim) = .init(&h.sim);
+    const oid = try Oid.parseHex(.sha1, question);
+    _ = try sim_repo.update(h.arena, id, .{
+        .comment_event = .{ .target = oid, .event = .delete },
+    }, .{});
+    for (listOf(try h.ok("show_patch", by_id), "threads")) |t| {
+        if (!std.mem.eql(u8, str(t.object, "id"), question)) continue;
+        const first_said = listOf(t.object, "comments")[0].object;
+        try testing.expect(first_said.get("deleted").?.bool);
+        try testing.expectEqualStrings("", str(first_said, "text"));
+        try testing.expectEqual(2, listOf(t.object, "comments").len);
+    }
+    _ = try sim_repo.update(h.arena, id, .{
+        .comment_event = .{ .target = oid, .event = .restore },
+    }, .{});
+
+    diff = try h.ok("patch_diff", try args(h, "{{\"id\":\"{s}\",\"since\":\"1\"}}", .{id}));
+    try testing.expectEqual(2, listOf(diff, "commits").len);
+    try testing.expectEqualStrings("added", str(listOf(diff, "commits")[1].object, "change"));
+    try expectSays("without paths", try h.failed("patch_diff", try args(h,
+        \\{{"id":"{s}","since":"1","stat":true}}
+    , .{id})));
+
+    try iAm(h, "bob");
+    _ = try h.ok("review_patch", try args(h,
+        \\{{"id":"{s}","verdict":"approve","revision":"2"}}
+    , .{id}));
+    shown = try h.ok("show_patch", by_id);
+    patch = shown.get("issue").?.object.get("patch").?.object;
+    try testing.expectEqual(1, listOf(patch, "approved_by").len);
+    try testing.expectEqual(0, listOf(patch, "changes_requested_by").len);
+    try testing.expectEqual(0, listOf(shown.get("merge").?.object, "obstacles").len);
+
+    // The word alone merges nothing.
+    _ = try h.ok("set_issue_state", try args(h,
+        \\{{"id":"{s}","state":"closed","reason":"merged"}}
+    , .{id}));
+    for ([_][]const u8{ "open", "merged", "closed", "all" }, [_]i64{ 0, 0, 1, 1 }) |state, n| {
+        const found = try h.ok("list_patches", try args(h, "{{\"state\":\"{s}\"}}", .{state}));
+        try testing.expectEqual(n, found.get("total").?.integer);
+    }
 }

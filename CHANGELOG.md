@@ -8,6 +8,207 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+### Added
+
+- The terminal UI fetches and merges what the remote has when it starts,
+  in the background, and pushes nothing. `.pull_on_start = false` in your
+  `git-issue/tui.zon` turns it off.
+
+### Changed
+
+- In the terminal UI, `y` during an automatic fetch and merge starts after
+  it instead of being refused, and `q` quits without asking about one.
+- Loading all issues (`ls`, `search`, `status`, the terminal UI's start,
+  the MCP server's lists) asks git for many commits at once instead of
+  waiting for each. On a virtual machine, where each wait is dear, `ls -a`
+  over 10,000 issues takes 1.6 s, was 3.7 s.
+- Library: a backend may have `readObjects`, for reading many objects at
+  once; `GitProcess` does. `Repo.Loader` loads a list of issues with it.
+
+## [0.11.0] - 2027-01-01
+
+Patches: propose a branch, review it line by line and merge it, all in git,
+from the command line, the terminal UI, an MCP client, C and Go. They sync
+with the issues; no forge is involved.
+
+Upgrading from 0.10.2:
+
+- Run `git issue init <remote>` again in each clone: it adds the refspec
+  that fetches patches' commits.
+- A host that hands `issuez_push_check` only some of a push's refs has to
+  include `refs/patches/` from now on.
+- Merging patches needs git 2.40; for everything else 2.30 is enough, as
+  before.
+
+### Added
+
+- The C API has patches (#74): an issue's `kind`, `issuez_issue_patch` and
+  its revisions, reviews, reviewers and the issues it closes, a comment's
+  place in the files, what it answers and whether its thread is settled.
+  A create with `issuez_set_base` proposes a branch, an update takes
+  `issuez_set_revision`, `_head`, `_draft`, reviewers and closes. On any
+  issue, `issuez_reply_to` answers a comment, `issuez_resolve_thread` and
+  `_unresolve_thread` settle a thread. Queries leave patches out unless
+  asked with `issuez_q_patches`; `issuez_opt_patch_remote` names the remote
+  their branches are on. `issuez_patch_threads` has the comments as
+  threads, where their lines are now, `issuez_diff_commits` a diff as
+  files, hunks and lines, `issuez_range_diff_commits` what became of each
+  commit between two revisions. `issuez_patch_review` writes a verdict with
+  comments on lines, all or none; `issuez_patch_draft_add`, `_edit` and
+  `_remove` keep comments in a clone until then. `issuez_patch_merge`
+  merges as the command does, into the branch here or the remote's, and
+  says what was in its way, `issuez_patch_merge_preview` before anyone
+  tries. In the library:
+  `Patches.headTip`, `Drafts.submit` takes comments that are no drafts, and
+  `view.Field` has a patch's fields.
+- The Go binding has patches (#74): `Issue.Patch` with its revisions,
+  reviews, reviewers and the issues it closes, `Edit.SetBase`, `SetHead`,
+  `SetRevision`, `SetDraft`, `AddReviewer` and `AddCloses`,
+  `Query.Patches` and `ReviewRequested`, `Repo.PatchThreads`,
+  `DiffCommits`, `RangeDiff`, `Review`, `AddDraft`, `MergePatch` and
+  `PreviewMerge`, and the option `WithPatchRemote`. On any issue,
+  `Edit.ReplyTo`, `ResolveThread` and `UnresolveThread`, and `Comment` says
+  what it answers and whether it is resolved. See
+  [Embedding in a host](docs/embedding.md#patches).
+- `git issue mcp` has patches (#74): `list_patches`, `show_patch` and
+  `patch_diff`, which numbers the lines as `comment_patch` takes them, for
+  agents that review (`review_patch`, `resolve_thread`), and `create_patch`
+  and `update_patch` for those that propose. `edit_issue` takes `draft`,
+  `add_reviewers` and `remove_reviewers` for a patch, `comment_issue`
+  `reply_to`; issues say their `kind` and a patch's `patch`. Merging stays
+  on the command line, as sync does. In the library:
+  `patches.openPatchOf`.
+- `git issue patch` (#72): `create` proposes the branch checked out, with a
+  single commit's own message unless you give a title; `ls`, `show`,
+  `update` (record new commits as a revision), `checkout` (never moving a
+  branch of yours that isn't the patch's), `reviewers`, `ready`, `draft`,
+  `close` and `reopen`. `<patch>` may be left out on the patch's branch. `diff` prints a revision's change, or only files of it
+  or how much changed (`--path`, `--stat`), and with `--range 1..2` what
+  changed between two revisions, commit by commit. `comment` comments on
+  the patch, on lines of it (`--path src/a.zig --line 12-14`) or answers a
+  comment, `comments` prints the threads where their lines are now, in
+  another revision or the work tree (`--at worktree`, for editors),
+  `resolve` and `unresolve` settle one. `comment --draft` keeps comments
+  here until `review --approve`, `--request-changes` or `--comment`
+  submits them with the verdict; `drafts` lists them. `merge` merges it
+  onto the remote's base without your work tree, with a merge commit,
+  `--squash`, `--rebase` or `--ff-only`, pushed with the closed patch, all
+  or nothing, with the objects git-lfs keeps of it; it says what is in
+  the way, and `--dry-run` only that. `git issue show` shows a patch the
+  same way: its branches, revision, reviews and whether it can be merged.
+  In the library: `Patches.describe`, `model.patch.statusOf`, `Patch.named`.
+- Patches, issues that propose a change, in the format and the library
+  (docs/format.md §12): `Issue.kind` and `Issue.patch` have the
+  revisions, reviews, reviewers and the issues a merge closes, a comment
+  its place in the code, what it answers and whether its thread is
+  resolved, `patch.threads` the threads, and `Projection.patchObstacles`
+  what stands in a merge's way (approvals, change requests, blockers)
+  (#68).
+- The library writes them (#71): `CreateSpec.patch` makes a patch,
+  `EditSpec.patch` changes its branches, draft, revision (with the ref that
+  keeps its commits), reviewers and what it closes, and `EditSpec.about`
+  gives a comment what it answers, the lines it is on or a review's
+  verdict. `CommentEvent` has `resolve` and `unresolve`, on a thread
+  through any of its comments. `issuez.Patches` proposes a branch
+  (`propose`) and records its new commits (`update`). `issuez.Drafts`
+  keeps a review's comments in this clone until they are submitted, all at
+  once with the verdict. `issuez.PatchMerge` merges a patch onto the
+  remote's base branch (merge commit, squash, rebase or fast-forward only)
+  and pushes it with the closed patch, all or nothing; it says which rules
+  or files are in the way, and closes the issues of `X-Closes`.
+- For embedders' backends: `deleteBranch`, optional with the other branch
+  operations, and `checkout`, for those with a work tree
+  (`Patches.checkout`). `Sync.PushOptions.only` pushes only some issues.
+- `git issue sync` and `merge` follow open patches' branches on the remote
+  (#71): a head branch that moved there is a new revision, and a patch
+  whose commits are in its base branch is closed as merged, with the
+  issues it closes; one that can't be closed is named with the reason.
+  `MergeReport.patches` and `sync --json` (`remote.patches`) have them.
+- The terminal UI has a tab of the patches, `p` (#73): each with where it
+  stands (a draft, waiting for your review, approved, changes requested),
+  its branches and its author, with a filter of their own. The tab says how
+  many wait for your review. A patch's view has its revision, its reviews,
+  what is in the way of a merge and its comments as threads; `T` makes a
+  draft ready. `D` shows what it changes: the files, their lines and the
+  threads where their lines are now, another revision, or what changed
+  since one. There `c` comments on a line, the lines selected or a file,
+  `r` answers, `x` resolves; comments stay here until `R` submits them with
+  your verdict. `M` merges a patch in the background, from the tab too,
+  onto the remote's base and with the strategy you pick. In its view `U`
+  records the branch's new commits, `B` checks it out and `i` asks reviewers.
+  `o` opens the file at its line in flow, in a Flow Control terminal.
+  In the tab `n` proposes the branch checked out. `F` has the `[patches]`
+  settings.
+- Filters (`/` in the terminal UI, the views of `.gitissuez`, `filter.zig`)
+  leave patches out unless a term asks for them: `is:patch`, `is:draft`,
+  `is:merged`, or `review:ada`, those that wait for Ada's review (#73).
+- `--json` has patches (docs/json.md, #72): an issue's `kind` and `patch`,
+  a comment's `reply_to`, `resolved`, `anchor` and `review`; in the library
+  `issuez.json.threads`, `diff` and `rangeDiff`. `Code.threads` places a
+  patch's threads in another revision or the work tree.
+- `git issue ls` and `tree` leave patches out: `ls --kind patch` lists them,
+  `--kind all` both. `search` finds them too, marked. `query.Filter` hides
+  them unless `patches` says otherwise (#72).
+- `X-Reply-To` and the events `thread-resolve` and `thread-unresolve`, for
+  comments of any issue. The timeline has them as `thread_resolve` and
+  `thread_unresolve` (C API: `ISSUEZ_ENTRY_THREAD_RESOLVE`,
+  `ISSUEZ_ENTRY_THREAD_UNRESOLVE`). A purge keeps replies on the comment
+  they answer.
+- The commits of patches' revisions sync with the issues: a ref
+  `refs/patches/<uuid>/<commit>` keeps each, `git issue init` adds the
+  refspec that fetches them (run it again on a remote set up before), the
+  push check takes only refs that name a revision of their patch
+  (`not_a_revision`), a purge of the patch removes them, and `fsck` notes
+  a revision without one and a ref without a revision (#69).
+- The library reads and compares code, for patches (#70): the backends
+  `GitProcess` and `GitSim` have `revList`, `diffCommits` (typed files,
+  hunks and lines, `backend.diff`, which can write them as `git diff`
+  does), `rangeDiff` and `mergeCommits` (the merged tree or the files in
+  conflict, no work tree touched; needs git 2.40), optional for other
+  backends (`contract.hasCode`). `issuez.code` reads a commit's files,
+  anchors a comment to lines and finds them in another revision or the
+  work tree. Trees keep their entries' modes (`object.Tree.Entry.mode`).
+- The backends know the branches people work on, for patches (#71):
+  `commitOf` (what a name stands for), `symbolicRef` (`HEAD`, a remote's)
+  and `fastForward`, which moves a local branch and the work tree it is
+  checked out in only when nothing is lost. Optional
+  (`contract.hasBranches`).
+- `.gitissuez` takes `[patches]`: `requiredApprovals`, which counts as the
+  branch merged into has it, and `defaultBase` (docs/config.md), in the
+  library as `RepoConfig.patches` and `repo_config.patchSettingEdit` (#71).
+- The library: `issuez.pins`, `MergeReport.revisions` and
+  `PushReport.revisions`. The C API: `ISSUEZ_KIND_REVISION`,
+  `ISSUEZ_PROBLEM_NOT_A_REVISION`, `ISSUEZ_FSCK_REVISION_UNPINNED` and
+  `ISSUEZ_FSCK_STRAY_PIN`.
+
+### Removed
+
+- The library: `GitProcess.Memo`, `memoGet` and `memoPut`, deprecated in
+  0.10.2.
+
+### Fixed
+
+- The terminal UI's sync badge and the buttons beside it were missing at
+  some widths, where `+ View` or `☰` had taken their place, and the badge
+  in windows too narrow for the buttons. It stays now as long as it fits.
+- The mirror: an issue linked to a forge that the mirror hadn't seen there
+  yet (sent as you, or imported, since its last run, or after a lost
+  state) keeps what was changed there meanwhile. The first run took this
+  repository's copy for the truth: an issue closed by a merged pull
+  request before the mirror ran was reopened, and a new title, text or
+  label there was written over. Now what the forge says was changed there
+  comes in where it is the later change (docs/mirror.md, "The hub")
+  (#123).
+- `git issue sync` says that it doesn't use a token store others may read
+  also when no mirror runs and nothing is sent (`--no-mirror`, a clone
+  whose mirrors run in CI), once a sync. The API check runs all the same,
+  with a token from elsewhere (`GH_TOKEN`, a mirror's `tokenEnv`), where
+  0.10.2 fetched on every sync (#122).
+- The library: a write through `import.rest.Rest` drops every prefetched
+  read it changes, not only its own target's: a comment's edit, delete or
+  reaction its issue's comment list, and a sub-issue's move the lists of
+  the parents. No mirror run read one of these after such a write (#121).
+
 ## [0.10.2] - 2026-12-31
 
 Fixes a regression of 0.10.1: a sync whose mirror is the git remote's

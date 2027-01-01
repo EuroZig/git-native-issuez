@@ -10,6 +10,7 @@ const ui = @import("ui.zig");
 const store_mod = @import("store.zig");
 const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
+const merge_job = @import("merge_job.zig");
 const modal = @import("modal.zig");
 const milestone_view = @import("milestone_view.zig");
 const filter = @import("issuez").filter;
@@ -42,6 +43,8 @@ pub fn App(comptime B: type) type {
         /// it, so it lives as long as the app and is never reset. It
         /// grows with each sync, which only tests run.
         inline_arena: std.heap.ArenaAllocator,
+        /// `state.patch_info`'s.
+        patch_arena: std.heap.ArenaAllocator,
         /// Writes the user's views to the state file; null keeps them for
         /// the session, as in the tests.
         views_store: ?ViewsStore = null,
@@ -54,6 +57,8 @@ pub fn App(comptime B: type) type {
         /// Edits descriptions and comments in the user's editor, in the
         /// background; null edits them in the dialog, as in the tests.
         editor_runner: ?EditorRunner = null,
+        /// Opens a file of the work tree in the user's editor.
+        code_opener: ?CodeOpener = null,
         /// Checks a token with its forge and saves it, in the background;
         /// posts back to `signedIn`. Null: no signing in here.
         sign_in_runner: ?SignInRunner = null,
@@ -125,6 +130,12 @@ pub fn App(comptime B: type) type {
             cancel: *const fn (context: *anyopaque) void,
         };
 
+        pub const CodeOpener = struct {
+            context: *anyopaque,
+            /// `path` from the top of the work tree. Returns at once.
+            open: *const fn (context: *anyopaque, path: []const u8, line: u32) anyerror!void,
+        };
+
         pub const Runner = struct {
             context: *anyopaque,
             /// error.SyncRunning when one is running already.
@@ -134,6 +145,12 @@ pub fn App(comptime B: type) type {
                 kind: sync_job.Kind,
                 auto: bool,
                 fetched: bool,
+            ) anyerror!void,
+            /// Merges a patch; the result goes to `patchMerged`.
+            merge: *const fn (
+                context: *anyopaque,
+                remote: ?[]const u8,
+                ask: *const merge_job.Ask,
             ) anyerror!void,
         };
 
@@ -171,14 +188,17 @@ pub fn App(comptime B: type) type {
             self.import_runner = null;
             self.mirror_runner = null;
             self.editor_runner = null;
+            self.code_opener = null;
             self.sign_in_runner = null;
             self.sign_in = .{};
             self.asked_as_you = false;
             self.inline_arena = .init(gpa);
+            self.patch_arena = .init(gpa);
         }
 
         pub fn deinit(self: *Self) void {
             self.inline_arena.deinit();
+            self.patch_arena.deinit();
             self.state.deinit();
             self.store.deinit();
             self.* = undefined;
@@ -186,7 +206,49 @@ pub fn App(comptime B: type) type {
 
         pub fn draw(self: *Self, win: ui.Window, now_s: i64) Allocator.Error!void {
             assert(self.state.snap == &self.store.snap);
+            self.readPatch();
+            self.readDiff();
             try self.state.draw(win, now_s);
+        }
+
+        /// What the snapshot doesn't have of the patch shown, unless it is
+        /// here already.
+        fn readPatch(self: *Self) void {
+            const s = &self.state;
+            if (s.view != .detail) return;
+            const issue = &s.snap.issues[s.detail.issue(s.snap) orelse return];
+            if (issue.patch == null) return;
+            const rules = s.patch_config.rules();
+            const generation = self.store.generation;
+            if (s.patch_info.isOf(issue.id, generation, rules)) return;
+            _ = self.patch_arena.reset(.retain_capacity);
+            const a = self.patch_arena.allocator();
+            var info: @TypeOf(s.patch_info) = .{
+                .id = .of(issue.id),
+                .generation = generation,
+                .rules = rules,
+            };
+            self.store.readPatch(a, issue.id, rules, &info) catch |e| {
+                var buf: [400]u8 = undefined;
+                info.problem = a.dupe(u8, self.store.describe(e, &buf)) catch "out of memory";
+            };
+            s.patch_info = info;
+        }
+
+        /// The change the diff view shows, unless it is here already.
+        fn readDiff(self: *Self) void {
+            const s = &self.state;
+            if (s.view != .diff) return;
+            const d = &s.diff;
+            const tip = s.tipOf(d.id.slice()) orelse return;
+            if (!d.wants(tip)) return;
+            var arena: std.heap.ArenaAllocator = .init(s.gpa);
+            const data = self.store.readDiff(arena.allocator(), d.id.slice(), d.ask) catch |e| {
+                arena.deinit();
+                var buf: [400]u8 = undefined;
+                return d.fail(tip, self.store.describe(e, &buf));
+            };
+            d.adopt(arena, data, tip);
         }
 
         /// False once the user quits.
@@ -208,6 +270,12 @@ pub fn App(comptime B: type) type {
         pub fn changedElsewhere(self: *Self, settings: bool) void {
             const s = &self.state;
             if (settings) self.loadTeamViews();
+            // Branches and drafts are no versions of a patch.
+            s.patch_info.id = .{};
+            if (s.view == .diff) if (s.diff.data) |*d| {
+                const now = self.store.draftsRef(d.issue.id) catch d.drafts_ref;
+                if (!std.meta.eql(now, d.drafts_ref)) s.diff.refresh(null);
+            };
             const found = self.store.reloadIfChanged(settings) catch |e| return self.failWith(e);
             const out = found orelse return;
             if (s.status_kind == .err and s.status().len > 0) return;
@@ -342,6 +410,115 @@ pub fn App(comptime B: type) type {
                         "{s} #{s}",
                         .{ if (done) "reopened" else "closed", shortId(id.slice()) },
                     );
+                },
+                .draft => |d| {
+                    st.edit(d.id.slice(), .{ .patch = .{ .draft = d.draft } }) catch |err|
+                        return self.failed(err);
+                    s.info("#{s} is {s}", .{
+                        shortId(d.id.slice()),
+                        if (d.draft) "a draft now" else "ready for review",
+                    });
+                },
+                .draft_comment => |c| {
+                    const oid = st.draftComment(c.to, c.text) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.patch_info.id = .{};
+                    s.diff.refresh(oid);
+                    s.info("kept here: R submits it with your review", .{});
+                },
+                .open_code => |at| {
+                    const r = self.code_opener orelse {
+                        s.fail("no editor integration here: in a Flow Control terminal, " ++
+                            "files open in flow", .{});
+                        return true;
+                    };
+                    const found = st.inWorkTree(at) catch |e| return self.failed(e);
+                    const file = found orelse {
+                        s.fail("{s} isn't in your work tree: esc, then B checks the patch out", .{
+                            at.path,
+                        });
+                        return true;
+                    };
+                    r.open(r.context, file.path, file.line) catch |e| {
+                        s.fail("your editor can't open it: {t}", .{e});
+                        return true;
+                    };
+                    s.info("opened {s}:{d}", .{ file.path, file.line });
+                },
+                .drop_draft => |x| {
+                    st.dropDraft(x.id.slice(), x.draft) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.patch_info.id = .{};
+                    s.diff.refresh(null);
+                    s.info("dropped", .{});
+                },
+                .propose_patch => switch (st.proposed(s.patch_config) catch |e|
+                    return self.failed(e)) {
+                    .known => |id| {
+                        s.openIssue(id.slice());
+                        s.info("your branch is this patch already: U records its new commits", .{});
+                    },
+                    .new => |p| modal.newPatch(s, p),
+                },
+                .merge_menu => |id| {
+                    s.openIssue(id.slice());
+                    // The menu says what is in the way.
+                    self.readPatch();
+                    if (st.snap.find(id.slice())) |i| modal.openMerge(s, i);
+                },
+                .create_patch => |p| {
+                    const id = st.createPatch(p) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.openIssue(id.slice());
+                    s.info("created patch #{s}: y shares it, i asks reviewers", .{
+                        shortId(id.slice()),
+                    });
+                },
+                .merge_patch => |*ask| {
+                    s.closeModal();
+                    self.mergePatch(ask);
+                },
+                .update_patch => |id| {
+                    const n = st.updatePatch(id.slice()) catch |e| return self.failed(e);
+                    if (n) |number| s.info("revision {d} is recorded", .{number}) else s.info(
+                        "nothing to record: the branch has no other commits",
+                        .{},
+                    );
+                },
+                .checkout_patch => |id| {
+                    const to = st.checkoutPatch(id.slice()) catch |e| return self.failed(e);
+                    s.info("on {s} now", .{to});
+                },
+                .reply => |r| {
+                    st.reply(r.id.slice(), r.to, r.text) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.info("answered", .{});
+                },
+                .resolve_thread => |r| {
+                    st.resolveThread(r.id.slice(), r.comment, r.resolved) catch |e|
+                        return self.failed(e);
+                    s.closeModal();
+                    s.info("{s}", .{if (r.resolved) "resolved" else "open again"});
+                },
+                .review => |r| {
+                    const with = st.review(r.of, r.text) catch |e| {
+                        if (e != error.EmptyComment) return self.failed(e);
+                        s.fail("nothing to submit yet: it needs some text", .{});
+                        return true;
+                    };
+                    s.closeModal();
+                    s.diff.refresh(null);
+                    s.info("{s} #{s}{s}", .{
+                        switch (r.of.verdict) {
+                            .approve => "approved",
+                            .request_changes => "requested changes on",
+                            .comment => "commented on",
+                        },
+                        shortId(r.of.id.slice()),
+                        if (with == 0) "" else s.fmtInput(", with {d} {s} on the code", .{
+                            with, if (with == 1) "comment" else "comments",
+                        }),
+                    });
                 },
                 .move => |m| self.move(m.id, m.column, m.done),
                 .reorder => |r| self.reorder(r.id, r.others, r.at, r.column),
@@ -672,6 +849,7 @@ pub fn App(comptime B: type) type {
                 return s.fail("mirror couldn't start: {s}", .{self.store.describe(e, &buf)});
             };
             s.sync.running = .sync;
+            s.sync.auto = false;
             s.sync.setRunningRemote(remote orelse "the forges");
             if (remote) |name| s.info("sync with {s}…", .{name}) else s.info("mirroring…", .{});
         }
@@ -778,6 +956,7 @@ pub fn App(comptime B: type) type {
             _ = custom_view.loadShared(s, cfg.views) catch s.fail("out of memory", .{});
             // Its mirrors, for the issues' forge IDs.
             s.setForges(cfg.mirrors, s.hidden_forges) catch s.fail("out of memory", .{});
+            s.setPatchConfig(cfg.patches) catch s.fail("out of memory", .{});
             // Read: the hidden ones of mirrors gone go too.
             if (read) |_| s.pruneHiddenForges() else |_| {}
         }
@@ -900,6 +1079,14 @@ pub fn App(comptime B: type) type {
         fn startSyncWith(self: *Self, name: []const u8, kind: sync_job.Kind, auto: bool) void {
             const s = &self.state;
             if (s.sync.running) |r| {
+                // Not lost to one the user didn't start.
+                if (!auto and s.sync.auto) {
+                    s.sync.queued = kind;
+                    return s.info(
+                        "{s} with {s} starts after the {s}",
+                        .{ kind.label(), name, r.label() },
+                    );
+                }
                 if (!auto) s.info(
                     "a {s} with {s} is running already",
                     .{ r.label(), s.sync.runningRemote() },
@@ -950,6 +1137,37 @@ pub fn App(comptime B: type) type {
                 null,
             );
             self.syncDone(summary, s.now_s);
+        }
+
+        /// In the background with a runner, as a sync is, and never beside
+        /// one.
+        fn mergePatch(self: *Self, ask: *const merge_job.Ask) void {
+            const s = &self.state;
+            if (self.refuseWhileSyncing()) return;
+            const remote = self.store.snap.remote.name;
+            if (self.runner) |r| r.merge(r.context, remote, ask) catch |e| {
+                var buf: [400]u8 = undefined;
+                return s.fail("the merge couldn't start: {s}", .{self.store.describe(e, &buf)});
+            };
+            s.sync.running = .patch;
+            s.sync.setRunningRemote(remote orelse "your base branch");
+            s.sync.auto = false;
+            s.sync.phase = null;
+            s.info("merging #{s}…", .{shortId(ask.id.slice())});
+            if (self.runner != null) return;
+            const arena = self.inline_arena.allocator();
+            const done = merge_job.run(B, self.store.backend, arena, remote, ask, null);
+            self.patchMerged(&done);
+        }
+
+        /// The merge is over: what came of it shows, and all reloads.
+        pub fn patchMerged(self: *Self, done: *const merge_job.Result) void {
+            const s = &self.state;
+            s.sync.running = null;
+            s.sync.phase = null;
+            s.patch_info.id = .{};
+            if (done.merged) s.info("{s}", .{done.text()}) else s.fail("{s}", .{done.text()});
+            self.store.reload() catch |e| return self.failWith(e);
         }
 
         fn sendThroughForge(
@@ -1013,6 +1231,8 @@ pub fn App(comptime B: type) type {
             const s = &self.state;
             s.sync.running = null;
             s.sync.phase = null;
+            const queued = s.sync.queued;
+            s.sync.queued = null;
             s.sync.last = summary;
             s.sync.last_at = now_s;
             s.sync.failed = !summary.ok;
@@ -1034,6 +1254,7 @@ pub fn App(comptime B: type) type {
             if (s.modal) |*m| if (m.* == .sync_panel) self.openSyncPanel();
             // Refused, and the forge says you can't push there: ask.
             if (!summary.auto) self.afterSync(&s.sync.last.?);
+            if (queued) |kind| self.startSync(kind, false);
         }
 
         pub fn offerSend(self: *Self, offer: *const sync_job.Summary) void {
@@ -1378,6 +1599,7 @@ pub fn App(comptime B: type) type {
                 .view_share => |slot| self.viewShare(slot),
                 .view_remove => |name| self.viewRemove(name),
                 .issue_set => |x| self.issueSet(x.setting, x.value),
+                .patch_set => |x| self.patchSet(x.setting, x.value),
             }
         }
 
@@ -1391,7 +1613,7 @@ pub fn App(comptime B: type) type {
                 .mirror => |n| .{ .mirror = s.fmtInput("{s}", .{n}) },
                 .person => |n| .{ .person = s.fmtInput("{s}", .{n}) },
                 .view => |v| .{ .view = .{ .name = s.fmtInput("{s}", .{v.name}), .slot = v.slot } },
-                .setting, .issue_setting, .send => f,
+                .setting, .issue_setting, .patch_setting, .send => f,
             } else null;
             s.closeModal();
             const a = s.modalArena();
@@ -1483,6 +1705,11 @@ pub fn App(comptime B: type) type {
                         null,
                 } }) catch {};
             }
+            rows.append(a, .{ .heading = "Patches  [patches]" }) catch {};
+            for (std.enums.values(rc.PatchSetting)) |setting| rows.append(a, .{ .patch_setting = .{
+                .setting = setting,
+                .value = setting.current(a, cfg.patches) catch "",
+            } }) catch {};
             self.viewRows(a, cfg.views, &rows);
             if (st.snap.remote.name) |remote| {
                 const head = std.fmt.allocPrint(a, "This clone  git config issue.{s}.send", .{
@@ -1919,6 +2146,20 @@ pub fn App(comptime B: type) type {
                 mirror_setup.issueLabel(setting),
                 if (edit == .set) value else "the default",
             });
+        }
+
+        fn patchSet(self: *Self, setting: rc.PatchSetting, value_in: []const u8) void {
+            const s = &self.state;
+            const value = s.fmtInput("{s}", .{value_in});
+            const label = mirror_setup.patchLabel(setting);
+            const edit = rc.patchSettingEdit(setting, value) catch {
+                self.openMirrorSetup(.{ .patch_setting = setting });
+                return s.fail("{s}: not one it takes", .{label});
+            };
+            if (!self.editRepoConfig(s.input_arena.allocator(), &.{edit})) return;
+            self.loadTeamViews();
+            self.openMirrorSetup(.{ .patch_setting = setting });
+            s.info("{s}: {s}", .{ label, if (edit == .set) value else "the default" });
         }
 
         /// "5m ago", "3h ago", "2d ago"; the date when older than weeks.

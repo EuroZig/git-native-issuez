@@ -55,6 +55,17 @@ Only these, each overridden by the same key in git config:
 | `workDays` | every day | the days work happens on, for schedules |
 | `hoursPerDay` | `8` | the hours of a work day (1 to 24), for schedules |
 
+### `[patches]`
+
+What a patch, a proposed change ([format.md](format.md) §12), needs before
+it is merged. git issue keeps to it; a plain `git push` to the branch
+doesn't ask.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `requiredApprovals` | `0` | how many reviewers must approve the current revision, the author not counted. A merge goes by the `.gitissuez` of the branch it goes into, so that a patch can't loosen the rule for itself |
+| `defaultBase` | the branch the remote's `HEAD` names | the branch a new patch is to be merged into |
+
 ### `[mirrors]`
 
 | Key | Default | What |
@@ -134,7 +145,8 @@ file's shows, on its key or else in the copy's place. It waits while the
 file has a view by its name, changed since or not; without one (another
 branch, the share undone), yours is back, on its key or else a free one.
 A value that isn't one of these is reported, and the default used; a view whose `view` is another one is
-left out. A `filter` with a term that can match nothing (`is:late`,
+left out. Issue views leave patches out unless the filter asks for them
+(`is:patch`, `is:draft`, `is:merged`, `review:ada`). A `filter` with a term that can match nothing (`is:late`,
 `p:hgih`) is reported and kept. By hand, a filter with double quotes goes
 in quotes itself, each of its own escaped, as in any git config file:
 `filter = "milestone:\"v1.0 Launch\""`; else git's syntax takes them off,
@@ -153,8 +165,8 @@ it can't run anything, can't hold tokens, and can't name programs.
 
 The library reads it with `repo_config.load` and edits it with
 `repo_config.editFile` and the helpers beside them (`addMirrorEdits`,
-`urlEdit`, `settingEdits`, `issueSettingEdit`, `addPerson`, `viewEdits`,
-...), keeping the file's comments and order. The C API has
+`urlEdit`, `settingEdits`, `issueSettingEdit`, `patchSettingEdit`,
+`addPerson`, `viewEdits`, ...), keeping the file's comments and order. The C API has
 `issuez_repo_config_load` and an `issuez_repo_config_*` write for each
 edit, and the Go binding `Repo.Config` and a method for each; both check
 what they write as `git issue` does. A program writes the work tree's

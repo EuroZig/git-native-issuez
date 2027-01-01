@@ -17,6 +17,40 @@ func (v AuthorPolicy) String() string {
 	return "AuthorPolicy(" + strconv.Itoa(int(v)) + ")"
 }
 
+// String is the value's name, "deleted" for HeadDeleted.
+func (v BranchDelete) String() string {
+	switch v {
+	case HeadDeleted:
+		return "deleted"
+	case HeadAbsent:
+		return "absent"
+	case HeadMoved:
+		return "moved"
+	case HeadInUse:
+		return "in_use"
+	case HeadNeeded:
+		return "needed"
+	}
+	return "BranchDelete(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "moved" for BaseMoved.
+func (v BranchMove) String() string {
+	switch v {
+	case BaseMoved:
+		return "moved"
+	case BaseCurrent:
+		return "current"
+	case BaseAbsent:
+		return "absent"
+	case BaseDiverged:
+		return "diverged"
+	case BaseInUse:
+		return "in_use"
+	}
+	return "BranchMove(" + strconv.Itoa(int(v)) + ")"
+}
+
 // String is the value's name, "created" for ChangeCreated.
 func (v ChangeKind) String() string {
 	switch v {
@@ -28,6 +62,36 @@ func (v ChangeKind) String() string {
 		return "removed"
 	}
 	return "ChangeKind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "closed" for ClosingClosed.
+func (v ClosingResult) String() string {
+	switch v {
+	case ClosingClosed:
+		return "closed"
+	case ClosingDone:
+		return "done"
+	case ClosingMissing:
+		return "missing"
+	case ClosingRefused:
+		return "refused"
+	}
+	return "ClosingResult(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "same" for CommitSame.
+func (v CommitChange) String() string {
+	switch v {
+	case CommitSame:
+		return "same"
+	case CommitChanged:
+		return "changed"
+	case CommitAdded:
+		return "added"
+	case CommitDeleted:
+		return "deleted"
+	}
+	return "CommitChange(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "key" for CompletionKey.
@@ -55,6 +119,8 @@ func (v CompletionKind) String() string {
 		return "field"
 	case CompletionDue:
 		return "due"
+	case CompletionReview:
+		return "review"
 	}
 	return "CompletionKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -101,8 +167,31 @@ func (v EntryKind) String() string {
 		return "reaction"
 	case EntryMerge:
 		return "merge"
+	case EntryThreadResolve:
+		return "thread_resolve"
+	case EntryThreadUnresolve:
+		return "thread_unresolve"
 	}
 	return "EntryKind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "added" for FileAdded.
+func (v FileStatus) String() string {
+	switch v {
+	case FileAdded:
+		return "added"
+	case FileDeleted:
+		return "deleted"
+	case FileModified:
+		return "modified"
+	case FileRenamed:
+		return "renamed"
+	case FileCopied:
+		return "copied"
+	case FileTypeChanged:
+		return "type_changed"
+	}
+	return "FileStatus(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "integrity" for FsckIntegrity.
@@ -134,6 +223,10 @@ func (v FsckKind) String() string {
 		return "milestone_blocker"
 	case FsckMilestoneName:
 		return "milestone_name"
+	case FsckRevisionUnpinned:
+		return "revision_unpinned"
+	case FsckStrayPin:
+		return "stray_pin"
 	}
 	return "FsckKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -164,8 +257,25 @@ func (v Kind) String() string {
 		return "attachments"
 	case KindTombstone:
 		return "tombstone"
+	case KindRevision:
+		return "revision"
+	case KindPatch:
+		return "patch"
 	}
 	return "Kind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "context" for LineContext.
+func (v LineKind) String() string {
+	switch v {
+	case LineContext:
+		return "context"
+	case LineAdded:
+		return "added"
+	case LineDeleted:
+		return "deleted"
+	}
+	return "LineKind(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "off" for LogOff.
@@ -185,6 +295,38 @@ func (v LogLevel) String() string {
 		return "trace"
 	}
 	return "LogLevel(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "merged" for MergeMerged.
+func (v MergeOutcome) String() string {
+	switch v {
+	case MergeMerged:
+		return "merged"
+	case MergeReady:
+		return "ready"
+	case MergeRefused:
+		return "refused"
+	case MergeConflicts:
+		return "conflicts"
+	case MergeSuperseded:
+		return "superseded"
+	}
+	return "MergeOutcome(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "merge" for StrategyMerge.
+func (v MergeStrategy) String() string {
+	switch v {
+	case StrategyMerge:
+		return "merge"
+	case StrategySquash:
+		return "squash"
+	case StrategyRebase:
+		return "rebase"
+	case StrategyFFOnly:
+		return "ff_only"
+	}
+	return "MergeStrategy(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "open" for MilestoneScopeOpen.
@@ -232,6 +374,40 @@ func (v MilestoneStatus) String() string {
 		return "retired"
 	}
 	return "MilestoneStatus(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "done" for ObstacleDone.
+func (v ObstacleKind) String() string {
+	switch v {
+	case ObstacleDone:
+		return "done"
+	case ObstacleDraft:
+		return "draft"
+	case ObstacleNoRevision:
+		return "no_revision"
+	case ObstacleApprovals:
+		return "approvals"
+	case ObstacleChangesRequested:
+		return "changes_requested"
+	case ObstacleBlockedBy:
+		return "blocked_by"
+	}
+	return "ObstacleKind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "open" for PatchOpen.
+func (v PatchStatus) String() string {
+	switch v {
+	case PatchOpen:
+		return "open"
+	case PatchDraft:
+		return "draft"
+	case PatchMerged:
+		return "merged"
+	case PatchClosed:
+		return "closed"
+	}
+	return "PatchStatus(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "name" for PersonName.
@@ -341,6 +517,8 @@ func (v ProblemKind) String() string {
 		return "milestone_blocked"
 	case ProblemMilestoneNameTaken:
 		return "milestone_name_taken"
+	case ProblemNotARevision:
+		return "not_a_revision"
 	}
 	return "ProblemKind(" + strconv.Itoa(int(v)) + ")"
 }
@@ -375,6 +553,17 @@ func (v RevisionKind) String() string {
 		return "restore"
 	}
 	return "RevisionKind(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "new" for SideNew.
+func (v Side) String() string {
+	switch v {
+	case SideNew:
+		return "new"
+	case SideOld:
+		return "old"
+	}
+	return "Side(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "created" for SortCreated.
@@ -436,6 +625,19 @@ func (v Verb) String() string {
 		return "inherit"
 	}
 	return "Verb(" + strconv.Itoa(int(v)) + ")"
+}
+
+// String is the value's name, "approve" for VerdictApprove.
+func (v Verdict) String() string {
+	switch v {
+	case VerdictApprove:
+		return "approve"
+	case VerdictRequestChanges:
+		return "request_changes"
+	case VerdictComment:
+		return "comment"
+	}
+	return "Verdict(" + strconv.Itoa(int(v)) + ")"
 }
 
 // String is the value's name, "list" for ViewList.

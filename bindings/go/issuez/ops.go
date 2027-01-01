@@ -48,6 +48,13 @@ const (
 	FieldLockReason Field = C.ISSUEZ_FIELD_LOCK_REASON
 	// X-Rank: the place in an order set by hand, as on a board.
 	FieldRank Field = C.ISSUEZ_FIELD_RANK
+	// A patch's.
+	FieldBase      Field = C.ISSUEZ_FIELD_BASE
+	FieldHead      Field = C.ISSUEZ_FIELD_HEAD
+	FieldDraft     Field = C.ISSUEZ_FIELD_DRAFT
+	FieldRevision  Field = C.ISSUEZ_FIELD_REVISION
+	FieldReviewers Field = C.ISSUEZ_FIELD_REVIEWERS
+	FieldCloses    Field = C.ISSUEZ_FIELD_CLOSES
 )
 
 // String is the field's trailer key, e.g. "Labels", "X-Due-Date".

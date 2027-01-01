@@ -18,6 +18,7 @@ pub const sort = @import("sort.zig");
 pub const backend = struct {
     pub const contract = @import("backend/contract.zig");
     pub const object = @import("backend/object.zig");
+    pub const diff = @import("backend/diff.zig");
     pub const GitProcess = @import("backend/GitProcess.zig");
     pub const GitSim = @import("backend/GitSim.zig");
 
@@ -35,11 +36,13 @@ pub const format = struct {
     pub const attachment = @import("format/attachment.zig");
     pub const time = @import("format/time.zig");
     pub const rank = @import("format/rank.zig");
+    pub const review = @import("format/review.zig");
     pub const gitconfig = @import("format/gitconfig.zig");
 };
 
 pub const model = struct {
     pub const issue = @import("model/issue.zig");
+    pub const patch = @import("model/patch.zig");
 };
 
 pub const engine = @import("engine/repo.zig");
@@ -66,6 +69,18 @@ pub const forge_ids = @import("engine/forge_ids.zig");
 pub const errors = @import("engine/errors.zig");
 pub const changes = @import("engine/changes.zig");
 pub const purge = @import("engine/purge.zig");
+/// The refs that keep the commits of patches.
+pub const pins = @import("engine/pins.zig");
+pub const code = @import("engine/code.zig");
+/// Proposing branches as patches, and following them.
+pub const patches = @import("engine/patches.zig");
+pub const Patches = patches.Patches;
+/// Merging them into their base branch.
+pub const patch_merge = @import("engine/patch_merge.zig");
+pub const PatchMerge = patch_merge.PatchMerge;
+/// A patch's review as you write it: comments kept here until submitted.
+pub const drafts = @import("engine/drafts.zig");
+pub const Drafts = drafts.Drafts;
 pub const remote = @import("engine/remote.zig");
 pub const fsck = @import("engine/fsck.zig");
 pub const json = @import("engine/json.zig");
@@ -161,6 +176,11 @@ pub const EditSpec = engine.EditSpec;
 pub const Edit = engine.Edit;
 pub const MilestoneEdit = engine.MilestoneEdit;
 pub const CommentSpec = engine.CommentSpec;
+/// What a comment answers, or the code it is on; a review's verdict.
+pub const About = engine.About;
+/// What makes a new issue a patch, and what an edit changes of one.
+pub const PatchSpec = engine.PatchSpec;
+pub const PatchEdit = engine.PatchEdit;
 pub const StateSpec = engine.StateSpec;
 pub const ExportRecord = engine.ExportRecord;
 pub const ReactSpec = engine.ReactSpec;
@@ -174,6 +194,7 @@ test {
     _ = sort;
     _ = backend.contract;
     _ = backend.object;
+    _ = backend.diff;
     _ = backend.GitProcess;
     _ = backend.GitSim;
     _ = format.trailers;
@@ -219,6 +240,10 @@ test {
     _ = engine;
     _ = sync;
     _ = purge;
+    _ = code;
+    _ = patches;
+    _ = drafts;
+    _ = patch_merge;
     _ = remote;
     _ = fsck;
     _ = json;

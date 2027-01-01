@@ -143,6 +143,8 @@ pub const IssueOptions = struct {
     waiting: ?struct { site: ?[]const u8 } = null,
     /// `.gitissuez`'s mirrors, for `"forge_ids"`; none: an empty list.
     mirrors: []const issuez.repo_config.Mirror = &.{},
+    /// Of a patch: what merging it would do, as `"merge"` in `"patch"`.
+    merge: ?issuez.patch_merge.Preview = null,
 };
 
 /// `"closed"`: who closed a done issue and when (`view.closure`), null
@@ -238,6 +240,9 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
     }
     try s.endArray();
     try closed(s, i, options);
+    try field(s, "kind", @tagName(i.kind));
+    try s.objectField("patch");
+    if (i.patch) |*p| try patch(s, arena, &i, p, options.merge) else try s.write(null);
     if (options.waiting) |w| try optional(s, "waiting", w.site);
     if (options.projection) |p| if (p.find(i.id)) |idx| {
         try optional(s, "effective_milestone_id", p.milestone[idx]);
@@ -283,10 +288,231 @@ pub fn issue(s: *Stringify, arena: Allocator, i: Issue, options: IssueOptions) E
             try optional(s, "original_id", c.original_id);
             try history(s, "history", c.history);
             try changes(s, "changes", c.changes);
+            try discussion(s, &i, c);
             try s.endObject();
         }
         try s.endArray();
     }
+    try s.endObject();
+}
+
+/// The full ID, or null.
+pub fn oid(
+    s: *Stringify,
+    key: []const u8,
+    value: ?issuez.backend.object.Oid,
+) Error!void {
+    if (value) |v| {
+        const hex = v.hex();
+        try field(s, key, hex.slice());
+    } else try optional(s, key, null);
+}
+
+/// What a comment has in a discussion: what it answers, where it is on,
+/// its verdict.
+fn discussion(s: *Stringify, i: *const Issue, c: issuez.model.issue.Comment) Error!void {
+    try oid(s, "reply_to", c.reply_to);
+    try field(s, "resolved", c.resolved);
+    try s.objectField("anchor");
+    if (c.anchor) |a| {
+        try s.beginObject();
+        try oid(s, "revision", a.revision);
+        try place(s, a.path, a.side, a.lines);
+        try s.endObject();
+    } else try s.write(null);
+    try s.objectField("review");
+    const reviews = if (i.patch) |p| p.reviews else &.{};
+    for (reviews) |r| if (r.commit.eql(c.oid)) {
+        try s.beginObject();
+        try field(s, "verdict", r.verdict.text());
+        try oid(s, "revision", r.revision);
+        try s.endObject();
+        return;
+    };
+    try s.write(null);
+}
+
+/// `"path"`, `"side"` and `"lines"`, null for the whole file.
+fn place(
+    s: *Stringify,
+    path: []const u8,
+    side: issuez.format.review.Side,
+    lines: ?issuez.format.review.Lines,
+) Error!void {
+    try field(s, "path", path);
+    try field(s, "side", @tagName(side));
+    try s.objectField("lines");
+    if (lines) |l| {
+        try s.beginObject();
+        try field(s, "first", l.first);
+        try field(s, "last", l.last);
+        try s.endObject();
+    } else try s.write(null);
+}
+
+fn patch(
+    s: *Stringify,
+    arena: Allocator,
+    i: *const Issue,
+    p: *const issuez.model.patch.Patch,
+    merge: ?issuez.patch_merge.Preview,
+) Error!void {
+    try s.beginObject();
+    try optional(s, "base", p.base);
+    try optional(s, "head", p.head);
+    try field(s, "draft", p.draft);
+    try field(s, "merged", issuez.model.patch.isMerged(i));
+    try oid(s, "merged_revision", p.merged_revision);
+    // Counted from 1.
+    try s.objectField("current");
+    try s.write(if (p.current) |c| c + 1 else null);
+    try s.objectField("revisions");
+    try s.beginArray();
+    for (p.revisions, 1..) |r, n| {
+        try s.beginObject();
+        try field(s, "number", n);
+        try oid(s, "commit", r.head);
+        try oid(s, "base", r.base);
+        try oid(s, "recorded_in", r.recorded_in);
+        try person(s, "author", r.author);
+        try time(s, "date", r.author.time, r.author.tz_offset_minutes);
+        try s.endObject();
+    }
+    try s.endArray();
+    try field(s, "closes", p.closes);
+    try s.objectField("reviewers");
+    try s.beginArray();
+    for (p.reviewers) |a| try string(s, a.email);
+    try s.endArray();
+    try s.objectField("approved_by");
+    try s.beginArray();
+    for (try p.approvals(arena)) |r| try string(s, r.author.email);
+    try s.endArray();
+    try s.objectField("changes_requested_by");
+    try s.beginArray();
+    for (try p.changeRequests(arena)) |r| try string(s, r.author.email);
+    try s.endArray();
+    if (merge) |m| {
+        try s.objectField("merge");
+        try mergePreview(s, arena, m);
+    }
+    try s.endObject();
+}
+
+/// `{ "obstacles", "contained", "conflicts", "closes" }`.
+fn mergePreview(
+    s: *Stringify,
+    arena: Allocator,
+    m: issuez.patch_merge.Preview,
+) Error!void {
+    try s.beginObject();
+    try obstacles(s, arena, m.obstacles);
+    try field(s, "contained", m.contained);
+    if (m.conflicts) |c| try field(s, "conflicts", c) else try optional(s, "conflicts", null);
+    try closes(s, m.closes);
+    try s.endObject();
+}
+
+/// `"obstacles"`: `{ "kind", "description", "have", "need", "by", "id" }`.
+pub fn obstacles(
+    s: *Stringify,
+    arena: Allocator,
+    list: []const issuez.model.patch.Obstacle,
+) Error!void {
+    try s.objectField("obstacles");
+    try s.beginArray();
+    for (list) |o| {
+        try s.beginObject();
+        try field(s, "kind", @tagName(o));
+        try field(s, "description", try std.fmt.allocPrint(arena, "{f}", .{o}));
+        try s.objectField("have");
+        try s.write(if (o == .approvals) o.approvals.have else null);
+        try s.objectField("need");
+        try s.write(if (o == .approvals) o.approvals.need else null);
+        try optional(s, "by", switch (o) {
+            .changes_requested => |r| r.author.email,
+            else => null,
+        });
+        try optional(s, "id", if (o == .blocked_by) o.blocked_by else null);
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+/// `"closes"`: what became, or would become, of the issues a patch closes:
+/// `{ "id", "title", "result", "problem" }`.
+pub fn closes(s: *Stringify, list: []const issuez.patches.Closing) Error!void {
+    try s.objectField("closes");
+    try s.beginArray();
+    for (list) |c| {
+        try s.beginObject();
+        try field(s, "id", c.id);
+        try field(s, "title", c.title);
+        try field(s, "result", @tagName(c.result));
+        try optional(s, "problem", switch (c.result) {
+            .refused => |e| issuez.errors.describe(e) orelse @errorName(e),
+            else => null,
+        });
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+/// A patch's threads where they are in some version of its files.
+pub const Threads = struct {
+    /// With the drafts among them (`Drafts.preview`), of which `drafts` are
+    /// the IDs.
+    issue: *const Issue,
+    threads: []const issuez.code.PlacedThread,
+    drafts: []const issuez.backend.object.Oid = &.{},
+};
+
+/// `{ "id", "resolved", "outdated", "place", "anchor", "comments" }` each.
+pub fn threads(s: *Stringify, arena: Allocator, t: Threads) Error!void {
+    const all = t.issue.comments;
+    try s.beginArray();
+    for (t.threads) |x| {
+        const root = all[x.thread.root];
+        try s.beginObject();
+        try oid(s, "id", root.oid);
+        try field(s, "resolved", x.thread.resolved);
+        try field(s, "outdated", if (x.place) |at| at == .outdated else false);
+        try s.objectField("place");
+        const at = if (x.place) |at| (if (at == .at) at.at else null) else null;
+        if (at) |a| {
+            try s.beginObject();
+            try place(s, a.path, a.side, a.lines);
+            try s.endObject();
+        } else try s.write(null);
+        try s.objectField("comments");
+        try s.beginArray();
+        try threadComment(s, arena, t, root);
+        for (x.thread.replies) |r| try threadComment(s, arena, t, all[r]);
+        try s.endArray();
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+fn threadComment(
+    s: *Stringify,
+    arena: Allocator,
+    t: Threads,
+    c: issuez.model.issue.Comment,
+) Error!void {
+    const draft = for (t.drafts) |d| {
+        if (d.eql(c.oid)) break true;
+    } else false;
+    try s.beginObject();
+    try oid(s, "id", c.oid);
+    try person(s, "author", c.author);
+    try time(s, "date", c.author.time, c.author.tz_offset_minutes);
+    try field(s, "text", try c.currentText(arena));
+    try field(s, "draft", draft);
+    try field(s, "edited", c.edited);
+    try field(s, "deleted", c.deleted);
+    try field(s, "purged", c.purged);
+    try discussion(s, t.issue, c);
     try s.endObject();
 }
 
@@ -415,6 +641,80 @@ pub fn problem(s: *Stringify, arena: Allocator, p: issuez.projection.Problem) Er
     try s.endObject();
 }
 
+const Diff = issuez.backend.diff.Diff;
+
+/// The keys of a diff, in an object the caller began: `"added"`,
+/// `"deleted"`, `"too_long"` and `"files"`.
+pub fn diff(s: *Stringify, d: Diff) Error!void {
+    try field(s, "added", d.added());
+    try field(s, "deleted", d.deleted());
+    try field(s, "too_long", d.too_long);
+    try s.objectField("files");
+    try s.beginArray();
+    for (d.files) |f| {
+        try s.beginObject();
+        try field(s, "status", @tagName(f.status));
+        try field(s, "path", f.path());
+        const moved = f.status == .renamed or f.status == .copied;
+        try optional(s, "old_path", if (moved) f.old.?.path else null);
+        try mode(s, "old_mode", f.old);
+        try mode(s, "new_mode", f.new);
+        try field(s, "similarity", f.similarity);
+        try field(s, "binary", f.binary);
+        try field(s, "added", f.added);
+        try field(s, "deleted", f.deleted);
+        try s.objectField("hunks");
+        try s.beginArray();
+        for (f.hunks) |h| {
+            try s.beginObject();
+            try field(s, "old_start", h.old_start);
+            try field(s, "old_count", h.old_count);
+            try field(s, "new_start", h.new_start);
+            try field(s, "new_count", h.new_count);
+            try field(s, "section", h.section);
+            try s.objectField("lines");
+            try s.beginArray();
+            for (h.lines) |l| {
+                try s.beginObject();
+                try field(s, "kind", @tagName(l.kind));
+                try s.objectField("old");
+                try s.write(if (l.old > 0) l.old else null);
+                try s.objectField("new");
+                try s.write(if (l.new > 0) l.new else null);
+                try field(s, "text", l.text);
+                try s.endObject();
+            }
+            try s.endArray();
+            try s.endObject();
+        }
+        try s.endArray();
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+fn mode(s: *Stringify, key: []const u8, side: ?issuez.backend.diff.File.Side) Error!void {
+    try s.objectField(key);
+    if (side) |x| try s.print("\"{o:0>6}\"", .{x.mode}) else try s.write(null);
+}
+
+/// `"commits"`: what became of each commit between two revisions, with
+/// its key.
+pub fn rangeDiff(s: *Stringify, r: issuez.backend.diff.RangeDiff) Error!void {
+    try s.objectField("commits");
+    try s.beginArray();
+    for (r.pairs) |p| {
+        try s.beginObject();
+        try field(s, "change", @tagName(p.change));
+        try oid(s, "old", if (p.old) |c| c.oid else null);
+        try oid(s, "new", if (p.new) |c| c.oid else null);
+        try field(s, "subject", p.subject);
+        try field(s, "diff", p.diff);
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
 const testing = std.testing;
 const GitSim = issuez.backend.GitSim;
 const TestRepo = @import("test_repo.zig").TestRepo;
@@ -454,7 +754,7 @@ test "the documented keys, in order" {
         "milestone_id", "parent",   "blocked_by", "start",       "due",       "estimate_minutes",
         "workflow",     "rank",     "locked",     "lock_reason", "ref",       "refs",
         "author",       "created",  "updated",    "fields",      "conflicts", "attachments",
-        "reactions",    "closed",
+        "reactions",    "closed",   "kind",       "patch",
     };
     const projection_keys = [_][]const u8{
         "effective_milestone_id", "effective_milestone", "effective_workflow", "progress",
@@ -465,9 +765,10 @@ test "the documented keys, in order" {
         "description_history", "created_changes", "comments",
     };
     const comment_keys = [_][]const u8{
-        "id",              "kind",        "author",  "date",    "subject", "text",
-        "state_change",    "merge",       "edited",  "deleted", "purged",  "attachments",
-        "original_author", "original_id", "history", "changes",
+        "id",              "kind",        "author",  "date",    "subject",  "text",
+        "state_change",    "merge",       "edited",  "deleted", "purged",   "attachments",
+        "original_author", "original_id", "history", "changes", "reply_to", "resolved",
+        "anchor",          "review",
     };
     const revision_keys = [_][]const u8{ "id", "kind", "author", "date", "text" };
     const attachment_keys = [_][]const u8{
@@ -535,6 +836,123 @@ test "the documented keys, in order" {
     try expectKeys(&milestone_keys, try roundTrip(arena, milestone, .{ms}));
     const detail = try roundTrip(arena, milestoneDetail, .{ arena, ms, proj });
     try expectKeys(&(milestone_keys ++ [_][]const u8{ "progress", "issues" }), detail);
+}
+
+test "the documented keys of patches" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(9);
+    const T = @import("test_repo.zig");
+    const base = try T.codeWith(repo, arena, &.{}, "base\n", &.{.{ "a", "1\n" }});
+    const head = try T.codeWith(repo, arena, &.{base}, "head\n", &.{.{ "a", "2\n" }});
+    try sim.updateRefs(&.{.{ .name = "refs/heads/main", .op = .{ .create = base } }});
+    const bug = try repo.create(arena, .{ .title = "Bug" }, .{});
+    const p = try repo.create(arena, .{ .title = "Fix", .patch = .{
+        .base = "main",
+        .revision = .{ .head = head, .base = base },
+        .closes = &.{bug.id},
+        .reviewers = &.{.{ .uuid = null, .email = "bob@example.com" }},
+    } }, .{});
+    var code: issuez.code.Code(GitSim) = .init(arena, sim);
+    const lines: issuez.format.review.Lines = .{ .first = 1, .last = 1 };
+    const said = try repo.comment(arena, p.id, .{ .text = "Why?", .about = .{
+        .anchor = try code.anchor(head, base, .{ .path = "a", .lines = lines }),
+    } }, .{});
+    _ = try repo.comment(arena, p.id, .{ .text = "No.", .author = ada, .about = .{
+        .review = .{ .verdict = .request_changes, .revision = head },
+    } }, .{});
+    const drafts: issuez.Drafts(GitSim) = .init(repo);
+    const draft = try drafts.add(arena, p.id, .{ .text = "Because", .reply_to = said.tip });
+
+    const found = (try repo.find(arena, p.id)).?;
+    const merge = try issuez.PatchMerge(GitSim).init(repo, null).preview(arena, p.id, .{
+        .exactly = .{ .required_approvals = 1 },
+    });
+    const v = try roundTrip(arena, issue, .{ arena, found, IssueOptions{
+        .full = true,
+        .merge = merge,
+    } });
+    try testing.expectEqualStrings("patch", v.object.get("kind").?.string);
+    const o = v.object.get("patch").?;
+    try expectKeys(&.{
+        "base",                 "head",      "draft",  "merged",    "merged_revision",
+        "current",              "revisions", "closes", "reviewers", "approved_by",
+        "changes_requested_by", "merge",
+    }, o);
+    try testing.expectEqual(@as(i64, 1), o.object.get("current").?.integer);
+    try expectKeys(
+        &.{ "number", "commit", "base", "recorded_in", "author", "date" },
+        o.object.get("revisions").?.array.items[0],
+    );
+    const m = o.object.get("merge").?;
+    try expectKeys(&.{ "obstacles", "contained", "conflicts", "closes" }, m);
+    const why = m.object.get("obstacles").?.array.items;
+    try expectKeys(&.{ "kind", "description", "have", "need", "by", "id" }, why[0]);
+    try testing.expectEqualStrings(
+        "Ada requested changes",
+        why[0].object.get("description").?.string,
+    );
+    try testing.expectEqual(@as(i64, 1), why[1].object.get("need").?.integer);
+    try testing.expectEqual(@as(usize, 0), m.object.get("conflicts").?.array.items.len);
+    try expectKeys(
+        &.{ "id", "title", "result", "problem" },
+        m.object.get("closes").?.array.items[0],
+    );
+    const wrapped = struct {
+        fn f(st: *Stringify, x: Diff) Error!void {
+            try st.beginObject();
+            try diff(st, x);
+            try st.endObject();
+        }
+    }.f;
+    const d = try roundTrip(arena, wrapped, .{try sim.diffCommits(arena, base, head, .{})});
+    try expectKeys(&.{ "added", "deleted", "too_long", "files" }, d);
+    const file = d.object.get("files").?.array.items[0];
+    try expectKeys(&.{
+        "status",     "path",   "old_path", "old_mode", "new_mode",
+        "similarity", "binary", "added",    "deleted",  "hunks",
+    }, file);
+    try testing.expectEqualStrings("100644", file.object.get("old_mode").?.string);
+    const hunk = file.object.get("hunks").?.array.items[0];
+    try expectKeys(&.{
+        "old_start", "old_count", "new_start", "new_count", "section", "lines",
+    }, hunk);
+    const line = hunk.object.get("lines").?.array.items[0];
+    try expectKeys(&.{ "kind", "old", "new", "text" }, line);
+    try testing.expect(line.object.get("new").? == .null);
+
+    const review = v.object.get("comments").?.array.items[1].object.get("review").?;
+    try expectKeys(&.{ "verdict", "revision" }, review);
+    try testing.expectEqualStrings("request-changes", review.object.get("verdict").?.string);
+
+    const seen = try drafts.preview(arena, p.id);
+    const listed = try roundTrip(arena, threads, .{ arena, Threads{
+        .issue = &seen.issue,
+        .threads = try code.threads(
+            &seen.issue,
+            .{ .revision = .{ .head = head, .base = base } },
+            "a",
+        ),
+        .drafts = seen.drafts,
+    } });
+    try testing.expectEqual(@as(usize, 1), listed.array.items.len);
+    const t = listed.array.items[0];
+    try expectKeys(&.{ "id", "resolved", "outdated", "place", "comments" }, t);
+    try expectKeys(&.{ "path", "side", "lines" }, t.object.get("place").?);
+    const comments = t.object.get("comments").?.array.items;
+    try expectKeys(&.{
+        "id",     "author",   "date",     "text",   "draft",  "edited", "deleted",
+        "purged", "reply_to", "resolved", "anchor", "review",
+    }, comments[1]);
+    try testing.expect(comments[1].object.get("draft").?.bool);
+    try testing.expectEqualStrings(
+        try draft.hexAlloc(arena),
+        comments[1].object.get("id").?.string,
+    );
+    try expectKeys(
+        &.{ "revision", "path", "side", "lines" },
+        comments[0].object.get("anchor").?,
+    );
 }
 
 test "values: nulls, dates, times with the author's offset" {

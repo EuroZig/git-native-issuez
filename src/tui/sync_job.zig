@@ -15,12 +15,15 @@ pub const Kind = enum {
     /// Fetch and merge only: what automatic syncs do.
     merge,
     push,
+    /// A patch's merge, which syncs as well: `merge_job`'s.
+    patch,
 
     pub fn label(k: Kind) []const u8 {
         return switch (k) {
             .sync => "sync",
             .merge => "fetch and merge",
             .push => "push",
+            .patch => "patch merge",
         };
     }
 };
@@ -30,7 +33,7 @@ pub const Summary = struct {
     remote_buf: [256]u8 = undefined,
     remote_len: u16 = 0,
     kind: Kind = .sync,
-    /// Started by `issue.autoSync`, not by the user.
+    /// Started by `issue.autoSync` or with the TUI, not by the user.
     auto: bool = false,
     ok: bool = true,
     /// It fetched from the remote and merged, even if a push after failed.
@@ -287,7 +290,10 @@ pub fn run(
 ) Summary {
     var out: Summary = .{ .kind = kind, .auto = auto };
     out.setRemote(remote);
-    const s = issuez.Sync(B).init(backend);
+    // The settings say which states are done, for patches that merge.
+    const Repo = issuez.engine.Repo(B);
+    const repo = Repo.open(arena, backend) catch Repo.init(backend);
+    const s = issuez.Sync(B).fromRepo(repo);
     const sender = issuez.mirror.sender;
     const sending = sender.configured(B, backend, arena, remote);
     // What was sent through the forge comes back in the remote's copy.
@@ -306,6 +312,7 @@ pub fn run(
     const merge_options: sync.MergeOptions = .{
         .progress = progress,
         .delivery = if (checker.repository != null) checker.delivery() else null,
+        .follow = sending != true,
     };
     const err: anyerror = blk: {
         if (sending == true and kind != .merge) {
@@ -354,6 +361,7 @@ pub fn run(
                 for (pushed.merges) |m| out.add(m);
                 if (as_me) forget(B, backend, arena, key);
             },
+            .patch => unreachable,
         }
         return out;
     };
@@ -373,14 +381,35 @@ fn forget(comptime B: type, backend: *B, arena: Allocator, key: []const u8) void
 }
 
 fn describe(comptime B: type, backend: *B, out: *Summary, err: anyerror, remote: []const u8) void {
-    const detail = issuez.errors.gitDetail(backend, err);
-    // The last line says why; the rest is git's preamble.
-    const last = if (detail) |d| blk: {
-        var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, d, "\n"), '\n');
-        break :blk it.first();
-    } else null;
-    const hint: []const u8 = if (last) |l|
-        if (std.ascii.findIgnoreCase(
+    switch (err) {
+        error.UnknownRemote => out.fail("no remote '{s}'", .{remote}),
+        else => out.fail("{s} with {s} failed: {f}", .{
+            out.kind.label(), remote, Why{ .err = err, .last = lastLine(backend, err) },
+        }),
+    }
+}
+
+/// git's last line on `err`: it says why, the rest is its preamble.
+pub fn lastLine(backend: anytype, err: anyerror) ?[]const u8 {
+    const detail = issuez.errors.gitDetail(backend, err) orelse return null;
+    var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, detail, "\n"), '\n');
+    return it.first();
+}
+
+/// Why a job with a remote failed, and what helps.
+pub const Why = struct {
+    err: anyerror,
+    /// `lastLine`.
+    last: ?[]const u8,
+
+    pub fn format(y: Why, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const l = y.last orelse
+            return w.print("{f}", .{issuez.errors.Description{ .err = y.err, .limits = .{} }});
+        try w.print("{s}{s}", .{ l, hintOf(l) });
+    }
+
+    fn hintOf(l: []const u8) []const u8 {
+        return if (std.ascii.findIgnoreCase(
             l,
             "passphrase",
         ) != null or std.mem.find(u8, l, "Permission denied (") != null or
@@ -392,24 +421,9 @@ fn describe(comptime B: type, backend: *B, out: *Summary, err: anyerror, remote:
         ) != null or std.ascii.findIgnoreCase(l, "could not read Username") != null)
             " (the remote wants credentials: set up a credential helper)"
         else
-            ""
-    else
-        "";
-    switch (err) {
-        error.UnknownRemote => out.fail("no remote '{s}'", .{remote}),
-        else => if (last) |l|
-            out.fail("{s} with {s} failed: {s}{s}", .{ out.kind.label(), remote, l, hint })
-        else
-            out.fail(
-                "{s} with {s} failed: {f}",
-                .{
-                    out.kind.label(),
-                    remote,
-                    issuez.errors.Description{ .err = err, .limits = .{} },
-                },
-            ),
+            "";
     }
-}
+};
 
 test sshCommand {
     var buf: [256]u8 = undefined;
@@ -492,6 +506,7 @@ pub fn report(buf: []u8, s: *const Summary) []const u8 {
         .sync => "synced with",
         .merge => "fetched from",
         .push => "pushed to",
+        .patch => unreachable,
     };
     w.print("{s} {s}: {d} in, {d} {s}", .{
         verb,

@@ -44,6 +44,7 @@ scripts calling them keep working.
 | `delete`, `restore` | Delete an issue, or bring it back |
 | `tree` | The parent/child tree with progress and blockers |
 | `milestone` | Create, list and manage milestones |
+| `patch` | Propose, review and merge changes ([patches]($link.page('docs/guides/patches'))) |
 | `attach` | Attach images to an issue |
 | `react` | React to an issue or a comment |
 | `purge` | Remove an issue or a comment from history for good |
@@ -57,7 +58,7 @@ scripts calling them keep working.
 # [JSON output]($heading.id('json-output'))
 
 `--json` works on `ls`, `show`, `tree`, `search`, `status`, `attach ls`,
-`milestone ls`, `milestone show` and `sync`. Fields are only ever added, never
+`milestone ls`, `milestone show`, `patch` and `sync`. Fields are only ever added, never
 renamed or removed:
 [docs/json.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/json.md).
 

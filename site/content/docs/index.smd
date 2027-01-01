@@ -32,7 +32,8 @@ coding agents and a Zig library. It reads and writes the format of
 - New to it? Start with the [quickstart]($link.page('quickstart')).
 - Installing: [Installation]($link.page('docs/installation')).
 - Everyday work: the [terminal UI]($link.page('docs/guides/tui')),
-  [planning]($link.page('docs/guides/planning')) and
+  [planning]($link.page('docs/guides/planning')),
+  [patches]($link.page('docs/guides/patches')) and
   [syncing]($link.page('docs/guides/sync')).
 - GitHub, Gitea, Forgejo: [importing]($link.page('docs/guides/import')) and
   [mirroring]($link.page('docs/guides/mirror')).

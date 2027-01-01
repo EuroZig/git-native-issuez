@@ -61,8 +61,8 @@ pub fn summarize(
     const none_slot: u32 = @intCast(milestones.len);
 
     for (proj.issues, 0..) |issue, n| {
-        if (issue.deleted) continue;
         const i: u32 = @intCast(n);
+        if (!proj.isWork(i)) continue;
         const slot = if (proj.milestone[i]) |id| index.get(id) orelse none_slot else none_slot;
         const s = &out[slot];
         const done = proj.isDone(i);
@@ -286,8 +286,8 @@ pub fn milestoneSpan(
 ) ?Span {
     var first: ?Date = null;
     var last: ?Date = due;
-    for (proj.issues, proj.milestone, all) |issue, m, sp| {
-        if (issue.deleted) continue;
+    for (proj.milestone, all, 0..) |m, sp, i| {
+        if (!proj.isWork(@intCast(i))) continue;
         if (!std.mem.eql(u8, m orelse continue, id)) continue;
         const x = sp orelse continue;
         if (first == null or x.start.order(first.?) == .lt) first = x.start;

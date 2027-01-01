@@ -9,6 +9,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const issuez = @import("issuez");
+const patch_detail = @import("patch_detail.zig");
+const diff_view = @import("diff_view.zig");
 
 const Issue = issuez.engine.Issue;
 const Oid = issuez.engine.Oid;
@@ -28,6 +30,9 @@ pub const Snapshot = struct {
     milestones: []const Milestone = &.{},
     /// Against the remote syncs go to, from local refs.
     remote: RemoteState = .{},
+    /// Your email, to tell which patches wait for you; empty when git
+    /// doesn't know it.
+    me: []const u8 = "",
     /// The forges' image URLs the mirrors downloaded, and the attachment
     /// each is (their states, `refs/issuez-mirror/*`): images in text that
     /// still links a forge show from here.
@@ -114,6 +119,16 @@ pub const RemoteState = struct {
     pub fn isQuarantined(r: *const RemoteState, id: []const u8) bool {
         return r.quarantined.contains(id);
     }
+};
+
+pub const NewPatch = struct {
+    title: []const u8,
+    /// The branch it comes from, or a commit: another may be checked out
+    /// by the time it has a title.
+    head: []const u8,
+    /// Its commit's text below the subject.
+    body: []const u8,
+    base: []const u8,
 };
 
 /// What the create form asks for. References are full IDs.
@@ -269,6 +284,8 @@ pub fn Store(comptime B: type) type {
             var arena = next;
             const remote = self.readRemote(arena.allocator());
             const image_urls = self.readImageUrls(arena.allocator());
+            const who = self.backend.identity(arena.allocator());
+            const me = if (who) |id| id.author.email else |_| "";
             self.snap_arena.deinit();
             self.snap_arena = arena;
             const l = &self.live.snap;
@@ -279,6 +296,7 @@ pub fn Store(comptime B: type) type {
                 .milestones = l.milestones,
                 .remote = remote,
                 .image_urls = image_urls,
+                .me = me,
             };
             self.sync_refs = sync_refs;
             self.generation +%= 1;
@@ -672,6 +690,231 @@ pub fn Store(comptime B: type) type {
 
         pub fn comment(self: *Self, id: []const u8, text: []const u8) !void {
             _ = try self.update(id, .{ .edit = .{ .comment = text } });
+        }
+
+        fn patchRemote(self: *Self) ?[]const u8 {
+            return self.snap.remote.name;
+        }
+
+        fn commitAuthor(self: *Self, a: Allocator, commit: Oid) !?[]const u8 {
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const c = (try patches.commitAt(a, commit)) orelse return null;
+            return c.author.name;
+        }
+
+        /// What the snapshot doesn't have of a patch, into `out`.
+        pub fn readPatch(
+            self: *Self,
+            a: Allocator,
+            id: []const u8,
+            rules: issuez.model.patch.Rules,
+            out: *patch_detail.Info,
+        ) !void {
+            const i = self.snap.find(id) orelse return error.IssueDisappeared;
+            if (self.snap.issues[i].patch) |p| if (p.latest()) |now| {
+                out.author = try self.commitAuthor(a, now.head);
+            };
+            if (self.snap.isDone(i)) return;
+            out.drafts = (try issuez.Drafts(B).init(self.repo()).list(a, id)).len;
+            const pm = issuez.PatchMerge(B).init(self.repo(), self.patchRemote());
+            out.merge = try pm.preview(a, id, .{ .base_or = rules });
+        }
+
+        /// Where `at` of a patch's revision is in the work tree now, in the
+        /// scratch arena; null when that file isn't there.
+        pub fn inWorkTree(
+            self: *Self,
+            at: diff_view.Where,
+        ) !?struct { path: []const u8, line: u32 } {
+            const a = self.begin();
+            var code: issuez.code.Code(B) = .init(a, self.backend);
+            const anchor = try code.anchor(at.revision, at.base, .{
+                .path = at.path,
+                .side = at.side,
+                .lines = at.lines,
+            });
+            switch (try code.place(anchor, at.base, .work_tree)) {
+                .at => |x| return .{ .path = x.path, .line = if (x.lines) |l| l.first else 1 },
+                .outdated => {},
+            }
+            // Changed since: about there.
+            const all = (try code.lines(null, at.path)) orelse return null;
+            const was = if (at.lines) |l| l.first else 1;
+            return .{ .path = at.path, .line = @min(was, @max(all.len, 1)) };
+        }
+
+        /// The tip of the drafts of the patch `id`, its full ID.
+        pub fn draftsRef(self: *Self, id: []const u8) !?Oid {
+            var buf: [512]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+            return self.backend.resolveRef(
+                try issuez.pins.draftRefName(fixed.allocator(), id),
+            );
+        }
+
+        /// Kept in this clone until `review`. Its ID.
+        pub fn draftComment(self: *Self, to: diff_view.Draft, text: []const u8) !Oid {
+            const a = self.begin();
+            const drafts = issuez.Drafts(B).init(self.repo());
+            const id = to.id.slice();
+            switch (to.on) {
+                .edit => |oid| return drafts.edit(a, id, oid, text),
+                .reply_to => |oid| return drafts.add(a, id, .{ .text = text, .reply_to = oid }),
+                .place => |x| {
+                    var code: issuez.code.Code(B) = .init(a, self.backend);
+                    return drafts.add(a, id, .{
+                        .text = text,
+                        .anchor = try code.anchor(x.revision, x.base, .{
+                            .path = x.path,
+                            .side = x.side,
+                            .lines = x.lines,
+                        }),
+                    });
+                },
+            }
+        }
+
+        pub fn dropDraft(self: *Self, id: []const u8, draft: Oid) !void {
+            try issuez.Drafts(B).init(self.repo()).remove(self.begin(), id, draft);
+        }
+
+        /// The drafts and the verdict, at once; how many drafts there were.
+        pub fn review(self: *Self, of: diff_view.Review, text: []const u8) !usize {
+            const a = self.begin();
+            const drafts = issuez.Drafts(B).init(self.repo());
+            const n = (try drafts.list(a, of.id.slice())).len;
+            const says = std.mem.trim(u8, text, " \t\r\n").len > 0;
+            if (of.verdict == .comment and !says and n == 0) return error.EmptyComment;
+            _ = try drafts.submit(a, of.id.slice(), .{
+                .verdict = of.verdict,
+                .revision = of.revision,
+                .text = if (says) text else null,
+            }, .{});
+            self.reloadAfterWrite();
+            return n;
+        }
+
+        pub const Proposed = union(enum) {
+            /// The open patch of this branch into that base.
+            known: Id,
+            new: NewPatch,
+        };
+
+        /// What proposing the branch checked out would make. In the scratch
+        /// arena.
+        pub fn proposed(self: *Self, config: issuez.repo_config.Patches) !Proposed {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const base = try patches.defaultBase(a, config);
+            const p = try patches.propose(a, base, null);
+            if (issuez.patches.openPatchOf(
+                self.snap.issues,
+                self.snap.settings.done_states,
+                p,
+            )) |known| return .{ .known = .of(known.id) };
+            const says = try patches.describe(a, p.revision);
+            return .{ .new = .{
+                .title = if (says) |x| x.title else "",
+                .body = if (says) |x| x.body else "",
+                .base = base,
+                .head = p.head orelse try p.revision.head.hexAlloc(a),
+            } };
+        }
+
+        pub fn createPatch(self: *Self, new: NewPatch) !Id {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const made = try self.repo().create(a, .{
+                .title = new.title,
+                .body = new.body,
+                .patch = (try patches.propose(a, new.base, new.head)).spec(),
+            }, .{});
+            const id: Id = .of(made.id);
+            self.reloadAfterWrite();
+            return id;
+        }
+
+        /// The number of the revision recorded; null without new commits.
+        pub fn updatePatch(self: *Self, id: []const u8) !?u32 {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            if (!(try patches.update(a, id, .{}, .{})).wrote) return null;
+            self.reloadAfterWrite();
+            const p = self.snap.issues[self.snap.find(id) orelse return null].patch orelse
+                return null;
+            return p.numberOf((p.latest() orelse return null).head);
+        }
+
+        /// Where the work tree is now, for the status line.
+        pub fn checkoutPatch(self: *Self, id: []const u8) ![]const u8 {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const at = try patches.checkout(a, id, null, false);
+            if (at.branch) |b| return b;
+            const hex = at.commit.hex();
+            return a.dupe(u8, hex.short());
+        }
+
+        pub fn reply(self: *Self, id: []const u8, to: Oid, text: []const u8) !void {
+            _ = try self.update(id, .{ .edit = .{
+                .comment = text,
+                .about = .{ .reply_to = to },
+            } });
+        }
+
+        pub fn resolveThread(self: *Self, id: []const u8, comment_oid: Oid, resolved: bool) !void {
+            _ = try self.update(id, .{ .comment_event = .{
+                .target = comment_oid,
+                .event = if (resolved) .resolve else .unresolve,
+            } });
+        }
+
+        /// What a patch changes, with its threads and your drafts.
+        pub fn readDiff(
+            self: *Self,
+            a: Allocator,
+            id: []const u8,
+            ask: diff_view.Ask,
+        ) !diff_view.Data {
+            const drafts_ref = try self.draftsRef(id);
+            const read = try issuez.Drafts(B).init(self.repo()).preview(a, id);
+            const p = &(read.issue.patch orelse return error.NotAPatch);
+            const revision = if (ask.revision) |r|
+                p.revision(r) orelse return error.NoSuchRevision
+            else
+                p.latest() orelse return error.NoSuchRevision;
+            var out: diff_view.Data = .{
+                .issue = read.issue,
+                .drafts = read.drafts,
+                .drafts_ref = drafts_ref,
+                .revision = revision,
+            };
+            const authors = try a.alloc(?[]const u8, p.revisions.len);
+            for (p.revisions, authors) |r, *name| name.* = try self.commitAuthor(a, r.head);
+            out.authors = authors;
+            const ps = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            if (try ps.commitAt(a, revision.head) == null) return error.NoSuchCommit;
+            if (ask.since) |s| {
+                const old = p.revision(s) orelse return error.NoSuchRevision;
+                if (try ps.commitAt(a, old.head) == null) return error.NoSuchCommit;
+                out.range = try self.backend.rangeDiff(a, .{
+                    .base = old.base orelse return error.UnrelatedHistories,
+                    .head = old.head,
+                }, .{
+                    .base = revision.base orelse return error.UnrelatedHistories,
+                    .head = revision.head,
+                });
+                return out;
+            }
+            out.diff = try self.backend.diffCommits(a, revision.base, revision.head, .{});
+            var code: issuez.code.Code(B) = .init(a, self.backend);
+            var live: std.ArrayList(issuez.code.PlacedThread) = .empty;
+            for (try code.threads(&out.issue, .{ .revision = .{
+                .head = revision.head,
+                .base = revision.base,
+            } }, null)) |t| if (t.thread.isLive(&out.issue)) try live.append(a, t);
+            out.threads = live.items;
+            return out;
         }
 
         /// What went wrong, for the status line, in `buf`.

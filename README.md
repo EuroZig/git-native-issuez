@@ -13,6 +13,8 @@ It reads and writes the format of
 - **More than format 1:** parent issues, blockers, dates, estimates,
   workflow states, milestones and image attachments, as extra trailers that
   upstream keeps and shows.
+- **Patches:** propose a branch, review it line by line and merge it, with
+  nothing but a git remote.
 - **GitHub, Gitea and Forgejo:** one `git issue sync` keeps mirrors on the
   forges the same, both ways, from a clone, cron or CI; import and export
   over HTTP, without `gh` or `gt`.
@@ -40,6 +42,7 @@ It reads and writes the format of
 - [Quick start](#quick-start)
 - [Features](#features)
   - [Planning and milestones](#planning-and-milestones)
+  - [Patches](#patches)
   - [History is never rewritten](#history-is-never-rewritten)
   - [Sync](#sync)
   - [Attachments](#attachments)
@@ -112,6 +115,31 @@ git issue milestone show v1.0          # its issues and progress
 - Milestones live under `refs/milestones/<uuid>` and sync with the issues.
   Linking one also writes upstream's `Milestone:` field.
 
+### Patches
+
+```sh
+git issue patch create --closes a7f3   # propose the branch checked out
+git issue patch ls --review-requested me
+git issue patch diff c6b4
+git issue patch comment c6b4 --path src/login.zig --line 12-14 --draft -m "Why?"
+git issue patch review c6b4 --approve  # submits the drafts with the verdict
+git issue patch merge c6b4             # onto the remote's branch, and pushes it
+```
+
+- A patch is an issue with the commits to be merged: labels, comments,
+  blockers and `git issue sync` work on it, and every clone can review it
+  offline. New commits on its branch are recorded as revisions, all kept.
+- Comments on lines stay with them as the code moves, and are outdated once
+  the lines change.
+- `merge` needs no work tree. The branch and the closed patch are pushed
+  together or not at all, and `--squash`, `--rebase` and `--ff-only` do what
+  they say. `.gitissuez` sets how many approvals it takes
+  ([docs/config.md](docs/config.md)).
+- Patches stay in git: no mirror sends them to a forge, or brings in pull
+  requests.
+
+See the [guide](site/content/docs/guides/patches.smd).
+
 ### History is never rewritten
 
 - Editing, deleting and restoring comments (`comment --edit`, `--delete`,
@@ -152,8 +180,9 @@ tree of sub-issues), a kanban board by workflow state and a detail view
 where every field is edited in place. `M` lists the open milestones with
 their progress to filter by, `?` shows the keys; the mouse works
 everywhere. The list is sortable and filterable
-(`label:ui @ada p:high is:blocked -label:wontfix`). It updates live when
-the CLI, another TUI or an agent writes.
+(`label:ui @ada p:high is:blocked -label:wontfix`). Patches have a tab, with
+their diffs, reviews and merges. It updates live when the CLI, another TUI or
+an agent writes.
 
 Descriptions and comments are rendered as Markdown: headings, emphasis,
 code, lists, quotes, tables and links (clickable where the terminal
@@ -228,6 +257,12 @@ config issue.autoSync 10` fetches and merges every 10 minutes (it never
 pushes on its own). git never prompts: it runs without a terminal, ssh in
 batch mode unless you set your own ssh command, so a key needs an agent.
 
+When it starts, the UI fetches and merges what the remote has, in the
+background; it pushes nothing, and a remote it can't reach only shows in
+the badge. `.pull_on_start = false` in `git-issue/tui.zon`, in your
+configuration folder, turns that off for all your repositories (the whole
+file, if there is none yet: `.{ .pull_on_start = false }`).
+
 `C` copies the selected issue's ID, title, `#id title`, a branch name,
 description, links or `git issue show` command; in an issue, ⧉ copies the
 description or a comment as written, and a click copies an `#ID`, a forge
@@ -276,8 +311,8 @@ the keys a view takes.
 
 `git issue mcp` serves the issues over the
 [Model Context Protocol](https://modelcontextprotocol.io) on stdio: tools to
-list, show, search, create, comment on, edit and close issues, and resources
-that notify subscribers of changes. Choose your client (user-wide by
+list, show, search, create, comment on, edit and close issues, and to propose
+and review patches, and resources that notify subscribers of changes. Choose your client (user-wide by
 default):
 
 ```sh
@@ -313,6 +348,10 @@ forge's issues.
 - Close an issue (`set_issue_state`, reason `completed`, `fixed_by` the
   commit) once its work is committed and verified. Commit messages name
   the issue by its short ID.
+- Propose finished work as a patch when asked for a review: commit to a
+  branch, `create_patch` with the issues it `closes`, and `update_patch`
+  after changes. To review one: `show_patch`, `patch_diff`,
+  `comment_patch`, `review_patch`. Don't merge it unless asked.
 - Pass `expect_version` when editing an issue you read earlier, so a
   change made meanwhile isn't overwritten.
 - Don't sync: `git issue sync origin` shares the issues, only when asked,
@@ -325,7 +364,7 @@ or `opencode`). See `git issue mcp --help` for shared project setup.
 ### Scripts and other tools
 
 - `--json` on `ls`, `show`, `tree`, `search`, `status`, `attach ls`,
-  `milestone ls` and `milestone show`; fields are only ever added
+  `milestone ls`, `milestone show` and `patch`; fields are only ever added
   ([docs/json.md](docs/json.md)).
 - The `git-issue-<command>` entry points are installed like upstream's, so
   scripts calling them keep working.
@@ -485,8 +524,8 @@ docs under `share/`. The Windows archive has `git-issue.exe` only: run
 one by hand, unpack it into a prefix with `bin/` on your `PATH`:
 
 ```sh
-gh release download v0.10.2 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
-tar -xzf git-native-issuez-0.10.2-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
+gh release download v0.11.0 --repo EuroZig/git-native-issuez --pattern '*-full-aarch64-macos.tar.gz'
+tar -xzf git-native-issuez-0.11.0-full-aarch64-macos.tar.gz --strip-components=1 -C ~/.local
 ```
 
 On macOS, an archive downloaded with a browser is quarantined and
@@ -498,7 +537,7 @@ On macOS, an archive downloaded with a browser is quarantined and
 It downloads the latest release for your machine, checks it against
 `SHA256SUMS` and unpacks it into `~/.local`.
 
-- Options go after `sh -s --`: `--flavor minimal`, `--version 0.10.2`,
+- Options go after `sh -s --`: `--flavor minimal`, `--version 0.11.0`,
   `--prefix /usr/local`. For a prefix you can't write to, pipe it into
   `sudo sh -s -- --prefix /usr/local`.
 - It doesn't touch your shell configuration: if `~/.local/bin` isn't on
@@ -535,7 +574,7 @@ nix profile install github:EuroZig/nix-git-native-issuez#minimal   # the CLI onl
 ```
 
 In a flake, pin a release as an input
-(`github:EuroZig/nix-git-native-issuez/v0.10.2`) and take its
+(`github:EuroZig/nix-git-native-issuez/v0.11.0`) and take its
 `packages.<system>.default`, or its overlay for `pkgs.git-native-issuez`.
 
 ### mise

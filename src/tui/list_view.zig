@@ -8,6 +8,7 @@ const issuez = @import("issuez");
 const ui = @import("ui.zig");
 const filter = @import("issuez").filter;
 const store = @import("store.zig");
+const patches_view = @import("patches_view.zig");
 const AppState = @import("State.zig");
 
 const Id = store.Id;
@@ -60,8 +61,15 @@ const Column = enum {
     workflow,
     assignee,
     due,
+    /// Patches only: where it stands, its branches, whose it is.
+    review,
+    branches,
+    author,
     updated,
 };
+
+/// The columns a table has.
+pub const Columns = enum { issues, patches };
 
 const Layout = struct {
     widths: std.EnumArray(Column, u16),
@@ -72,16 +80,15 @@ const Layout = struct {
     const title_min = 24;
 
     /// `forge`: the widest forge IDs shown, 0 without any.
-    fn of(total: u16, forge: u16) Layout {
+    fn of(columns: Columns, total: u16, forge: u16) Layout {
         var w: std.EnumArray(Column, u16) = .initFill(0);
         w.set(.marker, 3);
         w.set(.id, 8);
         if (total >= 60) w.set(.updated, 6);
-        if (total >= 72) w.set(.priority, 11);
-        if (total >= 88) w.set(.workflow, 12);
-        if (total >= 104) w.set(.labels, 18);
-        if (total >= 124) w.set(.assignee, 18);
-        if (total >= 140) w.set(.due, 11);
+        switch (columns) {
+            .issues => ofIssues(&w, total),
+            .patches => ofPatches(&w, total),
+        }
         var used: u16 = 0;
         for (std.enums.values(Column)) |c| used += w.get(c);
         // The IDs and a gap, or nothing if they don't fit.
@@ -90,6 +97,20 @@ const Layout = struct {
         if (fw <= room) w.set(.forge, fw);
         w.set(.title, total -| used -| w.get(.forge) -| 1);
         return .{ .widths = w };
+    }
+
+    fn ofIssues(w: *std.EnumArray(Column, u16), total: u16) void {
+        if (total >= 72) w.set(.priority, 11);
+        if (total >= 88) w.set(.workflow, 12);
+        if (total >= 104) w.set(.labels, 18);
+        if (total >= 124) w.set(.assignee, 18);
+        if (total >= 140) w.set(.due, 11);
+    }
+
+    fn ofPatches(w: *std.EnumArray(Column, u16), total: u16) void {
+        if (total >= 60) w.set(.review, 20);
+        if (total >= 96) w.set(.branches, 28);
+        if (total >= 116) w.set(.author, 18);
     }
 };
 
@@ -135,7 +156,7 @@ pub fn drawFilterBar(
     // What the filter holds: in the milestone view, the focused pane's.
     var cq = s.currentQuery();
     if (s.view == .milestone) cq.milestone = s.milestone.paneScope(s.milestone.pane);
-    ui.drawCounts(f, bar, l.x +| reserve, bar.width -| 1, filter.counts(s.snap.source(), cq));
+    ui.drawCounts(f, bar, l.x +| reserve, bar.width -| 1, filter.counts(s.source(), cq));
     return l.x;
 }
 
@@ -156,6 +177,7 @@ pub const Table = struct {
     rows: []const filter.Row,
     /// For the header's sort marks.
     query: filter.Query,
+    columns: Columns = .issues,
     /// A pane of the milestone view: its rows' targets are `.mrow`.
     pane: ?u16 = null,
     /// Issues shown with a mark.
@@ -209,7 +231,7 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
     }
 
     // Sized to the rows in view: after the scroll settles.
-    var lay = Layout.of(win.width, try forgeWidth(s, f.arena, l, body.height));
+    var lay = Layout.of(t.columns, win.width, try forgeWidth(s, f.arena, l, body.height));
     var most: u32 = 0;
     for (l.rows) |r| if (snap.proj.progress(r.issue)) |p| {
         most = @max(most, p.total);
@@ -226,7 +248,7 @@ pub fn drawTable(s: *AppState, f: ui.Frame, win: ui.Window, t: Table) Allocator.
         const mid = body.height / 2;
         const mw = body.gwidth(msg);
         _ = ui.text(body, (body.width -| mw) / 2, mid -| 1, msg, .{ .fg = palette.muted });
-        if (t.pane == null) _ = try ui.button(
+        if (t.pane == null and t.columns == .issues) _ = try ui.button(
             f,
             body,
             (body.width -| 14) / 2,
@@ -321,6 +343,9 @@ fn drawHeader(f: ui.Frame, head: ui.Window, lay: Layout, q: filter.Query) Alloca
             .workflow => "State",
             .assignee => "Assignee",
             .due => "Due",
+            .review => "Review",
+            .branches => "Branches",
+            .author => "Author",
             .updated => "Upd",
         };
         const cell = head.child(.{ .x_off = x, .width = w, .height = 1 });
@@ -425,6 +450,9 @@ fn drawRow(
     const i = row.issue;
     const issue = snap.issues[i];
     const done = snap.isDone(i);
+    // A patch closed without its commits.
+    const unmerged = issue.kind == .patch and done and !issuez.model.patch.isMerged(&issue);
+    const merged = issue.kind == .patch and !unmerged;
     const selected = look.selected;
     const bg: vaxis.Color = if (look.dragged) palette.hover_bg else if (selected and
         look.focused) palette.select_bg else if (look.marked) palette.mark_bg else .default;
@@ -441,11 +469,17 @@ fn drawRow(
         switch (c) {
             .marker => {
                 const blocked = snap.proj.activelyBlocked(i);
+                const draft = if (issue.patch) |p| p.draft else false;
                 // Deleted: only as the context of a sub-issue in the tree.
-                const glyph: []const u8 =
-                    if (issue.deleted) "✗" else if (done) "✓" else if (blocked) "⊘" else "●";
+                const glyph: []const u8 = if (issue.deleted)
+                    "✗"
+                else if (done)
+                    if (unmerged) "–" else "✓"
+                else if (blocked) "⊘" else if (draft) "○" else "●";
                 const fg = if (issue.deleted or blocked)
                     palette.err
+                else if (unmerged or (draft and !done))
+                    palette.muted
                 else if (done)
                     palette.done
                 else
@@ -508,7 +542,8 @@ fn drawRow(
                     .fg = if (done or dim) palette.muted else .default,
                     .bg = bg,
                     .bold = selected and look.focused and !dim,
-                    .strikethrough = (done and issue.state == .closed) or issue.deleted,
+                    .strikethrough = (done and issue.state == .closed and !merged) or
+                        issue.deleted,
                 });
                 if (row.inherited) l.text(
                     "↳ inherited",
@@ -551,6 +586,14 @@ fn drawRow(
             .due => if (issue.due_date) |d| {
                 _ = ui.text(cell, 0, 0, f.fmt("{f}", .{d}), muted);
             },
+            .review => {
+                const at = patches_view.standing(s, f.arena, i) catch continue;
+                _ = ui.text(cell, 0, 0, at.text, .{ .fg = at.fg, .bg = bg, .dim = dim });
+            },
+            .branches => if (issue.patch) |*p| {
+                _ = ui.text(cell, 0, 0, patches_view.branches(f.arena, p) catch "", muted);
+            },
+            .author => _ = ui.text(cell, 0, 0, issue.author.name, muted),
             .updated => _ = ui.text(cell, 0, 0, ui.ago(f, issue.updated), muted),
         }
     }
@@ -681,7 +724,7 @@ pub fn tableKey(s: *AppState, l: *State, k: vaxis.Key) ?AppState.Action {
 }
 
 pub fn click(s: *AppState, row: u32, double: bool) AppState.Action {
-    const l = &s.list;
+    const l = if (s.view == .patches) &s.patches else &s.list;
     if (row >= l.rows.len) return .none;
     l.moveTo(s.snap, row);
     const id = s.snap.issues[l.rows[row].issue].id;
@@ -689,6 +732,7 @@ pub fn click(s: *AppState, row: u32, double: bool) AppState.Action {
         s.openIssue(id);
         return .none;
     }
+    if (s.view != .list) return .none;
     // Held, it may be dragged to another place.
     s.drag = .{ .card = .{ .column = 0, .index = row }, .id = .of(id) };
     return .none;
@@ -696,19 +740,19 @@ pub fn click(s: *AppState, row: u32, double: bool) AppState.Action {
 
 test "Layout: the Forge column fits its IDs and yields to the title" {
     // None shown: no column.
-    const none = Layout.of(72, 0);
+    const none = Layout.of(.issues, 72, 0);
     try std.testing.expectEqual(@as(u16, 0), none.widths.get(.forge));
     try std.testing.expectEqual(@as(u16, 43), none.widths.get(.title));
     // `gh#40 cb#7`: its width and a gap.
-    const some = Layout.of(72, 10);
+    const some = Layout.of(.issues, 72, 10);
     try std.testing.expectEqual(@as(u16, 11), some.widths.get(.forge));
     try std.testing.expectEqual(@as(u16, 32), some.widths.get(.title));
     // Too wide for the title's least width: gone.
-    const wide = Layout.of(72, 24);
+    const wide = Layout.of(.issues, 72, 24);
     try std.testing.expectEqual(@as(u16, 0), wide.widths.get(.forge));
     try std.testing.expectEqual(@as(u16, 43), wide.widths.get(.title));
     // Just fits: the title keeps its least width.
-    const fits = Layout.of(88, 22);
+    const fits = Layout.of(.issues, 88, 22);
     try std.testing.expectEqual(@as(u16, 23), fits.widths.get(.forge));
     try std.testing.expectEqual(@as(u16, Layout.title_min), fits.widths.get(.title));
 }

@@ -52,6 +52,10 @@ const milestone: c.issuez_op_list = c.ISSUEZ_LIST_MILESTONE_UPDATE;
 const query: c.issuez_op_list = c.ISSUEZ_LIST_QUERY;
 const open: c.issuez_op_list = c.ISSUEZ_LIST_OPEN;
 const push: c.issuez_op_list = c.ISSUEZ_LIST_PUSH_CHECK;
+const review: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_REVIEW;
+const threads: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_THREADS;
+const diff: c.issuez_op_list = c.ISSUEZ_LIST_DIFF;
+const merge: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_MERGE;
 
 const uuid = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
 const ada = "ada@example.invalid";
@@ -216,6 +220,8 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         row("q_done", .{1}, set, "OPT_Q_DONE", query, .{ .num = 1 }),
         row("q_limit", .{5}, set, "OPT_Q_LIMIT", query, .{ .num = 5 }),
         strRow("q_after", "o:1", set, "OPT_Q_AFTER", query),
+        row("q_patches", .{1}, set, "OPT_Q_PATCHES", query, .{ .num = 1 }),
+        strRow("q_review_requested", ada, add, "OPT_Q_REVIEW_REQUESTED", query),
         strRow("opt_git_path", "git", set, "OPT_GIT_PATH", open),
         .{
             .name = "issuez_opt_committer",
@@ -312,6 +318,54 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         strRow("add_reaction", ":+1:", add, "FIELD_REACTIONS", update),
         strRow("remove_reaction", ":+1:", remove, "FIELD_REACTIONS", update),
         row("reaction_target", .{sample_oid}, set, "OPT_REACTION_TARGET", update, .{ .oid = true }),
+        strRow("set_base", "main", set, "FIELD_BASE", update),
+        strRow("set_head", "fix", set, "FIELD_HEAD", update),
+        row("clear_head", .{}, clear, "FIELD_HEAD", update, .{}),
+        row("set_draft", .{true}, set, "FIELD_DRAFT", update, .{ .num = 1 }),
+        row("set_revision", .{sample_oid}, set, "FIELD_REVISION", update, .{ .oid = true }),
+        row("add_reviewer", .{sample_person}, add, "FIELD_REVIEWERS", update, .{ .person = true }),
+        .{
+            .name = "issuez_remove_reviewer",
+            .op = c.issuez_remove_reviewer(sample_person),
+            .verb = c.ISSUEZ_OP_REMOVE,
+            .target = c.ISSUEZ_FIELD_REVIEWERS,
+            .list = c.ISSUEZ_LIST_ISSUE_UPDATE,
+            .want = .{ .person = true },
+        },
+        strRow("add_closes", uuid, add, "FIELD_CLOSES", update),
+        strRow("remove_closes", uuid, remove, "FIELD_CLOSES", update),
+        .{
+            .name = "issuez_reply_to",
+            .op = c.issuez_reply_to(sample_oid),
+            .verb = c.ISSUEZ_OP_SET,
+            .target = c.ISSUEZ_OPT_REPLY_TO,
+            .list = c.ISSUEZ_LIST_ISSUE_UPDATE,
+            .want = .{ .oid = true },
+            .with = c.issuez_set_comment(fixture.str("text")),
+        },
+        row("resolve_thread", .{sample_oid}, set, "OPT_RESOLVE_THREAD", update, .{ .oid = true }),
+        row("unresolve_thread", .{sample_oid}, set, "OPT_UNRESOLVE_THREAD", update, .{
+            .oid = true,
+        }),
+        strRow("opt_patch_remote", "origin", set, "OPT_PATCH_REMOTE", open),
+        row("opt_drafts", .{true}, set, "OPT_DRAFTS", review, .{ .num = 1 }),
+        strRow("opt_path", "src/a.zig", add, "OPT_PATH", threads),
+        row("opt_work_tree", .{true}, set, "OPT_WORK_TREE", threads, .{ .num = 1 }),
+        row("opt_context", .{5}, set, "OPT_CONTEXT", diff, .{ .num = 5 }),
+        row("opt_hunks", .{false}, set, "OPT_HUNKS", diff, .{ .num = 0 }),
+        .{
+            .name = "issuez_opt_merge_strategy",
+            .op = c.issuez_opt_merge_strategy(c.ISSUEZ_MERGE_STRATEGY_REBASE),
+            .verb = c.ISSUEZ_OP_SET,
+            .target = c.ISSUEZ_OPT_MERGE_STRATEGY,
+            .list = c.ISSUEZ_LIST_PATCH_MERGE,
+            .want = .{ .num = c.ISSUEZ_MERGE_STRATEGY_REBASE },
+        },
+        strRow("opt_merge_message", "text", set, "OPT_MERGE_MESSAGE", merge),
+        row("opt_required_approvals", .{2}, set, "OPT_REQUIRED_APPROVALS", merge, .{ .num = 2 }),
+        row("opt_force", .{true}, set, "OPT_FORCE", merge, .{ .num = 1 }),
+        row("opt_delete_head", .{true}, set, "OPT_DELETE_HEAD", merge, .{ .num = 1 }),
+        row("opt_dry_run", .{true}, set, "OPT_DRY_RUN", merge, .{ .num = 1 }),
         row("q_deleted", .{1}, set, "OPT_Q_DELETED", query, .{ .num = 1 }),
         strRow("q_workflow_state", "ready", add, "OPT_Q_WORKFLOW_STATE", query),
         row("q_no_labels", .{}, set, "OPT_Q_NO_LABELS", query, .{}),

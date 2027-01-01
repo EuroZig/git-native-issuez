@@ -21,11 +21,15 @@ const milestone_view = @import("milestone_view.zig");
 const milestone_filter = @import("issuez").milestone_filter;
 const timeline_view = @import("timeline_view.zig");
 const sync_job = @import("sync_job.zig");
+const merge_job = @import("merge_job.zig");
 const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
 const copy_mod = @import("copy.zig");
 const filter_completion = @import("filter_completion.zig");
+const patches_view = @import("patches_view.zig");
+const patch_detail = @import("patch_detail.zig");
+const diff_view = @import("diff_view.zig");
 const user_state = @import("user_state.zig");
 
 const State = @This();
@@ -66,6 +70,28 @@ pub const Action = union(enum) {
     cancel_external_edit,
     /// Close an open issue, reopen a done one.
     toggle: Id,
+    /// A patch made a draft, or ready for review.
+    draft: struct { id: Id, draft: bool },
+    /// A comment on a patch, kept here until the review is submitted.
+    draft_comment: struct { to: diff_view.Draft, text: []const u8 },
+    /// The user's editor at these lines, as they are in the work tree.
+    open_code: diff_view.Where,
+    drop_draft: struct { id: Id, draft: issuez.engine.Oid },
+    review: struct { of: diff_view.Review, text: []const u8 },
+    /// The branch checked out, as a new patch: asks for its title first,
+    /// or opens the one it has already.
+    propose_patch,
+    /// Shows the patch, and asks how to merge it.
+    merge_menu: Id,
+    create_patch: store.NewPatch,
+    merge_patch: merge_job.Ask,
+    /// The branch's new commits, as the patch's next revision.
+    update_patch: Id,
+    checkout_patch: Id,
+    /// An answer to a comment, at once.
+    reply: struct { id: Id, to: issuez.engine.Oid, text: []const u8 },
+    /// The thread `comment` is in, settled or open again.
+    resolve_thread: struct { id: Id, comment: issuez.engine.Oid, resolved: bool },
     /// To a board column: a workflow state, or done.
     move: struct { id: Id, column: []const u8, done: bool },
     /// To `at` among `others`, its column's other cards in your order as
@@ -141,6 +167,8 @@ pub const ImportUi = struct {
 pub const SyncUi = struct {
     running: ?sync_job.Kind = null,
     auto: bool = false,
+    /// What the user asked for while an automatic one runs: starts after it.
+    queued: ?sync_job.Kind = null,
     phase: ?issuez.sync.Phase = null,
     last: ?sync_job.Summary = null,
     /// Unix seconds the last one finished.
@@ -221,6 +249,17 @@ timeline: timeline_view.State = .{},
 /// The timeline's issue query, by start date; its text is `tl_search`'s.
 tl_query: filter.Query = default_tl_query,
 tl_search: TextArea = .init(false),
+patches: list_view.State = .{},
+/// The patches' query, the last changed first; its text is `pt_search`'s.
+pt_query: filter.Query = .{ .key = .updated },
+pt_search: TextArea = .init(false),
+/// `[patches]` of `.gitissuez`; set when it is read. Its name is the forge
+/// arena's.
+patch_config: issuez.repo_config.Patches = .{},
+/// Of the patch the detail view shows; `App` keeps it up to date.
+patch_info: patch_detail.Info = .{},
+/// What the patch it is of changes; `App` reads it.
+diff: diff_view.State = .{},
 /// The user's views, by key: 5 first, 0 last.
 views: [custom_view.max]?custom_view.View = @splat(null),
 /// Copies of the repository's views, hidden while those show; the gpa's.
@@ -326,6 +365,8 @@ pub fn deinit(s: *State) void {
     s.ms_search.deinit(s.gpa);
     s.mv_search.deinit(s.gpa);
     s.tl_search.deinit(s.gpa);
+    s.pt_search.deinit(s.gpa);
+    s.diff.deinit(s.gpa);
     s.timeline.deinit(s.gpa);
     s.milestone.deinit(s.gpa);
     s.hits.deinit(s.gpa);
@@ -464,10 +505,18 @@ pub fn setForges(
     };
     const hs = try a.alloc([]const u8, hidden.len);
     for (hidden, hs) |h, *o| o.* = try a.dupe(u8, h);
+    // It lives there too.
+    if (s.patch_config.default_base) |b| s.patch_config.default_base = try a.dupe(u8, b);
     s.forge_arena.deinit();
     s.forge_arena = next;
     s.forges = ms;
     s.hidden_forges = hs;
+}
+
+/// `.gitissuez`'s `[patches]`, copied.
+pub fn setPatchConfig(s: *State, c: issuez.repo_config.Patches) Allocator.Error!void {
+    s.patch_config = .{ .required_approvals = c.required_approvals };
+    if (c.default_base) |b| s.patch_config.default_base = try s.forge_arena.allocator().dupe(u8, b);
 }
 
 /// Whether mirror `name`'s IDs are hidden here.
@@ -638,6 +687,14 @@ pub fn openIssue(s: *State, id: []const u8) void {
     s.search_focused = false;
 }
 
+/// What a patch changes, at a comment of it.
+pub fn openDiff(s: *State, id: []const u8, comment: ?issuez.engine.Oid) void {
+    if (s.view != .diff) s.push(s.view);
+    s.diff.open(id, comment);
+    s.view = .diff;
+    s.search_focused = false;
+}
+
 /// One milestone's view, or the issues in none.
 pub fn openMilestone(s: *State, scope: filter.MilestoneScope) void {
     if (!timeline_view.edit.mayLeave(s, .{ .milestone = scope })) return;
@@ -663,6 +720,7 @@ pub fn back(s: *State) void {
     switch (s.view) {
         .detail => if (s.detail.pop()) return,
         .milestone => milestone_view.leave(s),
+        .diff => {},
         else => return,
     }
     s.view = s.pop() orelse fallback: {
@@ -674,10 +732,11 @@ pub fn back(s: *State) void {
     s.search_focused = false;
 }
 
-/// Quits, asking once while a sync runs: quitting stops it.
+/// Quits, asking once while a sync runs: quitting stops it. Not for an
+/// automatic one: it sends nothing, and the next start fetches again.
 pub fn quitUnlessSyncing(s: *State) Action {
     const kind = s.sync.running orelse return .quit;
-    if (s.quit_armed) return .quit;
+    if (s.quit_armed or (s.sync.auto and s.sync.queued == null)) return .quit;
     s.quit_armed = true;
     return s.failed(
         "a {s} with {s} is running: q again quits and stops it",
@@ -704,7 +763,7 @@ pub fn goTo(s: *State, v: ui.View) void {
 
 /// To a tab: what was open behind it is forgotten.
 pub fn switchView(s: *State, v: ui.View) void {
-    assert(v != .detail and v != .milestone);
+    assert(v != .detail and v != .milestone and v != .diff);
     milestone_view.leave(s);
     custom_view.leave(s);
     s.view = v;
@@ -718,9 +777,11 @@ pub fn current(s: *const State) ?u32 {
         .list => s.list.selectedIssue(),
         .board => s.board.selectedIssue(),
         .milestones => null,
+        .patches => s.patches.selectedIssue(),
         .timeline => s.timeline.selectedIssue(),
         .milestone => s.milestone.panes[s.milestone.pane].selectedIssue(),
         .detail => s.detail.issue(s.snap),
+        .diff => s.snap.find(s.diff.id.slice()),
     };
 }
 
@@ -731,8 +792,16 @@ pub fn issueQuery(s: *State) *filter.Query {
         .board => &s.bd_query,
         .milestone => &s.mv_query,
         .timeline => &s.tl_query,
+        .patches => &s.pt_query,
         else => &s.query,
     };
+}
+
+/// What the view's filter looks at: the patches view at nothing else.
+pub fn source(s: *const State) filter.Source {
+    var src = s.snap.source();
+    src.patches = s.view == .patches;
+    return src;
 }
 
 /// The filter text box of the view.
@@ -742,6 +811,7 @@ pub fn searchBox(s: *State) *TextArea {
         .milestones => &s.ms_search,
         .milestone => &s.mv_search,
         .timeline => &s.tl_search,
+        .patches => &s.pt_search,
         else => &s.search,
     };
 }
@@ -763,6 +833,8 @@ pub fn select(s: *State, id: Id) void {
     s.list.follow = true;
     s.board.selected_id = id;
     s.board.follow = true;
+    s.patches.selected_id = id;
+    s.patches.follow = true;
     const pane = &s.milestone.panes[s.milestone.pane];
     pane.selected_id = id;
     pane.follow = true;
@@ -780,12 +852,14 @@ pub fn currentQuery(s: *const State) filter.Query {
         .milestone => s.mv_query,
         .timeline => s.tl_query,
         .board => s.bd_query,
+        .patches => s.pt_query,
         else => s.query,
     };
     q.text = switch (s.view) {
         .milestone => s.mv_search.text(),
         .timeline => s.tl_search.text(),
         .board => s.bd_search.text(),
+        .patches => s.pt_search.text(),
         else => s.search.text(),
     };
     q.utc_offset_s = s.utc_offset_s;
@@ -797,6 +871,8 @@ pub fn currentQuery(s: *const State) filter.Query {
 pub fn filterChanged(s: *State) void {
     s.list.selected = 0;
     s.list.follow = true;
+    s.patches.selected = 0;
+    s.patches.follow = true;
     s.board.follow = true;
     s.milestones.selected = 0;
     s.milestones.follow = true;
@@ -829,6 +905,7 @@ pub fn draw(s: *State, win: ui.Window, now_s: i64) Allocator.Error!void {
     if (s.too_small) {
         // Nothing shown: the rows and columns were in the frame arena.
         s.list.rows = &.{};
+        s.patches.rows = &.{};
         s.board.columns = &.{};
         s.milestones.rows = &.{};
         s.timeline.rows = &.{};
@@ -859,16 +936,19 @@ fn sayFilterProblem(s: *State) void {
     if (s.status_len > 0 or s.modal != null) return;
     var buf: [filter.problem_max]u8 = undefined;
     const why = switch (s.view) {
-        .list, .board, .timeline, .milestone => filter.problem(&buf, s.currentQuery().text),
+        .list, .board, .timeline, .patches, .milestone => filter.problem(
+            &buf,
+            s.currentQuery().text,
+        ),
         .milestones => milestone_filter.problem(&buf, s.currentMilestoneQuery().text),
-        .detail => null,
+        .detail, .diff => null,
     };
     if (why) |msg| return s.fail("filter: {s}", .{msg});
     if (!done) return;
     const hint = switch (s.view) {
-        .list, .board, .timeline, .milestone => filter.hint(
+        .list, .board, .timeline, .patches, .milestone => filter.hint(
             &buf,
-            s.snap.source(),
+            s.source(),
             s.currentQuery().text,
         ),
         .milestones => milestone_filter.hint(
@@ -876,7 +956,7 @@ fn sayFilterProblem(s: *State) void {
             s.snap.milestones,
             s.currentMilestoneQuery().text,
         ),
-        .detail => null,
+        .detail, .diff => null,
     };
     if (hint) |msg| s.info("filter: {s}", .{msg});
 }
@@ -888,8 +968,10 @@ pub fn drawView(s: *State, f: ui.Frame, body: ui.Window) Allocator.Error!void {
         .board => try board_view.draw(s, f, body),
         .milestones => try milestones_view.draw(s, f, body),
         .timeline => try timeline_view.draw(s, f, body),
+        .patches => try patches_view.draw(s, f, body),
         .milestone => try milestone_view.draw(s, f, body),
         .detail => try detail_view.draw(s, f, body),
+        .diff => try diff_view.draw(s, f, body),
     }
 }
 
@@ -916,11 +998,20 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         try l.button(f.fmt("{d} {s}", .{ n, t[1] }), .{ .tab = t[0] }, ui.buttonStyle(active));
         l.x += 1;
     }
+    // With how many wait for your review.
+    const waiting = patches_view.awaiting(s.snap);
+    const patches = if (waiting > 0) f.fmt("p Patches ({d})", .{waiting}) else "p Patches";
+    try l.button(patches, .{ .tab = .patches }, ui.buttonStyle(s.view == .patches));
+    l.x += 1;
     const badge = s.syncBadge(f);
     // Right side buttons.
     const buttons = [_]struct { []const u8, ui.Command }{
         .{
-            if (s.view == .milestones) "+ Milestone" else "+ New",
+            switch (s.view) {
+                .milestones => "+ Milestone",
+                .patches => "+ Patch",
+                else => "+ New",
+            },
             if (s.view == .milestones) .new_milestone else .new_issue,
         },
         .{ "⟳", .reload },
@@ -938,9 +1029,11 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             f.fmt("#{s}", .{issuez.format.uuid.shortId(s.snap.issues[i].id)})
         else
             null,
+        .diff => f.fmt("± #{s}", .{issuez.format.uuid.shortId(s.diff.id.slice())}),
         else => null,
     };
-    const keep = right + 2 + if (back_label) |t| bar.gwidth(t) + 2 else 0;
+    // As much as the right side asks for below, or it would go for a view.
+    const keep = right + 3 + if (back_label) |t| bar.gwidth(t) + 2 else 0;
     const fits = struct {
         fn check(line: *const ui.Line, w: u16, kept: u16) bool {
             return @as(u32, line.x) + w + kept <= line.win.width;
@@ -989,6 +1082,18 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             x += try ui.button(f, bar, x, 0, b[0], .{ .command = b[1] }, st);
             x += 1;
         }
+    } else {
+        // The buttons have keys; only the badge says where syncing stands.
+        const alone = bar.gwidth(badge.text) + 3;
+        if (bar.width > alone + l.x) _ = try ui.button(
+            f,
+            bar,
+            bar.width - alone,
+            0,
+            badge.text,
+            .{ .command = .sync_panel },
+            badge.style,
+        );
     }
 }
 
@@ -1124,6 +1229,9 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         else
             "↑↓ row  ←→ scroll  z Z zoom  . today  [ ] group  space fold  ⏎ open  D deps  v " ++
                 "grouping  E edit  / filter",
+        .patches => "↑↓ move  ⏎ open  n propose your branch  D diff  M merge  x close/reopen  " ++
+            "/ filter  s sort  b then  f scope  " ++
+            "? help  q quit",
         .milestone => if (s.milestone.split)
             "+ add existing  m move to…  space mark  > < move across  tab pane  p pick pane  [ " ++
                 "] prev/next  n new  v single  esc back"
@@ -1132,9 +1240,15 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
                 "n new  N quick add  v split  ⏎ open  esc back",
         .detail => if (s.detail.select != null)
             "↑↓ j k extend  g G to the start / end  o other end  y ⏎ copy  esc cancel"
+        else if (s.detail.isPatch(s.snap))
+            "↑↓ select  ⏎ edit/open  D diff  R review  M merge  " ++
+                "U update  B check out  c comment  T ready/draft  e description  " ++
+                "x close/reopen  t title  r raw  v select text  esc back  ? help"
         else
             "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++
                 "A add existing  x close/reopen  t title  r raw  v select text  esc back  ? help",
+        .diff => "↑↓ move  ] [ file  n N change  m M thread  v select lines  c comment  " ++
+            "r answer  x resolve  R review  s revision  ⏎ fold  esc back  ? help",
     };
     _ = ui.text(bar, 1, 0, hint, .{ .fg = ui.palette.muted, .bg = ui.palette.bar_bg });
     // Over the end of the hints, which are cut anyway on most terminals.
@@ -1249,7 +1363,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     // Selecting text: y copies it, not sync.
     if (s.view == .detail and s.detail.select != null) return detail_view.selectKey(s, k);
     if (k.matches('q', .{})) {
-        if (s.view == .detail or s.view == .milestone) {
+        if (s.view == .detail or s.view == .milestone or s.view == .diff) {
             s.back();
             return .none;
         }
@@ -1271,7 +1385,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         return .none;
     }
     // In an issue, P is its parent.
-    const colors = s.view != .detail and !(s.view == .timeline and s.timeline.editing);
+    const colors = s.view != .detail and s.view != .diff and
+        !(s.view == .timeline and s.timeline.editing);
     if (k.matches('P', .{}) and colors) {
         modal_mod.openTheme(s);
         return .none;
@@ -1289,6 +1404,11 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         s.goTo(t[1]);
         return .none;
     };
+    // In an issue p is its priority, in a milestone the other pane.
+    if (k.matches('p', .{}) and s.view != .detail and s.view != .diff and s.view != .milestone) {
+        s.goTo(.patches);
+        return .none;
+    }
     for (custom_view.keys, 0..) |c, n| if (k.matches(c, .{})) {
         const slot: u8 = @intCast(n);
         if (s.views[slot] == null) return s.failed(
@@ -1298,7 +1418,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         custom_view.open(s, slot);
         return .none;
     };
-    if (s.view != .detail) {
+    if (s.view != .detail and s.view != .diff) {
         if (k.matches('/', .{})) {
             s.search_focused = true;
             filter_completion.reset(s);
@@ -1314,6 +1434,7 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
                 .list => .board,
                 .board => .milestones,
                 .milestones => .timeline,
+                .timeline => .patches,
                 else => .list,
             });
             return .none;
@@ -1322,9 +1443,11 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     // The issue tables' keys; not the timeline's edit mode: they sort,
     // filter and create.
     const timeline = s.view == .timeline and !s.timeline.editing;
-    if (s.view == .list or s.view == .board or s.view == .milestone or timeline) {
+    const patches = s.view == .patches;
+    if (s.view == .list or s.view == .board or s.view == .milestone or patches or timeline) {
         const q = s.issueQuery();
         if (k.matches('n', .{})) {
+            if (patches) return .propose_patch;
             s.newIssue(null);
             return .none;
         }
@@ -1345,7 +1468,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
             q.then_reverse = !q.then_reverse;
             return .none;
         }
-        if (k.matches('M', .{})) {
+        // In the patches tab it is merge, as in a patch.
+        if (!patches and k.matches('M', .{})) {
             modal_mod.openMilestones(s);
             return .none;
         }
@@ -1377,8 +1501,10 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
         .board => board_view.key(s, k),
         .milestones => milestones_view.key(s, k),
         .timeline => timeline_view.key(s, k),
+        .patches => patches_view.key(s, k),
         .milestone => milestone_view.key(s, k),
         .detail => detail_view.key(s, k),
+        .diff => diff_view.key(s, k),
     };
 }
 
@@ -1421,11 +1547,13 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
             if (m.button == .wheel_left or m.button == .wheel_right) return .none;
             switch (s.view) {
                 .list => s.list.scrollBy(delta),
+                .patches => s.patches.scrollBy(delta),
                 .board => board_view.wheel(s, found, delta),
                 .milestones => s.milestones.scrollBy(delta),
                 .timeline => {},
                 .milestone => milestone_view.wheel(s, found, delta),
                 .detail => s.detail.scrollBy(delta),
+                .diff => s.diff.scrollBy(delta),
             }
             return .none;
         },
@@ -1442,6 +1570,7 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
                 timeline_view.edit.dragTo(s, found);
                 return .none;
             }
+            if (s.view == .diff and m.type == .drag) diff_view.dragTo(s, found);
             if (s.drag) |*d| {
                 d.moved = true;
                 d.over = if (found) |h| switch (h.target) {
@@ -1542,6 +1671,9 @@ fn handleMouse(s: *State, m: vaxis.Mouse, now_ms: i64) Allocator.Error!Action {
         .tl_header => timeline_view.clickHeader(s, h.x),
         .tl_zoom => |z| timeline_view.setZoom(s, z),
         .tl_command => |c| timeline_view.command(s, c),
+        .diff_row => |r| return diff_view.click(s, r, double),
+        .diff_file => |x| diff_view.clickFile(s, x),
+        .diff_command => |c| return diff_view.command(s, c),
         .star => |c| return .{ .star = c },
         .copy => |c| copy_mod.clicked(s, c),
         .modal, .backdrop => {},
@@ -1578,7 +1710,11 @@ fn contextMenu(s: *State, m: vaxis.Mouse, found: ?ui.Hits.Found) Allocator.Error
 
 pub fn command(s: *State, c: ui.Command) Action {
     switch (c) {
-        .new_issue => if (s.view == .milestones) modal_mod.newMilestone(s) else s.newIssue(null),
+        .new_issue => switch (s.view) {
+            .milestones => modal_mod.newMilestone(s),
+            .patches => return .propose_patch,
+            else => s.newIssue(null),
+        },
         .new_milestone => modal_mod.newMilestone(s),
         .reload => return .reload,
         .help => s.openModal(.{ .help = .{} }),

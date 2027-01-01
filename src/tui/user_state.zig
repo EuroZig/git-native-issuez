@@ -28,6 +28,9 @@ pub const State = struct {
     /// A `Theme` by name, so a choice a newer version adds is `.system`
     /// here (`themeOf`), not a file this version can't read.
     theme: []const u8 = "system",
+    /// Fetch and merge from the remote when the TUI starts. For the user to
+    /// change in the file: nothing in the UI does.
+    pull_on_start: bool = true,
 };
 
 pub const Theme = enum { system, dark, light };
@@ -277,6 +280,7 @@ test "state: written and read back; missing fields default, unknown ones are ski
             .{ .name = "Soon", .key = 6, .sort = "due", .then = "priority", .then_reverse = true },
         } }},
         .theme = "light",
+        .pull_on_start = false,
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try write(s, &out.writer);
@@ -284,6 +288,8 @@ test "state: written and read back; missing fields default, unknown ones are ski
     try testing.expectEqualDeep(State{}, parse(a, ".{}").?);
     const newer = parse(a, ".{ .star = .{ .shown = 3, .later = 1 }, .font = .serif }").?;
     try testing.expectEqualDeep(State{ .star = .{ .shown = 3 } }, newer);
+    try testing.expect(parse(a, ".{ .theme = \"light\" }").?.pull_on_start);
+    try testing.expect(!parse(a, ".{ .pull_on_start = false }").?.pull_on_start);
     try testing.expectEqual(.light, themeOf(parse(a, ".{ .theme = \"light\" }").?));
     try testing.expectEqual(.system, themeOf(parse(a, ".{ .theme = \"solarized\" }").?));
 }

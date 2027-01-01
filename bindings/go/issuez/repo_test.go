@@ -412,7 +412,7 @@ func TestRepo_ResolveOne(t *testing.T) {
 }
 
 func TestIsRef(t *testing.T) {
-	for _, ref := range []string{"refs/issues/x", "refs/milestones/x", "refs/attachments/x", "refs/issuez-purged/x"} {
+	for _, ref := range []string{"refs/issues/x", "refs/milestones/x", "refs/attachments/x", "refs/issuez-purged/x", "refs/patches/x"} {
 		if !issuez.IsRef(ref) {
 			t.Errorf("IsRef(%q) = false", ref)
 		}
@@ -426,7 +426,7 @@ func TestIsRef(t *testing.T) {
 
 func TestRefPrefixes(t *testing.T) {
 	got := issuez.RefPrefixes()
-	want := []string{"refs/issues/", "refs/milestones/", "refs/attachments/", "refs/issuez-purged/"}
+	want := []string{"refs/issues/", "refs/milestones/", "refs/attachments/", "refs/issuez-purged/", "refs/patches/"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("RefPrefixes() = %q", got)
 	}

@@ -30,6 +30,7 @@ repo_path: []u8,
 /// `OpenOptions.git`, owned.
 git_exe: []u8,
 format: ObjectFormat,
+version: std.SemanticVersion = min_git_version,
 timeouts: Timeouts,
 cat_file: ?*CatFile,
 /// One per object type, started on first use.
@@ -191,6 +192,7 @@ pub fn open(io: Io, gpa: Allocator, options: OpenOptions) Error!GitProcess {
     }
     const version = parseGitVersion(both[0].stdout) orelse return error.GitFailed;
     if (version.order(min_git_version) == .lt) return error.GitTooOld;
+    gp.version = version;
 
     const rp = both[1];
     if (!rp.ok()) return error.NotARepository;
@@ -362,7 +364,7 @@ pub fn beginSyncPreview(
     for ([_][]const u8{
         "refs/issues/",        "refs/milestones/",  "refs/attachments/",
         "refs/issuez-mirror/", "refs/issuez-sync/", "refs/issuez-purged/",
-        "refs/issuez-sent/",
+        "refs/issuez-sent/",   "refs/patches/",
     }) |prefix| try copyPreviewRefs(gp, &stage.git, arena, prefix);
     return stage;
 }
@@ -433,13 +435,45 @@ pub fn readObject(gp: *GitProcess, arena: Allocator, oid: Oid) Error!?contract.O
         gp.cat_file = null;
         return err;
     };
-    // An object never changes: commits and trees (an issue's history, read
-    // again by each step of a command) are kept, blobs aren't (attachments).
-    if (cache) |c| if (found) |o| if (o.kind == .commit or o.kind == .tree) {
-        const a = c.objects_arena.allocator();
-        try c.objects.put(a, oid.bytes, .{ .kind = o.kind, .data = try a.dupe(u8, o.data) });
-    };
+    if (cache) |c| try c.keep(oid, found);
     return found;
+}
+
+/// `readObject` for each of `oids`, asking for many before reading the
+/// first answer: waiting for git once per object costs more than git's
+/// work, several times as much on a virtual machine.
+pub fn readObjects(gp: *GitProcess, arena: Allocator, oids: []const Oid) Error![]?contract.Object {
+    const out = try arena.alloc(?contract.Object, oids.len);
+    const cache = try gp.readCache();
+    var asking: std.ArrayList(usize) = .empty;
+    for (oids, out, 0..) |oid, *o, i| {
+        assert(oid.object_format == gp.format);
+        if (cache) |c| if (c.objects.get(oid.bytes)) |kept| {
+            o.* = .{ .kind = kept.kind, .data = try arena.dupe(u8, kept.data) };
+            continue;
+        };
+        try asking.append(arena, i);
+    }
+    if (asking.items.len == 0) return out;
+    const cf = try gp.catFile();
+    // Answers may be left unread: the next read starts a new session.
+    errdefer {
+        cf.deinit(gp.io, gp.gpa);
+        gp.cat_file = null;
+    }
+    cf.reader.cancel = gp.cancel;
+    var rest = asking.items;
+    while (rest.len > 0) {
+        const now = rest[0..@min(rest.len, CatFile.max_unanswered)];
+        rest = rest[now.len..];
+        for (now) |i| try cf.ask(oids[i]);
+        try cf.send();
+        for (now) |i| {
+            out[i] = try cf.answer(arena, oids[i], gp.deadline(gp.timeouts.request));
+            if (cache) |c| try c.keep(oids[i], out[i]);
+        }
+    }
+    return out;
 }
 
 /// git writes the object, so its permissions, fsync and checks apply. The
@@ -576,6 +610,15 @@ const ReadCache = struct {
     refs: ?[]const contract.RefEntry = null,
     /// `identity`'s, with the time it was read at (in `config_arena`).
     identity: ?contract.Identity = null,
+
+    /// An object never changes: commits and trees (an issue's history, read
+    /// again by each step of a command) are kept, blobs aren't (attachments).
+    fn keep(c: *ReadCache, oid: Oid, found: ?contract.Object) Allocator.Error!void {
+        const o = found orelse return;
+        if (o.kind != .commit and o.kind != .tree) return;
+        const a = c.objects_arena.allocator();
+        try c.objects.put(a, oid.bytes, .{ .kind = o.kind, .data = try a.dupe(u8, o.data) });
+    }
 };
 
 /// A number that changes whenever this backend changed the refs or the
@@ -583,22 +626,6 @@ const ReadCache = struct {
 /// while it doesn't. Never null (the optional is the API's).
 pub fn readGeneration(gp: *const GitProcess) ?u64 {
     return gp.generation;
-}
-
-/// Deprecated: unused since 0.10.2, `Repo.Listing` keeps `loadAll`'s
-/// issues; kept for 0.10's API, to go in 0.11.
-pub const Memo = struct { generation: u64, key: usize, ptr: *const anyopaque, len: usize };
-
-/// Deprecated, see `Memo`: always null.
-pub fn memoGet(gp: *const GitProcess) ?Memo {
-    _ = gp;
-    return null;
-}
-
-/// Deprecated, see `Memo`: keeps nothing.
-pub fn memoPut(gp: *GitProcess, m: Memo) Error!void {
-    _ = gp;
-    _ = m;
 }
 
 fn readCache(gp: *GitProcess) Error!?*ReadCache {
@@ -769,6 +796,239 @@ pub fn mergeBases(gp: *GitProcess, arena: Allocator, a: Oid, b: Oid) Error![]Oid
     return bases.toOwnedSlice(arena);
 }
 
+// ─── The code, for patches ─────────────────────────────────────────────
+
+/// The first with `git merge-tree --write-tree --merge-base`.
+pub const min_merge_git_version: std.SemanticVersion = .{ .major = 2, .minor = 40, .patch = 0 };
+
+/// A longer file counts as binary: nobody reviews its lines.
+const big_file = "core.bigFileThreshold=8m";
+
+pub fn revList(gp: *GitProcess, arena: Allocator, base: ?Oid, head: Oid, max: u32) Error![]Oid {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git",
+        "rev-list",
+        "--topo-order",
+        "--reverse",
+        try std.fmt.allocPrint(arena, "--max-count={d}", .{max}),
+        try head.hexAlloc(arena),
+    });
+    if (base) |b| try argv.append(arena, try std.fmt.allocPrint(arena, "^{f}", .{b}));
+    const result = try gp.runOk(arena, argv.items, null);
+    var out: std.ArrayList(Oid) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, result, '\n');
+    while (lines.next()) |line|
+        try out.append(arena, Oid.parseHex(gp.format, line) catch return error.GitFailed);
+    return out.items;
+}
+
+/// Hunks that are too long to read (64 MiB of them) are left out, and
+/// `too_long` says so.
+pub fn diffCommits(
+    gp: *GitProcess,
+    arena: Allocator,
+    old: ?Oid,
+    new: Oid,
+    options: contract.diff.Options,
+) Error!contract.diff.Diff {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git",                           "-c",
+        big_file,                        "-c",
+        // Without it an empty context line may have no sign.
+        "diff.suppressBlankEmpty=false", "diff-tree",
+        "-r",                            "-M",
+        "-z",                            "--raw",
+        "--numstat",                     "--no-abbrev",
+        "--no-color",                    "--no-ext-diff",
+        "--no-textconv",                 "--submodule=short",
+        "--diff-algorithm=histogram",
+    });
+    if (options.hunks) try argv.appendSlice(arena, &.{
+        "-p", try std.fmt.allocPrint(arena, "-U{d}", .{options.context}),
+    });
+    const from = old orelse object.emptyTree(gp.format);
+    try argv.appendSlice(arena, &.{ try from.hexAlloc(arena), try new.hexAlloc(arena), "--" });
+    for (options.paths) |path|
+        try argv.append(arena, try std.fmt.allocPrint(arena, ":(top,literal){s}", .{path}));
+    const result = gp.runOk(arena, argv.items, null) catch |e| {
+        if (e != error.OutputTooLong or !options.hunks) return e;
+        var less = options;
+        less.hunks = false;
+        var out = try gp.diffCommits(arena, old, new, less);
+        out.too_long = true;
+        return out;
+    };
+    return contract.diff.parse(arena, gp.format, result) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidDiff => error.GitFailed,
+    };
+}
+
+pub fn rangeDiff(
+    gp: *GitProcess,
+    arena: Allocator,
+    old: contract.diff.Range,
+    new: contract.diff.Range,
+) Error!contract.diff.RangeDiff {
+    const result = try gp.runOk(arena, &.{
+        "git",
+        "-c",
+        big_file,
+        "-c",
+        try std.fmt.allocPrint(arena, "core.abbrev={d}", .{gp.format.hexLen()}),
+        "range-diff",
+        "--no-color",
+        "--no-ext-diff",
+        try std.fmt.allocPrint(arena, "{f}..{f}", .{ old.base, old.head }),
+        try std.fmt.allocPrint(arena, "{f}..{f}", .{ new.base, new.head }),
+    }, null);
+    return contract.diff.parseRangeDiff(arena, gp.format, result) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidDiff => error.GitFailed,
+    };
+}
+
+pub fn mergeCommits(
+    gp: *GitProcess,
+    arena: Allocator,
+    merge: contract.Merge,
+) (Error || error{MergeUnsupported})!contract.MergeResult {
+    if (gp.version.order(min_merge_git_version) == .lt) return error.MergeUnsupported;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "git", "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
+    });
+    if (merge.base) |b|
+        try argv.append(arena, try std.fmt.allocPrint(arena, "--merge-base={f}", .{b}));
+    try argv.appendSlice(arena, &.{
+        try merge.ours.hexAlloc(arena), try merge.theirs.hexAlloc(arena),
+    });
+    const result = try gp.run(arena, argv.items, null);
+    const clean = result.ok();
+    if (!clean and result.exitCode() != 1) {
+        gp.keepStderr(result.stderr);
+        return error.GitFailed;
+    }
+    var parts = std.mem.splitScalar(u8, result.stdout, 0);
+    const tree = Oid.parseHex(gp.format, parts.first()) catch return error.GitFailed;
+    if (clean) return .{ .tree = tree };
+    var paths: std.ArrayList([]const u8) = .empty;
+    while (parts.next()) |path| {
+        if (path.len == 0) break;
+        try paths.append(arena, path);
+    }
+    return .{ .conflicts = paths.items };
+}
+
+pub fn commitOf(gp: *GitProcess, arena: Allocator, name: []const u8) Error!?Oid {
+    if (name.len == 0 or std.mem.findAny(u8, name, "\x00\r\n") != null) return null;
+    const spec = try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{name});
+    const result = try gp.run(
+        arena,
+        &.{ "git", "rev-parse", "-q", "--verify", "--end-of-options", spec },
+        null,
+    );
+    if (!result.ok()) return null;
+    return Oid.parseHex(gp.format, std.mem.trimEnd(u8, result.stdout, "\n")) catch
+        error.GitFailed;
+}
+
+pub fn symbolicRef(gp: *GitProcess, arena: Allocator, ref: []const u8) Error!?[]const u8 {
+    const result = try gp.run(arena, &.{ "git", "symbolic-ref", "-q", ref }, null);
+    if (!result.ok()) return null;
+    const target = std.mem.trimEnd(u8, result.stdout, "\n");
+    return if (target.len == 0) null else target;
+}
+
+/// Checked out in a work tree, `git merge --ff-only` moves it there, which
+/// keeps uncommitted changes and refuses when they are in the way. No
+/// hooks run.
+pub fn fastForward(
+    gp: *GitProcess,
+    arena: Allocator,
+    branch_ref: []const u8,
+    to: Oid,
+) Error!contract.FastForward {
+    const old = (try gp.resolveRef(branch_ref)) orelse return .absent;
+    if (try gp.isAncestor(to, old)) return .current;
+    if (!try gp.isAncestor(old, to)) return .diverged;
+    const list = try gp.runOk(arena, &.{ "git", "worktree", "list", "--porcelain" }, null);
+    const dir = worktreeOf(list, branch_ref) orelse {
+        gp.updateRefs(&.{.{
+            .name = branch_ref,
+            .op = .{ .update = .{ .new = to, .old = old } },
+        }}) catch |e| switch (e) {
+            error.RefConflict => return .diverged,
+            else => |x| return x,
+        };
+        return .moved;
+    };
+    // Another work tree than ours isn't found with these set.
+    for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE" }) |v| {
+        if (gp.env.get(v) != null and (gp.work_tree == null or
+            !std.mem.eql(u8, gp.work_tree.?, dir))) return .in_use;
+    }
+    defer gp.dropRefs();
+    const hex = to.hex();
+    const result = try gp.run(arena, &.{
+        "git",   "-C",        dir,              "-c",      "core.hooksPath=/dev/null",
+        "merge", "--ff-only", "--no-autostash", "--quiet", hex.slice(),
+    }, null);
+    return if (result.ok()) .moved else .in_use;
+}
+
+pub fn checkout(gp: *GitProcess, arena: Allocator, what: contract.Checkout) Error!void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ "git", "switch", "-q", "--no-guess" });
+    switch (what) {
+        .branch => |name| try argv.appendSlice(arena, &.{ "--", name }),
+        .create => |c| try argv.appendSlice(arena, &.{ "-c", c.name, try c.at.hexAlloc(arena) }),
+        .detached => |oid| try argv.appendSlice(arena, &.{ "--detach", try oid.hexAlloc(arena) }),
+    }
+    defer gp.dropRefs();
+    _ = try gp.runOk(arena, argv.items, null);
+}
+
+pub fn deleteBranch(
+    gp: *GitProcess,
+    arena: Allocator,
+    branch_ref: []const u8,
+    at: Oid,
+) Error!contract.DeleteBranch {
+    const prefix = "refs/heads/";
+    assert(std.mem.startsWith(u8, branch_ref, prefix));
+    const tip = (try gp.resolveRef(branch_ref)) orelse return .absent;
+    if (!tip.eql(at)) return .moved;
+    defer gp.dropRefs();
+    // Refuses a branch some work tree has, one being rebased too.
+    const name = branch_ref[prefix.len..];
+    const result = try gp.run(arena, &.{ "git", "branch", "-q", "-D", "--", name }, null);
+    return if (result.ok()) .deleted else .in_use;
+}
+
+/// The work tree `ref` is checked out in, from `git worktree list
+/// --porcelain`.
+fn worktreeOf(list: []const u8, ref: []const u8) ?[]const u8 {
+    var dir: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "worktree ")) dir = line["worktree ".len..];
+        if (!std.mem.startsWith(u8, line, "branch ")) continue;
+        if (std.mem.eql(u8, line["branch ".len..], ref)) return dir;
+    }
+    return null;
+}
+
+test worktreeOf {
+    const list = "worktree /a b\nHEAD 1\nbranch refs/heads/main\n\n" ++
+        "worktree /c\nHEAD 2\ndetached\n\nworktree /d\nHEAD 3\nbranch refs/heads/x\n\n";
+    try std.testing.expectEqualStrings("/a b", worktreeOf(list, "refs/heads/main").?);
+    try std.testing.expectEqualStrings("/d", worktreeOf(list, "refs/heads/x").?);
+    try std.testing.expect(worktreeOf(list, "refs/heads/ma") == null);
+}
+
 /// `key` as `git config --list` prints it: section and name lowercase,
 /// a subsection as it is.
 fn listedKey(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
@@ -852,12 +1112,19 @@ pub fn configUnsetValue(gp: *GitProcess, key: []const u8, value: []const u8) Err
 
 pub const ConfigEntry = contract.ConfigEntry;
 
+/// Relative, and not out of the work tree by its name.
+fn isInside(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |p| if (p.len == 0 or std.mem.eql(u8, p, "..")) return false;
+    return true;
+}
+
 /// A file of the repository's own (`.gitissuez`): the work tree's when
 /// there is one (null when it isn't there: deleted means gone, not
 /// HEAD's), else the blob at `HEAD` (bare clones). StoreFailed when the
 /// work tree's can't be read.
 pub fn repoFile(gp: *GitProcess, arena: Allocator, path: []const u8) Error!?[]const u8 {
-    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    assert(isInside(path));
     if (gp.work_tree) |dir| {
         const full = try std.fs.path.join(arena, &.{ dir, path });
         return Io.Dir.cwd().readFileAlloc(gp.io, full, arena, .limited(1 << 20)) catch |e|
@@ -883,7 +1150,7 @@ pub fn writeRepoFile(
     path: []const u8,
     data: []const u8,
 ) Error!bool {
-    assert(path.len > 0 and path[0] != '/' and std.mem.find(u8, path, "..") == null);
+    assert(isInside(path));
     const dir = gp.work_tree orelse return false;
     const full = try std.fs.path.join(arena, &.{ dir, path });
     var file = Io.Dir.cwd().createFileAtomic(gp.io, full, .{ .replace = true }) catch
@@ -971,10 +1238,17 @@ pub fn push(
     assert(refspecs.len > 0);
     defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
+    var code: std.ArrayList(CodePush) = .empty;
+    for (refspecs) |s| {
+        const src, const dst = std.mem.cutScalar(u8, std.mem.trimStart(u8, s, "+"), ':') orelse
+            continue;
+        if (src.len > 0) try code.append(arena, .{ .src = src, .dst = dst });
+    }
+    try gp.pushCodeObjects(arena, remote, code.items, .what_is_here);
     // Hooks run like for any push, so the user's pre-push policies apply.
     // git-lfs's would refuse derived refs whose history points at objects
     // nobody has, e.g. one removed before its first push. Sync uploads
-    // what is needed itself, before the refs.
+    // what is needed itself, before the refs, and so does the code above.
     try gp.env.put("GIT_LFS_SKIP_PUSH", "1");
     defer _ = gp.env.swapRemove("GIT_LFS_SKIP_PUSH");
     try argv.appendSlice(arena, &.{ "git", "push", "--porcelain", "--recurse-submodules=no" });
@@ -1006,6 +1280,9 @@ pub fn pushLeased(
     assert(updates.len > 0);
     defer gp.dropRefs();
     var argv: std.ArrayList([]const u8) = .empty;
+    var code: std.ArrayList(CodePush) = .empty;
+    for (updates) |u| if (u.src) |src| try code.append(arena, .{ .src = src, .dst = u.dst });
+    try gp.pushCodeObjects(arena, remote, code.items, .all);
     try gp.env.put("GIT_LFS_SKIP_PUSH", "1");
     defer _ = gp.env.swapRemove("GIT_LFS_SKIP_PUSH");
     try argv.appendSlice(arena, &.{
@@ -1026,6 +1303,45 @@ pub fn pushLeased(
         try std.fmt.allocPrint(arena, ":{s}", .{u.dst}));
     const result = try gp.runWithin(arena, argv.items, null, gp.timeouts.network);
     return gp.pushResult(arena, result);
+}
+
+const CodePush = struct { src: []const u8, dst: []const u8 };
+
+/// Uploads what git-lfs keeps of the code `pushed` brings (branches and
+/// the commits of patches), as its pre-push hook does for a `git push`.
+/// Where git-lfs isn't set up, no commit made here points at anything.
+/// `what_is_here`: a revision someone else pushed without its objects
+/// doesn't stop a sync; a branch without them is refused.
+fn pushCodeObjects(
+    gp: *GitProcess,
+    arena: Allocator,
+    remote: []const u8,
+    pushed: []const CodePush,
+    which: enum { all, what_is_here },
+) (Error || error{PushFailed})!void {
+    var lines: std.Io.Writer.Allocating = .init(arena);
+    for (pushed) |p| {
+        const is_code = std.mem.startsWith(u8, p.dst, "refs/heads/") or
+            std.mem.startsWith(u8, p.dst, "refs/patches/");
+        if (!is_code) continue;
+        const oid = Oid.parseHex(gp.format, p.src) catch (try gp.commitOf(arena, p.src)) orelse
+            continue;
+        // As git writes them for the hook; what the remote has is asked
+        // from the remote-tracking refs, not from the last column.
+        const zero: [Oid.max_hex_len]u8 = @splat('0');
+        lines.writer.print("{s} {f} {s} {s}\n", .{
+            p.src, oid, p.dst, zero[0..oid.hex().slice().len],
+        }) catch return error.OutOfMemory;
+    }
+    if (lines.written().len == 0) return;
+    if (try gp.configGet(arena, "filter.lfs.clean") == null) return;
+    if (!try gp.lfsAvailable(arena)) return;
+    const r = try gp.runWithin(arena, if (which == .what_is_here) &.{
+        "git", "-c", "lfs.allowincompletepush=true", "lfs", "pre-push", remote,
+    } else &.{ "git", "lfs", "pre-push", remote }, lines.written(), gp.timeouts.transfer);
+    if (r.ok()) return;
+    gp.keepStderr(r.stderr);
+    return error.PushFailed;
 }
 
 fn pushResult(
@@ -1738,15 +2054,22 @@ fn catFile(gp: *GitProcess) Error!*CatFile {
     return cf;
 }
 
-/// One request at a time, each response read in full before the next.
-/// Without `--buffer` git flushes after every object, so this can't
-/// deadlock. cat-file reports problems in-band, stderr is dropped.
+/// At most `max_unanswered` requests at a time, their responses read in
+/// full before the next. Without `--buffer` git flushes after every object,
+/// so this can't deadlock. cat-file reports problems in-band, stderr is
+/// dropped.
 const CatFile = struct {
+    /// As many as fit the smallest pipe there is, a page: git may stop
+    /// reading requests while its answers wait for us, and then writing
+    /// one more would wait for git.
+    const max_unanswered = request_bytes / (2 * Oid.max_byte_len + 1);
+    const request_bytes = 4096;
+
     child: std.process.Child,
     format: ObjectFormat,
     writer: Io.File.Writer,
     reader: PipeReader,
-    write_buf: [256]u8,
+    write_buf: [request_bytes]u8,
     read_buf: [64 * 1024]u8,
 
     fn start(gp: *GitProcess) Error!*CatFile {
@@ -1776,11 +2099,22 @@ const CatFile = struct {
     }
 
     fn read(cf: *CatFile, arena: Allocator, oid: Oid, by: Io.Timeout) Error!?contract.Object {
-        cf.reader.by = by;
-        const w = &cf.writer.interface;
-        w.print("{f}\n", .{oid}) catch return error.GitFailed;
-        w.flush() catch return error.GitFailed;
+        try cf.ask(oid);
+        try cf.send();
+        return cf.answer(arena, oid, by);
+    }
 
+    /// Sent with `send`; `answer` in the same order.
+    fn ask(cf: *CatFile, oid: Oid) Error!void {
+        cf.writer.interface.print("{f}\n", .{oid}) catch return error.GitFailed;
+    }
+
+    fn send(cf: *CatFile) Error!void {
+        cf.writer.interface.flush() catch return error.GitFailed;
+    }
+
+    fn answer(cf: *CatFile, arena: Allocator, oid: Oid, by: Io.Timeout) Error!?contract.Object {
+        cf.reader.by = by;
         const r = &cf.reader.interface;
         const line_raw = r.takeDelimiterInclusive('\n') catch return cf.reader.failure();
         const line = line_raw[0 .. line_raw.len - 1];

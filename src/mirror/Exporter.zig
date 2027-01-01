@@ -1681,6 +1681,24 @@ fn codepoints(t: []const u8) usize {
     return n;
 }
 
+/// Whether the copy of text `here` on `forge` is, or may be, one cut for
+/// its limit: an edit of it there isn't one of the whole. By the note, and
+/// by the length here (the note may have been edited away), with room for
+/// the header and longer links.
+pub fn maybeCut(
+    forge: ic.Forge,
+    here: []const u8,
+    there: []const u8,
+    what: enum { body, comment },
+) bool {
+    if (forge != .github) return false;
+    if (std.mem.find(u8, there, cut_note) != null) return true;
+    return switch (what) {
+        .body => codepoints(here) > github_body_chars - 4096,
+        .comment => here.len > github_comment_bytes - 4096,
+    };
+}
+
 /// The byte where code point `k` starts (or the end).
 fn byteOf(t: []const u8, k: usize) usize {
     var n: usize = 0;

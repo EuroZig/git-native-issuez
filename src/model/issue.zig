@@ -24,6 +24,8 @@ const rank_fmt = @import("../format/rank.zig");
 const uuid_fmt = @import("../format/uuid.zig");
 const attachment_fmt = @import("../format/attachment.zig");
 const core_fmt = @import("../format/core.zig");
+const review_fmt = @import("../format/review.zig");
+const patch_model = @import("patch.zig");
 const Oid = object.Oid;
 const Signature = object.Signature;
 
@@ -123,6 +125,12 @@ pub const Comment = struct {
     /// `X-Purged: true`: a purge took its text, attachments and origin
     /// (format.md §10). Its fields stay.
     purged: bool = false,
+    /// `X-Reply-To`: the comment it answers (`patch.threads`).
+    reply_to: ?Oid = null,
+    /// The thread it starts is settled (`X-Event: thread-resolve`).
+    resolved: bool = false,
+    /// The lines of a patch it is about (`X-Review-Path`, ...).
+    anchor: ?patch_model.Anchor = null,
     /// What this commit changed in the resolved fields, compared with its
     /// parent; for a merge, with what its parents merge to, so only what
     /// the merge itself resolved.
@@ -285,6 +293,9 @@ pub const Issue = struct {
     /// or it is of a kind the forges don't take as an issue (`X-Kind`, a
     /// patch: format.md §3).
     has_local_only: bool = false,
+    /// `X-Kind`: an issue, or a patch, which has a `patch` too.
+    kind: review_fmt.Kind = .issue,
+    patch: ?patch_model.Patch = null,
     id: []const u8,
     tip: Oid,
     root: Oid,
@@ -492,7 +503,9 @@ const AttachmentCell = struct {
     }
 };
 
-pub const set_keys = [_][]const u8{ "Labels", "X-Blocked-By", "X-Assignees", "X-Refs" };
+pub const set_keys = [_][]const u8{
+    "Labels", "X-Blocked-By", "X-Assignees", "X-Refs", "X-Closes", "X-Reviewers",
+};
 
 fn setKey(key: []const u8) ?[]const u8 {
     for (set_keys) |k| if (std.ascii.eqlIgnoreCase(k, key)) return k;
@@ -505,10 +518,12 @@ const Node = struct {
     block: trailers.Block,
 };
 
+const NodeIndex = std.AutoHashMapUnmanaged([object.Oid.max_byte_len]u8, u32);
+
 /// Every commit folded in topological order: the state after each.
 const Folded = struct {
     nodes: []Node,
-    index: std.AutoHashMapUnmanaged([object.Oid.max_byte_len]u8, u32),
+    index: NodeIndex,
     events: []const ?Event,
     event_problems: std.ArrayList(EventProblem),
     attachment_problems: std.ArrayList(AttachmentProblem),
@@ -642,6 +657,8 @@ fn shownValue(key: []const u8, value: []const u8) []const u8 {
     )) return core_fmt.State.parse(if (value.len > 0) value else "open").text();
     if (std.mem.eql(u8, key, "X-Deleted") or std.mem.eql(u8, key, "X-Locked"))
         return if (fields_fmt.parseBool(value) orelse false) "true" else "false";
+    if (std.mem.eql(u8, key, "X-Draft") or std.mem.startsWith(u8, key, "comment-resolved "))
+        return if (std.mem.eql(u8, value, "true")) "true" else "false";
     return value;
 }
 
@@ -736,11 +753,9 @@ pub fn materialize(
 ) Error!Issue {
     const f = try fold(arena, commits);
     const nodes = f.nodes;
-    const index = &f.index;
-    const tip_index = index.get(tip.bytes) orelse return error.MissingParent;
+    const tip_index = f.index.get(tip.bytes) orelse return error.MissingParent;
     const events = f.events;
     const states = f.states;
-    const merged_parents = f.merged_parents;
     const attachment_problems = f.attachment_problems;
     const event_problems = f.event_problems;
 
@@ -779,11 +794,12 @@ pub fn materialize(
         const c = final.scalars.get(k).?;
         // An issue on two forges has a Provider-ID of each: that is no
         // conflict (`provider_ids` has them all).
-        if (c.lost) |lost| if (!std.mem.eql(u8, k, provider_id_key)) try conflicts.append(arena, .{
-            .target = conflictTarget(k, root_node.input.oid.object_format),
-            .value = c.value,
-            .lost = lost,
-        });
+        if (c.lost) |lost| if (!std.mem.eql(u8, k, provider_id_key) and !isPatchKey(k))
+            try conflicts.append(arena, .{
+                .target = conflictTarget(k, root_node.input.oid.object_format),
+                .value = c.value,
+                .lost = lost,
+            });
         if (isInternalKey(k)) continue;
         if (std.mem.eql(u8, k, "State") or std.mem.eql(u8, k, "Format-Version")) continue;
         if (std.mem.eql(u8, k, "Assignee")) continue;
@@ -846,7 +862,7 @@ pub fn materialize(
         .created = root_node.input.author.time,
         .updated = nodes[tip_index].input.author.time,
         .updated_tz_offset_minutes = nodes[tip_index].input.author.tz_offset_minutes,
-        .comments = try comments(arena, nodes, walk, events, final, states, merged_parents, &steps),
+        .comments = try comments(arena, f, walk, final, &steps),
         .steps = steps.items,
         .reactions = try reactionsOf(arena, nodes, final, root_node.input.oid.object_format),
         .created_changes = try diffStates(arena, null, states[r]),
@@ -858,9 +874,20 @@ pub fn materialize(
         .commit_count = nodes.len,
     };
     issue.setExtensions(ext);
-    if (issue.field("X-Kind")) |kind| {
-        if (!std.ascii.eqlIgnoreCase(kind, "issue")) issue.has_local_only = true;
+    issue.kind = .parse(issue.field("X-Kind"));
+    if (issue.kind != .issue) issue.has_local_only = true;
+    if (issue.kind == .patch) {
+        var invalid: std.ArrayList(Field) = .empty;
+        try invalid.appendSlice(arena, issue.invalid_fields);
+        // A patch is no sub-issue (format.md §12).
+        if (issue.parent) |p| {
+            try invalid.append(arena, .{ .key = "X-Parent", .value = p });
+            issue.parent = null;
+        }
+        issue.patch = try patchOf(arena, f, walk, r, final, &invalid);
+        issue.invalid_fields = invalid.items;
     }
+    issue.invalid_fields = try withComments(arena, issue.invalid_fields, nodes, walk, &issue);
     issue.provider_ids = try providerIds(arena, root_node.block, issue.comments);
     issue.origin_provider_id = trailers.lastValue(root_node.block, provider_id_key);
     issue.priority = core_fmt.Priority.parse(issue.field("Priority") orelse "");
@@ -1077,9 +1104,11 @@ const Ctx = struct {
 /// comments, export records). As issue fields they would show whichever
 /// came last. `Provider-ID` names the issue and stays a field.
 pub const per_commit_keys = [_][]const u8{
-    "Provider-Comment-ID", "Exported-Commit",  "X-Message",  "X-Original-Author", "X-Original-Id",
-    "X-Purged",            "X-Rewritten-From", "X-Reaction", author_id_key,       "X-Sent-Commit",
-    local_only_key,
+    "Provider-Comment-ID", "Exported-Commit", "X-Message",         "X-Original-Author",
+    "X-Original-Id",       "X-Purged",        "X-Rewritten-From",  "X-Reaction",
+    author_id_key,         "X-Sent-Commit",   local_only_key,      "X-Reply-To",
+    "X-Revision-Base",     "X-Review",        "X-Review-Revision", "X-Review-Path",
+    "X-Review-Side",       "X-Review-Lines",  "X-Review-Anchor",
 };
 
 pub const local_only_key = "X-Local-Only";
@@ -1212,6 +1241,204 @@ fn applyTrailers(
             continue;
         gop.value_ptr.* = try .set(arena, t.value, setter);
     }
+    try applyPatch(arena, s, n, setter);
+}
+
+/// What a patch keeps per revision and per reviewer, under keys of its own
+/// (format.md §12): the base a revision was recorded with last, and the
+/// commit of a reviewer's latest verdict.
+fn applyPatch(arena: Allocator, s: *FoldState, n: Node, setter: u32) Allocator.Error!void {
+    const format = n.input.oid.object_format;
+    if (n.parents.len > 1) return;
+    if (trailers.lastValue(n.block, "X-Revision")) |v| if (Oid.parseHex(format, v)) |_| {
+        const base = trailers.lastValue(n.block, "X-Revision-Base") orelse "";
+        const key = try std.mem.concat(arena, u8, &.{ revision_key, v });
+        try s.scalars.put(arena, key, try .set(arena, base, setter));
+    } else |_| {};
+    const review = reviewIn(n) orelse return;
+    // Talking on takes no verdict back.
+    if (review.verdict == .comment) return;
+    const email = try std.ascii.allocLowerString(arena, n.input.author.email);
+    const key = try std.mem.concat(arena, u8, &.{ verdict_key, email });
+    try s.scalars.put(arena, key, try .set(arena, try n.input.oid.hexAlloc(arena), setter));
+}
+
+const revision_key = "revision ";
+const verdict_key = "verdict ";
+
+fn isPatchKey(k: []const u8) bool {
+    return std.mem.startsWith(u8, k, revision_key) or std.mem.startsWith(u8, k, verdict_key);
+}
+
+/// Null unless the commit is a comment's with a valid verdict on a
+/// revision.
+fn reviewIn(n: Node) ?patch_model.Review {
+    if (n.parents.len != 1 or trailers.lastValue(n.block, "X-Event") != null) return null;
+    const verdict = trailers.lastValue(n.block, "X-Review") orelse return null;
+    const revision = trailers.lastValue(n.block, "X-Review-Revision") orelse return null;
+    return .{
+        .commit = n.input.oid,
+        .author = n.input.author,
+        .verdict = review_fmt.Verdict.parse(verdict) orelse return null,
+        .revision = Oid.parseHex(n.input.oid.object_format, revision) catch return null,
+    };
+}
+
+fn patchOf(
+    arena: Allocator,
+    f: *const Folded,
+    walk: []const u32,
+    root: u32,
+    final: FoldState,
+    invalid: *std.ArrayList(Field),
+) Allocator.Error!patch_model.Patch {
+    const nodes = f.nodes;
+    const format = nodes[root].input.oid.object_format;
+    var p: patch_model.Patch = .{ .author = nodes[root].input.author };
+    inline for (.{ .{ "X-Base", "base" }, .{ "X-Head", "head" } }) |d| {
+        if (nonEmpty(final.scalars.get(d[0]))) |v| {
+            if (fields_fmt.isRefName(v)) @field(p, d[1]) = v else {
+                try invalid.append(arena, .{ .key = d[0], .value = v });
+            }
+        }
+    }
+    if (nonEmpty(final.scalars.get("X-Draft"))) |v| {
+        if (fields_fmt.parseBool(v)) |b| p.draft = b else {
+            try invalid.append(arena, .{ .key = "X-Draft", .value = v });
+        }
+    }
+    if (nonEmpty(final.scalars.get("X-Merged-Revision"))) |v| {
+        if (Oid.parseHex(format, v)) |oid| p.merged_revision = oid else |_| {
+            try invalid.append(arena, .{ .key = "X-Merged-Revision", .value = v });
+        }
+    }
+
+    var revisions: std.ArrayList(patch_model.Revision) = .empty;
+    var seen: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize) = .empty;
+    var reviews: std.ArrayList(patch_model.Review) = .empty;
+    for (0..walk.len + 1) |i| {
+        const n = nodes[if (i == 0) root else walk[i - 1]];
+        if (reviewIn(n)) |r| try reviews.append(arena, r);
+        if (n.parents.len > 1) continue;
+        const v = trailers.lastValue(n.block, "X-Revision") orelse continue;
+        const head = Oid.parseHex(format, v) catch continue;
+        const gop = try seen.getOrPut(arena, head.bytes);
+        if (gop.found_existing) continue;
+        gop.value_ptr.* = revisions.items.len;
+        const base = final.scalars.get(try std.mem.concat(arena, u8, &.{ revision_key, v }));
+        const base_text = nonEmpty(base) orelse "";
+        const base_oid: ?Oid = Oid.parseHex(format, base_text) catch null;
+        if (base_oid == null) try invalid.append(
+            arena,
+            .{ .key = "X-Revision-Base", .value = base_text },
+        );
+        try revisions.append(arena, .{
+            .head = head,
+            .base = base_oid,
+            .recorded_in = n.input.oid,
+            .author = n.input.author,
+        });
+    }
+    p.revisions = revisions.items;
+    p.reviews = reviews.items;
+    if (revisions.items.len > 0) p.current = revisions.items.len - 1;
+    if (nonEmpty(final.scalars.get("X-Revision"))) |v| {
+        if (Oid.parseHex(format, v)) |head| {
+            if (seen.get(head.bytes)) |at| p.current = at;
+        } else |_| try invalid.append(arena, .{ .key = "X-Revision", .value = v });
+    }
+
+    var standing: std.ArrayList(patch_model.Review) = .empty;
+    for (final.scalars.keys(), final.scalars.values()) |k, c| {
+        if (!std.mem.startsWith(u8, k, verdict_key)) continue;
+        const commit = Oid.parseHex(format, c.value) catch unreachable;
+        try standing.append(arena, reviewIn(nodes[f.index.get(commit.bytes).?]).?);
+    }
+    stableSort(patch_model.Review, standing.items, {}, struct {
+        fn lt(_: void, a: patch_model.Review, b: patch_model.Review) bool {
+            return std.ascii.orderIgnoreCase(a.author.email, b.author.email) == .lt;
+        }
+    }.lt);
+    p.standing = standing.items;
+
+    var closes: std.ArrayList([]const u8) = .empty;
+    for (try setMembers(arena, final, "X-Closes")) |v| {
+        if (uuid_fmt.isCanonical(v)) try closes.append(arena, v) else {
+            try invalid.append(arena, .{ .key = "X-Closes", .value = v });
+        }
+    }
+    p.closes = closes.items;
+    var reviewers: std.ArrayList(fields_fmt.Assignee) = .empty;
+    for (try setMembers(arena, final, "X-Reviewers")) |v| {
+        if (fields_fmt.Assignee.parse(v)) |a| try reviewers.append(arena, a) else {
+            try invalid.append(arena, .{ .key = "X-Reviewers", .value = v });
+        }
+    }
+    p.reviewers = reviewers.items;
+    return p;
+}
+
+/// `invalid` with the values single comments carry that don't parse: where
+/// a comment is, what it answers, a review's verdict.
+fn withComments(
+    arena: Allocator,
+    invalid: []const Field,
+    nodes: []const Node,
+    walk: []const u32,
+    issue: *const Issue,
+) Allocator.Error![]const Field {
+    var out: std.ArrayList(Field) = .empty;
+    try out.appendSlice(arena, invalid);
+    var comments_at: usize = 0;
+    for (walk) |i| {
+        const n = nodes[i];
+        if (trailers.lastValue(n.block, "X-Event") != null) continue;
+        // `comments` has every commit of the walk that is no event.
+        const c = issue.comments[comments_at];
+        comments_at += 1;
+        assert(c.oid.eql(n.input.oid));
+        if (c.is_merge) continue;
+        for (n.block.trailers) |t| {
+            const bad = if (std.ascii.eqlIgnoreCase(t.key, "X-Reply-To"))
+                c.reply_to == null
+            else if (std.ascii.eqlIgnoreCase(t.key, "X-Review"))
+                review_fmt.Verdict.parse(t.value) == null
+            else if (std.ascii.eqlIgnoreCase(t.key, "X-Review-Revision"))
+                if (Oid.parseHex(n.input.oid.object_format, t.value)) |_| false else |_| true
+            else if (std.ascii.eqlIgnoreCase(t.key, "X-Review-Path"))
+                !review_fmt.isPath(t.value)
+            else if (std.ascii.eqlIgnoreCase(t.key, "X-Review-Side"))
+                review_fmt.Side.parse(t.value) == null
+            else if (std.ascii.eqlIgnoreCase(t.key, "X-Review-Lines"))
+                review_fmt.Lines.parse(t.value) == null
+            else if (std.ascii.eqlIgnoreCase(t.key, "X-Review-Anchor"))
+                review_fmt.parseAnchor(t.value) == null
+            else
+                false;
+            if (bad) try out.append(arena, .{ .key = t.key, .value = t.value });
+        }
+    }
+    return out.items;
+}
+
+/// Where a comment is: its revision and its file at least. What else
+/// doesn't parse is left out (`withComments` reports it).
+fn anchorIn(n: Node) ?patch_model.Anchor {
+    if (n.parents.len != 1) return null;
+    const revision = trailers.lastValue(n.block, "X-Review-Revision") orelse return null;
+    const path = trailers.lastValue(n.block, "X-Review-Path") orelse return null;
+    if (!review_fmt.isPath(path)) return null;
+    const side = trailers.lastValue(n.block, "X-Review-Side") orelse "";
+    const lines = trailers.lastValue(n.block, "X-Review-Lines") orelse "";
+    const hash = trailers.lastValue(n.block, "X-Review-Anchor") orelse "";
+    var a: patch_model.Anchor = .{
+        .revision = Oid.parseHex(n.input.oid.object_format, revision) catch return null,
+        .path = path,
+        .side = review_fmt.Side.parse(side) orelse .new,
+        .lines = review_fmt.Lines.parse(lines),
+    };
+    if (a.lines != null) a.hash = review_fmt.parseAnchor(hash);
+    return a;
 }
 
 fn applyAttachment(
@@ -1372,7 +1599,7 @@ const Event = struct {
 fn classifyEvents(
     arena: Allocator,
     nodes: []const Node,
-    index: *const std.AutoHashMapUnmanaged([object.Oid.max_byte_len]u8, u32),
+    index: *const NodeIndex,
     problems: *std.ArrayList(EventProblem),
 ) Allocator.Error![]?Event {
     const out = try arena.alloc(?Event, nodes.len);
@@ -1468,6 +1695,10 @@ fn applyEvent(arena: Allocator, s: *FoldState, e: Event, setter: u32) Allocator.
             const mg = try gop.value_ptr.members.getOrPut(arena, member);
             if (!mg.found_existing or mg.value_ptr.present != r.add)
                 mg.value_ptr.* = try .set(arena, r.add, setter);
+        },
+        .thread_resolve, .thread_unresolve => {
+            const resolved = if (e.kind == .thread_resolve) "true" else "false";
+            try put(arena, s, try commentKey(arena, "resolved", e.target), resolved, setter);
         },
     }
 }
@@ -1670,6 +1901,12 @@ const scalar_keys = [_][]const u8{
     "X-Locked",
     "X-Lock-Reason",
     "X-Ref",
+    "X-Kind",
+    "X-Base",
+    "X-Head",
+    "X-Draft",
+    "X-Revision",
+    "X-Merged-Revision",
 };
 
 /// git matches keys case-insensitively, so `state:` and `State:` are one
@@ -1685,7 +1922,10 @@ fn canonicalKey(key: []const u8) []const u8 {
 fn isToolKey(key: []const u8) bool {
     if (isHostKey(key)) return true;
     // Upstream's export records: "Record export to GitHub #12" is no text.
-    for (scalar_keys ++ set_keys ++ [_][]const u8{ "Exported-Commit", provider_id_key }) |k| {
+    // A review without a summary: "Approve" is the tool's.
+    for (scalar_keys ++ set_keys ++ [_][]const u8{
+        "Exported-Commit", provider_id_key, "X-Review",
+    }) |k| {
         if (std.ascii.eqlIgnoreCase(k, key)) return true;
     }
     return false;
@@ -1850,6 +2090,8 @@ fn eventRevisions(
                 .comment_edit => .edit,
                 .comment_delete => .delete,
                 .comment_restore => .restore,
+                // Says nothing of the text.
+                .thread_resolve, .thread_unresolve => continue,
                 .description_edit, .reaction => unreachable,
             };
         } else if (e.kind == .description_edit) .edit else continue;
@@ -1934,16 +2176,29 @@ fn diffStates(
     return out.items;
 }
 
+/// The comment `n` answers: a comment of this history. A commit names
+/// only ones that were there before it, so replies never loop.
+fn replyTo(nodes: []const Node, index: *const NodeIndex, n: Node) ?Oid {
+    if (n.parents.len != 1) return null;
+    const v = trailers.lastValue(n.block, "X-Reply-To") orelse return null;
+    const oid = Oid.parseHex(n.input.oid.object_format, v) catch return null;
+    const target = nodes[index.get(oid.bytes) orelse return null];
+    const event = trailers.lastValue(target.block, "X-Event") != null;
+    return if (target.parents.len == 1 and !event) oid else null;
+}
+
 fn comments(
     arena: Allocator,
-    nodes: []const Node,
+    f: *const Folded,
     walk: []const u32,
-    events: []const ?Event,
     final: FoldState,
-    states: []const FoldState,
-    merged_parents: []const ?FoldState,
     steps: *std.ArrayList(Step),
 ) Allocator.Error![]const Comment {
+    const nodes = f.nodes;
+    const index = &f.index;
+    const events = f.events;
+    const states = f.states;
+    const merged_parents = f.merged_parents;
     var out: std.ArrayList(Comment) = .empty;
     for (walk) |n| {
         const node = nodes[n];
@@ -1965,6 +2220,7 @@ fn comments(
         const hex_s = try arena.dupe(u8, hex.slice());
         const edited = final.scalars.get(try commentKey(arena, "text", hex_s));
         const visible = final.scalars.get(try commentKey(arena, "visible", hex_s));
+        const resolved = final.scalars.get(try commentKey(arena, "resolved", hex_s));
         var c: Comment = .{
             .oid = node.input.oid,
             .author = node.input.author,
@@ -1988,6 +2244,9 @@ fn comments(
                 std.mem.eql(u8, v, "true")
             else
                 false,
+            .reply_to = replyTo(nodes, index, node),
+            .resolved = resolved != null and std.mem.eql(u8, resolved.?.value, "true"),
+            .anchor = anchorIn(node),
         };
         const original_body = c.body;
         var added: std.ArrayList([]const u8) = .empty;
@@ -2113,6 +2372,16 @@ const TestDag = struct {
     }
 
     fn add(d: *TestDag, parents: []const usize, time: i64, message: []const u8) !usize {
+        return d.addBy("t@e.x", parents, time, message);
+    }
+
+    fn addBy(
+        d: *TestDag,
+        email: []const u8,
+        parents: []const usize,
+        time: i64,
+        message: []const u8,
+    ) !usize {
         const idx = d.commits.items.len;
         var oid: Oid = .{ .object_format = .sha1, .bytes = @splat(0) };
         oid.bytes[0] = @intCast(idx + 1);
@@ -2121,7 +2390,7 @@ const TestDag = struct {
         for (parents, ps) |p, *o| o.* = d.commits.items[p].oid;
         const sig: Signature = .{
             .name = "T",
-            .email = "t@e.x",
+            .email = email,
             .time = time,
             .tz_offset_minutes = 0,
         };
@@ -3022,4 +3291,185 @@ test "an attachment renamed on two branches survives a removal on one" {
     const i = try d.issue(try d.add(&.{ both, removed }, 600, "Merge\n"));
     try testing.expectEqual(@as(usize, 1), i.attachments.len);
     try testing.expectEqualStrings("r.png", i.attachments[0].name);
+}
+
+/// Any commit of the code: a head or a base.
+fn codeOid(comptime n: u8) *const [40:0]u8 {
+    return std.fmt.comptimePrint("{d:0>40}", .{n});
+}
+
+const patch_root = "Faster ls\n\nWhy.\n\nState: open\nX-Kind: patch\nX-Base: main\n" ++
+    "X-Head: ls/fast\nX-Draft: true\nX-Revision: " ++ codeOid(1) ++ "\nX-Revision-Base: " ++
+    codeOid(9) ++ "\nFormat-Version: 1\n";
+
+fn reviewMsg(comptime verdict: []const u8, comptime revision: u8) []const u8 {
+    return comptime "Review\n\nX-Review: " ++ verdict ++ "\nX-Review-Revision: " ++
+        codeOid(revision) ++ "\n";
+}
+
+test "patch: its fields, and the kinds of an issue" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const c = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
+    const r = try d.add(&.{}, 100, patch_root);
+    const x = try d.add(&.{r}, 101, "Edit\n\nX-Draft: false\nX-Closes: " ++ c ++ ", nope\n" ++
+        "X-Reviewers: a@e.x, b@e.x\nX-Merged-Revision: " ++ codeOid(1) ++ "\n");
+    const first = try d.issue(r);
+    try testing.expectEqual(review_fmt.Kind.patch, first.kind);
+    try testing.expect(first.patch.?.draft and first.has_local_only);
+    const issue = try d.issue(x);
+    const p = issue.patch.?;
+    try testing.expectEqualStrings("main", p.base.?);
+    try testing.expectEqualStrings("ls/fast", p.head.?);
+    try testing.expect(!p.draft);
+    try testing.expectEqual(@as(usize, 1), p.closes.len);
+    try testing.expectEqualStrings(c, p.closes[0]);
+    try testing.expectEqual(@as(usize, 2), p.reviewers.len);
+    try testing.expect(p.merged_revision.?.eql(p.latest().?.head));
+    try testing.expect(p.latest().?.recorded_in.eql(issue.root));
+    try testing.expectEqual(@as(usize, 1), issue.invalid_fields.len);
+    try testing.expectEqualStrings("nope", issue.invalid_fields[0].value);
+    // Only fields: no one's text.
+    try testing.expectEqual(Comment.Kind.update, issue.comments[0].kind);
+    const other = try d.issue(try d.add(&.{}, 100, "D\n\nState: open\nX-Kind: discussion\n"));
+    try testing.expect(other.kind == .other and other.patch == null and other.has_local_only);
+}
+
+test "patch: revisions are named by their head, the newest record is the current one" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const rev = struct {
+        fn f(comptime n: u8, comptime base: u8) []const u8 {
+            return comptime "Record revision\n\nX-Revision: " ++ codeOid(n) ++
+                "\nX-Revision-Base: " ++ codeOid(base) ++ "\n";
+        }
+    }.f;
+    const r = try d.add(&.{}, 100, patch_root);
+    const two = try d.add(&.{r}, 110, rev(2, 9));
+    // Back to the first head, on a base that moved.
+    const back = try d.add(&.{two}, 120, rev(1, 8));
+    const after = (try d.issue(back)).patch.?;
+    try testing.expectEqual(@as(usize, 2), after.revisions.len);
+    try testing.expectEqual(@as(usize, 0), after.current.?);
+    try testing.expectEqualStrings(codeOid(8), after.latest().?.base.?.hex().slice());
+    // Two clones that recorded the same head made one revision.
+    const same = try d.add(&.{r}, 111, rev(2, 9));
+    const m = try d.issue(try d.add(&.{ two, same }, 130, "Merge issue\n\nState: open\n"));
+    try testing.expectEqual(@as(usize, 2), m.patch.?.revisions.len);
+    try testing.expectEqual(@as(usize, 0), m.conflicts.len);
+    // Different heads: the later is current, and the conflict shows.
+    const three = try d.add(&.{r}, 112, rev(3, 9));
+    const n = try d.issue(try d.add(&.{ two, three }, 131, "Merge issue\n\nState: open\n"));
+    try testing.expectEqualStrings(codeOid(3), n.patch.?.latest().?.head.hex().slice());
+    try testing.expectEqual(@as(usize, 1), n.conflicts.len);
+    try testing.expectEqualStrings("X-Revision", n.conflicts[0].target.field);
+    // A bad one is reported, and the last good one stays.
+    const bad = try d.issue(try d.add(&.{two}, 140, "Record\n\nX-Revision: 1a2b3c4\n"));
+    try testing.expectEqualStrings(codeOid(2), bad.patch.?.latest().?.head.hex().slice());
+    try testing.expectEqualStrings("X-Revision", bad.invalid_fields[0].key);
+}
+
+test "patch: which verdicts count" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const a = d.arena();
+    const r = try d.add(&.{}, 100, patch_root);
+    const own = try d.addBy("T@e.x", &.{r}, 101, reviewMsg("approve", 1));
+    const yes = try d.addBy("a@e.x", &.{own}, 102, reviewMsg("approve", 1));
+    const no = try d.addBy("b@e.x", &.{yes}, 103, reviewMsg("request-changes", 1));
+    {
+        const p = (try d.issue(no)).patch.?;
+        try testing.expectEqual(@as(usize, 3), p.reviews.len);
+        // The author's own doesn't count.
+        const approvals = try p.approvals(a);
+        try testing.expectEqual(@as(usize, 1), approvals.len);
+        try testing.expectEqualStrings("a@e.x", approvals[0].author.email);
+        try testing.expectEqual(@as(usize, 1), (try p.changeRequests(a)).len);
+    }
+    // A new revision: the approval is stale, the change request stands,
+    // also after its reviewer only comments.
+    const two = try d.add(&.{no}, 110, "New\n\nX-Revision: " ++ codeOid(2) ++
+        "\nX-Revision-Base: " ++ codeOid(9) ++ "\n");
+    const talk = try d.addBy("b@e.x", &.{two}, 111, reviewMsg("comment", 2));
+    {
+        const p = (try d.issue(talk)).patch.?;
+        try testing.expectEqual(@as(usize, 0), (try p.approvals(a)).len);
+        try testing.expectEqual(@as(usize, 1), (try p.changeRequests(a)).len);
+    }
+    // Only its reviewer clears it.
+    const others = try d.addBy("a@e.x", &.{talk}, 112, reviewMsg("approve", 2));
+    try testing.expectEqual(
+        @as(usize, 1),
+        (try (try d.issue(others)).patch.?.changeRequests(a)).len,
+    );
+    const cleared = try d.issue(try d.addBy("B@e.x", &.{others}, 113, reviewMsg("approve", 2)));
+    const p = cleared.patch.?;
+    try testing.expectEqual(@as(usize, 0), (try p.changeRequests(a)).len);
+    try testing.expectEqual(@as(usize, 2), (try p.approvals(a)).len);
+    try testing.expectEqual(Comment.Kind.update, cleared.comments[0].kind);
+    // An unknown verdict is none.
+    const odd = try d.issue(try d.addBy("b@e.x", &.{no}, 114, reviewMsg("lgtm", 1)));
+    try testing.expectEqual(@as(usize, 1), (try odd.patch.?.changeRequests(a)).len);
+    try testing.expectEqualStrings("lgtm", odd.invalid_fields[0].value);
+}
+
+test "line comments, replies and resolved threads" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const a = d.arena();
+    const hash = "sha256:" ++ "abababababababababababababababab" ++
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const r = try d.add(&.{}, 100, patch_root);
+    const line = try d.add(&.{r}, 101, "Too slow\n\nX-Review-Revision: " ++ codeOid(1) ++
+        "\nX-Review-Path: src/a b.zig\nX-Review-Side: old\nX-Review-Lines: 12-14\n" ++
+        "X-Review-Anchor: " ++ hash ++ "\n");
+    const reply = try d.add(&.{line}, 102, try std.fmt.allocPrint(
+        a,
+        "It is\n\nX-Reply-To: {s}\n",
+        .{try hexOf(&d, line)},
+    ));
+    const nested = try d.add(&.{reply}, 103, try std.fmt.allocPrint(
+        a,
+        "Is it?\n\nX-Reply-To: {s}\n",
+        .{try hexOf(&d, reply)},
+    ));
+    const bad = try d.add(&.{nested}, 104, "Lost\n\nX-Reply-To: " ++ codeOid(7) ++
+        "\nX-Review-Revision: " ++ codeOid(1) ++ "\nX-Review-Path: a\nX-Review-Lines: 9-3\n");
+    const resolved = try d.add(&.{bad}, 105, try eventMsg(&d, "Resolve", "thread-resolve", line));
+    const issue = try d.issue(resolved);
+    const c = issue.comments;
+    try testing.expectEqual(@as(usize, 4), c.len);
+    try testing.expectEqual(Comment.Kind.comment, c[0].kind);
+    const at = c[0].anchor.?;
+    try testing.expectEqualStrings("src/a b.zig", at.path);
+    try testing.expect(at.side == .old and at.lines.?.first == 12 and at.lines.?.last == 14);
+    try testing.expectEqualStrings(hash[7..], at.hash.?.slice());
+    // Bad lines leave a comment on the file, and are reported.
+    try testing.expect(c[3].reply_to == null and c[3].anchor.?.lines == null);
+    try testing.expectEqual(@as(usize, 2), issue.invalid_fields.len);
+    const threads = try patch_model.threads(a, &issue);
+    try testing.expectEqual(@as(usize, 2), threads.len);
+    try testing.expectEqualSlices(usize, &.{ 1, 2 }, threads[0].replies);
+    try testing.expect(threads[0].resolved and !threads[1].resolved);
+    // Resolving changes no comment's text or history.
+    try testing.expect(c[0].history.len == 1 and !c[0].edited);
+    const open = try d.add(&.{resolved}, 106, try eventMsg(&d, "Open", "thread-unresolve", line));
+    try testing.expect(!(try d.issue(open)).comments[0].resolved);
+    // Resolved while someone reopened it: the later says.
+    const again = try d.add(&.{resolved}, 107, try eventMsg(&d, "R", "thread-resolve", line));
+    const m = try d.issue(try d.add(&.{ open, again }, 110, "Merge issue\n\nState: open\n"));
+    try testing.expect(m.comments[0].resolved);
+}
+
+test "a patch is no sub-issue" {
+    var d: TestDag = .{};
+    defer d.deinit();
+    const id = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
+    const issue = try d.issue(try d.add(
+        &.{},
+        100,
+        "P\n\nState: open\nX-Kind: patch\nX-Parent: " ++ id ++ "\nFormat-Version: 1\n",
+    ));
+    try testing.expect(issue.parent == null and issue.patch.?.current == null);
+    try testing.expectEqualStrings("X-Parent", issue.invalid_fields[0].key);
 }

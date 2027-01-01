@@ -36,8 +36,24 @@ const tools = [
   "edit_issue",
   "react_issue",
   "set_issue_state",
+  "list_patches",
+  "show_patch",
+  "patch_diff",
+  "create_patch",
+  "update_patch",
+  "comment_patch",
+  "resolve_thread",
+  "review_patch",
 ];
-const readOnly = new Set(["list_issues", "show_issue", "search_issues", "list_milestones"]);
+const readOnly = new Set([
+  "list_issues",
+  "show_issue",
+  "search_issues",
+  "list_milestones",
+  "list_patches",
+  "show_patch",
+  "patch_diff",
+]);
 
 // git isolated from the user's and the system's config, with a fixed
 // identity, and kept from finding a repository above the temporary one.

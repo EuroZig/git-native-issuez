@@ -20,6 +20,7 @@ const core_fmt = issuez.format.core;
 const view = issuez.view;
 const fields_fmt = issuez.format.fields;
 const uuid_fmt = issuez.format.uuid;
+const patch_model = issuez.model.patch;
 const authorIdAt = issuez.model.issue.authorIdAt;
 const Call = repo_mod.Call;
 const RepoObj = repo_mod.RepoObj;
@@ -67,6 +68,12 @@ pub const IssueObj = struct {
     reactions: []const ReactionObj,
     /// Present ones, then removed ones.
     attachments: []const api.Attachment,
+    /// Zero unless it is a patch.
+    patch: api.PatchInfo,
+    revisions: []const api.PatchRevision,
+    reviews: []const api.Review,
+    reviewers: []const api.Person,
+    closes: []const Str,
 };
 
 /// Trailers this library interprets; the rest are extras.
@@ -78,7 +85,9 @@ const known_keys = [_][]const u8{
     "X-Workflow-State", "X-Deleted",      "X-Attachment",     "X-Attachment-Removed",
     "X-Event",          "X-Comment",      "Format-Version",   "X-Number",
     "X-Locked",         "X-Lock-Reason",  "X-Ref",            "Provider-Comment-ID",
-    "Exported-Commit",  "X-Rank",         "X-Refs",
+    "Exported-Commit",  "X-Rank",         "X-Refs",           "X-Kind",
+    "X-Base",           "X-Head",         "X-Draft",          "X-Revision",
+    "X-Revision-Base",  "X-Closes",       "X-Reviewers",      "X-Merged-Revision",
 };
 
 fn isKnown(key: []const u8) bool {
@@ -129,11 +138,6 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .other => |t| if (std.mem.eql(u8, t, "open")) .open else .other,
     };
 
-    const assignees = try a.alloc(api.Person, issue.assignees.len);
-    for (issue.assignees, assignees) |as, *o| o.* = .{
-        .email = try rt.dupeZ(a, as.email),
-        .user_id = try rt.optZ(a, as.uuid),
-    };
     var extra: std.ArrayList(ExtraField) = .empty;
     for (issue.fields) |f| {
         if (isKnown(f.key)) continue;
@@ -170,38 +174,14 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
     var comments: std.ArrayList(CommentObj) = .empty;
     var histories: std.ArrayList([]const api.Revision) = .empty;
     var comment_of: std.ArrayList(?usize) = .empty;
-    const people = try a.alloc(api.Person, issue.comments.len);
     const closure = view.closure(issue, ctx.done_states);
-    for (issue.comments, people) |c, *person| {
-        person.* = try rt.personOf(a, c.author, authorIdAt(issue.author_ids, c.oid));
-        const at = rt.timeOf(c.author);
+    for (issue.comments) |c| {
         if (c.kind != .comment or c.is_merge) {
             try comment_of.append(a, null);
             continue;
         }
-        const ids = try rt.strs(a, c.attachments);
-        const body = try std.mem.join(a, "\n", c.body);
-        const full = if (body.len == 0)
-            c.head
-        else
-            try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ c.head, body });
         try comment_of.append(a, comments.items.len);
-        try comments.append(a, .{ .attachment_ids = ids.ptr, .public = .{
-            .id = rt.oidOf(c.oid),
-            .author = person,
-            .created = at,
-            .updated = if (c.history.len > 0)
-                rt.timeOf(c.history[c.history.len - 1].author)
-            else
-                at,
-            .text = try rt.dupeZ(a, full),
-            .edited = c.edited,
-            .deleted = c.deleted,
-            .attachment_count = ids.len,
-            .original_author = try rt.optZ(a, c.original_author),
-            .original_id = try rt.optZ(a, c.original_id),
-            .purged = c.purged,
-        } });
+        try comments.append(a, try commentOf(a, issue, c));
         try histories.append(a, try revisionsOf(a, c.history, issue.author_ids));
     }
     var timeline: std.ArrayList(EntryObj) = .empty;
@@ -334,10 +314,15 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
             .original_id = try rt.optZ(a, issue.original_id),
             .rewritten = false,
             .rank = try rt.optZ(a, issue.rank),
+            .kind = @backingInt(@as(api.Kind, switch (issue.kind) {
+                .issue => .issue,
+                .patch => .patch,
+                .other => .unknown,
+            })),
         },
         .attachments = attachments,
         .labels = try rt.strs(a, issue.labels),
-        .assignees = assignees,
+        .assignees = try peopleOf(a, issue.assignees),
         .blockers = try rt.strs(a, issue.blocked_by),
         .refs = try rt.strs(a, issue.refs),
         .forge_ids = try forgeIdsOf(a, issue, ctx),
@@ -348,7 +333,138 @@ pub fn build(a: Allocator, issue: Issue, ctx: Context) Allocator.Error!IssueObj 
         .description_history = try revisionsOf(a, issue.description_history, issue.author_ids),
         .timeline = timeline.items,
         .reactions = reactions,
+        .patch = if (issue.patch) |*p| try patchInfo(a, &issue, p, ctx) else zero_patch,
+        .revisions = if (issue.patch) |*p| try patchRevisions(a, issue, p) else &.{},
+        .reviews = if (issue.patch) |*p| try reviewsOf(a, issue, p) else &.{},
+        .reviewers = if (issue.patch) |p| try peopleOf(a, p.reviewers) else &.{},
+        .closes = if (issue.patch) |p| try rt.strs(a, p.closes) else &.{},
     };
+}
+
+fn peopleOf(
+    a: Allocator,
+    list: []const fields_fmt.Assignee,
+) Allocator.Error![]const api.Person {
+    const out = try a.alloc(api.Person, list.len);
+    for (list, out) |x, *o| o.* = .{
+        .email = try rt.dupeZ(a, x.email),
+        .user_id = try rt.optZ(a, x.uuid),
+    };
+    return out;
+}
+
+pub fn commentOf(
+    a: Allocator,
+    issue: Issue,
+    c: issuez.model.issue.Comment,
+) Allocator.Error!CommentObj {
+    const at = rt.timeOf(c.author);
+    const ids = try rt.strs(a, c.attachments);
+    const body = try std.mem.join(a, "\n", c.body);
+    const full = if (body.len == 0)
+        c.head
+    else
+        try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ c.head, body });
+    const review = if (issue.patch) |*p| p.reviewIn(c.oid) else null;
+    return .{ .attachment_ids = ids.ptr, .public = .{
+        .id = rt.oidOf(c.oid),
+        .author = try rt.newPerson(a, c.author, authorIdAt(issue.author_ids, c.oid)),
+        .created = at,
+        .updated = if (c.history.len > 0)
+            rt.timeOf(c.history[c.history.len - 1].author)
+        else
+            at,
+        .text = try rt.dupeZ(a, full),
+        .edited = c.edited,
+        .deleted = c.deleted,
+        .attachment_count = ids.len,
+        .original_author = try rt.optZ(a, c.original_author),
+        .original_id = try rt.optZ(a, c.original_id),
+        .purged = c.purged,
+        .reply_to = if (c.reply_to) |r| rt.oidOf(r) else .{},
+        .resolved = c.resolved,
+        .anchor = if (c.anchor) |x| try anchorOf(a, x) else null,
+        .verdict = if (review) |r| verdictOf(r.verdict) else 0,
+        .reviewed = if (review) |r| rt.oidOf(r.revision) else .{},
+    } };
+}
+
+fn anchorOf(a: Allocator, x: patch_model.Anchor) Allocator.Error!*const api.Anchor {
+    const out = try a.create(api.Anchor);
+    out.* = .{
+        .revision = rt.oidOf(x.revision),
+        .path = try rt.dupeZ(a, x.path),
+        .side = @backingInt(rt.mirrored(api.Side, x.side)),
+        .first_line = if (x.lines) |l| l.first else 0,
+        .last_line = if (x.lines) |l| l.last else 0,
+    };
+    return out;
+}
+
+fn verdictOf(v: issuez.format.review.Verdict) u32 {
+    return @backingInt(rt.mirrored(api.Verdict, v));
+}
+
+const zero_patch: api.PatchInfo = .{
+    .status = 0,
+    .base = .{},
+    .head = .{},
+    .current = 0,
+    .merged_revision = .{},
+};
+
+fn patchInfo(
+    a: Allocator,
+    issue: *const Issue,
+    p: *const patch_model.Patch,
+    ctx: Context,
+) Allocator.Error!api.PatchInfo {
+    const status = patch_model.statusOf(issue, ctx.done_states);
+    return .{
+        .status = @backingInt(rt.mirrored(api.PatchStatus, status)),
+        .base = try rt.optZ(a, p.base),
+        .head = try rt.optZ(a, p.head),
+        .current = if (p.current) |n| @intCast(n + 1) else 0,
+        .merged_revision = if (p.merged_revision) |m| rt.oidOf(m) else .{},
+    };
+}
+
+fn patchRevisions(
+    a: Allocator,
+    issue: Issue,
+    p: *const patch_model.Patch,
+) Allocator.Error![]const api.PatchRevision {
+    const out = try a.alloc(api.PatchRevision, p.revisions.len);
+    for (p.revisions, out) |r, *o| o.* = .{
+        .commit = rt.oidOf(r.head),
+        .base = if (r.base) |b| rt.oidOf(b) else .{},
+        .recorded_in = rt.oidOf(r.recorded_in),
+        .author = try rt.newPerson(a, r.author, authorIdAt(issue.author_ids, r.recorded_in)),
+        .at = rt.timeOf(r.author),
+    };
+    return out;
+}
+
+fn reviewsOf(
+    a: Allocator,
+    issue: Issue,
+    p: *const patch_model.Patch,
+) Allocator.Error![]const api.Review {
+    const out = try a.alloc(api.Review, p.reviews.len);
+    for (p.reviews, out) |r, *o| {
+        const stands = for (p.standing) |s| {
+            if (s.commit.eql(r.commit)) break true;
+        } else false;
+        o.* = .{
+            .comment = rt.oidOf(r.commit),
+            .revision = rt.oidOf(r.revision),
+            .verdict = verdictOf(r.verdict),
+            .author = try rt.newPerson(a, r.author, authorIdAt(issue.author_ids, r.commit)),
+            .at = rt.timeOf(r.author),
+            .counts = stands and (p.isApproval(r) or r.verdict == .request_changes),
+        };
+    }
+    return out;
 }
 
 fn forgeIdsOf(a: Allocator, issue: Issue, ctx: Context) Allocator.Error![]const api.ForgeId {
@@ -525,6 +641,19 @@ pub fn issuez_comment_attachment_at(cm: ?*const api.Comment, k: usize) callconv(
     const obj: *const CommentObj = @fieldParentPtr("public", p);
     return if (k < p.attachment_count) obj.attachment_ids.?[k] else .{};
 }
+
+pub fn issuez_issue_patch(i: ?*const api.Issue) callconv(.c) ?*const api.PatchInfo {
+    const o = get(i) orelse return null;
+    return if (o.info.kind == @backingInt(api.Kind.patch)) &o.patch else null;
+}
+pub const issuez_issue_revision_count = IssueReads.count("revisions");
+pub const issuez_issue_revision_at = IssueReads.refAt("revisions");
+pub const issuez_issue_review_count = IssueReads.count("reviews");
+pub const issuez_issue_review_at = IssueReads.refAt("reviews");
+pub const issuez_issue_reviewer_count = IssueReads.count("reviewers");
+pub const issuez_issue_reviewer_at = IssueReads.refAt("reviewers");
+pub const issuez_issue_closes_count = IssueReads.count("closes");
+pub const issuez_issue_closes_at = IssueReads.at("closes");
 
 pub const issuez_issue_attachment_count = IssueReads.count("attachments");
 pub const issuez_issue_attachment_at = IssueReads.refAt("attachments");
@@ -742,6 +871,19 @@ const Query = struct {
     ascending: bool = false,
     limit: usize = 100,
     offset: usize = 0,
+    patches: Patches = .default,
+    review_requested: std.ArrayList([]const u8) = .empty,
+
+    /// Not said: none, unless a review is asked for, which only patches
+    /// have.
+    const Patches = union(enum) { default, asked: ?bool };
+
+    fn kindWanted(q: *const Query) ?bool {
+        return switch (q.patches) {
+            .default => q.review_requested.items.len > 0,
+            .asked => |p| p,
+        };
+    }
 };
 
 fn tri(n: i64) ?bool {
@@ -761,6 +903,8 @@ pub fn parseQuery(a: Allocator, ops: []const api.Op, problems: *rt.Problems) !Qu
         switch (@as(api.Opt, @fromBackingInt(@intCast(op.target)))) {
             .q_done => q.done = tri(op.num),
             .q_deleted => q.deleted = tri(op.num),
+            .q_patches => q.patches = .{ .asked = tri(op.num) },
+            .q_review_requested => try q.review_requested.append(a, s),
             .q_state => try q.states.append(a, s),
             .q_workflow_state => try q.workflow.append(a, s),
             .q_label => try q.labels.append(a, s),
@@ -828,6 +972,13 @@ fn matches(
     a: Allocator,
 ) !bool {
     if (q.deleted) |d| if (issue.deleted != d) return false;
+    if (q.kindWanted()) |p| if ((issue.kind == .patch) != p) return false;
+    if (q.review_requested.items.len > 0) {
+        const p = &(issue.patch orelse return false);
+        for (q.review_requested.items) |who| {
+            if (p.awaitsReviewOf(who)) break;
+        } else return false;
+    }
     if (q.done) |d| if (issue.state.isDone(ctx.done_states) != d) return false;
     if (q.states.items.len > 0 and !containsText(q.states.items, issue.state.text())) return false;
     if (q.workflow.items.len > 0) {

@@ -465,6 +465,672 @@ test "sync fetches once" {
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "built-in: git remote\n"));
 }
 
+test "a patch's commits sync with it, and go with a purge" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    const hub = try sb.originHub();
+    const other = try sb.clone("other", hub);
+    // A commit on no branch, and the patch as another tool may write it.
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Base" });
+    const base = std.mem.trim(u8, (try sb.run(&.{ "git", "rev-parse", "HEAD" })).stdout, "\n");
+    const head = std.mem.trim(u8, (try sb.run(&.{
+        "git", "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Faster",
+    })).stdout, "\n");
+    const empty = std.mem.trim(u8, (try sb.run(&.{
+        "git", "hash-object", "-w", "-t", "tree", "/dev/null",
+    })).stdout, "\n");
+    const text = try std.fmt.allocPrint(
+        arena,
+        "Faster ls\n\nState: open\nX-Kind: patch\nX-Base: main\nX-Revision: {s}\n" ++
+            "X-Revision-Base: {s}\nFormat-Version: 1\n",
+        .{ head, base },
+    );
+    const root = std.mem.trim(u8, (try sb.run(&.{
+        "git", "commit-tree", empty, "-m", text,
+    })).stdout, "\n");
+    const id = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
+    const pin = try std.fmt.allocPrint(arena, "refs/patches/{s}/{s}", .{ id, head });
+    try sb.git(&.{ "update-ref", "refs/issues/" ++ id, root });
+    const unpinned = try gitIssue(&sb, &.{"fsck"});
+    try expectSuccess(unpinned);
+    try testing.expect(std.mem.find(u8, unpinned.stderr, " has no ref in refs/patches/") != null);
+    try sb.git(&.{ "update-ref", pin, head });
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+
+    const got = try gitIssueIn(&sb, other, &.{ "sync", "origin" });
+    try expectSuccess(got);
+    const line = "Fetched the commits of 1 patch revision(s)\n";
+    try testing.expect(std.mem.find(u8, got.stdout, line) != null);
+    const parent = try std.fmt.allocPrint(arena, "{s}^", .{pin});
+    const there = try sb.run(&.{ "git", "-C", other, "rev-parse", pin, parent });
+    const want = try std.fmt.allocPrint(arena, "{s}\n{s}\n", .{ head, base });
+    try testing.expectEqualStrings(want, there.stdout);
+    const quiet = try gitIssueIn(&sb, other, &.{ "fsck", "--quiet" });
+    try expectSuccess(quiet);
+
+    // Lost on the hub: the next sync brings it back.
+    try sb.git(&.{ "--git-dir", hub, "update-ref", "-d", pin });
+    const again = try gitIssueIn(&sb, other, &.{ "push", "origin" });
+    try expectSuccess(again);
+    try testing.expectEqualStrings(
+        "Pushed the commits of 1 patch revision(s) to origin.\n",
+        again.stdout,
+    );
+
+    try expectSuccess(try gitIssueIn(&sb, other, &.{ "purge", id, "--yes" }));
+    try expectSuccess(try gitIssueIn(&sb, other, &.{ "sync", "origin" }));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    for ([_][]const []const u8{
+        &.{ "git", "--git-dir", hub, "for-each-ref", "refs/patches/" },
+        &.{ "git", "for-each-ref", "refs/patches/", "refs/issuez-sync/origin/pushed/patches/" },
+    }) |refs| try testing.expectEqualStrings("", (try sb.run(refs)).stdout);
+}
+
+test "a patch follows its branch on the remote, and is merged by a plain git merge" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    _ = try sb.originHub();
+    const rev = struct {
+        fn of(s: *Sandbox, name: []const u8) ![]const u8 {
+            const out = try s.run(&.{ "git", "rev-parse", name });
+            try expectSuccess(out);
+            return std.mem.trim(u8, out.stdout, "\n");
+        }
+    }.of;
+    try sb.git(&.{ "checkout", "-q", "-B", "main" });
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Base" });
+    const base = try rev(&sb, "HEAD");
+    try sb.git(&.{ "checkout", "-q", "-b", "fix" });
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Fix" });
+    try sb.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+    const full = std.mem.trim(u8, (try sb.run(&.{
+        "git", "for-each-ref", "--format=%(refname:lstrip=2)", "refs/issues/",
+    })).stdout, "\n");
+    const empty = std.mem.trim(u8, (try sb.run(&.{
+        "git", "hash-object", "-w", "-t", "tree", "/dev/null",
+    })).stdout, "\n");
+    const head = try rev(&sb, "HEAD");
+    const root = std.mem.trim(u8, (try sb.run(&.{
+        "git", "commit-tree", empty, "-m",
+        try std.fmt.allocPrint(
+            arena,
+            "Fix it\n\nState: open\nX-Kind: patch\nX-Base: main\nX-Head: fix\n" ++
+                "X-Revision: {s}\nX-Revision-Base: {s}\nX-Closes: {s}\nFormat-Version: 1\n",
+            .{ head, base, full },
+        ),
+    })).stdout, "\n");
+    const id = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
+    try sb.git(&.{ "update-ref", "refs/issues/" ++ id, root });
+    const pin = try std.fmt.allocPrint(arena, "refs/patches/{s}/{s}", .{ id, head });
+    try sb.git(&.{ "update-ref", pin, head });
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+
+    // More commits: nothing while they are only here.
+    try sb.git(&.{ "commit", "-q", "--allow-empty", "-m", "Better" });
+    const quiet = try gitIssue(&sb, &.{ "sync", "origin", "--quiet" });
+    try expectSuccess(quiet);
+    try testing.expectEqualStrings("", quiet.stdout);
+    try sb.git(&.{ "push", "-q", "origin", "fix" });
+    const moved = try gitIssue(&sb, &.{ "sync", "origin" });
+    try expectSuccess(moved);
+    const second = try rev(&sb, "fix");
+    const line = try std.fmt.allocPrint(
+        arena,
+        "Patch 0b6c4f6 has a new revision {s}: Fix it\n",
+        .{second[0..7]},
+    );
+    try testing.expect(std.mem.find(u8, moved.stdout, line) != null);
+    _ = try rev(&sb, try std.fmt.allocPrint(arena, "refs/patches/{s}/{s}", .{ id, second }));
+
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try sb.git(&.{ "merge", "-q", "--no-ff", "-m", "Merge fix", "fix" });
+    try sb.git(&.{ "push", "-q", "origin", "main" });
+    const merged = try gitIssue(&sb, &.{ "sync", "origin", "--json" });
+    try expectSuccess(merged);
+    const want = try std.fmt.allocPrint(
+        arena,
+        "\"merged_by\":\"{s}\"",
+        .{try rev(&sb, "main")},
+    );
+    const squeezed = try std.mem.replaceOwned(u8, arena, merged.stdout, "\": ", "\":");
+    try testing.expect(std.mem.find(u8, squeezed, want) != null);
+    try testing.expect(std.mem.find(u8, squeezed, "\"result\":\"closed\"") != null);
+    const shown = try gitIssue(&sb, &.{ "show", bug });
+    try testing.expect(std.mem.find(u8, shown.stdout, "[closed]") != null);
+}
+
+test "a patch from fix/two syncs after fix is merged and gone" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    _ = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const first = try createdPatch(try patchCmd(&sb, &.{"create"}));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    try sb.git(&.{ "checkout", "-q", "main" });
+    const merged = try patchCmd(&sb, &.{ "merge", first, "--delete-branch" });
+    try expectSuccess(merged);
+    try expectHas(merged.stdout, "Deleted branch fix on origin\n");
+
+    // git has no fix/two next to a fix, which a sync once saw.
+    try sb.git(&.{ "checkout", "-q", "-b", "fix/two" });
+    try addLine(&sb, "four\nfive\n", "Add five");
+    try sb.git(&.{ "push", "-q", "origin", "fix/two" });
+    const second = try createdPatch(try patchCmd(&sb, &.{"create"}));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try expectSuccess(try patchCmd(&sb, &.{ "merge", second }));
+}
+
+test "patch: branches in any script, and an issue it closes that is gone" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    _ = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "branch", "-q", "-m", "fix", "ümlaut" });
+    try sb.git(&.{ "branch", "-q", "größe", "main" });
+    try sb.git(&.{ "push", "-q", "origin", "größe", "ümlaut" });
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+    const id = try createdPatch(try patchCmd(&sb, &.{
+        "create",   "--base",
+        "größe",
+        "--closes", bug,
+    }));
+    try expectSuccess(try gitIssue(&sb, &.{ "sync", "origin" }));
+    try addLine(&sb, "four\nfive\n", "Add five");
+    try sb.git(&.{ "push", "-q", "origin", "ümlaut" });
+    try expectHas((try gitIssue(&sb, &.{ "sync", "origin" })).stdout, " has a new revision ");
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try expectSuccess(try patchCmd(&sb, &.{ "checkout", id }));
+
+    const full = std.mem.trim(u8, (try sb.run(&.{
+        "git",
+        "for-each-ref",
+        "--format=%(refname:lstrip=2)",
+        try std.fmt.allocPrint(arena, "refs/issues/{s}*", .{bug}),
+    })).stdout, "\n");
+    try expectSuccess(try gitIssue(&sb, &.{ "purge", bug, "--yes" }));
+    try expectSuccess(try patchCmd(&sb, &.{ "update", id, "--no-closes", full[0..12] }));
+    const shown = (try patchCmd(&sb, &.{ "show", id })).stdout;
+    try testing.expect(std.mem.find(u8, shown, full[0..7]) == null);
+
+    try sb.git(&.{ "checkout", "-q", "main" });
+    const merged = try patchCmd(&sb, &.{ "merge", id, "--delete-branch" });
+    try expectSuccess(merged);
+    try expectHas(merged.stdout, "Deleted branch ümlaut\n");
+    try expectHas(merged.stdout, "Deleted branch ümlaut on origin\n");
+}
+
+test "a merge sends the objects git-lfs keeps of the code" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const hub = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "push", "-q", "origin", "main" });
+    try expectSuccess(try sb.run(&.{ "git", "lfs", "install", "--local" }));
+    try expectSuccess(try sb.run(&.{ "git", "lfs", "track", "*.bin" }));
+    try sb.write("big.bin", "many bytes\n");
+    try sb.git(&.{ "add", "." });
+    try sb.git(&.{ "commit", "-q", "-m", "Big" });
+    // Never pushed: the patch brings it.
+    const id = try createdPatch(try patchCmd(&sb, &.{ "create", "--title", "Big" }));
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try expectSuccess(try patchCmd(&sb, &.{ "merge", id }));
+    const url = try std.fmt.allocPrint(sb.arena(), "file://{s}", .{hub});
+    const other = try sb.clone("other", url);
+    for ([_][]const []const u8{
+        &.{ "git", "lfs", "install", "--local" },
+        &.{ "git", "fetch", "-q", "origin" },
+        &.{ "git", "checkout", "-q", "main" },
+    }) |argv| try expectSuccess(try sb.runIn(other, argv));
+    try expectSuccess(try sb.runIn(other, &.{ "grep", "-q", "many bytes", "big.bin" }));
+}
+
+/// The short ID `patch create` printed.
+fn createdPatch(out: Sandbox.Output) ![]const u8 {
+    try expectSuccess(out);
+    const prefix = "Created patch ";
+    try testing.expect(std.mem.startsWith(u8, out.stdout, prefix));
+    return out.stdout[prefix.len..][0..7];
+}
+
+/// A repository with `a.txt` on `main` and one more line of it on `fix`,
+/// which is checked out.
+fn withBranch(sb: *Sandbox) !void {
+    try sb.git(&.{ "checkout", "-q", "-B", "main" });
+    try sb.write("a.txt", "one\ntwo\nthree\n");
+    try sb.git(&.{ "add", "." });
+    try sb.git(&.{ "commit", "-q", "-m", "Base" });
+    try sb.git(&.{ "checkout", "-q", "-b", "fix" });
+    try addLine(sb, "four\n", "Add four\n\nFor good measure.\n\nSigned-off-by: A <a@e.x>");
+}
+
+/// Commits `a.txt` with these lines after its first three.
+fn addLine(sb: *Sandbox, more: []const u8, message: []const u8) !void {
+    const text = try std.mem.concat(sb.arena(), u8, &.{ "one\ntwo\nthree\n", more });
+    try sb.write("a.txt", text);
+    try sb.git(&.{ "commit", "-q", "-a", "-m", message });
+}
+
+fn patchCmd(sb: *Sandbox, args: []const []const u8) !Sandbox.Output {
+    return gitIssue(sb, try std.mem.concat(sb.arena(), []const u8, &.{ &.{"patch"}, args }));
+}
+
+fn expectOut(want: []const u8, out: Sandbox.Output) !void {
+    try expectSuccess(out);
+    try testing.expectEqualStrings(want, out.stdout);
+}
+
+fn expectHas(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
+    return error.TestExpectedEqual;
+}
+
+test "patch: propose, list, show, update, check out, close" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    try withBranch(&sb);
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+
+    // One commit speaks for itself; its trailers don't.
+    const made = try patchCmd(&sb, &.{
+        "create", "--draft", "--closes", bug, "--reviewer", "bob@example.com",
+    });
+    const id = try createdPatch(made);
+    try testing.expectEqualStrings(": Add four\n", made.stdout["Created patch ".len + 7 ..]);
+    const twice = try patchCmd(&sb, &.{"create"});
+    try testing.expectEqual(@as(u8, 1), twice.code);
+    try expectHas(twice.stderr, "proposes 'fix' already");
+
+    const shown = try patchCmd(&sb, &.{"show"});
+    try expectSuccess(shown);
+    for ([_][]const u8{
+        "[draft]\n",                      "\nMerge:   fix into main\n",     "\nRevision: 1 (",
+        "\nReviewers: bob@example.com\n", "Mergeable: no, it is a draft\n", " Bug\n",
+        "\nFor good measure.\n",
+    }) |part| try expectHas(shown.stdout, part);
+    try testing.expect(std.mem.find(u8, shown.stdout, "X-") == null);
+    try testing.expect(std.mem.find(u8, shown.stdout, "Signed-off") == null);
+    // The same by its ID, as an issue.
+    try expectOut(shown.stdout, try gitIssue(&sb, &.{ "show", id }));
+
+    try expectSuccess(try patchCmd(&sb, &.{"ready"}));
+    try expectHas((try patchCmd(&sb, &.{"show"})).stdout, "\nMergeable: yes\n");
+    const listed = try std.fmt.allocPrint(arena, "{s} [open] Add four (fix into main)\n", .{id});
+    try expectOut(listed, try patchCmd(&sb, &.{"ls"}));
+    try expectOut(listed, try patchCmd(&sb, &.{ "ls", "--review-requested", "bob@example.com" }));
+    try expectOut("", try patchCmd(&sb, &.{ "ls", "--review-requested", "me" }));
+    try expectOut("", try patchCmd(&sb, &.{ "ls", "--draft" }));
+    try expectOut("", try patchCmd(&sb, &.{ "ls", "--base", "dev" }));
+    // Issues are listed without them.
+    try testing.expect(std.mem.find(u8, (try gitIssue(&sb, &.{"ls"})).stdout, id) == null);
+    const by_kind = try gitIssue(&sb, &.{ "ls", "--kind", "patch" });
+    try expectHas(by_kind.stdout, id);
+    try expectHas((try gitIssue(&sb, &.{ "search", "four" })).stdout, "Add four (patch)\n");
+    const tree = try gitIssue(&sb, &.{"tree"});
+    try testing.expect(std.mem.find(u8, tree.stdout, "Add four") == null);
+
+    try addLine(&sb, "four\nfive\n", "Five");
+    const two = try patchCmd(&sb, &.{ "update", "-m", "Five too" });
+    try expectSuccess(two);
+    try expectHas(two.stdout, " is at revision 2 now (");
+    try expectHas((try patchCmd(&sb, &.{"update"})).stdout, "has these commits already");
+    try expectSuccess(try patchCmd(&sb, &.{ "reviewers", "--remove", "bob@example.com" }));
+    try expectOut("", try patchCmd(&sb, &.{"reviewers"}));
+
+    // Into the work tree: on no branch an older one, on its own the newest,
+    // made here when there is none.
+    const old = try patchCmd(&sb, &.{ "checkout", id, "--revision", "1" });
+    try expectSuccess(old);
+    try expectHas(old.stdout, "At revision 1 (");
+    try testing.expectEqual(@as(u8, 1), (try patchCmd(&sb, &.{"show"})).code);
+    try sb.git(&.{ "branch", "-q", "-D", "fix" });
+    const new = try patchCmd(&sb, &.{ "checkout", id });
+    try expectSuccess(new);
+    try expectHas(new.stdout, "On the new branch 'fix' at revision 2 (");
+    // A branch behind it moves; one with other commits stays.
+    try sb.git(&.{ "reset", "-q", "--hard", "HEAD~" });
+    try expectSuccess(try patchCmd(&sb, &.{ "checkout", id }));
+    const lines = try sb.run(&.{ "git", "show", "HEAD:a.txt" });
+    try testing.expectEqualStrings("one\ntwo\nthree\nfour\nfive\n", lines.stdout);
+    try sb.git(&.{ "reset", "-q", "--hard", "HEAD~" });
+    try addLine(&sb, "four\nsix\n", "Six");
+    const other = try patchCmd(&sb, &.{ "checkout", id });
+    try testing.expectEqual(@as(u8, 1), other.code);
+    try expectHas(other.stderr, "your branch of that name has other commits");
+
+    try expectSuccess(try patchCmd(&sb, &.{ "close", "-m", "Not now" }));
+    try expectOut("", try patchCmd(&sb, &.{"ls"}));
+    try expectHas((try patchCmd(&sb, &.{ "ls", "-s", "closed" })).stdout, "[closed]");
+    try testing.expectEqual(@as(u8, 1), (try patchCmd(&sb, &.{ "update", id })).code);
+    try expectSuccess(try patchCmd(&sb, &.{ "reopen", id }));
+
+    const as_json = try patchCmd(&sb, &.{ "update", id, "--head", "fix", "--json" });
+    try expectSuccess(as_json);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, as_json.stdout, .{});
+    try testing.expectEqual(@as(i64, 3), v.object.get("revision").?.integer);
+    try testing.expect(v.object.get("wrote").?.bool);
+
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{}, "subcommand is required" },
+        .{ &.{"nope"}, "unknown patch subcommand 'nope'" },
+        .{ &.{ "ready", "--draft" }, "--draft goes with create, ls and comment" },
+        .{ &.{ "show", bug }, "that is an issue, not a patch" },
+        .{ &.{ "create", "--squash" }, "--squash goes with merge" },
+        .{ &.{ "checkout", id, "--revision", "9" }, "no revision '9' (it has 3)" },
+        .{ &.{ "create", "--base", "nope" }, "the branch to merge into is neither here" },
+        .{ &.{ "create", "--head", "main" }, "has these commits already" },
+    }) |c| {
+        const out = try patchCmd(&sb, c[0]);
+        try testing.expectEqual(@as(u8, 1), out.code);
+        try expectHas(out.stderr, c[1]);
+    }
+}
+
+test "patch diff: a revision as git shows it, and what changed between two" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    try withBranch(&sb);
+    try expectSuccess(try patchCmd(&sb, &.{"create"}));
+    // The first commit again, by another message; a file of its own.
+    try sb.write("b c.txt", "new\n");
+    try sb.git(&.{ "add", "." });
+    try sb.git(&.{ "commit", "-q", "-m", "Another" });
+    try expectSuccess(try patchCmd(&sb, &.{"update"}));
+
+    const want = try sb.run(&.{ "git", "-c", "core.abbrev=7", "diff", "main", "fix" });
+    try expectOut(want.stdout, try patchCmd(&sb, &.{"diff"}));
+    const colored = try patchCmd(&sb, &.{ "diff", "--color", "always" });
+    try expectSuccess(colored);
+    try expectHas(colored.stdout, "\x1b[36m@@ -1,3 +1,4 @@\x1b[m\n one\n");
+    try expectHas(colored.stdout, "\x1b[32m+four\x1b[m\n");
+    const one = try patchCmd(&sb, &.{ "diff", "--revision", "1" });
+    try expectHas(one.stdout, "\n+four\n");
+    try testing.expect(std.mem.find(u8, one.stdout, "b c.txt") == null);
+    const file = try patchCmd(&sb, &.{ "diff", "--path", "b c.txt" });
+    try expectHas(file.stdout, "+++ b/b c.txt\t\n");
+    try testing.expect(std.mem.find(u8, file.stdout, "a.txt") == null);
+    try expectOut(
+        \\ a.txt   |     1 +
+        \\ b c.txt |     1 +
+        \\ 2 files changed, 2 added, 0 deleted
+        \\
+    , try patchCmd(&sb, &.{ "diff", "--stat" }));
+
+    const range = try patchCmd(&sb, &.{ "diff", "--range", "1..2" });
+    try expectSuccess(range);
+    try expectHas(range.stdout, " Add four\n-:  ------- > 2:  ");
+    const as_json = try patchCmd(&sb, &.{ "diff", "--range", "1..2", "--json" });
+    try expectSuccess(as_json);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, as_json.stdout, .{});
+    const commits = v.object.get("commits").?.array.items;
+    try testing.expectEqualStrings("same", commits[0].object.get("change").?.string);
+    const whole = try patchCmd(&sb, &.{ "diff", "--json" });
+    const d = try std.json.parseFromSliceLeaky(std.json.Value, arena, whole.stdout, .{});
+    try testing.expectEqual(@as(i64, 2), d.object.get("revision").?.integer);
+    try testing.expectEqual(@as(usize, 2), d.object.get("files").?.array.items.len);
+    for ([_][]const []const u8{
+        &.{ "diff", "--range", "1" },              &.{ "diff", "--range", "1..3" },
+        &.{ "diff", "--range", "1..2", "--stat" }, &.{ "diff", "--color", "x" },
+    }) |args| try testing.expectEqual(@as(u8, 1), (try patchCmd(&sb, args)).code);
+}
+
+/// Who runs what comes next.
+fn become(sb: *Sandbox, name: []const u8) !void {
+    const email = try std.fmt.allocPrint(sb.arena(), "{s}@example.com", .{name});
+    for ([_][]const u8{ "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME" }) |k| try sb.env.put(k, name);
+    for ([_][]const u8{ "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL" }) |k|
+        try sb.env.put(k, email);
+}
+
+/// The word after `prefix` in what a command printed.
+fn wordAfter(out: Sandbox.Output, prefix: []const u8) ![]const u8 {
+    try expectSuccess(out);
+    try expectHas(out.stdout, prefix);
+    const rest = out.stdout[std.mem.find(u8, out.stdout, prefix).? + prefix.len ..];
+    return rest[0 .. std.mem.findAny(u8, rest, " :\n") orelse rest.len];
+}
+
+test "patch: comments on lines, drafts, a review, and where they are later" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    try withBranch(&sb);
+    try become(&sb, "ada");
+    const id = try wordAfter(try patchCmd(&sb, &.{"create"}), "Created patch ");
+    try become(&sb, "bob");
+    const on_line = try wordAfter(try patchCmd(&sb, &.{
+        "comment", "--path", "a.txt", "--line", "4", "-m", "Why four?",
+    }), "Added comment ");
+    const draft = try wordAfter(try patchCmd(&sb, &.{
+        "comment", id,    "--path",  "./a.txt", "--lines", "1-2",
+        "--side",  "old", "--draft", "-m",      "Hm",
+    }), "Drafted comment ");
+    const answer = try wordAfter(try patchCmd(&sb, &.{
+        "comment", "--reply-to", on_line, "--draft", "-m", "Because",
+    }), "Drafted comment ");
+    const listed = try std.fmt.allocPrint(
+        arena,
+        "{s} a.txt:1-2 (old): Hm\n{s} Because\n",
+        .{ draft, answer },
+    );
+    try expectOut(listed, try patchCmd(&sb, &.{"drafts"}));
+    const edited = try patchCmd(&sb, &.{ "drafts", "--edit", draft, "-m", "Really?" });
+    try expectSuccess(edited);
+    // Only here until the review.
+    try testing.expect(
+        std.mem.find(u8, (try patchCmd(&sb, &.{"show"})).stdout, "Really?") == null,
+    );
+    const with_drafts = try patchCmd(&sb, &.{"comments"});
+    try expectHas(with_drafts.stdout, " (draft):\n  Really?\n");
+    try expectOut(
+        try std.fmt.allocPrint(arena, "Requested changes on revision 1 of patch {s} " ++
+            "(2 comments)\n", .{id}),
+        try patchCmd(&sb, &.{ "review", "--request-changes", "-m", "Not yet" }),
+    );
+    try expectOut("", try patchCmd(&sb, &.{"drafts"}));
+    const shown = try patchCmd(&sb, &.{"show"});
+    for ([_][]const u8{
+        "\nReviews: bob requested changes on revision 1\n",
+        "  [On a.txt:4 in revision 1]\n  Why four?\n",
+        "  [On a.txt:1-2 (old) in revision 1]\n  Really?\n",
+        "  [Requested changes on revision 1]\n  Not yet\n",
+    }) |part| try expectHas(shown.stdout, part);
+    try expectHas((try patchCmd(&sb, &.{"ls"})).stdout, "; changes requested by bob)");
+
+    // The next revision has the line further down, and others in its place.
+    try become(&sb, "ada");
+    try addLine(&sb, "three and a half\nfour\n", "Between");
+    try expectSuccess(try patchCmd(&sb, &.{"update"}));
+    const now = try patchCmd(&sb, &.{ "comments", "--path", "a.txt" });
+    try expectHas(now.stdout, try std.fmt.allocPrint(
+        arena,
+        "{s} a.txt:5\n  bob (",
+        .{on_line},
+    ));
+    try expectHas(now.stdout, "\n    Because\n");
+    try expectHas(now.stdout, " a.txt:1-2 (old)\n");
+    const before = try patchCmd(&sb, &.{ "comments", "--at", "1" });
+    try expectHas(before.stdout, " a.txt:4\n");
+    // As the files are on disk, for an editor.
+    try sb.write("a.txt", "zero\none\ntwo\nthree\nthree and a half\nfour\n");
+    const on_disk = try patchCmd(&sb, &.{
+        "comments", "--at", "worktree", "--path", "a.txt", "--json",
+    });
+    try expectSuccess(on_disk);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, on_disk.stdout, .{});
+    try testing.expectEqualStrings("worktree", v.object.get("at").?.string);
+    const thread = v.object.get("threads").?.array.items[0].object;
+    const place = thread.get("place").?.object.get("lines").?.object;
+    try testing.expectEqual(@as(i64, 6), place.get("first").?.integer);
+    try sb.write("a.txt", "one\n");
+    const gone = try patchCmd(&sb, &.{ "comments", "--at", "worktree" });
+    try expectHas(gone.stdout, " a.txt:4 in revision 1, outdated\n");
+    try sb.git(&.{ "checkout", "-q", "a.txt" });
+
+    // Through any comment of it.
+    try expectOut(
+        try std.fmt.allocPrint(arena, "Thread {s} is resolved\n", .{on_line}),
+        try patchCmd(&sb, &.{ "resolve", on_line }),
+    );
+    try expectHas((try patchCmd(&sb, &.{"comments"})).stdout, "a.txt:5 (resolved)\n");
+    try expectHas(
+        (try patchCmd(&sb, &.{ "resolve", id, on_line })).stdout,
+        "already resolved",
+    );
+    try expectSuccess(try patchCmd(&sb, &.{ "unresolve", id, on_line }));
+
+    const own = try patchCmd(&sb, &.{ "review", "--approve" });
+    try expectSuccess(own);
+    try expectHas(own.stderr, "it is your own patch");
+    try become(&sb, "bob");
+    const yes = try patchCmd(&sb, &.{ "review", "--approve", "--json" });
+    try expectSuccess(yes);
+    const said = try std.json.parseFromSliceLeaky(std.json.Value, arena, yes.stdout, .{});
+    try testing.expect(said.object.get("comment").? == .string);
+    try expectHas((try patchCmd(&sb, &.{"ls"})).stdout, "(fix into main; 1 approval)");
+    const approved = try patchCmd(&sb, &.{"show"});
+    try expectHas(approved.stdout, "ada approved revision 2 (their own, it doesn't count)\n");
+    try expectHas(approved.stdout, "bob approved revision 2\n");
+
+    try expectSuccess(try patchCmd(&sb, &.{ "comment", "--draft", "-m", "One" }));
+    try expectSuccess(try patchCmd(&sb, &.{ "comment", "--draft", "-m", "Two" }));
+    const one = try wordAfter(try patchCmd(&sb, &.{"drafts"}), "");
+    try expectHas(
+        (try patchCmd(&sb, &.{ "drafts", "--delete", one })).stdout,
+        "Dropped 1 draft on patch ",
+    );
+    try expectHas((try patchCmd(&sb, &.{ "drafts", "--clear" })).stdout, "Dropped 1 draft on ");
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{"comment"}, "a text is required (-m)" },
+        .{ &.{ "comment", "-m", " " }, "the text is empty" },
+        .{ &.{ "comment", "-m", "x", "--line", "1" }, "--line needs --path" },
+        .{ &.{ "comment", "-m", "x", "--path", "no" }, "the revision has no such file" },
+        .{
+            &.{ "comment", "-m", "x", "--path", "a.txt", "--line", "9" },
+            "the file isn't that long",
+        },
+        .{ &.{ "comment", "-m", "x", "--path", "a.txt", "--line", "0" }, "--line takes a line" },
+        .{ &.{ "comment", "-m", "x", "--reply-to", "0000000" }, "no such comment" },
+        .{ &.{ "comments", "--at", "nope" }, "--at takes worktree, a revision or a commit" },
+        .{ &.{"review"}, "say --approve" },
+        .{ &.{ "review", "--comment" }, "nothing to say" },
+        .{ &.{ "review", "--comment", "--approve" }, "say --approve" },
+        .{ &.{ "drafts", "--clear" }, "no such draft" },
+        .{ &.{"resolve"}, "which comment?" },
+        .{ &.{ "show", "--approve" }, "--approve goes with review" },
+        .{ &.{ "show", "--line", "1" }, "--line goes with comment" },
+    }) |c| {
+        const out = try patchCmd(&sb, c[0]);
+        try testing.expectEqual(@as(u8, 1), out.code);
+        try expectHas(out.stderr, c[1]);
+    }
+}
+
+test "patch merge: onto the remote's base, or refused with nothing changed" {
+    var sb = try Sandbox.init(.{});
+    defer sb.deinit();
+    const arena = sb.arena();
+    const hub = try sb.originHub();
+    try withBranch(&sb);
+    try sb.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const bug = try createdId(try gitIssue(&sb, &.{ "create", "Bug" }));
+    const id = try wordAfter(
+        try patchCmd(&sb, &.{ "create", "--draft", "--closes", bug }),
+        "Created patch ",
+    );
+    const at_hub = &.{ "git", "--git-dir", hub, "rev-parse", "main" };
+    const before = (try sb.run(at_hub)).stdout;
+
+    const draft = try patchCmd(&sb, &.{ "merge", "--force" });
+    try testing.expectEqual(@as(u8, 1), draft.code);
+    try expectHas(draft.stderr, "not merged: it is a draft\n");
+    try expectSuccess(try patchCmd(&sb, &.{"ready"}));
+    try sb.write(".gitissuez", "[patches]\nrequiredApprovals = 1\n");
+    const alone = try patchCmd(&sb, &.{"merge"});
+    try testing.expectEqual(@as(u8, 1), alone.code);
+    try expectHas(alone.stderr, "it has 0 of 1 approvals\n       --force merges it anyway\n");
+    const why = try patchCmd(&sb, &.{ "merge", "--json" });
+    try testing.expectEqual(@as(u8, 1), why.code);
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, arena, why.stdout, .{});
+    try testing.expectEqualStrings("refused", v.object.get("outcome").?.string);
+    try testing.expectEqual(@as(usize, 1), v.object.get("obstacles").?.array.items.len);
+
+    const plan = try patchCmd(&sb, &.{ "merge", "--force", "--dry-run" });
+    try expectSuccess(plan);
+    try expectHas(plan.stdout, " can be merged into main\nWould close ");
+    try testing.expectEqualStrings(before, (try sb.run(at_hub)).stdout);
+
+    // The remote says no: main and the patch stay.
+    const hook = try std.fmt.allocPrint(arena, "{s}/hooks/pre-receive", .{hub});
+    try expectSuccess(try sb.run(&.{
+        "sh", "-c",
+        "printf '#!/bin/sh\\ngrep -q refs/heads/main || exit 0\\necho closed today >&2\\n" ++
+            "exit 1\\n' > \"$1\" && chmod +x \"$1\"",
+        "sh", hook,
+    }));
+    const refused = try patchCmd(&sb, &.{ "merge", "--force" });
+    try testing.expectEqual(@as(u8, 1), refused.code);
+    try expectHas(refused.stderr, "closed today");
+    try testing.expectEqualStrings(before, (try sb.run(at_hub)).stdout);
+    try expectHas((try patchCmd(&sb, &.{"ls"})).stdout, "[open]");
+    try expectSuccess(try sb.run(&.{ "rm", hook }));
+
+    try sb.git(&.{ "checkout", "-q", "--detach" });
+    const done = try patchCmd(&sb, &.{ "merge", id, "--force", "--delete-branch" });
+    const by = try wordAfter(done, " into main: ");
+    try expectHas(done.stdout, "Closed ");
+    try expectHas(done.stdout, "Deleted branch fix on origin\nDeleted branch fix\n");
+    try expectHas((try sb.run(at_hub)).stdout, by);
+    try testing.expectEqualStrings(
+        (try sb.run(at_hub)).stdout,
+        (try sb.run(&.{ "git", "rev-parse", "main" })).stdout,
+    );
+    try expectHas((try patchCmd(&sb, &.{ "show", id })).stdout, "[merged]\n");
+    try expectHas((try gitIssue(&sb, &.{ "show", bug })).stdout, "[closed]");
+    const again = try patchCmd(&sb, &.{ "merge", id });
+    try testing.expectEqual(@as(u8, 1), again.code);
+    try expectHas(again.stderr, "not merged: it is closed\n");
+
+    // Both sides changed the same lines; without the remote.
+    try sb.write(".gitissuez", "");
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try sb.git(&.{ "checkout", "-q", "-b", "other" });
+    try addLine(&sb, "4\n", "Digits");
+    try sb.git(&.{ "checkout", "-q", "main" });
+    try addLine(&sb, "FOUR\n", "Shout");
+    const clash = try wordAfter(
+        try patchCmd(&sb, &.{ "create", "--head", "other", "--base", "main" }),
+        "Created patch ",
+    );
+    const both = try patchCmd(&sb, &.{ "merge", clash, "--no-remote" });
+    try testing.expectEqual(@as(u8, 1), both.code);
+    try expectHas(both.stderr, "both sides changed\n         a.txt\n");
+    const fails = try patchCmd(&sb, &.{ "merge", clash, "--no-remote", "--ff-only" });
+    try testing.expectEqual(@as(u8, 1), fails.code);
+    try expectHas(fails.stderr, "can't just be fast-forwarded");
+    try sb.git(&.{ "checkout", "-q", "other" });
+    try sb.git(&.{ "reset", "-q", "--hard", "main" });
+    try addLine(&sb, "FOUR\n5\n", "Digits");
+    try expectSuccess(try patchCmd(&sb, &.{ "update", clash }));
+    const squashed = try patchCmd(&sb, &.{
+        "merge", clash, "--no-remote", "--squash", "-m", "Five", "--json",
+    });
+    try expectSuccess(squashed);
+    v = try std.json.parseFromSliceLeaky(std.json.Value, arena, squashed.stdout, .{});
+    try testing.expectEqualStrings("merged", v.object.get("outcome").?.string);
+    try testing.expectEqualStrings("squash", v.object.get("strategy").?.string);
+    const subject = try sb.run(&.{ "git", "log", "-1", "--format=%s", "main" });
+    try testing.expectEqualStrings("Five\n", subject.stdout);
+}
+
 test "remote branches named issues/ are not issues" {
     var sb = try Sandbox.init(.{});
     defer sb.deinit();

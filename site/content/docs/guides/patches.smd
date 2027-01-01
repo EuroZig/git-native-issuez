@@ -1,0 +1,131 @@
+---
+.title = "Patches",
+.description = "Proposing, reviewing and merging changes, without a forge.",
+.date = .date("2027-01-01T00:00:00"),
+.layout = "docs.shtml",
+---
+
+A patch proposes a change: the commits of a branch, to be merged into
+another, with the discussion and the reviews of them. It is an issue, so
+labels, comments, reactions, blockers and `git issue sync` work on it, and
+every clone has it, with its commits.
+
+# [Propose a branch]($heading.id('propose-a-branch'))
+
+```console
+$ git switch -c fix/login
+$ git commit -am "Refuse an empty user name"
+$ git push -u origin fix/login
+$ git issue patch create --closes a7f3 --reviewer bob@example.com
+Created patch c6b4984: Refuse an empty user name
+$ git issue sync origin
+```
+
+`create` proposes the branch checked out, or `--head <branch>`. It goes into
+`--base <branch>`: by default the one `.gitissuez` names
+(`[patches] defaultBase`), else the remote's default branch. Without a title,
+the message of a branch's only commit is the patch's title and description.
+`--draft` says it isn't ready to be reviewed; `git issue patch ready` does
+later. `--closes` names the issues that merging it closes.
+
+The branch needn't be pushed: the sync carries the proposed commits with the
+patch. Pushed, the patch follows it by itself.
+
+On the patch's branch, every `git issue patch` command finds the patch
+without its ID.
+
+# [New commits]($heading.id('new-commits'))
+
+What a patch proposes is a revision: the commit the branch was on. Push more
+commits, or rewritten ones, and the next `git issue sync`, yours or anyone's,
+records another. For a branch that is only here, or to say what is new:
+
+```console
+$ git issue patch update -m "Trims the name first."
+$ git issue patch diff --range 1..2
+1:  b2f4d4f = 1:  b2f4d4f Refuse an empty user name
+-:  ------- > 2:  1548b41 Trim the user name
+```
+
+All revisions are kept, under `refs/patches/`, after the merge too; only
+`git issue purge` removes them.
+
+# [Review]($heading.id('review'))
+
+```console
+$ git issue patch ls --review-requested me
+c6b4984 [open] Refuse an empty user name (fix/login into main)
+$ git issue patch checkout c6b4984
+$ git issue patch diff
+$ git issue patch comment --path src/login.zig --line 2 --draft -m "Trim it first?"
+$ git issue patch review --request-changes -m "Nearly."
+Requested changes on revision 1 of patch c6b4984 (1 comment)
+```
+
+`checkout` puts you on the patch's branch, or on `patch/<id>` where a branch
+of that name here has nothing to do with the patch, your `main` say.
+
+A comment is on the whole patch, on a file (`--path`), on lines of it
+(`--line 12-14`), or an answer (`--reply-to <comment-id>`). `--draft` keeps
+it in this clone until `review` submits all of them at once, with
+`--approve`, `--request-changes` or `--comment`; `git issue patch drafts`
+lists them.
+
+`git issue patch comments` prints the threads with the lines they are about
+where those are now. A thread whose lines changed since is outdated.
+`resolve` and `unresolve` settle one.
+
+- An approval counts for the revision it is on: new commits need another
+  one. The author's own counts for nothing.
+- Requested changes stand in the merge's way, over new revisions too, until
+  the same reviewer approves.
+
+# [Merge]($heading.id('merge'))
+
+```console
+$ git issue patch merge --dry-run
+Patch c6b4984 can be merged into main
+Would close a7f3e21: Login page crashes
+$ git issue patch merge --delete-branch
+Merged patch c6b4984 into main: a382d84
+Closed a7f3e21: Login page crashes
+Deleted branch fix/login on origin
+```
+
+The merge is made on top of the branch as the remote has it now, without
+checking anything out, and is pushed together with the closed patch: both
+arrive, or neither. Your own copy of the branch follows when nothing is lost.
+`--merge` makes a merge commit, the default; `--squash`
+one commit, `--rebase` each commit again, and `--ff-only` nothing but moves
+the branch.
+
+It doesn't merge, and says why, when there are conflicts, the patch is a
+draft, changes are requested, approvals are missing or a blocker is open.
+`--force` merges despite the last three. How many approvals it takes is in
+the `.gitissuez` of the branch it goes into, for everyone:
+
+```toml
+[patches]
+requiredApprovals = 1
+defaultBase = "main"
+```
+
+git issue keeps to these rules; a plain `git push` to the branch doesn't
+ask. A patch merged that way is closed as merged by the next sync that finds
+its commits in the branch.
+
+# [In the terminal UI]($heading.id('in-the-terminal-ui'))
+
+`git issue tui` has a tab of the patches, `p`, with everything above: a diff
+with the threads under their lines, comments on selected lines, the review
+and the merge. Its keys are in
+[the terminal UI's guide]($link.page('docs/guides/tui').ref('patches')).
+
+# [In an editor]($heading.id('in-an-editor'))
+
+`git issue patch comments --at worktree --json` has every thread with the
+line it is on in the files as they are on disk, for an editor to show them
+there. All of it is described in
+[docs/json.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/json.md#patch),
+the format in
+[docs/format.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/format.md).

@@ -24,6 +24,13 @@
 //! fn push(self, arena, remote, refspecs, PushOptions) (Error || error{PushFailed})!PushResult
 //! ```
 //!
+//! Optional: many objects at once, in the order asked for, null for each
+//! that is missing. Without it the engine reads them one by one.
+//!
+//! ```
+//! fn readObjects(self, arena, []const Oid) Error![]?Object
+//! ```
+//!
 //! Attachments also need an LFS store. Without it every other operation
 //! still works and attachments fail with AttachmentsUnsupported:
 //!
@@ -66,9 +73,47 @@
 //! `lfsPush` uploads objects from the store. `lfsFetch` downloads the
 //! objects the trees of those refs or commits point at, so that
 //! `lfsRead` finds them afterwards.
+//!
+//! Optional, the code itself, for patches (format.md §12):
+//!
+//! ```
+//! fn revList(self, arena, base: ?Oid, head: Oid, max: u32) Error![]Oid
+//! fn diffCommits(self, arena, old: ?Oid, new: Oid, diff.Options) Error!diff.Diff
+//! fn rangeDiff(self, arena, old: diff.Range, new: diff.Range) Error!diff.RangeDiff
+//! fn mergeCommits(self, arena, Merge) (Error || error{MergeUnsupported})!MergeResult
+//! ```
+//!
+//! `revList` has the commits of `head` that `base` doesn't, oldest first,
+//! the newest `max` of them. `diffCommits` compares two commits' trees, or
+//! one with nothing. `mergeCommits` writes the merged tree and touches no
+//! work tree and no ref; MergeUnsupported when the backend can't (a git
+//! before 2.40).
+//!
+//! Optional, the branches people work on, for the same:
+//!
+//! ```
+//! fn commitOf(self, arena, name) Error!?Oid
+//! fn symbolicRef(self, arena, ref) Error!?[]const u8
+//! fn fastForward(self, arena, branch_ref, to: Oid) Error!FastForward
+//! fn deleteBranch(self, arena, branch_ref, at: Oid) Error!DeleteBranch
+//! ```
+//!
+//! `commitOf` is the commit a name stands for as git reads it (a branch,
+//! a tag, `HEAD`, an abbreviated ID), null for none. `symbolicRef` is the
+//! ref `HEAD` or `refs/remotes/<remote>/HEAD` points at, null when it
+//! doesn't point at one. `fastForward` moves a local branch, and the work
+//! tree it is checked out in, only when nothing is lost. `deleteBranch`
+//! deletes a local branch that is at that commit, merged or not.
+//!
+//! Optional, for a backend with a work tree:
+//!
+//! ```
+//! fn checkout(self, arena, Checkout) Error!void
+//! ```
 
 const std = @import("std");
 const object = @import("object.zig");
+pub const diff = @import("diff.zig");
 
 pub const ObjectFormat = object.ObjectFormat;
 pub const ObjectKind = object.ObjectKind;
@@ -93,6 +138,75 @@ pub fn hasLfsTransport(comptime B: type) bool {
     return hasLfs(B) and @hasDecl(B, "lfsAvailable") and
         @hasDecl(B, "lfsPush") and @hasDecl(B, "lfsFetch");
 }
+
+/// Whether the backend can show and merge code: what patches need.
+pub fn hasCode(comptime B: type) bool {
+    return @hasDecl(B, "revList") and @hasDecl(B, "diffCommits") and
+        @hasDecl(B, "rangeDiff") and @hasDecl(B, "mergeCommits");
+}
+
+/// Whether the backend knows the branches people work on.
+pub fn hasBranches(comptime B: type) bool {
+    return @hasDecl(B, "commitOf") and @hasDecl(B, "symbolicRef") and
+        @hasDecl(B, "fastForward") and @hasDecl(B, "deleteBranch");
+}
+
+/// Whether the backend can put a commit into the work tree.
+pub fn hasCheckout(comptime B: type) bool {
+    return @hasDecl(B, "checkout");
+}
+
+/// What a backend's `checkout` takes, as `git switch` does it: with
+/// changes in the way it fails and nothing changes.
+pub const Checkout = union(enum) {
+    /// A local branch, without `refs/heads/`.
+    branch: []const u8,
+    create: struct { name: []const u8, at: Oid },
+    detached: Oid,
+};
+
+/// What a backend's `fastForward` did.
+pub const FastForward = enum {
+    moved,
+    /// The branch has the commit already.
+    current,
+    /// No such branch here.
+    absent,
+    /// It has commits the other doesn't.
+    diverged,
+    /// Changes in the work tree it is checked out in are in the way.
+    in_use,
+};
+
+/// What a backend's `deleteBranch` did.
+pub const DeleteBranch = enum {
+    deleted,
+    /// No such branch here.
+    absent,
+    /// It is at another commit.
+    moved,
+    /// Checked out in a work tree.
+    in_use,
+    /// Another open patch comes from it or goes into it. A merge says so; a
+    /// backend doesn't know.
+    needed,
+};
+
+/// What a backend's `mergeCommits` takes: `theirs` into `ours`, as
+/// changes since `base`; null for their merge base. With a commit's
+/// parent as `base` it is a cherry-pick.
+pub const Merge = struct {
+    ours: Oid,
+    theirs: Oid,
+    base: ?Oid = null,
+};
+
+pub const MergeResult = union(enum) {
+    /// The merged tree, written.
+    tree: Oid,
+    /// The files both sides changed in ways that don't go together.
+    conflicts: []const []const u8,
+};
 
 pub const LfsTransportError = error{
     /// git-lfs isn't installed.
@@ -208,7 +322,8 @@ pub fn isValidRemoteName(name: []const u8) bool {
 }
 
 /// A strict subset of `git check-ref-format`: enough for every ref we
-/// write, and nothing that could inject into line-based plumbing.
+/// write and the branches patches name, in any script, and nothing that
+/// could inject into line-based plumbing.
 pub fn isValidRefName(name: []const u8) bool {
     if (!std.mem.startsWith(u8, name, "refs/")) return false;
     if (name.len > 1024) return false;
@@ -216,7 +331,7 @@ pub fn isValidRefName(name: []const u8) bool {
     if (std.mem.find(u8, name, "..") != null) return false;
     if (std.mem.find(u8, name, "//") != null) return false;
     for (name) |c| switch (c) {
-        0...0x20, 0x7f...0xff, '~', '^', ':', '?', '*', '[', '\\' => return false,
+        0...0x20, 0x7f, '~', '^', ':', '?', '*', '[', '\\' => return false,
         else => {},
     };
     return true;
@@ -244,6 +359,7 @@ test isValidRefName {
     const t = std.testing;
     try t.expect(isValidRefName("refs/issues/a7f3b2c1-4e5d-4a8b-9c1e-2f3a4b5c6d7e"));
     try t.expect(isValidRefName("refs/issuez-sync/origin/merged/issues/x"));
+    try t.expect(isValidRefName("refs/heads/größe"));
     try t.expect(!isValidRefName("HEAD"));
     try t.expect(!isValidRefName("refs/issues/a b"));
     try t.expect(!isValidRefName("refs/issues/a\nupdate refs/heads/main x"));

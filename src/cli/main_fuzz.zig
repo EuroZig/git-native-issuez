@@ -20,6 +20,7 @@ const issuez = @import("issuez");
 const oracle = @import("oracle");
 const fatal = @import("fatal.zig");
 const simulate = @import("simulate.zig");
+const fuzz_code = @import("fuzz_code.zig");
 
 const object = issuez.backend.object;
 const contract = issuez.backend.contract;
@@ -32,10 +33,11 @@ const commands = oracle.commands;
 const contains = issuez.format.labels.contains;
 
 const help =
-    \\usage: git-issue-fuzz [--seed N] [--iterations N]
+    \\usage: git-issue-fuzz [--seed N] [--iterations N] [--trace]
     \\
     \\Runs seeded fuzz cases against the simulator. Defaults: random seed,
     \\1000 iterations. Prints the seed of the first failing case and exits 1.
+    \\--trace prints every command, to follow one case.
     \\
 ;
 
@@ -64,6 +66,8 @@ pub fn main(init: std.process.Init) u8 {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             std.debug.print("{s}", .{help});
             return 0;
+        } else if (std.mem.eql(u8, arg, "--trace")) {
+            trace = true;
         } else if (std.mem.eql(u8, arg, "--seed") and i + 1 < args.len) {
             i += 1;
             seed = std.fmt.parseInt(u64, args[i], 10) catch fatal.msg(
@@ -168,6 +172,8 @@ fn runCase(
 
 /// Printed at the end, to see that success paths get exercised and not just
 /// rejections.
+/// `--trace`: print every command.
+var trace = false;
 var stats: std.array_hash_map.String([2]u64) = .empty;
 var stats_gpa: ?Allocator = null;
 
@@ -813,11 +819,24 @@ fn fuzzCommands(
     }
 
     const milestone_focus = oneIn(rand, 3);
-    for (0..rand.intRangeAtMost(usize, 5, 40)) |_| {
+    // Branches and patches from them, in a part of the cases.
+    const patch_focus = oneIn(rand, 3);
+    // A patch takes a few steps before anything can happen to it.
+    const extra: usize = if (patch_focus) 25 else 0;
+    for (0..extra + rand.intRangeAtMost(usize, 5, 40)) |_| {
         const clone_index = rand.uintLessThan(usize, work_count);
         // So most generated prefixes resolve.
         const ids = try idsUnder(arena, world.clones[clone_index], "refs/issues/");
-        if (oneIn(rand, 5)) {
+        if (patch_focus and oneIn(rand, 4)) {
+            // Someone works on the code.
+            const did = try fuzz_code.step(arena, rand, &world, clone_index, work_count);
+            countOutcome(did, true);
+            if (trace) std.debug.print("> {s}: {s}\n", .{ world.clones[clone_index].name, did });
+        } else if (patch_focus and oneIn(rand, 2)) {
+            const next = try fuzz_code.command(arena, rand, world, clone_index, ids);
+            const cmd = try withJson(arena, rand, next);
+            try step(io, gpa, arena, environ_map, &world, clone_index, cmd, false);
+        } else if (oneIn(rand, 5)) {
             // Someone using upstream on this clone.
             try upstreamStep(arena, &world, clone_index);
         } else if (ids.len > 0 and oneIn(rand, 10)) {
@@ -846,8 +865,9 @@ fn fuzzCommands(
             countOutcome("(merge commits)", true);
     }
     for (world.clones[0..work_count]) |c| {
-        if (!sameIssueRefs(hub, c)) {
+        if (!try sameSyncedRefs(arena, world.format, hub, c)) {
             std.debug.print("  clone {s} differs from hub after full sync\n", .{c.name});
+            printDifferent(hub, c);
             return error.NotConverged;
         }
     }
@@ -1074,6 +1094,109 @@ const foreign_pools = [_]struct { []const u8, []const []const u8 }{
     .{ "X-Deleted", &.{ "true", "false", "maybe", "" } },
 };
 
+/// A patch's, on one commit in `foreignStep`'s way.
+const patch_pools = [_]struct { []const u8, []const []const u8 }{
+    .{ "X-Kind", &.{ "patch", "patch", "patch", "issue", "", "Patch", "discussion" } },
+    .{ "X-Base", &.{ "main", "refs/heads/v1", "", "a..b" } },
+    .{ "X-Head", &.{ "feature/x", "", "-x" } },
+    .{ "X-Draft", &.{ "true", "false", "", "maybe" } },
+    .{ "X-Closes", &.{ "", "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c, x", "nope" } },
+    .{ "X-Reviewers", &.{ "", "a@b.c", "a@b.c, d@e.f" } },
+    .{ "X-Review-Path", &.{ "src/a b.zig", "/abs", "a" } },
+    .{ "X-Review-Side", &.{ "old", "new", "left" } },
+    .{ "X-Review-Lines", &.{ "3", "12-14", "14-12", "0" } },
+};
+
+/// Three commits of a branch, oldest first.
+fn codeCommits(arena: Allocator, sim: *GitSim) CaseError![3]Oid {
+    const sig: object.Signature = .{
+        .name = "Dev",
+        .email = "dev@e.x",
+        .time = 1_600_000_000,
+        .tz_offset_minutes = 0,
+    };
+    var out: [3]Oid = undefined;
+    for (&out, 0..) |*oid, i| oid.* = try writeEmptyCommit(
+        arena,
+        sim,
+        .{ .author = sig, .committer = sig },
+        if (i == 0) &.{} else out[i - 1 ..][0..1],
+        &.{ 'a' + @as(u8, @intCast(i)), '\n' },
+    );
+    return out;
+}
+
+/// The pin that goes with a revision in `list`, as the format asks, or
+/// now and then one on another commit than it names.
+fn pinFor(
+    arena: Allocator,
+    rand: std.Random,
+    sim: *GitSim,
+    id: []const u8,
+    list: []const issuez.format.trailers.Trailer,
+) CaseError!?contract.RefUpdate {
+    const hex = for (list) |t| {
+        if (std.mem.eql(u8, t.key, "X-Revision")) break t.value;
+    } else return null;
+    if (oneIn(rand, 5)) return null;
+    const head = Oid.parseHex(sim.objectFormat(), hex) catch return null;
+    if (try sim.readObject(arena, head) == null) return null;
+    const commits = try codeCommits(arena, sim);
+    var pin = (try issuez.pins.pinOf(arena, sim, id, head)) orelse return null;
+    if (oneIn(rand, 8)) {
+        pin.op.create = commits[rand.uintLessThan(usize, commits.len)];
+        countOutcome("(foreign pin, any commit)", true);
+    } else countOutcome("(foreign pin)", true);
+    return pin;
+}
+
+/// Writes on `name` what another tool working on patches might: fields, a
+/// revision, a review, a reply or a resolved thread, invalid ones too.
+fn patchTrailers(
+    arena: Allocator,
+    rand: std.Random,
+    sim: *GitSim,
+    name: []const u8,
+) CaseError![]const issuez.format.trailers.Trailer {
+    var list: std.ArrayList(issuez.format.trailers.Trailer) = .empty;
+    // Else it is a patch only now and then.
+    if (rand.boolean()) try list.append(arena, .{ .key = "X-Kind", .value = "patch" });
+    for (patch_pools) |f| if (oneIn(rand, 4)) try list.append(
+        arena,
+        .{ .key = f[0], .value = pick(rand, f[1]) },
+    );
+    // Commits of the code, the same in every clone, one no clone has, and
+    // what isn't an object ID.
+    const heads = try arena.alloc([]const u8, 5);
+    for (try codeCommits(arena, sim), heads[0..3]) |oid, *h| h.* = try oid.hexAlloc(arena);
+    heads[3] = try object.hashObject(sim.objectFormat(), .blob, "elsewhere").hexAlloc(arena);
+    heads[4] = "abc123";
+    if (oneIn(rand, 2)) try list.append(
+        arena,
+        .{ .key = "X-Revision", .value = pick(rand, heads) },
+    );
+    if (oneIn(rand, 2)) try list.append(
+        arena,
+        .{ .key = "X-Revision-Base", .value = pick(rand, heads) },
+    );
+    if (oneIn(rand, 2)) {
+        const verdict = pick(rand, &.{ "approve", "request-changes", "comment", "lgtm" });
+        try list.append(arena, .{ .key = "X-Review", .value = verdict });
+        try list.append(arena, .{ .key = "X-Review-Revision", .value = pick(rand, heads) });
+    }
+    const repo = issuez.Repo(GitSim).init(sim);
+    const tip = (try sim.resolveRef(name)) orelse return list.items;
+    const commits = repo.loadCommits(arena, tip) catch return list.items;
+    const target = try commits[rand.uintLessThan(usize, commits.len)].oid.hexAlloc(arena);
+    if (oneIn(rand, 3)) try list.append(arena, .{ .key = "X-Reply-To", .value = target });
+    if (oneIn(rand, 3)) {
+        const event = pick(rand, &.{ "thread-resolve", "thread-resolve", "thread-unresolve" });
+        try list.append(arena, .{ .key = "X-Event", .value = event });
+        try list.append(arena, .{ .key = "X-Comment", .value = target });
+    }
+    return list.items;
+}
+
 /// A commit on top of one issue with extension trailers, as a tool that
 /// doesn't check them would write. Merges must restate such values as they
 /// are, and readers must take them without failing.
@@ -1096,19 +1219,31 @@ fn foreignStep(
             std.mem.eql(u8, f[0], "X-Blocked-By"))) value = pick(rand, ids);
         try list.append(arena, .{ .key = f[0], .value = value });
     };
+    if (oneIn(rand, 2)) {
+        try list.appendSlice(arena, try patchTrailers(arena, rand, &sim, name));
+        countOutcome("(foreign patch)", true);
+    }
     if (list.items.len == 0) try list.append(arena, .{ .key = "X-Deleted", .value = "false" });
     const message = issuez.format.trailers.build(arena, "Edit fields", "", list.items) catch |err|
         switch (err) {
             error.OutOfMemory => |e| return e,
             else => unreachable, // no body, and every value is one line
         };
-    const who = sim.identity(arena) catch |err| switch (err) {
+    var who = sim.identity(arena) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.IdentityUnknown => return,
     };
+    // More than one reviewer, and one who changes their address's case.
+    if (oneIn(rand, 2)) who.author.email = pick(rand, &.{ "rev@e.x", "Rev@E.x", "bo@e.x" });
     const oid = try writeEmptyCommit(arena, &sim, who, &.{tip}, message);
-    sim.updateRefs(&.{.{ .name = name, .op = .{ .update = .{ .new = oid, .old = tip } } }}) catch
-        return;
+    var updates: std.ArrayList(contract.RefUpdate) = .empty;
+    try updates.append(arena, .{
+        .name = name,
+        .op = .{ .update = .{ .new = oid, .old = tip } },
+    });
+    const id = name["refs/issues/".len..];
+    if (try pinFor(arena, rand, &sim, id, list.items)) |pin| try updates.append(arena, pin);
+    sim.updateRefs(updates.items) catch return;
     try sim.commit();
     countOutcome("(foreign fields)", true);
 
@@ -1214,10 +1349,13 @@ fn step(
     const writes = cmd.writes();
     const violations_before = if (writes) try guardViolations(arena, world, clone_index) else &.{};
     const argv = try cmd.argv(arena);
-    var discard_buf: [256]u8 = undefined;
-    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    if (trace) std.debug.print("> {s}: {s}\n", .{
+        world.clones[clone_index].name, try std.mem.join(arena, " ", argv),
+    });
     const json = cmd == .read and contains(argv, "--json");
     var captured: std.Io.Writer.Allocating = .init(arena);
+    // What it said, for when it did wrong.
+    var said: std.Io.Writer.Allocating = .init(arena);
     if (push_checker) |c| c.honest = cmd == .push or cmd == .sync;
     defer if (push_checker) |c| {
         c.honest = false;
@@ -1230,8 +1368,8 @@ fn step(
         world,
         clone_index,
         argv,
-        if (json) &captured.writer else &discarding.writer,
-        &discarding.writer,
+        if (json) &captured.writer else &said.writer,
+        &said.writer,
     );
     countOutcome(cmd.verb(), code == 0);
     const shown = try std.mem.join(arena, " ", argv);
@@ -1242,7 +1380,9 @@ fn step(
     };
 
     if (must_succeed and code != 0) {
-        std.debug.print("  valid command failed ({d}): {s}\n", .{ code, shown });
+        std.debug.print("  valid command failed ({d}): {s}\n{s}", .{
+            code, shown, said.written(),
+        });
         return error.ModelMismatch;
     }
     var report: oracle.Report = .{ .arena = arena };
@@ -1259,7 +1399,9 @@ fn step(
         };
     for (report.skipped.items) |reason| countSkip(reason);
     if (!report.ok()) {
-        std.debug.print("  command: {s} on {s} (exit {d})\n", .{ shown, clone, code });
+        std.debug.print("  command: {s} on {s} (exit {d})\n{s}", .{
+            shown, clone, code, said.written(),
+        });
         return reject(report);
     }
     try crossCheckModel(arena, world, clone_index);
@@ -1396,13 +1538,49 @@ fn isSynced(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "refs/issues/") or
         std.mem.startsWith(u8, name, "refs/milestones/") or
         std.mem.startsWith(u8, name, "refs/attachments/") or
+        std.mem.startsWith(u8, name, "refs/patches/") or
         std.mem.startsWith(u8, name, "refs/issuez-purged/");
+}
+
+fn isIssueRef(name: []const u8) bool {
+    return isSynced(name) and !std.mem.startsWith(u8, name, "refs/patches/");
+}
+
+/// Of pins only those the patches record: others stay where they are.
+fn sameSyncedRefs(
+    arena: Allocator,
+    format: object.ObjectFormat,
+    a: World.Clone,
+    b: World.Clone,
+) Allocator.Error!bool {
+    const pins_a = try oracle.pinsOf(arena, try commands.Clone.init(arena, format, a));
+    const pins_b = try oracle.pinsOf(arena, try commands.Clone.init(arena, format, b));
+    for (pins_a) |_| countOutcome("(pins in sync)", true);
+    // Another tool's pin may be on another commit than it names: it stays,
+    // as pins never move.
+    for (pins_a) |p| if (!contains(pins_b, p) and !hasRef(b, p)) return false;
+    for (pins_b) |p| if (!contains(pins_a, p) and !hasRef(a, p)) return false;
+    return sameIssueRefs(a, b);
+}
+
+fn hasRef(c: World.Clone, name: []const u8) bool {
+    for (c.refs) |r| if (std.mem.eql(u8, r.name, name)) return true;
+    return false;
+}
+
+fn printDifferent(a: World.Clone, b: World.Clone) void {
+    for ([_][2]World.Clone{ .{ a, b }, .{ b, a } }) |side| for (side[0].refs) |r| {
+        if (!isSynced(r.name)) continue;
+        for (side[1].refs) |o| {
+            if (std.mem.eql(u8, o.name, r.name) and std.mem.eql(u8, o.oid, r.oid)) break;
+        } else std.debug.print("    {s}: {s} {s}\n", .{ side[0].name, r.name, r.oid });
+    };
 }
 
 fn sameIssueRefs(a: World.Clone, b: World.Clone) bool {
     var na: usize = 0;
     for (a.refs) |r| {
-        if (!isSynced(r.name)) continue;
+        if (!isIssueRef(r.name)) continue;
         na += 1;
         var found = false;
         for (b.refs) |o| if (std.mem.eql(u8, o.name, r.name) and std.mem.eql(u8, o.oid, r.oid)) {
@@ -1411,7 +1589,7 @@ fn sameIssueRefs(a: World.Clone, b: World.Clone) bool {
         if (!found) return false;
     }
     var nb: usize = 0;
-    for (b.refs) |r| if (isSynced(r.name)) {
+    for (b.refs) |r| if (isIssueRef(r.name)) {
         nb += 1;
     };
     return na == nb;
@@ -1453,6 +1631,7 @@ fn crossCheckModel(arena: Allocator, world: *World, clone_index: usize) CaseErro
             std.mem.eql(u8, issue.field("X-Milestone-Mode") orelse "", n.milestone_mode) and
             sameBlockers(issue.extensions(), n.blocked_by) and
             sameAttachments(issue.attachments, n.attachments) and
+            try samePatch(arena, issue, n) and
             issue.deleted == std.mem.eql(u8, n.deleted, "true");
         if (!ok) {
             std.debug.print(
@@ -1476,8 +1655,9 @@ fn crossCheckModel(arena: Allocator, world: *World, clone_index: usize) CaseErro
 
 /// Read commands that take `--json`, as their first words.
 const json_reads = [_][]const []const u8{
-    &.{"ls"},     &.{"show"},           &.{"tree"},              &.{"search"},
-    &.{"status"}, &.{ "attach", "ls" }, &.{ "milestone", "ls" }, &.{ "milestone", "show" },
+    &.{"ls"},            &.{"show"},            &.{"tree"},              &.{"search"},
+    &.{"status"},        &.{ "attach", "ls" },  &.{ "milestone", "ls" }, &.{ "milestone", "show" },
+    &.{ "patch", "ls" }, &.{ "patch", "show" }, &.{ "patch", "diff" },   &.{ "patch", "comments" },
 };
 
 /// Adds `--json` to half the reads that take it.
@@ -1514,7 +1694,8 @@ fn checkJson(
         return error.ModelMismatch;
     };
     var issues: std.ArrayList(std.json.ObjectMap) = .empty;
-    const verb = argv[0];
+    const of_patches = std.mem.eql(u8, argv[0], "patch");
+    const verb = if (of_patches) argv[1] else argv[0];
     const ok = if (std.mem.eql(u8, verb, "ls"))
         try collect(arena, &issues, value, .list)
     else if (std.mem.eql(u8, verb, "show"))
@@ -1788,12 +1969,14 @@ const JsonCheck = struct {
             var cur = (try j.naiveIssue(iv.string)) orelse
                 return j.bad("an issue that isn't there");
             if (std.mem.eql(u8, cur.deleted, "true")) return j.bad("a deleted issue");
+            if (cur.isPatch()) return j.bad("a patch among a milestone's issues");
             // The nearest link up the chain; loops end at the step limit.
             var linked = false;
             for (0..64) |_| {
                 if (std.mem.eql(u8, cur.milestone_id, m.id)) linked = true;
                 if (linked or cur.parent.len == 0) break;
                 cur = (try j.naiveIssue(cur.parent)) orelse break;
+                if (cur.isPatch()) break;
             }
             if (!linked) return j.bad("an issue not linked to the milestone");
         }
@@ -1804,7 +1987,7 @@ const JsonCheck = struct {
             const id = r.name["refs/issues/".len..];
             const n = (try j.naiveIssue(id)).?;
             const linked = std.mem.eql(u8, n.milestone_id, m.id);
-            if (!linked or std.mem.eql(u8, n.deleted, "true")) continue;
+            if (!linked or std.mem.eql(u8, n.deleted, "true") or n.isPatch()) continue;
             const mode = n.milestone_mode;
             if (std.mem.eql(u8, mode, "none") or std.mem.eql(u8, mode, "inherit")) continue;
             if (!contains(listed.items, id))
@@ -2110,6 +2293,66 @@ fn sameAttachments(
             !std.mem.eql(u8, n.media, e.media.mediaType())) return false;
     }
     return true;
+}
+
+/// What a patch adds, in the oracle's words. Its own fields only on a
+/// patch; replies and resolved threads on any issue.
+fn samePatch(
+    arena: Allocator,
+    issue: issuez.model.issue.Issue,
+    n: commands.NaiveIssue,
+) Allocator.Error!bool {
+    var resolved: std.ArrayList([]const u8) = .empty;
+    var replies: std.ArrayList([]const u8) = .empty;
+    for (issue.comments) |c| {
+        const hex = try c.oid.hexAlloc(arena);
+        if (c.resolved) try resolved.append(arena, hex);
+        if (c.reply_to) |to| try replies.append(
+            arena,
+            try std.fmt.allocPrint(arena, "{s} {s}", .{ hex, try to.hexAlloc(arena) }),
+        );
+    }
+    if (!commands.sameSet(resolved.items, n.resolved)) return false;
+    if (!commands.sameSet(replies.items, n.replies)) return false;
+    const p = issue.patch orelse return !n.isPatch();
+    if (!n.isPatch() or issue.parent != null or issue.kind != .patch) return false;
+    // `X-Kind` first, then these in the oracle's order.
+    const draft: []const u8 = if (p.draft) "true" else "";
+    const wrote_draft = if (std.mem.eql(u8, n.patch[3], "true")) "true" else "";
+    const refName = issuez.format.fields.isRefName;
+    if (!std.mem.eql(u8, p.base orelse "", if (refName(n.patch[1])) n.patch[1] else "") or
+        !std.mem.eql(u8, p.head orelse "", if (refName(n.patch[2])) n.patch[2] else "") or
+        !std.mem.eql(u8, draft, wrote_draft)) return false;
+    if (p.merged_revision) |m| {
+        if (!std.mem.eql(u8, try m.hexAlloc(arena), n.patch[5])) return false;
+    }
+    var revisions: std.ArrayList([]const u8) = .empty;
+    for (p.revisions) |r| try revisions.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{
+        try r.head.hexAlloc(arena),
+        if (r.base) |b| try b.hexAlloc(arena) else "-",
+    }));
+    if (!commands.sameSet(revisions.items, n.revisions)) return false;
+    // The newest `X-Revision` is the current one, when it is one.
+    if (p.latest()) |now| {
+        const hex = try now.head.hexAlloc(arena);
+        const known = for (n.revisions) |r| {
+            if (std.mem.eql(u8, r[0..std.mem.findScalar(u8, r, ' ').?], n.patch[4])) break true;
+        } else false;
+        if (known and !std.mem.eql(u8, hex, n.patch[4])) return false;
+    } else if (n.revisions.len > 0) return false;
+    var standing: std.ArrayList([]const u8) = .empty;
+    for (p.standing) |r| try standing.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s}", .{
+        try std.ascii.allocLowerString(arena, r.author.email),
+        r.verdict.text(),
+        try r.revision.hexAlloc(arena),
+    }));
+    if (!commands.sameSet(standing.items, n.standing)) return false;
+    var closes: usize = p.closes.len;
+    for (issue.invalid_fields) |f| {
+        if (std.mem.eql(u8, f.key, "X-Closes")) closes += 1;
+    }
+    for (p.closes) |id| if (!contains(n.closes, id)) return false;
+    return closes == n.closes.len and p.reviewers.len <= n.reviewers.len;
 }
 
 /// The engine's valid blockers plus its invalid ones are the oracle's set.
@@ -2449,7 +2692,7 @@ const PushChecker = struct {
         for (g.problems) |p| {
             const name = @tagName(p.kind);
             const per_commit = switch (p.kind) {
-                .not_derived, .not_a_purge, .author_mismatch, .number_set => true,
+                .not_derived, .not_a_purge, .author_mismatch, .number_set, .not_a_revision => true,
                 else => false,
             };
             if (per_commit) if (p.commit) |cm| {
@@ -2585,6 +2828,9 @@ fn pushCheckStep(
         const junk = [_][]const u8{
             "refs/issuez-guard/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
             "refs/issues/not-a-uuid",
+            "refs/issuez-drafts/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+            "refs/patches/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c",
+            "refs/patches/0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c/abc123",
             "refs/heads/main",
         };
         const name = pick(rand, &junk);
@@ -2649,7 +2895,7 @@ fn forge(
         try issues.append(arena, r);
     };
     const empty = object.emptyTree(world.format);
-    const kind = rand.uintLessThan(u8, 9);
+    const kind = rand.uintLessThan(u8, 10);
     if (kind == 2 or issues.items.len == 0) {
         countOutcome("(push check forged: new format)", true);
         const oid = try f.commit(empty, &.{}, try std.fmt.allocPrint(
@@ -2664,6 +2910,7 @@ fn forge(
     const tip = Oid.parseHex(world.format, target.oid) catch return;
     switch (kind) {
         4 => return forgeDerived(f, rand, clone, target, tip),
+        9 => return forgePins(f, rand, target, tip),
         8 => {
             // A comment by a host user, maybe not the pusher, maybe no
             // UUID at all.
@@ -2734,6 +2981,29 @@ fn forge(
             _ = try f.update(target.name, oid);
         },
         else => return forgeTombstone(f, rand, target, tip),
+    }
+}
+
+/// Pins good and bad on one issue: with the revision in the same push or
+/// not, on what it names or not, on what isn't a commit.
+fn forgePins(f: Forger, rand: std.Random, target: World.Ref, tip: Oid) CaseError!void {
+    const arena = f.arena;
+    countOutcome("(push check forged: pins)", true);
+    const empty = object.emptyTree(f.q.objectFormat());
+    const id = target.name["refs/issues/".len..];
+    const commits = try codeCommits(arena, f.q);
+    const blob = try f.q.writeObject(.blob, "not a commit\n");
+    const heads = commits ++ [_]Oid{blob};
+    const head = pickOid(rand, &heads);
+    if (!oneIn(rand, 4)) {
+        const text = "Revise\n\nX-Kind: patch\nX-Base: main\nX-Revision: {f}\n";
+        const oid = try f.commit(empty, &.{tip}, try std.fmt.allocPrint(arena, text, .{head}));
+        _ = try f.update(target.name, oid);
+    }
+    for (0..2) |_| {
+        const named = if (oneIn(rand, 3)) pickOid(rand, &heads) else head;
+        const on = if (oneIn(rand, 4)) pickOid(rand, &heads) else named;
+        _ = try f.update(try issuez.pins.refName(arena, id, named), on);
     }
 }
 

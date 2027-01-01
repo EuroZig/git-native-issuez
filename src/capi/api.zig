@@ -148,6 +148,10 @@ pub const Kind = enum(u32) {
     attachments,
     // `refs/issuez-purged/<uuid>`, in push verdicts.
     tombstone,
+    // `refs/patches/<uuid>/<commit>`, in push verdicts.
+    revision,
+    /// an issue that proposes a change, in issuez_issue_info.kind
+    patch,
     _,
 
     pub const c_name = "issuez_kind";
@@ -225,6 +229,9 @@ pub const ProblemKind = enum(u32) {
     milestone_blocked,
     /// an open or completed milestone has the name already
     milestone_name_taken,
+    /// a ref under refs/patches/ on a commit that is no revision of its
+    /// patch, or not the one it names (push check)
+    not_a_revision,
     _,
 
     pub const c_name = "issuez_problem_kind";
@@ -270,6 +277,18 @@ pub const Field = enum(u32) {
     lock_reason,
     /// X-Rank, the place in an order set by hand
     rank,
+    /// patches: the branch it is to be merged into
+    base,
+    /// patches: the branch it comes from
+    head,
+    /// patches: not ready for review
+    draft,
+    /// patches: the commit proposed
+    revision,
+    /// patches: whose review is asked for
+    reviewers,
+    /// patches: the issues merging it closes
+    closes,
     _,
 
     pub const c_name = "issuez_field";
@@ -305,6 +324,12 @@ pub const Field = enum(u32) {
             .extra => "",
             .lock_reason => "X-Lock-Reason",
             .rank => "X-Rank",
+            .base => "X-Base",
+            .head => "X-Head",
+            .draft => "X-Draft",
+            .revision => "X-Revision",
+            .reviewers => "X-Reviewers",
+            .closes => "X-Closes",
             .unknown, _ => "",
         };
     }
@@ -367,6 +392,16 @@ pub const Opt = enum(u32) {
     /// forgejo: IDs must name a repository and a number; another tracker's ("gitlab:g/app#3")
     /// is written as given
     provider_id,
+    /// update: oid. COMMENT answers this comment
+    reply_to,
+    /// update: oid, any comment of the thread. The write settles the thread instead; only EXPECT
+    /// and SUBJECT go with it
+    resolve_thread,
+    /// update: oid. The write opens the thread again; as RESOLVE_THREAD
+    unresolve_thread,
+    /// threads, review: num 0/1 (default 0). The drafts kept in this repository are among the
+    /// threads; a review submits them, before its comments
+    drafts,
 
     /// query: num 0 not done (default), 1 done, -1 any
     q_done = 0x200,
@@ -404,6 +439,10 @@ pub const Opt = enum(u32) {
     q_limit,
     /// query: SET str, a cursor from issuez_issue_list_next_cursor
     q_after,
+    /// query: num 0 only issues (default), 1 only patches, -1 both
+    q_patches,
+    /// query: ADD str, an email: patches that wait for its review; OR
+    q_review_requested,
 
     /// open: str. Default "git" from PATH
     git_path = 0x300,
@@ -431,6 +470,10 @@ pub const Opt = enum(u32) {
     /// open: num 0/1 (default 1). 0: the caller keeps attachment bytes (a host's LFS store); writes
     /// store none and need no git-lfs
     attachment_store,
+    /// open: str, the remote patches' branches are on ("origin"): BASE is read there, as last
+    /// fetched, and a merge fetches from it and pushes to it. Default: none, the branches here,
+    /// as a host has them
+    patch_remote,
 
     /// push check: person; its user_id counts as pusher_user_id
     pusher = 0x500,
@@ -453,6 +496,31 @@ pub const Opt = enum(u32) {
     /// its issue numbers are Provider-IDs naming it, which only the host writes unless
     /// ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet
     host_repository,
+
+    /// threads: ADD str, only those on this file; diff: ADD str, only this file or directory. From
+    /// the top of the tree; OR
+    path = 0x600,
+    /// threads: num 0/1 (default 0). Where they are in the work tree's files as they are, HEAD's
+    /// in a bare repository; not with REVISION
+    work_tree,
+    /// diff: num, unchanged lines around a change (default 3)
+    context,
+    /// diff: num 0/1 (default 1). 0: only the files and how many lines changed
+    hunks,
+
+    /// merge: num (issuez_merge_strategy, default MERGE)
+    merge_strategy = 0x700,
+    /// merge: str, the message of the merge or the squashed commit. Default: "Merge patch 1a2b3c4:
+    /// title", or the patch's title and description
+    merge_message,
+    /// merge: num, how many approvals it needs. Default: [patches] requiredApprovals of .gitissuez
+    required_approvals,
+    /// merge: num 0/1 (default 0). Despite missing approvals, change requests and open blockers
+    force,
+    /// merge: num 0/1 (default 0). Deletes the branch it comes from too, if that has nothing more
+    delete_head,
+    /// merge: num 0/1 (default 0). Everything but the merge: READY says it would go through now
+    dry_run,
     _,
 
     pub const c_name = "issuez_opt";
@@ -468,6 +536,10 @@ pub const OpList = enum(u32) {
     query,
     open,
     push_check,
+    patch_threads,
+    patch_review,
+    diff,
+    patch_merge,
     _,
 
     pub const c_name = "issuez_op_list";
@@ -527,6 +599,10 @@ pub const EntryKind = enum(u32) {
     reaction,
     /// changes only where it resolved a conflict
     merge,
+    /// the thread comment starts is settled
+    thread_resolve,
+    /// the thread comment starts is open again
+    thread_unresolve,
     _,
 
     pub const c_name = "issuez_entry_kind";
@@ -703,6 +779,10 @@ pub const FsckKind = enum(u32) {
     milestone_blocker,
     /// note: two milestones that aren't retired have one name
     milestone_name,
+    /// note: a patch's revision without its ref refs/patches/<id>/<commit>
+    revision_unpinned,
+    /// note: a ref under refs/patches/ that names no revision of a patch
+    stray_pin,
     _,
 
     pub const c_name = "issuez_fsck_kind";
@@ -771,6 +851,8 @@ pub const CompletionKind = enum(u32) {
     field,
     /// the milestones filter's due:
     due,
+    /// whose review a patch waits for
+    review,
     _,
 
     pub const c_name = "issuez_completion_kind";
@@ -801,6 +883,10 @@ pub const PushVerdicts = Handle("issuez_push_verdicts");
 pub const PurgeResult = Handle("issuez_purge_result");
 pub const RepoConfig = Handle("issuez_repo_config");
 pub const Completion = Handle("issuez_completion");
+pub const Threads = Handle("issuez_threads");
+pub const Diff = Handle("issuez_diff");
+pub const RangeDiff = Handle("issuez_range_diff");
+pub const Merge = Handle("issuez_merge");
 
 // ─── Records ───────────────────────────────────────────────────────────
 
@@ -908,6 +994,9 @@ pub const IssueInfo = extern struct {
     rewritten: bool,
     /// its key in your order (X-Rank); {NULL,0} for none
     rank: Str,
+    /// issuez_kind: ISSUE or PATCH (see issuez_issue_patch); UNKNOWN: a kind this version
+    /// doesn't know
+    kind: u32,
 
     pub const c_name = "issuez_issue_info";
     pub const type_kind: TypeKind = .record;
@@ -1091,8 +1180,123 @@ pub const Comment = extern struct {
     original_id: Str,
     /// a purge took its text, attachments and origin; its fields stay
     purged: bool,
+    /// the comment it answers; zero for none
+    reply_to: Oid = .{},
+    /// the thread it starts is settled
+    resolved: bool = false,
+    /// where it is in a patch's files; NULL when on none
+    anchor: ?*const Anchor = null,
+    /// issuez_verdict: it is a review of a patch; 0 otherwise
+    verdict: u32 = 0,
+    /// the revision a review judges
+    reviewed: Oid = .{},
+    /// not submitted yet, only in this repository (issuez_patch_threads with DRAFTS)
+    draft: bool = false,
 
     pub const c_name = "issuez_comment";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const PatchStatus = enum(u32) {
+    unknown = 0,
+    open,
+    /// open, and not ready for review
+    draft,
+    merged,
+    /// without being merged
+    closed,
+    _,
+
+    pub const c_name = "issuez_patch_status";
+    pub const c_prefix = "ISSUEZ_PATCH_";
+};
+
+pub const Verdict = enum(u32) {
+    unknown = 0,
+    approve,
+    /// stands in a merge's way until its reviewer's next verdict
+    request_changes,
+    /// neither
+    comment,
+    _,
+
+    pub const c_name = "issuez_verdict";
+    pub const c_prefix = "ISSUEZ_VERDICT_";
+};
+
+pub const Side = enum(u32) {
+    unknown = 0,
+    /// the file in the revision
+    new,
+    /// the file in its base, for deleted lines
+    old,
+    _,
+
+    pub const c_name = "issuez_side";
+    pub const c_prefix = "ISSUEZ_SIDE_";
+};
+
+/// Where a comment was written, in the files of a patch's revision.
+pub const Anchor = extern struct {
+    /// the revision's commit
+    revision: Oid,
+    path: Str,
+    /// issuez_side
+    side: u32,
+    /// from 1; 0: on the whole file
+    first_line: u32,
+    /// = first_line for one line
+    last_line: u32,
+
+    pub const c_name = "issuez_anchor";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const PatchInfo = extern struct {
+    /// issuez_patch_status
+    status: u32,
+    /// the branch it is to be merged into
+    base: Str,
+    /// the branch it comes from; {NULL,0} for none
+    head: Str,
+    /// the number of the revision proposed now, from 1 (issuez_issue_revision_at's k + 1); 0: none
+    current: u32,
+    /// what was merged; zero otherwise
+    merged_revision: Oid,
+
+    pub const c_name = "issuez_patch_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const PatchRevision = extern struct {
+    /// the commit proposed
+    commit: Oid,
+    /// its merge base with the base branch then: what a diff of it starts from; zero when unknown
+    base: Oid,
+    /// the issue commit that recorded it first
+    recorded_in: Oid,
+    /// who recorded it, whoever synced first: the commit says who wrote it
+    author: ?*const Person,
+    at: Time,
+
+    pub const c_name = "issuez_patch_revision";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const Review = extern struct {
+    /// the comment with its summary
+    comment: Oid,
+    /// the revision it judges
+    revision: Oid,
+    /// issuez_verdict
+    verdict: u32,
+    author: ?*const Person,
+    at: Time,
+    /// an approval that counts (of the current revision, not the author's own), or a change request
+    /// that stands
+    counts: bool,
+
+    pub const c_name = "issuez_review";
     pub const type_kind: TypeKind = .record;
 };
 
@@ -1144,9 +1348,9 @@ pub const Change = extern struct {
     old_value: Str,
     /// a cleared TITLE: the root's subject again
     new_value: Str,
-    /// ASSIGNEES: the member removed, parsed; NULL otherwise
+    /// ASSIGNEES, REVIEWERS: the member removed, parsed; NULL otherwise
     old_person: ?*const Person = null,
-    /// ASSIGNEES: the member added, parsed; NULL otherwise
+    /// ASSIGNEES, REVIEWERS: the member added, parsed; NULL otherwise
     new_person: ?*const Person = null,
     /// START_DATE, DUE_DATE: parsed; zero: none
     old_date: Date = .{},
@@ -1230,6 +1434,328 @@ pub const Op = extern struct {
 
     pub const c_name = "issuez_op";
     pub const type_kind: TypeKind = .input;
+};
+
+pub const ReviewComment = extern struct {
+    /// Markdown
+    text: Str = .{},
+    /// the comment it answers, which has the place then; zero: none
+    reply_to: Oid = .{},
+    /// the file it is on, from the top of the tree; empty: on the whole patch
+    path: Str = .{},
+    /// issuez_side; 0: NEW. OLD: the lines are counted as in the base, for deleted ones
+    side: u32 = 0,
+    /// from 1; 0: on the whole file
+    first_line: u32 = 0,
+    /// 0: the one line
+    last_line: u32 = 0,
+    /// the revision path and lines are of; zero: the one reviewed, or the current one
+    revision: Oid = .{},
+    /// zero
+    reserved: [4]u64 = @splat(0),
+
+    pub const c_name = "issuez_review_comment";
+    pub const type_kind: TypeKind = .input;
+};
+
+pub const Thread = extern struct {
+    /// settled
+    resolved: bool,
+    /// its lines changed or went since: it has no place, its first comment's anchor says where
+    /// it was
+    outdated: bool,
+    /// where it is now; {NULL,0} when outdated, or on no file
+    path: Str,
+    /// issuez_side; 0 without a path
+    side: u32,
+    /// 0: on the whole file
+    first_line: u32,
+    last_line: u32,
+    /// see issuez_thread_comment_at
+    comment_count: usize,
+
+    pub const c_name = "issuez_thread";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const MergeStrategy = enum(u32) {
+    unknown = 0,
+    /// a merge commit, always
+    merge,
+    /// one commit with all changes, by the author of the first, the others as Co-authored-by
+    squash,
+    /// each commit again on top of the base, with its author and message
+    rebase,
+    /// the base branch moves to the patch's commit, or it isn't merged
+    ff_only,
+    _,
+
+    pub const c_name = "issuez_merge_strategy";
+    pub const c_prefix = "ISSUEZ_MERGE_STRATEGY_";
+};
+
+pub const MergeOutcome = enum(u32) {
+    unknown = 0,
+    merged,
+    /// preview, DRY_RUN: nothing is in its way
+    ready,
+    /// see the obstacles
+    refused,
+    /// see the conflicts
+    conflicts,
+    /// it has another revision by now, not the one to merge: look at that one first
+    superseded,
+    _,
+
+    pub const c_name = "issuez_merge_outcome";
+    pub const c_prefix = "ISSUEZ_MERGE_";
+};
+
+pub const BranchMove = enum(u32) {
+    /// not asked to
+    unknown = 0,
+    moved,
+    /// it has the commit already
+    current,
+    /// no such branch here
+    absent,
+    /// it has commits the other doesn't
+    diverged,
+    /// changes in the work tree it is checked out in are in the way
+    in_use,
+    _,
+
+    pub const c_name = "issuez_branch_move";
+    pub const c_prefix = "ISSUEZ_BRANCH_MOVE_";
+};
+
+pub const BranchDelete = enum(u32) {
+    /// not asked to
+    unknown = 0,
+    deleted,
+    absent,
+    /// it has other commits now: it stays
+    moved,
+    /// checked out in a work tree: it stays
+    in_use,
+    /// another open patch comes from it or goes into it: it stays
+    needed,
+    _,
+
+    pub const c_name = "issuez_branch_delete";
+    pub const c_prefix = "ISSUEZ_BRANCH_DELETE_";
+};
+
+pub const MergeInfo = extern struct {
+    /// issuez_merge_outcome
+    outcome: u32,
+    /// the one merged, or to be; SUPERSEDED: the one it has now; zero when it has none
+    revision: Oid,
+    /// MERGED: the merge, the last commit written, or revision itself
+    commit: Oid,
+    /// the branch merged into; {NULL,0} when unknown
+    base: Str,
+    /// the base branch had it already, by a plain git merge say: only the patch is closed
+    found: bool,
+    /// whether it conflicts was looked at; a preview can't where the base branch or the commits
+    /// aren't here, or git is older than 2.40
+    conflicts_known: bool,
+    /// issuez_branch_move: the base branch here, after a merge on the remote
+    local_base: u32,
+    /// DELETE_HEAD: the branch it came from; {NULL,0} otherwise
+    head: Str,
+    /// issuez_branch_delete: head on the remote
+    head_remote: u32,
+    /// issuez_branch_delete: head here
+    head_local: u32,
+    /// an issuez_code: MERGED, but what comes after went wrong with this, and the next sync does
+    /// the rest; 0 otherwise
+    trouble: u32,
+    /// what it says of it
+    trouble_message: Str,
+
+    pub const c_name = "issuez_merge_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ObstacleKind = enum(u32) {
+    unknown = 0,
+    /// merged, closed or deleted
+    done,
+    draft,
+    /// it has no commits
+    no_revision,
+    /// have of need
+    approvals,
+    /// person and review
+    changes_requested,
+    /// blocker isn't done
+    blocked_by,
+    _,
+
+    pub const c_name = "issuez_obstacle_kind";
+    pub const c_prefix = "ISSUEZ_OBSTACLE_";
+};
+
+pub const Obstacle = extern struct {
+    /// issuez_obstacle_kind
+    kind: u32,
+    /// in a few words, in English: "it has 1 of 2 approvals"
+    message: Str,
+    /// FORCE merges despite it
+    can_force: bool,
+    /// APPROVALS
+    have: u32,
+    need: u32,
+    /// CHANGES_REQUESTED: by whom; NULL otherwise
+    person: ?*const Person,
+    /// CHANGES_REQUESTED: the review's comment
+    review: Oid,
+    /// BLOCKED_BY: a UUID
+    blocker: Str,
+
+    pub const c_name = "issuez_obstacle";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ClosingResult = enum(u32) {
+    unknown = 0,
+    closed,
+    /// it was already, or is deleted
+    done,
+    /// it isn't here
+    missing,
+    /// it stays open, see message
+    refused,
+    _,
+
+    pub const c_name = "issuez_closing_result";
+    pub const c_prefix = "ISSUEZ_CLOSING_";
+};
+
+pub const Closing = extern struct {
+    id: Str,
+    /// {NULL,0} when MISSING
+    title: Str,
+    /// issuez_closing_result
+    result: u32,
+    /// REFUSED: why, open sub-issues say
+    message: Str,
+
+    pub const c_name = "issuez_closing";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const FileStatus = enum(u32) {
+    unknown = 0,
+    added,
+    deleted,
+    modified,
+    renamed,
+    copied,
+    /// a file that became a symlink, say
+    type_changed,
+    _,
+
+    pub const c_name = "issuez_file_status";
+    pub const c_prefix = "ISSUEZ_FILE_";
+};
+
+pub const DiffFile = extern struct {
+    /// issuez_file_status
+    status: u32,
+    /// {NULL,0} when added
+    old_path: Str,
+    /// {NULL,0} when deleted
+    new_path: Str,
+    /// as in a tree: 0100644, 0100755, 0120000 (a symlink), 0160000 (a submodule); 0: none
+    old_mode: u32,
+    new_mode: u32,
+    /// zero when added
+    old_blob: Oid,
+    /// zero when deleted
+    new_blob: Oid,
+    /// RENAMED, COPIED: in percent
+    similarity: u32,
+    /// it has no lines: no hunks, and nothing is counted
+    binary: bool,
+    added: u32,
+    deleted: u32,
+    /// see issuez_diff_file_hunk_at
+    hunk_count: usize,
+
+    pub const c_name = "issuez_diff_file";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const DiffHunk = extern struct {
+    /// from 1; the line before when the hunk has none on that side
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+    /// what git found it to be in: a function's line, often
+    section: Str,
+    /// see issuez_diff_hunk_line_at
+    line_count: usize,
+
+    pub const c_name = "issuez_diff_hunk";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const LineKind = enum(u32) {
+    unknown = 0,
+    context,
+    added,
+    deleted,
+    _,
+
+    pub const c_name = "issuez_line_kind";
+    pub const c_prefix = "ISSUEZ_LINE_";
+};
+
+pub const DiffLine = extern struct {
+    /// issuez_line_kind
+    kind: u32,
+    /// its number in the old file; 0 where it isn't
+    old_line: u32,
+    /// its number in the new file; 0 where it isn't
+    new_line: u32,
+    /// without its LF; bytes as they are, of any encoding
+    text: Str,
+    /// the file ends here without an LF
+    no_newline: bool,
+
+    pub const c_name = "issuez_diff_line";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const CommitChange = enum(u32) {
+    unknown = 0,
+    same,
+    /// see issuez_range_pair_line_at
+    changed,
+    added,
+    deleted,
+    _,
+
+    pub const c_name = "issuez_commit_change";
+    pub const c_prefix = "ISSUEZ_COMMIT_";
+};
+
+pub const RangePair = extern struct {
+    /// issuez_commit_change
+    change: u32,
+    /// zero when added
+    old_commit: Oid,
+    /// zero when deleted
+    new_commit: Oid,
+    subject: Str,
+    /// CHANGED: lines of the diff of the two commits' patches
+    line_count: usize,
+
+    pub const c_name = "issuez_range_pair";
+    pub const type_kind: TypeKind = .record;
 };
 
 pub const RefUpdate = extern struct {
@@ -1480,10 +2006,11 @@ pub const preamble =
     \\  CANCELLED didn't happen (a ref update, once started, isn't
     \\  interrupted), and one whose commit landed returns OK, memory left
     \\  or not: its receipt is allocated first, and its entry may then
-    \\  lack its changes and author. Two exceptions, where a failed call
+    \\  lack its changes and author. Exceptions, where a failed call
     \\  may have written: GIT when git's answer to the ref update couldn't
     \\  be read, and an issuez_purge_comment that can't read the issue
-    \\  back. Reload to see which. The library
+    \\  back. Reload to see which. An issuez_patch_merge makes several
+    \\  writes and may have merged whatever it returns but OK. The library
     \\  installs no signal handlers. It writes to
     \\  pipes, so a host must not die of SIGPIPE: ignore it, or handle it as
     \\  the Go runtime does.
@@ -1644,6 +2171,13 @@ pub const items = [_]Item{
             "  NUMBER                     refused: forges number issues (forge IDs)\n" ++
             "  MILESTONE_STATUS           SET num (issuez_milestone_status)\n" ++
             "  EXTRA                      SET name, str (\"\" clears)\n" ++
+            "Patches (a create with BASE makes one; an update on an issue fails):\n" ++
+            "  BASE                       SET str, the branch to merge into\n" ++
+            "  HEAD                       SET str, the branch it comes from, CLEAR\n" ++
+            "  REVISION                   SET oid, the commit proposed; zero: HEAD's now\n" ++
+            "  DRAFT                      SET num (0/1)\n" ++
+            "  REVIEWERS                  ADD/REMOVE person\n" ++
+            "  CLOSES                     ADD/REMOVE str (UUID)\n" ++
             "DESCRIPTION on create is the body; on update a description-edit event,\n" ++
             "which can't share a commit with COMMENT. COMMENT on create is INCOMPATIBLE.",
     } },
@@ -1697,7 +2231,7 @@ pub const items = [_]Item{
         fn (Str, OpsPtr, usize, ?*?*Repo, Err) callconv(.c) Code,
         &.{ "path", "opts", "n_opts", "out", "err" },
         "path: a work tree, any directory in it, or the git dir of a bare repo. " ++
-            "opts: ISSUEZ_OPT_GIT_PATH .. ISSUEZ_OPT_CACHE_ISSUES (may be NULL, 0). Checks " ++
+            "opts: ISSUEZ_OPT_GIT_PATH .. ISSUEZ_OPT_PATCH_REMOTE (may be NULL, 0). Checks " ++
             "git's version; git sessions start lazily.",
     ),
     f(
@@ -1721,7 +2255,8 @@ pub const items = [_]Item{
         "A staging repo inheriting repo's settings and options, sharing its objects. " ++
             "Replay with ordinary writes, then commit_import. Closing it removes its " ++
             "private refs, also after failure. The target stays alive while staging. " ++
-            "Do not write to a staging repo concurrently with commit or close.",
+            "Do not write to a staging repo concurrently with commit or close. It has " ++
+            "none of the target's branches, so create patches in the target itself.",
     ),
     f(
         "issuez_repo_commit_import",
@@ -1890,6 +2425,9 @@ pub const items = [_]Item{
     ),
     .{ .prose = "Comments: text someone wrote, in order, deleted ones included. Field-only " ++
         "commits and merges are in the timeline." },
+    .{ .type = Side },
+    .{ .type = Anchor },
+    .{ .type = Verdict },
     .{ .type = Comment },
     f("issuez_issue_comment_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
     f(
@@ -1950,6 +2488,150 @@ pub const items = [_]Item{
         &.{ "i", "comment", "k" },
         "",
     ),
+
+    .{ .section = .{
+        "Patches: reading",
+        "A patch is an issue (issuez_issue_info.kind) that proposes commits to be merged into " ++
+            "a branch. Queries leave patches out unless Q_PATCHES asks for them. These read " ++
+            "one off its issue: NULL and no items on an issue that is none.",
+    } },
+    .{ .type = PatchStatus },
+    .{ .type = PatchInfo },
+    f("issuez_issue_patch", fn (?*const Issue) callconv(.c) ?*const PatchInfo, &.{"i"}, ""),
+    .{ .prose = "The commits proposed, in the order they were recorded first. git keeps each, " ++
+        "whatever happens to the branch: diff from base to commit." },
+    .{ .type = PatchRevision },
+    f("issuez_issue_revision_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_revision_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const PatchRevision,
+        &.{ "i", "k" },
+        "",
+    ),
+    .{ .prose = "Every review, oldest first. Their summaries are comments too." },
+    .{ .type = Review },
+    f("issuez_issue_review_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_review_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const Review,
+        &.{ "i", "k" },
+        "",
+    ),
+    f("issuez_issue_reviewer_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_reviewer_at",
+        fn (?*const Issue, usize) callconv(.c) ?*const Person,
+        &.{ "i", "k" },
+        "Whose review is asked for, whether they gave one or not.",
+    ),
+    f("issuez_issue_closes_count", fn (?*const Issue) callconv(.c) usize, &.{"i"}, ""),
+    f(
+        "issuez_issue_closes_at",
+        fn (?*const Issue, usize) callconv(.c) Str,
+        &.{ "i", "k" },
+        "The UUID of an issue that merging it closes.",
+    ),
+
+    .{ .section = .{
+        "Patches: threads and diffs",
+        "What a patch changes is the diff from its revision's base to its commit. Line numbers " ++
+            "and paths are as issuez_review_comment takes them.",
+    } },
+    .{ .handles = &.{ Threads, Diff, RangeDiff } },
+    f(
+        "issuez_patch_threads",
+        fn (?*Repo, Str, OpsPtr, usize, Can, ?*?*Threads, Err) callconv(.c) Code,
+        &.{ "repo", "id", "ops", "n", "cancel", "out", "err" },
+        "The comments of a patch as threads, and where the lines each is on are in the current " ++
+            "revision, or with REVISION SET oid in another one or any commit. They follow " ++
+            "their lines through changes and renames. Of an issue: its threads, on no file. " ++
+            "ops: FIELD_REVISION, OPT_WORK_TREE, OPT_DRAFTS, OPT_PATH (may be NULL, 0).",
+    ),
+    f("issuez_threads_len", fn (?*const Threads) callconv(.c) usize, &.{"t"}, ""),
+    .{ .type = Thread },
+    f(
+        "issuez_threads_at",
+        fn (?*const Threads, usize) callconv(.c) ?*const Thread,
+        &.{ "t", "i" },
+        "",
+    ),
+    f(
+        "issuez_thread_comment_at",
+        fn (?*const Thread, usize) callconv(.c) ?*const Comment,
+        &.{ "t", "k" },
+        "The first starts the thread, the rest answer it, oldest first.",
+    ),
+    f("issuez_threads_free", fn (?*Threads) callconv(.c) void, &.{"t"}, ""),
+    f(
+        "issuez_diff_commits",
+        fn (?*Repo, ?*const Oid, ?*const Oid, OpsPtr, usize, Can, ?*?*Diff, Err) callconv(.c) Code,
+        &.{ "repo", "old_or_null", "new_commit", "ops", "n", "cancel", "out", "err" },
+        "What two commits differ in, renames found; old NULL: everything is added. ops: " ++
+            "OPT_PATH, OPT_CONTEXT, OPT_HUNKS (may be NULL, 0). NOT_FOUND: a commit isn't here.",
+    ),
+    f(
+        "issuez_diff_too_long",
+        fn (?*const Diff) callconv(.c) bool,
+        &.{"d"},
+        "The hunks are too many to hand out: there are none. Ask for single files.",
+    ),
+    f("issuez_diff_file_count", fn (?*const Diff) callconv(.c) usize, &.{"d"}, ""),
+    .{ .type = FileStatus },
+    .{ .type = DiffFile },
+    f(
+        "issuez_diff_file_at",
+        fn (?*const Diff, usize) callconv(.c) ?*const DiffFile,
+        &.{ "d", "i" },
+        "By path, as git orders them.",
+    ),
+    .{ .type = DiffHunk },
+    f(
+        "issuez_diff_file_hunk_at",
+        fn (?*const DiffFile, usize) callconv(.c) ?*const DiffHunk,
+        &.{ "f", "k" },
+        "",
+    ),
+    .{ .type = LineKind },
+    .{ .type = DiffLine },
+    f(
+        "issuez_diff_hunk_line_at",
+        fn (?*const DiffHunk, usize) callconv(.c) ?*const DiffLine,
+        &.{ "h", "k" },
+        "",
+    ),
+    f("issuez_diff_free", fn (?*Diff) callconv(.c) void, &.{"d"}, ""),
+    f(
+        "issuez_range_diff_commits",
+        fn (
+            ?*Repo,
+            ?*const Oid,
+            ?*const Oid,
+            ?*const Oid,
+            ?*const Oid,
+            Can,
+            ?*?*RangeDiff,
+            Err,
+        ) callconv(.c) Code,
+        &.{ "repo", "old_base", "old_commit", "new_base", "new_commit", "cancel", "out", "err" },
+        "How the commits of one revision became those of another (git range-diff), in the " ++
+            "order of the new one.",
+    ),
+    f("issuez_range_diff_len", fn (?*const RangeDiff) callconv(.c) usize, &.{"d"}, ""),
+    .{ .type = CommitChange },
+    .{ .type = RangePair },
+    f(
+        "issuez_range_diff_at",
+        fn (?*const RangeDiff, usize) callconv(.c) ?*const RangePair,
+        &.{ "d", "i" },
+        "",
+    ),
+    f(
+        "issuez_range_pair_line_at",
+        fn (?*const RangePair, usize) callconv(.c) Str,
+        &.{ "p", "k" },
+        "+, - or a space for what changed between the two patches, then the patch's own line.",
+    ),
+    f("issuez_range_diff_free", fn (?*RangeDiff) callconv(.c) void, &.{"d"}, ""),
 
     .{ .section = .{ "Issues: query", "" } },
     .{ .type = Sort },
@@ -2064,6 +2746,137 @@ pub const items = [_]Item{
         &.{ "w", "cancel", "out", "err" },
         "The milestone at the receipt's exact new tip, owned by the caller.",
     ),
+    .{ .section = .{
+        "Patches: review",
+        "A patch is made and changed like any issue: issuez_issue_create with BASE proposes a " ++
+            "branch, issuez_issue_update with REVISION records its new commits. A review is " ++
+            "a verdict on one revision, with a summary and comments on its lines.",
+    } },
+    .{ .type = ReviewComment },
+    .{ .raw =
+    \\#ifdef __cplusplus
+    \\#define ISSUEZ_REVIEW_COMMENT_INIT {}
+    \\#else
+    \\#define ISSUEZ_REVIEW_COMMENT_INIT { 0 }
+    \\#endif
+    },
+    f(
+        "issuez_patch_review",
+        fn (
+            ?*Repo,
+            Str,
+            Verdict,
+            ?[*]const ReviewComment,
+            usize,
+            OpsPtr,
+            usize,
+            ?*const Actor,
+            Can,
+            ?*?*Write,
+            Err,
+        ) callconv(.c) Code,
+        &.{
+            "repo",   "id",  "verdict", "comments", "n_comments", "ops", "n_ops", "actor",
+            "cancel", "out", "err",
+        },
+        "The comments and the verdict, all at once or not at all, each a commit. ops: " ++
+            "FIELD_COMMENT (the summary), FIELD_REVISION (the one judged, default the " ++
+            "current), OPT_EXPECT, OPT_DRAFTS. VERDICT_COMMENT without a summary writes only " ++
+            "the comments: how to comment on lines at once. The receipt's commit is the " ++
+            "last one, the review's when there is one; issuez_issue_load_since its old tip " ++
+            "has the others. An approval by the patch's author doesn't count.",
+    ),
+    f(
+        "issuez_patch_draft_add",
+        fn (?*Repo, Str, ?*const ReviewComment, Can, ?*Oid, Err) callconv(.c) Code,
+        &.{ "repo", "id", "comment", "cancel", "out", "err" },
+        "Keeps a comment in this repository, for one person's clone: no sync sends it until " ++
+            "a review with OPT_DRAFTS submits it. issuez_patch_threads shows it with " ++
+            "OPT_DRAFTS. out: its ID. A host with many users keeps their drafts itself.",
+    ),
+    f(
+        "issuez_patch_draft_edit",
+        fn (?*Repo, Str, ?*const Oid, Str, Can, ?*Oid, Err) callconv(.c) Code,
+        &.{ "repo", "id", "draft", "text", "cancel", "out", "err" },
+        "Another text, in the same place. out: its ID now, another one.",
+    ),
+    f(
+        "issuez_patch_draft_remove",
+        fn (?*Repo, Str, ?*const Oid, Can, Err) callconv(.c) Code,
+        &.{ "repo", "id", "draft_or_null", "cancel", "err" },
+        "NULL: all of them.",
+    ),
+
+    .{ .section = .{
+        "Patches: merging",
+        "A merge needs no work tree, so a bare repository will do. With OPT_PATCH_REMOTE it is " ++
+            "made on the base branch as the remote has it now, and goes there together with " ++
+            "the closed patch or not at all; the branch here follows if it can. Without, the " ++
+            "base branch here is merged into: a host's own hooks don't run, and it tells " ++
+            "its clients. The issues the patch closes are closed after that.",
+    } },
+    .{ .handles = &.{Merge} },
+    .{ .type = MergeStrategy },
+    .{ .type = MergeOutcome },
+    .{ .type = BranchMove },
+    .{ .type = BranchDelete },
+    .{ .type = MergeInfo },
+    f(
+        "issuez_patch_merge",
+        fn (
+            ?*Repo,
+            Str,
+            OpsPtr,
+            usize,
+            ?*const Actor,
+            Can,
+            ?*?*Merge,
+            Err,
+        ) callconv(.c) Code,
+        &.{ "repo", "id", "ops", "n", "actor", "cancel", "out", "err" },
+        "OK says that it was looked at: whether it is merged is issuez_merge_info.outcome. ops: " ++
+            "FIELD_REVISION (the one shown to who merges: with another by now it is SUPERSEDED; " ++
+            "default the current), OPT_MERGE_STRATEGY, OPT_MERGE_MESSAGE, " ++
+            "OPT_REQUIRED_APPROVALS, OPT_FORCE, OPT_DELETE_HEAD, OPT_DRY_RUN (may be NULL, " ++
+            "0). GUARD: this way to merge can't do it (FF_ONLY on a base that moved on), or " ++
+            "nothing of it is left to merge. Anything else but OK: it may be merged, reload.",
+    ),
+    f(
+        "issuez_patch_merge_preview",
+        fn (?*Repo, Str, OpsPtr, usize, Can, ?*?*Merge, Err) callconv(.c) Code,
+        &.{ "repo", "id", "ops", "n", "cancel", "out", "err" },
+        "What a merge would meet as far as is known here, for a page that shows the patch: " ++
+            "asks no remote and writes nothing. All obstacles and conflicts at once; ops: " ++
+            "OPT_REQUIRED_APPROVALS, OPT_FORCE (may be NULL, 0), the others count for nothing.",
+    ),
+    f("issuez_merge_info_of", fn (?*const Merge) callconv(.c) ?*const MergeInfo, &.{"m"}, ""),
+    f("issuez_merge_obstacle_count", fn (?*const Merge) callconv(.c) usize, &.{"m"}, ""),
+    .{ .type = ObstacleKind },
+    .{ .type = Obstacle },
+    f(
+        "issuez_merge_obstacle_at",
+        fn (?*const Merge, usize) callconv(.c) ?*const Obstacle,
+        &.{ "m", "i" },
+        "What is in its way; none left out.",
+    ),
+    f("issuez_merge_conflict_count", fn (?*const Merge) callconv(.c) usize, &.{"m"}, ""),
+    f(
+        "issuez_merge_conflict_at",
+        fn (?*const Merge, usize) callconv(.c) Str,
+        &.{ "m", "i" },
+        "A file both sides changed.",
+    ),
+    f("issuez_merge_closing_count", fn (?*const Merge) callconv(.c) usize, &.{"m"}, ""),
+    .{ .type = ClosingResult },
+    .{ .type = Closing },
+    f(
+        "issuez_merge_closing_at",
+        fn (?*const Merge, usize) callconv(.c) ?*const Closing,
+        &.{ "m", "i" },
+        "What became of the issues it closes; when READY, what would.",
+    ),
+    f("issuez_merge_free", fn (?*Merge) callconv(.c) void, &.{"m"}, ""),
+
     .{ .section = .{ "Milestones", "" } },
     .{ .handles = &.{MilestoneList} },
     .{ .type = MilestoneStatus },
@@ -2589,6 +3402,8 @@ pub const helpers = [_]Helper{
     h(.set, "q_done", .num, .{ .param = "done" }),
     h(.set, "q_limit", .num, .{}),
     h(.set, "q_after", .str, .{}),
+    h(.set, "q_patches", .num, .{ .param = "patches" }),
+    h(.add, "q_review_requested", .str, .{}),
     h(.set, "git_path", .str, .{}),
     h(.set, "committer", .committer, .{}),
     h(.set, "pool_size", .num, .{}),
@@ -2622,6 +3437,33 @@ pub const helpers = [_]Helper{
     h(.add, "reactions", .str, .{}),
     h(.remove, "reactions", .str, .{}),
     h(.set, "reaction_target", .oid, .{ .name = "issuez_reaction_target" }),
+    h(.set, "base", .str, .{}),
+    h(.set, "head", .str, .{}),
+    h(.clear, "head", .none, .{}),
+    h(.set, "draft", .num, .{ .num_type = "bool", .param = "draft" }),
+    h(.set, "revision", .oid, .{}),
+    h(.add, "reviewers", .person, .{}),
+    h(.remove, "reviewers", .person, .{}),
+    h(.add, "closes", .str, .{ .name = "issuez_add_closes" }),
+    h(.remove, "closes", .str, .{ .name = "issuez_remove_closes" }),
+    h(.set, "reply_to", .oid, .{ .name = "issuez_reply_to" }),
+    h(.set, "resolve_thread", .oid, .{ .name = "issuez_resolve_thread" }),
+    h(.set, "unresolve_thread", .oid, .{ .name = "issuez_unresolve_thread" }),
+    h(.set, "patch_remote", .str, .{}),
+    h(.set, "drafts", .num, .{ .num_type = "bool", .param = "drafts" }),
+    h(.add, "path", .str, .{}),
+    h(.set, "work_tree", .num, .{ .num_type = "bool", .param = "work_tree" }),
+    h(.set, "context", .num, .{ .param = "lines" }),
+    h(.set, "hunks", .num, .{ .num_type = "bool", .param = "hunks" }),
+    h(.set, "merge_strategy", .num, .{
+        .num_type = "issuez_merge_strategy",
+        .param = "strategy",
+    }),
+    h(.set, "merge_message", .str, .{}),
+    h(.set, "required_approvals", .num, .{ .param = "approvals" }),
+    h(.set, "force", .num, .{ .num_type = "bool", .param = "force" }),
+    h(.set, "delete_head", .num, .{ .num_type = "bool", .param = "delete_head" }),
+    h(.set, "dry_run", .num, .{ .num_type = "bool", .param = "dry_run" }),
     h(.set, "q_deleted", .num, .{ .param = "deleted" }),
     h(.add, "q_workflow_state", .str, .{}),
     h(.set, "q_no_labels", .none, .{}),

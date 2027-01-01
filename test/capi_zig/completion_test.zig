@@ -69,7 +69,7 @@ test "issuez_complete_filter: the cursor's term, values by how many issues have 
     try testing.expectEqual(@as(u32, c.ISSUEZ_COMPLETION_MILESTONE), m.kind);
     const keys = try complete(h, false, "", 99);
     defer c.issuez_completion_free(keys);
-    try testing.expectEqual(@as(usize, 8), c.issuez_completion_len(keys));
+    try testing.expectEqual(@as(usize, 9), c.issuez_completion_len(keys));
     const key = c.issuez_completion_at(keys, 0).*;
     try expect.str("label:", key.text);
     try testing.expectEqual(@as(u32, c.ISSUEZ_COMPLETION_KEY), key.kind);

@@ -64,7 +64,7 @@ pub fn tokenOptions(comptime B: type, ctx: *context.Context(B), flags: Flags) to
     const path = (store.path(ctx.arena, ctx.environ_map) catch null) orelse return o;
     o.store_path = path;
     o.store = store.load(ctx.io, ctx.arena, path) catch |err| blk: {
-        switch (err) {
+        if (!ctx.store_warned) switch (err) {
             error.TooOpen => ctx.err.print(
                 "warning: not using {s}: others may read it (chmod 600 '{s}')\n",
                 .{ path, path },
@@ -74,7 +74,8 @@ pub fn tokenOptions(comptime B: type, ctx: *context.Context(B), flags: Flags) to
                 .{path},
             ) catch {},
             else => {},
-        }
+        };
+        ctx.store_warned = true;
         break :blk null;
     };
     return o;

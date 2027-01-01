@@ -1,5 +1,7 @@
 //! Everything that needs all issues at once: the hierarchy, blocking,
 //! progress, workflow states, effective milestones and the problems.
+//! Patches block and are blocked like issues, but aren't work of their
+//! own (format.md §12): no progress counts them.
 //!
 //! Merges and other tools can produce any graph, so this works on every
 //! input and never loops. A parent that is missing, the issue itself or
@@ -16,6 +18,7 @@ const issue_model = @import("../model/issue.zig");
 const fields_fmt = @import("../format/fields.zig");
 const core_fmt = @import("../format/core.zig");
 const uuid_fmt = @import("../format/uuid.zig");
+const patch_model = @import("../model/patch.zig");
 const ic = @import("../import/contract.zig");
 
 const Issue = issue_model.Issue;
@@ -97,6 +100,8 @@ pub const Problem = struct {
         /// Another issue's live `Provider-ID` names the same forge issue
         /// (`value`): `gh#40` names both. Deleted issues don't count.
         duplicate_forge_id,
+        /// Its parent is a patch, which has no sub-issues.
+        parent_is_patch,
 
         pub fn describe(k: Kind) []const u8 {
             return switch (k) {
@@ -120,6 +125,7 @@ pub const Problem = struct {
                 .milestone_retired => "milestone is retired",
                 .open_in_completed_milestone => "open in a completed milestone",
                 .duplicate_forge_id => "another issue has the same forge ID",
+                .parent_is_patch => "parent is a patch",
             };
         }
     };
@@ -188,6 +194,41 @@ pub const Projection = struct {
         return false;
     }
 
+    /// Work a milestone or a progress counts: not deleted, and no patch.
+    pub fn isWork(p: *const Projection, i: u32) bool {
+        return !p.issues[i].deleted and p.issues[i].kind != .patch;
+    }
+
+    /// Why patch `i` shouldn't be merged now, by `rules` and what it waits
+    /// for. Whether git can merge it is another question. None for an
+    /// issue.
+    pub fn patchObstacles(
+        p: *const Projection,
+        arena: Allocator,
+        i: u32,
+        rules: patch_model.Rules,
+    ) Allocator.Error![]const patch_model.Obstacle {
+        const issue = &p.issues[i];
+        const patch = &(issue.patch orelse return &.{});
+        var out: std.ArrayList(patch_model.Obstacle) = .empty;
+        if (!p.isActive(i)) {
+            // The rest matters only once it is open again.
+            try out.append(arena, .done);
+            return out.items;
+        }
+        if (patch.draft) try out.append(arena, .draft);
+        if (patch.current == null) try out.append(arena, .no_revision);
+        for (try patch.changeRequests(arena)) |r|
+            try out.append(arena, .{ .changes_requested = r });
+        const have: u32 = @intCast((try patch.approvals(arena)).len);
+        if (have < rules.required_approvals) try out.append(arena, .{
+            .approvals = .{ .have = have, .need = rules.required_approvals },
+        });
+        for (p.blockers[i]) |b| if (p.isActive(b))
+            try out.append(arena, .{ .blocked_by = p.issues[b].id });
+        return out.items;
+    }
+
     /// The blockers `activelyBlocked` counts.
     pub fn activeBlockers(
         p: *const Projection,
@@ -209,9 +250,11 @@ pub const Projection = struct {
 
     /// Its own, else the first state. Null when done or deleted: the state
     /// it was closed in waits for nothing (the issue keeps it as written).
+    /// A patch has only what it was given.
     pub fn workflow(p: *const Projection, i: u32) ?[]const u8 {
         if (p.issues[i].deleted or p.isDone(i)) return null;
         if (p.issues[i].workflow) |w| return w;
+        if (p.issues[i].kind == .patch) return null;
         if (p.options.workflow.len == 0) return null;
         return p.options.workflow[0];
     }
@@ -224,9 +267,9 @@ pub const Projection = struct {
         id: []const u8,
     ) Allocator.Error![]const u32 {
         var out: std.ArrayList(u32) = .empty;
-        for (p.issues, 0..) |issue, i| {
-            if (issue.deleted) continue;
-            const m = p.milestone[i] orelse continue;
+        for (p.milestone, 0..) |in, i| {
+            const m = in orelse continue;
+            if (!p.isWork(@intCast(i))) continue;
             if (!std.mem.eql(u8, m, id)) continue;
             // Like progress: nothing counted below it.
             if (p.leaves[i].total == 0) try out.append(arena, @intCast(i));
@@ -248,16 +291,17 @@ pub const Projection = struct {
         return .{ .closed = closed, .total = @intCast(leaves.len) };
     }
 
-    /// Non-deleted issues in milestone `id`, inherited ones included.
+    /// Non-deleted issues in milestone `id`, inherited ones included, no
+    /// patches.
     pub fn milestoneIssues(
         p: *const Projection,
         arena: Allocator,
         id: []const u8,
     ) Allocator.Error![]const u32 {
         var out: std.ArrayList(u32) = .empty;
-        for (p.issues, p.milestone, 0..) |issue, in, i| {
-            if (issue.deleted) continue;
+        for (p.milestone, 0..) |in, i| {
             if (!std.mem.eql(u8, in orelse continue, id)) continue;
+            if (!p.isWork(@intCast(i))) continue;
             try out.append(arena, @intCast(i));
         }
         return out.items;
@@ -351,7 +395,11 @@ pub fn build(arena: Allocator, issues: []const Issue, options: Options) Allocato
         if (std.mem.eql(u8, target, issue.id)) {
             try problems.append(arena, .{ .id = issue.id, .kind = .parent_self });
         } else if (index.get(target)) |t| {
-            p.* = t;
+            if (issues[t].kind != .patch) p.* = t else try problems.append(arena, .{
+                .id = issue.id,
+                .kind = .parent_is_patch,
+                .other = target,
+            });
         } else try problems.append(arena, .{
             .id = issue.id,
             .kind = .parent_missing,
@@ -556,7 +604,9 @@ pub fn build(arena: Allocator, issues: []const Issue, options: Options) Allocato
             },
         };
         pass[i] = if (issue.deleted) up else eff[i];
-        if (active(options, issue)) if (eff[i]) |m| if (statuses.get(m)) |status| {
+        // A patch is no work of a milestone's.
+        const counts = active(options, issue) and issue.kind != .patch;
+        if (counts) if (eff[i]) |m| if (statuses.get(m)) |status| {
             if (status == .completed) try problems.append(arena, .{
                 .id = issue.id,
                 .kind = .open_in_completed_milestone,
@@ -1003,4 +1053,70 @@ test "effective milestones" {
     try testing.expectEqualStrings("m9", eff(bare, "lost").?);
     try testing.expectEqualStrings("m1", eff(bare, "kid").?);
     try testing.expectEqual(@as(usize, 0), bare.problems.len);
+}
+
+test "patches: no parent, no progress, but blockers; what stands in a merge's way" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const oid = @import("../backend/object.zig").Oid.parseHex;
+    const head = try oid(.sha1, "1111111111111111111111111111111111111111");
+    const old = try oid(.sha1, "2222222222222222222222222222222222222222");
+    const by = struct {
+        fn f(email: []const u8) @import("../backend/object.zig").Signature {
+            return .{ .name = "N", .email = email, .time = 1, .tz_offset_minutes = 0 };
+        }
+    }.f;
+    var patch = fakeIssue("p-patch", 5, "open", .{
+        .milestone_id = "m1",
+        .blocked_by = &.{ "a-task", "c-done" },
+    });
+    patch.kind = .patch;
+    patch.patch = .{
+        .author = by("me@e.x"),
+        .draft = true,
+        .revisions = &.{
+            .{ .head = old, .base = old, .recorded_in = old, .author = by("me@e.x") },
+            .{ .head = head, .base = old, .recorded_in = old, .author = by("me@e.x") },
+        },
+        .current = 1,
+        .standing = &.{
+            .{ .commit = old, .author = by("a@e.x"), .verdict = .approve, .revision = head },
+            .{ .commit = old, .author = by("b@e.x"), .verdict = .approve, .revision = old },
+            .{ .commit = old, .author = by("c@e.x"), .verdict = .request_changes, .revision = old },
+            .{ .commit = old, .author = by("me@e.x"), .verdict = .approve, .revision = head },
+        },
+    };
+    const issues = [_]Issue{
+        fakeIssue("a-task", 1, "open", .{ .milestone_id = "m1" }),
+        fakeIssue("b-sub", 2, "open", .{ .parent = "p-patch" }),
+        fakeIssue("c-done", 3, "closed", .{ .milestone_id = "m1" }),
+        patch,
+    };
+    const p = try build(arena, &issues, .{
+        .milestones = &.{.{ .id = "m1", .status = .completed }},
+    });
+    const i = p.find("p-patch").?;
+    // The sub-issue is a root, and says why.
+    try testing.expectEqual(@as(usize, 4), p.roots.len);
+    try testing.expectEqual(Problem.Kind.parent_is_patch, p.problemsOf(1)[0].kind);
+    try testing.expect(p.progress(i) == null and p.workflow(i) == null);
+    // It is in the milestone, but isn't its work: no problem, no count.
+    try testing.expectEqualStrings("m1", p.milestone[i].?);
+    try testing.expectEqual(@as(usize, 0), p.problemsOf(i).len);
+    try testing.expectEqual(Progress{ .closed = 1, .total = 2 }, try p.milestoneProgress(
+        arena,
+        "m1",
+    ));
+    try testing.expectEqual(@as(usize, 2), (try p.milestoneIssues(arena, "m1")).len);
+
+    try testing.expect(p.activelyBlocked(i));
+    const why = try p.patchObstacles(arena, i, .{ .required_approvals = 2 });
+    try testing.expectEqual(@as(usize, 4), why.len);
+    try testing.expect(why[0] == .draft);
+    try testing.expectEqualStrings("c@e.x", why[1].changes_requested.author.email);
+    try testing.expectEqual(@as(u32, 1), why[2].approvals.have);
+    try testing.expectEqualStrings("a-task", why[3].blocked_by);
+    try testing.expectEqual(@as(usize, 3), (try p.patchObstacles(arena, i, .{})).len);
+    try testing.expectEqual(@as(usize, 0), (try p.patchObstacles(arena, 0, .{})).len);
 }

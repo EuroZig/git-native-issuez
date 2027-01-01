@@ -73,6 +73,9 @@ A client without a working directory (Claude Desktop) needs
   milestones.
   Every tool reads the repository afresh, and writes take an optional
   `expect_version`, so an agent never overwrites a change made meanwhile.
+- Tools to propose a branch as a patch, record its new commits, read a
+  patch's diff and threads, comment on lines and review. Merging is left
+  to `git issue patch merge`.
 - Resources (`git-issue://issues`, `git-issue://milestones`,
   `git-issue://issues/{id}`) notify subscribers when anyone changes them.
 - Every tool takes an optional `repo`, for an agent working in another

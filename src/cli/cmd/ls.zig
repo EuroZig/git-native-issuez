@@ -14,7 +14,7 @@ const uuid = issuez.format.uuid;
 pub const help =
     \\usage: git issue ls [options]
     \\
-    \\List issues.
+    \\List issues. Patches are left out: see git issue patch ls, or --kind.
     \\
     \\Options:
     \\   -s, --state <state>     open, closed, any custom state, or all [default: every
@@ -37,6 +37,7 @@ pub const help =
     \\   --conflicts             Only issues with fields edited concurrently, each
     \\                           with the conflict
     \\   --deleted               Only deleted issues (see git issue restore)
+    \\   --kind <kind>           issue (default), patch, or all
     \\   --json                  JSON array of issues (docs/json.md); ignores -f
     \\   -h, --help              Show this help
     \\
@@ -64,6 +65,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
     var only_problems = false;
     var only_conflicts = false;
     var only_deleted = false;
+    var patches: ?bool = false;
     var as_json = false;
 
     const flags = [_]common.Flag{
@@ -92,6 +94,17 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         } else if (common.isFlag(arg, "-a --all")) {
             state_filter = null;
             state_given = true;
+        } else if (common.isFlag(arg, "--kind")) {
+            const v = parser.value("--kind") orelse return common.exit_error;
+            const Kind = enum { issue, patch, all };
+            patches = switch (std.meta.stringToEnum(Kind, v) orelse return common.fail(
+                ctx.err,
+                "error: kind must be issue, patch, or all\n",
+            )) {
+                .issue => false,
+                .patch => true,
+                .all => null,
+            };
         } else if (common.isFlag(arg, "-f --format")) {
             const v = parser.value("-f") orelse return common.exit_error;
             format = std.meta.stringToEnum(Format, v) orelse
@@ -119,6 +132,7 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
         .workflow = workflow_filter,
         .workflow_states = repo.workflowStates() orelse &issuez.format.fields.default_workflow,
         .deleted = only_deleted,
+        .patches = patches,
     };
     const sorted = query.list(arena, all, filter, .{
         .key = sort,
@@ -152,22 +166,23 @@ pub fn main(comptime B: type, ctx: *context.Context(B), argv: []const []const u8
 
     for (listed) |issue| {
         const short = uuid.shortId(issue.id);
+        const mark = if (patches == null and issue.kind == .patch) " (patch)" else "";
         defer if (format != .oneline) if (waiting) |w| if (w.of(issue.id) != null) {
             ctx.out.print("       waiting for {s}: sent, not mirrored yet\n", .{w.site}) catch {};
         };
         switch (format) {
             .oneline => ctx.out.print(
-                "{s} {s} {s}\n",
-                .{ short, issue.state.text(), issue.title },
+                "{s} {s} {s}{s}\n",
+                .{ short, issue.state.text(), issue.title, mark },
             ) catch {},
             .short => ctx.out.print(
-                "{s} [{s}] {s}\n",
-                .{ short, issue.state.text(), issue.title },
+                "{s} [{s}] {s}{s}\n",
+                .{ short, issue.state.text(), issue.title, mark },
             ) catch {},
             .full => {
                 ctx.out.print(
-                    "{s} [{s}] {s}\n",
-                    .{ short, issue.state.text(), issue.title },
+                    "{s} [{s}] {s}{s}\n",
+                    .{ short, issue.state.text(), issue.title, mark },
                 ) catch {};
                 var detail: std.Io.Writer.Allocating = .init(arena);
                 if (issue.labels.len > 0) detail.writer.print(

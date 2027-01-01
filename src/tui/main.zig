@@ -11,6 +11,7 @@ const RepoWatcher = @import("RepoWatcher");
 const app_mod = @import("app.zig");
 const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
+const merge_job = @import("merge_job.zig");
 const star = @import("star.zig");
 const user_state = @import("user_state.zig");
 const custom_view = @import("custom_view.zig");
@@ -190,6 +191,8 @@ const Event = union(enum) {
     sync_phase,
     /// The sync job is done: `SyncWorker.summary`.
     sync_done,
+    /// The patch's merge is over: `SyncWorker.merged`.
+    patch_merged,
     /// Every few seconds, for automatic syncs.
     tick,
     /// Whether to ask for a star: `StarWorker.checked`.
@@ -206,6 +209,8 @@ const Event = union(enum) {
     signed_in,
     /// The user's editor is done: `EditorWorker.finish`, with the edit.
     editor_done: u32,
+    /// flow couldn't open a file.
+    open_failed: anyerror,
     /// An issue's missing image bytes were fetched, or couldn't be.
     images_fetched,
 };
@@ -239,6 +244,10 @@ const SyncWorker = struct {
     phase: std.atomic.Value(u8) = .init(0),
     /// Written by the task before it posts `sync_done`.
     summary: sync_job.Summary = .{},
+    /// To be merged, in place of a sync.
+    merge_ask: merge_job.Ask = undefined,
+    /// Written by the task before it posts `patch_merged`.
+    merged: merge_job.Result = .{},
     /// The task's git, while it runs: what sending reads.
     job_git: ?*GitProcess = null,
 
@@ -259,6 +268,46 @@ const SyncWorker = struct {
         w.fetched = fetched;
         w.readSshConfig();
         w.task = try w.io.concurrent(work, .{w});
+    }
+
+    /// Without a remote, into the branch here. error.SyncRunning too.
+    fn startMerge(
+        context: *anyopaque,
+        remote: ?[]const u8,
+        ask: *const merge_job.Ask,
+    ) anyerror!void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.SyncRunning;
+        const name = remote orelse "";
+        w.remote_len = @min(name.len, w.remote_buf.len);
+        @memcpy(w.remote_buf[0..w.remote_len], name[0..w.remote_len]);
+        w.merge_ask = ask.*;
+        w.readSshConfig();
+        w.task = try w.io.concurrent(workMerge, .{w});
+    }
+
+    fn workMerge(w: *SyncWorker) void {
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        w.merged = w.mergeJob(arena_state.allocator());
+        w.post(.patch_merged);
+    }
+
+    fn mergeJob(w: *SyncWorker, a: std.mem.Allocator) merge_job.Result {
+        const git_or_error = if (w.environment(a)) |env| w.openGit(&env) else |e| e;
+        var git = git_or_error catch |e| {
+            var out: merge_job.Result = .{};
+            out.say("not merged: {f}", .{
+                issuez.errors.Description{ .err = e, .limits = .{} },
+            });
+            return out;
+        };
+        defer git.close();
+        const remote = if (w.remote_len > 0) w.remote_buf[0..w.remote_len] else null;
+        return merge_job.run(GitProcess, &git, a, remote, &w.merge_ask, .{
+            .context = w,
+            .phase = onPhase,
+        });
     }
 
     fn readSshConfig(w: *SyncWorker) void {
@@ -487,6 +536,13 @@ const SyncWorker = struct {
         return w.summary;
     }
 
+    /// After `patch_merged`.
+    fn finishMerge(w: *SyncWorker) *const merge_job.Result {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+        return &w.merged;
+    }
+
     /// Quitting: a sync still running is cancelled, and over before what
     /// it uses goes.
     fn stop(w: *SyncWorker) void {
@@ -605,6 +661,22 @@ fn savedTheme(
     const file = user_state.path(a, environ_map) orelse return .system;
     const state = user_state.load(io, a, file) orelse return .system;
     return user_state.themeOf(state);
+}
+
+/// Whether the TUI fetches and merges as it starts. Not when the state
+/// file can't be read: it may say no.
+fn pullsOnStart(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) bool {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const defaults: user_state.State = .{};
+    const file = user_state.path(a, environ_map) orelse return defaults.pull_on_start;
+    const state = user_state.load(io, a, file) orelse return false;
+    return state.pull_on_start;
 }
 
 /// False when it couldn't be written.
@@ -1133,6 +1205,48 @@ test "a mirror run says the JSON's problem and what a token would do" {
     try std.testing.expectEqualStrings("just this", MirrorWorker.firstError("just this\nand"));
 }
 
+/// Opens files of the work tree in the flow whose terminal this runs in:
+/// `flow FILE:LINE`, which exits once the buffer is closed. Any number at
+/// once; quitting ends the waiting, not the editing.
+const FileOpener = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    /// The top of the work tree.
+    dir: []const u8,
+    group: std.Io.Group = .init,
+
+    fn open(context: *anyopaque, path: []const u8, line: u32) anyerror!void {
+        const w: *FileOpener = @ptrCast(@alignCast(context));
+        const target = try std.fmt.allocPrint(w.gpa, "{s}{c}{s}:{d}", .{
+            w.dir, std.fs.path.sep, path, line,
+        });
+        errdefer w.gpa.free(target);
+        try w.group.concurrent(w.io, work, .{ w, target });
+    }
+
+    fn work(w: *FileOpener, target: []const u8) std.Io.Cancelable!void {
+        defer w.gpa.free(target);
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        _ = std.process.run(arena_state.allocator(), w.io, .{
+            .argv = &.{ "flow", target },
+            .environ_map = w.environ_map,
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => |x| w.loop.postEvent(.{ .open_failed = x }) catch |p|
+                if (p == error.Canceled) return error.Canceled,
+        };
+    }
+
+    fn stop(w: *FileOpener) void {
+        w.group.cancel(w.io);
+    }
+};
+
 /// The editor integration, for now with flow: edits a description or
 /// comment in the flow whose terminal this runs in (`FLOW_TERMINAL`), as
 /// `e` and `c` open them and ctrl+o asks. `flow FILE` opens the file
@@ -1482,7 +1596,11 @@ fn run(
         .loop = &loop,
         .config = app.store.backend,
     };
-    app.runner = .{ .context = &worker, .start = SyncWorker.start };
+    app.runner = .{
+        .context = &worker,
+        .start = SyncWorker.start,
+        .merge = SyncWorker.startMerge,
+    };
     // Before the loop stops: the task posts to it.
     defer {
         app.runner = null;
@@ -1592,6 +1710,20 @@ fn run(
         app.editor_runner = null;
         editor_worker.stop();
     }
+    const work_tree = app.store.backend.work_tree;
+    var opener: FileOpener = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .dir = work_tree orelse "",
+    };
+    if (environ_map.get("FLOW_TERMINAL") != null and work_tree != null)
+        app.code_opener = .{ .context = &opener, .open = FileOpener.open };
+    defer {
+        app.code_opener = null;
+        opener.stop();
+    }
     var ticker: Ticker = .{ .io = io, .loop = &loop };
     ticker.thread = std.Thread.spawn(.{}, Ticker.run, .{&ticker}) catch null;
     defer if (ticker.thread) |t| {
@@ -1602,6 +1734,10 @@ fn run(
     // What today is where the user is.
     var zone = local_time.load(io, gpa, environ_map);
     defer zone.deinit(gpa);
+
+    // What the remote has by now, in the background: the UI is there
+    // meanwhile, and a remote that can't be reached shows in the badge only.
+    if (pullsOnStart(io, gpa, environ_map)) app.startSync(.merge, true);
 
     // An event loop: runs until the user quits.
     while (true) {
@@ -1663,6 +1799,10 @@ fn run(
                 app.syncDone(worker.finish(), nowS(io));
                 break :blk null;
             },
+            .patch_merged => blk: {
+                app.patchMerged(worker.finishMerge());
+                break :blk null;
+            },
             .tick => blk: {
                 app.tick(nowS(io));
                 break :blk null;
@@ -1700,6 +1840,10 @@ fn run(
             .signed_in => blk: {
                 sign_in_worker.finish();
                 app.signedIn(sign_in_worker.result);
+                break :blk null;
+            },
+            .open_failed => |e| blk: {
+                app.state.fail("flow can't open it: {t}", .{e});
                 break :blk null;
             },
             .editor_done => |edit| blk: {
@@ -1746,6 +1890,7 @@ test {
     _ = @import("context_menu.zig");
     _ = @import("list_view.zig");
     _ = @import("ui.zig");
+    _ = @import("diff_view.zig");
     _ = @import("store.zig");
     _ = @import("timeline_view.zig");
     _ = @import("timeline_draft.zig");
@@ -1756,6 +1901,7 @@ test {
     _ = custom_view;
     _ = app_mod;
     _ = @import("app_test.zig");
+    _ = @import("patch_test.zig");
 }
 
 /// Where tokens come from, as for `git issue import`.

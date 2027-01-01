@@ -29,6 +29,7 @@ func (f ForgeID) String() string {
 // share.
 type Issue struct {
 	ID     string
+	Kind   Kind   // KindIssue, or KindPatch: then Patch has the rest
 	Tip    OID    // pass to ExpectTip
 	Number uint64 // on the default mirror's forge, what #n names; 0: not there
 	// ForgeIDs are its IDs on the forges .gitissuez mirrors it to (gh#40),
@@ -71,6 +72,9 @@ type Issue struct {
 	OriginalAuthor string
 	OriginalID     string
 	Extra          map[string]string
+
+	// What a patch has beyond an issue; nil for an issue.
+	Patch *Patch
 
 	Reactions []Reaction
 	Comments  []Comment
@@ -117,6 +121,17 @@ type Comment struct {
 	History   []Revision // only with LoadHistory
 	// How often its text was edited, with or without LoadHistory.
 	Edits int
+	// The comment it answers; zero for none.
+	ReplyTo OID
+	// The thread it starts is settled.
+	Resolved bool
+	// Where it is in a patch's files; nil when on none.
+	Anchor *Anchor
+	// A review's, with the revision it judges; 0 otherwise.
+	Verdict  Verdict
+	Reviewed OID
+	// Not submitted yet, only in this repository (ThreadsQuery.Drafts).
+	Draft bool
 }
 
 // Reaction is one emoji and who reacted with it.
@@ -162,6 +177,8 @@ const (
 	EntryCommentRestore  EntryKind = C.ISSUEZ_ENTRY_COMMENT_RESTORE
 	EntryReaction        EntryKind = C.ISSUEZ_ENTRY_REACTION
 	EntryMerge           EntryKind = C.ISSUEZ_ENTRY_MERGE
+	EntryThreadResolve   EntryKind = C.ISSUEZ_ENTRY_THREAD_RESOLVE
+	EntryThreadUnresolve EntryKind = C.ISSUEZ_ENTRY_THREAD_UNRESOLVE
 )
 
 // Entry is one commit of the timeline.
@@ -275,6 +292,8 @@ func goIssue(i *C.issuez_issue, history bool) *Issue {
 	r := C.issuez_issue_info_of(i)
 	out := &Issue{
 		ID:             goStr(r.id),
+		Kind:           Kind(r.kind),
+		Patch:          goPatch(i),
 		Tip:            goOID(r.tip),
 		Number:         uint64(r.number),
 		FormatVersion:  goStr(r.format_version),
@@ -333,16 +352,9 @@ func goIssue(i *C.issuez_issue, history bool) *Issue {
 	out.Reactions = goReactions(i, nil)
 	out.Comments = goList(C.issuez_issue_comment_count(i), func(k C.size_t) Comment {
 		c := C.issuez_issue_comment_at(i, k)
-		cm := Comment{
-			ID: goOID(c.id), Author: goPerson(c.author),
-			Created: goTime(c.created), Updated: goTime(c.updated),
-			Text: goStr(c.text), Edited: bool(c.edited), Deleted: bool(c.deleted),
-			OriginalAuthor: goStr(c.original_author), OriginalID: goStr(c.original_id),
-			Purged:    bool(c.purged),
-			Reactions: goReactions(i, &c.id),
-			Edits:     goEdits(i, &c.id),
-		}
-		cm.AttachmentIDs = goStrs(c.attachment_count, func(k C.size_t) C.issuez_str { return C.issuez_comment_attachment_at(c, k) })
+		cm := goComment(c)
+		cm.Reactions = goReactions(i, &c.id)
+		cm.Edits = goEdits(i, &c.id)
 		if history {
 			cm.History = goHistory(i, &c.id)
 		}
@@ -357,6 +369,27 @@ func goIssue(i *C.issuez_issue, history bool) *Issue {
 	if history {
 		out.History = goHistory(i, nil)
 	}
+	return out
+}
+
+// goComment is all of a comment that it says itself.
+func goComment(c *C.issuez_comment) Comment {
+	out := Comment{
+		ID: goOID(c.id), Author: goPerson(c.author),
+		Created: goTime(c.created), Updated: goTime(c.updated),
+		Text: goStr(c.text), Edited: bool(c.edited), Deleted: bool(c.deleted),
+		OriginalAuthor: goStr(c.original_author), OriginalID: goStr(c.original_id),
+		Purged:   bool(c.purged),
+		ReplyTo:  goOID(c.reply_to),
+		Resolved: bool(c.resolved),
+		Verdict:  Verdict(c.verdict),
+		Reviewed: goOID(c.reviewed),
+		Draft:    bool(c.draft),
+	}
+	if a := c.anchor; a != nil {
+		out.Anchor = new(goAnchor(a))
+	}
+	out.AttachmentIDs = goStrs(c.attachment_count, func(k C.size_t) C.issuez_str { return C.issuez_comment_attachment_at(c, k) })
 	return out
 }
 
@@ -513,8 +546,13 @@ type Query struct {
 	Milestones     []string // effective; "" none
 	Parent         string
 	Blocked        Tri
-	UpdatedAfter   time.Time
-	UpdatedBefore  time.Time
+	// Patches beside issues (TriAny) or alone (TriYes); the default has
+	// none, unless ReviewRequested asks for them.
+	Patches Tri
+	// Patches whose review is asked of one of these emails.
+	ReviewRequested []string
+	UpdatedAfter    time.Time
+	UpdatedBefore   time.Time
 	// Fixed-string match; hosts with a search index use that instead.
 	Text           string
 	TextIgnoreCase bool
@@ -540,6 +578,8 @@ func (q *Query) ops() []op {
 	tri(q.Done, C.ISSUEZ_OPT_Q_DONE)
 	tri(q.Deleted, C.ISSUEZ_OPT_Q_DELETED)
 	tri(q.Blocked, C.ISSUEZ_OPT_Q_BLOCKED)
+	tri(q.Patches, C.ISSUEZ_OPT_Q_PATCHES)
+	adds(C.ISSUEZ_OPT_Q_REVIEW_REQUESTED, q.ReviewRequested, VerbAdd)
 	adds(C.ISSUEZ_OPT_Q_STATE, q.States, VerbAdd)
 	adds(C.ISSUEZ_OPT_Q_WORKFLOW_STATE, q.WorkflowStates, VerbAdd)
 	adds(C.ISSUEZ_OPT_Q_LABEL, q.Labels, VerbAdd)

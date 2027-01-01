@@ -10,6 +10,8 @@
   milestones and the timeline.
 - [Planning and milestones]($link.page('docs/guides/planning')): sub-issues,
   blockers, dates, estimates and milestones.
+- [Patches]($link.page('docs/guides/patches')): proposing, reviewing and
+  merging changes, without a forge.
 - [Syncing]($link.page('docs/guides/sync')): sharing issues through a git
   remote.
 - [Mirroring forges]($link.page('docs/guides/mirror')): the issues here, on

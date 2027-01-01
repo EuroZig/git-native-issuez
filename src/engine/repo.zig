@@ -6,6 +6,7 @@
 //! tip, which is how upstream's retry can lose a concurrent edit.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
@@ -22,7 +23,10 @@ const repo_config = @import("repo_config.zig");
 const ic = @import("../import/contract.zig");
 const forge_ids = @import("forge_ids.zig");
 const errors_mod = @import("errors.zig");
+const pins_mod = @import("pins.zig");
 const issue_model = @import("../model/issue.zig");
+const patch_model = @import("../model/patch.zig");
+const review_fmt = @import("../format/review.zig");
 
 pub const Issue = issue_model.Issue;
 pub const Oid = object.Oid;
@@ -100,17 +104,20 @@ fn sameTip(a: ?Oid, b: ?Oid) bool {
 }
 
 /// Every namespace of the library's refs, shared and local, as `dropAll`
-/// empties them; the first four are the shared ones, as `adoptFrom` takes
-/// them. Remote-tracking copies (`refs/remotes/`) aren't ours.
+/// empties them; the first `shared_ref_prefixes` are the shared ones, as
+/// `adoptFrom` takes them. Remote-tracking copies (`refs/remotes/`) aren't ours.
 pub const all_ref_prefixes = [_][]const u8{
     issue_ref_prefix,
     milestone_ref_prefix,
     attachment_ref_prefix,
     "refs/issuez-purged/",
+    pins_mod.ref_prefix,
+    pins_mod.draft_ref_prefix,
     guard_ref_prefix,
     "refs/issuez-cache/",
     "refs/issuez-sync/",
 };
+const shared_ref_prefixes = 5;
 /// Version 2 adds each issue's number, 3 its `Provider-ID`s; older caches
 /// are rebuilt.
 const parent_cache_header = "issuez-parents 3\n";
@@ -253,13 +260,135 @@ pub const CreateSpec = struct {
     fixed_by: ?[]const u8 = null,
     release: ?[]const u8 = null,
     reason: ?[]const u8 = null,
+    /// Makes it a patch (format.md §12). It takes no parent.
+    /// `Patches.create` fills it in from branches.
+    patch: ?PatchSpec = null,
 };
+
+/// A commit proposed, and its merge base with the base branch.
+pub const NewRevision = struct { head: Oid, base: Oid };
+
+/// What makes a new issue a patch.
+pub const PatchSpec = struct {
+    /// The branch it is to be merged into (`isWritableRef`).
+    base: []const u8,
+    /// The branch it comes from; none when the commits are on none.
+    head: ?[]const u8 = null,
+    /// Written with its pin; the commit must be here.
+    revision: NewRevision,
+    draft: bool = false,
+    /// Full UUIDs of the issues merging it closes.
+    closes: []const []const u8 = &.{},
+    reviewers: []const fields_fmt.Assignee = &.{},
+};
+
+/// What an edit changes of a patch; NotAPatch on an issue.
+pub const PatchEdit = struct {
+    base: ?[]const u8 = null,
+    head: ?Edit([]const u8) = null,
+    draft: ?bool = null,
+    /// Recorded with its pin, unless it is the current one, base and all.
+    /// Not on a closed patch.
+    revision: ?NewRevision = null,
+    add_closes: []const []const u8 = &.{},
+    remove_closes: []const []const u8 = &.{},
+    add_reviewers: []const fields_fmt.Assignee = &.{},
+    /// By email.
+    remove_reviewers: []const []const u8 = &.{},
+    /// `X-Merged-Revision`, with the state that closes it.
+    merged_revision: ?Oid = null,
+
+    pub fn isEmpty(e: PatchEdit) bool {
+        return e.base == null and e.head == null and e.draft == null and e.revision == null and
+            e.merged_revision == null and !e.changesCloses() and !e.changesReviewers();
+    }
+
+    fn changesCloses(e: PatchEdit) bool {
+        return e.add_closes.len > 0 or e.remove_closes.len > 0;
+    }
+
+    fn changesReviewers(e: PatchEdit) bool {
+        return e.add_reviewers.len > 0 or e.remove_reviewers.len > 0;
+    }
+};
+
+/// What a comment is about, besides its issue.
+pub const About = struct {
+    /// The comment it answers, of the same issue.
+    reply_to: ?Oid = null,
+    /// The lines or the file of a patch's revision (`Code.anchor`).
+    anchor: ?patch_model.Anchor = null,
+    /// Makes it a review of a patch's revision, its text the summary. A
+    /// verdict needs no text, a plain `comment` does.
+    review: ?struct { verdict: review_fmt.Verdict, revision: Oid } = null,
+
+    pub fn isEmpty(a: About) bool {
+        return a.reply_to == null and a.anchor == null and a.review == null;
+    }
+
+    /// Internal: the library's own plumbing, not API; it may change.
+    /// Against the issue as the write finds it.
+    pub fn check(a: About, current: Issue) error{
+        CommentNotFound,
+        NotAPatch,
+        NoSuchRevision,
+    }!void {
+        if (a.reply_to) |to| if (!hasComment(current, to)) return error.CommentNotFound;
+        if (a.anchor == null and a.review == null) return;
+        const p = &(current.patch orelse return error.NotAPatch);
+        if (a.anchor) |x| if (p.revision(x.revision) == null) return error.NoSuchRevision;
+        if (a.review) |x| if (p.revision(x.revision) == null) return error.NoSuchRevision;
+    }
+
+    fn trailerList(
+        a: About,
+        arena: Allocator,
+        list: *std.ArrayList(trailers.Trailer),
+    ) (Allocator.Error || error{InvalidValue})!void {
+        const T = trailers.Trailer;
+        if (a.reply_to) |to|
+            try list.append(arena, T{ .key = "X-Reply-To", .value = try to.hexAlloc(arena) });
+        if (a.review) |x|
+            try list.append(arena, T{ .key = "X-Review", .value = x.verdict.text() });
+        // One trailer says it for both.
+        if (a.review) |x| if (a.anchor) |y| if (!x.revision.eql(y.revision))
+            return error.InvalidValue;
+        const revision = if (a.anchor) |x| x.revision else (a.review orelse return).revision;
+        try list.append(arena, T{
+            .key = "X-Review-Revision",
+            .value = try revision.hexAlloc(arena),
+        });
+        const x = a.anchor orelse return;
+        if (!review_fmt.isPath(x.path)) return error.InvalidValue;
+        try list.append(arena, T{ .key = "X-Review-Path", .value = x.path });
+        if (x.side != .new)
+            try list.append(arena, T{ .key = "X-Review-Side", .value = @tagName(x.side) });
+        const lines = x.lines orelse return;
+        if (lines.first == 0 or lines.last < lines.first or lines.last > review_fmt.max_line)
+            return error.InvalidValue;
+        try list.append(arena, T{
+            .key = "X-Review-Lines",
+            .value = try std.fmt.allocPrint(arena, "{f}", .{lines}),
+        });
+        if (x.hash) |h| try list.append(arena, T{
+            .key = "X-Review-Anchor",
+            .value = try review_fmt.anchorText(arena, h),
+        });
+    }
+};
+
+/// Whether `oid` is a comment of `issue`, or a commit an event may name.
+fn hasComment(issue: Issue, oid: Oid) bool {
+    for (issue.comments) |c| if (c.oid.eql(oid) and !c.is_merge) return true;
+    return false;
+}
 
 /// Every spec has `expect`: the tip the caller based the change on (an
 /// ETag, say). If the issue has changed since, the write fails with
 /// VersionMismatch instead of being applied on top.
 pub const CommentSpec = struct {
     text: []const u8,
+    about: About = .{},
     original: Original = .{},
     author: ?Signature = null,
     expect: ?Oid = null,
@@ -532,6 +661,11 @@ pub const EditSpec = struct {
     /// Not with a description (an event's text is the description) or a
     /// message.
     comment: ?[]const u8 = null,
+    /// What the comment is about; a verdict (`about.review`) goes without
+    /// a comment too.
+    about: About = .{},
+    /// A patch's own fields.
+    patch: PatchEdit = .{},
     /// `X-Locked`, with `lock_reason` (unlocking clears the reason).
     locked: ?bool = null,
     lock_reason: ?[]const u8 = null,
@@ -586,6 +720,7 @@ pub const EditSpec = struct {
             spec.original.provider_id == null and
             spec.locked == null and spec.ref == null and spec.add_refs.len == 0 and
             spec.remove_refs.len == 0 and spec.extra.len == 0 and
+            spec.about.review == null and spec.patch.isEmpty() and
             spec.attachments.isEmpty();
     }
 };
@@ -614,6 +749,14 @@ pub const Change = enum {
     ref,
     fields,
     attachments,
+    // A patch's.
+    base,
+    head,
+    draft,
+    revision,
+    closes,
+    reviewers,
+    merged,
 
     /// For default subjects like "Update title, due date".
     pub fn name(c: Change) []const u8 {
@@ -630,12 +773,17 @@ pub const CommentEvent = enum {
     edit,
     delete,
     restore,
+    /// The thread it is in is settled, or open again.
+    resolve,
+    unresolve,
 
     pub fn event(e: CommentEvent) fields_fmt.Event {
         return switch (e) {
             .edit => .comment_edit,
             .delete => .comment_delete,
             .restore => .comment_restore,
+            .resolve => .thread_resolve,
+            .unresolve => .thread_unresolve,
         };
     }
 };
@@ -653,9 +801,11 @@ pub const DeleteSpec = struct {
     expect: ?Oid = null,
 };
 
-/// What `commentEvent` takes: a comment's edit, delete or restore.
+/// What `commentEvent` takes: a comment's edit, delete or restore, or its
+/// thread's resolve.
 pub const CommentEventSpec = struct {
-    /// The full ID of the comment's commit.
+    /// The full ID of the comment's commit. Of a thread, any of its
+    /// comments: the one that starts it gets the event.
     target: Oid,
     event: CommentEvent,
     /// An edit's new text; it replaces the whole text. Unused otherwise.
@@ -678,7 +828,8 @@ pub const Update = struct {
     /// kind below.
     edit: EditSpec = .{},
     /// A comment's edit (`edit.comment` its new text, with
-    /// `edit.attachments`), delete or restore instead.
+    /// `edit.attachments`), delete or restore instead, or its thread's
+    /// resolve.
     comment_event: ?struct { target: Oid, event: CommentEvent } = null,
     /// Soft-deletes (true) or restores the issue: a commit of its own.
     deleted: ?bool = null,
@@ -713,6 +864,10 @@ pub const Receipt = struct {
         comment_restore,
         deleted,
         reaction,
+        /// A comment with a verdict.
+        review,
+        thread_resolve,
+        thread_unresolve,
     };
 };
 
@@ -767,8 +922,9 @@ pub fn Repo(comptime B: type) type {
         /// why, in words for the user.
         pub const Refusal = struct { key: []const u8, why: []const u8 };
 
+        /// Internal: the library's own plumbing, not API; it may change.
         /// `checkPolicy` for a write to the issue `ref_or_id` names.
-        fn checkPolicyOf(
+        pub fn checkPolicyOf(
             self: Self,
             arena: Allocator,
             ref_or_id: []const u8,
@@ -808,6 +964,9 @@ pub fn Repo(comptime B: type) type {
             local_only: bool = false,
             /// Every check, guards too, and no ref update.
             dry_run: bool = false,
+            /// Like `dry_run`, but the commit is written: to be pushed
+            /// before it is the issue's.
+            detached: bool = false,
         };
 
         /// A command's: what `refs` and `loadAll` read, kept in the arena
@@ -919,6 +1078,8 @@ pub fn Repo(comptime B: type) type {
             /// Creating or moving under a deleted parent. Restoring a child
             /// under one is allowed.
             ParentDeleted,
+            /// A patch as a parent, or given one.
+            PatchInHierarchy,
             /// Not a comment of this issue: the root, a merge, an event, or
             /// not in its history.
             CommentNotFound,
@@ -934,6 +1095,15 @@ pub fn Repo(comptime B: type) type {
             /// one with it, renaming one to it, or bringing back a retired one
             /// (`milestone.zig`, `nameTaken`).
             MilestoneNameTaken,
+            /// A patch's field, a line comment or a review, on an issue.
+            NotAPatch,
+            /// A revision of a patch that is closed or merged.
+            PatchClosed,
+            /// A line comment or a review on a commit that is no revision of
+            /// the patch.
+            NoSuchRevision,
+            /// `X-Closes` with a patch.
+            ClosesPatch,
             /// `Repo.policy` refused it: in a clone that sends through a
             /// forge, something the forge wouldn't take from you there.
             /// `diagnostics` has the field and why.
@@ -1043,7 +1213,9 @@ pub fn Repo(comptime B: type) type {
             return out;
         }
 
-        fn forgetListing(self: Self) void {
+        /// Internal: the library's own plumbing, not API; it may change.
+        /// For whoever moves issues without `Repo`.
+        pub fn forgetListing(self: Self) void {
             if (self.call.listing) |l| l.* = .{};
         }
 
@@ -1109,9 +1281,106 @@ pub fn Repo(comptime B: type) type {
         }
 
         pub fn load(self: Self, arena: Allocator, ref: IssueRef) LoadError!Issue {
-            const commits = try self.loadCommits(arena, ref.tip);
+            return self.loadWith(arena, ref, null);
+        }
+
+        fn loadWith(
+            self: Self,
+            arena: Allocator,
+            ref: IssueRef,
+            ahead: ?*const Objects,
+        ) LoadError!Issue {
+            const commits = try self.loadCommitsWith(arena, ref.tip, ahead);
             return issue_model.materialize(arena, ref.id(), ref.tip, commits);
         }
+
+        /// Objects read already, by ID.
+        const Objects = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, contract.Object);
+
+        /// Loads each of `refs`, in their order. Where the backend has
+        /// `readObjects`, their commits are read ahead, for many issues at
+        /// once. Only a head start: what isn't there is read when it is
+        /// needed, so an issue fails to load as it does with `Repo.load`.
+        pub const Loader = struct {
+            repo: Self,
+            refs: []const IssueRef,
+            /// Loaded so far.
+            done: usize = 0,
+            /// Read ahead up to here.
+            read: usize = 0,
+            /// What is read ahead, until the next lot.
+            scratch: std.heap.ArenaAllocator,
+            objects: Objects = .empty,
+
+            /// How many issues' commits are in memory at a time.
+            const at_once = 256;
+
+            /// `gpa` may be an arena: what is read ahead reuses its memory.
+            pub fn init(repo: Self, gpa: Allocator, refs_to_load: []const IssueRef) Loader {
+                return .{ .repo = repo, .refs = refs_to_load, .scratch = .init(gpa) };
+            }
+
+            pub fn deinit(l: *Loader) void {
+                l.scratch.deinit();
+                l.* = undefined;
+            }
+
+            /// `Repo.load` for the next of `refs`, also after one that
+            /// failed. The issue keeps `ref`'s name: a copy of the next
+            /// one's, where that doesn't live as long.
+            pub fn load(l: *Loader, arena: Allocator, ref: IssueRef) LoadError!Issue {
+                assert(ref.tip.eql(l.refs[l.done].tip));
+                if ((comptime @hasDecl(B, "readObjects")) and l.done == l.read) try l.readAhead();
+                l.done += 1;
+                return l.repo.loadWith(arena, ref, &l.objects);
+            }
+
+            /// The tips, then their parents, then theirs: at most as many
+            /// commits of each issue as `loadCommits` reads.
+            fn readAhead(l: *Loader) LoadError!void {
+                l.objects = .empty;
+                _ = l.scratch.reset(.retain_capacity);
+                const a = l.scratch.allocator();
+                const format = l.repo.backend.objectFormat();
+                const lot = l.refs[l.read..@min(l.refs.len, l.read + at_once)];
+                l.read += lot.len;
+                const counts = try a.alloc(u32, lot.len);
+                @memset(counts, 0);
+                var asked: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
+                // The commits to read now, and the issue in `lot` of each.
+                var oids: std.ArrayList(Oid) = .empty;
+                var owners: std.ArrayList(u32) = .empty;
+                for (lot, 0..) |r, i| {
+                    if ((try asked.getOrPut(a, r.tip.bytes)).found_existing) continue;
+                    try oids.append(a, r.tip);
+                    try owners.append(a, @intCast(i));
+                    counts[i] = 1;
+                }
+                while (oids.items.len > 0) {
+                    const found = try l.repo.backend.readObjects(a, oids.items);
+                    var parents: std.ArrayList(Oid) = .empty;
+                    var parent_owners: std.ArrayList(u32) = .empty;
+                    for (found, oids.items, owners.items) |maybe, oid, owner| {
+                        const o = maybe orelse continue;
+                        try l.objects.put(a, oid.bytes, o);
+                        if (o.kind != .commit) continue;
+                        const c = object.Commit.parse(a, format, o.data) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => continue,
+                        };
+                        for (c.parents) |p| {
+                            if (counts[owner] >= l.repo.limits.max_commits_per_issue) break;
+                            if ((try asked.getOrPut(a, p.bytes)).found_existing) continue;
+                            counts[owner] += 1;
+                            try parents.append(a, p);
+                            try parent_owners.append(a, owner);
+                        }
+                    }
+                    oids = parents;
+                    owners = parent_owners;
+                }
+            }
+        };
 
         /// The issue a write names (its ref or full UUID); null when there
         /// is none or it doesn't load.
@@ -1147,9 +1416,20 @@ pub fn Repo(comptime B: type) type {
                 return arena.dupe(Issue, kept);
             };
             const issues = try arena.alloc(Issue, all.len);
-            for (all, issues) |r, *i| i.* = try self.load(arena, r);
+            try self.loadEach(arena, all, issues);
             if (listing) |l| l.issues = try arena.dupe(Issue, issues);
             return issues;
+        }
+
+        fn loadEach(
+            self: Self,
+            arena: Allocator,
+            from: []const IssueRef,
+            issues: []Issue,
+        ) LoadError!void {
+            var loader: Loader = .init(self, arena, from);
+            defer loader.deinit();
+            for (from, issues) |r, *i| i.* = try loader.load(arena, r);
         }
 
         /// For guards: issues that can't be loaded are skipped (fsck reports
@@ -1158,8 +1438,10 @@ pub fn Repo(comptime B: type) type {
             const all = try self.refs(arena);
             if (all.len > self.limits.max_guard_scan) return error.GuardScanTooLarge;
             var out: std.ArrayList(Issue) = .empty;
+            var loader: Loader = .init(self, arena, all);
+            defer loader.deinit();
             for (all) |r| {
-                if (try self.loadReadable(arena, r)) |issue| try out.append(arena, issue);
+                if (try readable(loader.load(arena, r))) |issue| try out.append(arena, issue);
             }
             return out.items;
         }
@@ -1238,7 +1520,11 @@ pub fn Repo(comptime B: type) type {
         /// Null when its history can't be read: what guards skip, as fsck
         /// reports it.
         fn loadReadable(self: Self, arena: Allocator, ref: IssueRef) LoadError!?Issue {
-            return self.load(arena, ref) catch |err| switch (err) {
+            return readable(self.load(arena, ref));
+        }
+
+        fn readable(loaded: LoadError!Issue) LoadError!?Issue {
+            return loaded catch |err| switch (err) {
                 error.CorruptIssue,
                 error.HistoryTooLong,
                 error.MissingParent,
@@ -1279,7 +1565,7 @@ pub fn Repo(comptime B: type) type {
             }
             const end = @min(all.len, start + size);
             const issues = try arena.alloc(Issue, end - start);
-            for (all[start..end], issues) |r, *i| i.* = try self.load(arena, r);
+            try self.loadEach(arena, all[start..end], issues);
             return .{
                 .issues = issues,
                 .next = if (end < all.len) all[end - 1].id() else null,
@@ -1295,6 +1581,15 @@ pub fn Repo(comptime B: type) type {
             arena: Allocator,
             tip: Oid,
         ) LoadError![]issue_model.CommitInput {
+            return self.loadCommitsWith(arena, tip, null);
+        }
+
+        fn loadCommitsWith(
+            self: Self,
+            arena: Allocator,
+            tip: Oid,
+            ahead: ?*const Objects,
+        ) LoadError![]issue_model.CommitInput {
             var out: std.ArrayList(issue_model.CommitInput) = .empty;
             var seen: std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, void) = .empty;
             var stack: std.ArrayList(Oid) = .empty;
@@ -1303,10 +1598,11 @@ pub fn Repo(comptime B: type) type {
             const format = self.backend.objectFormat();
             while (stack.pop()) |oid| {
                 if (out.items.len >= self.limits.max_commits_per_issue) return error.HistoryTooLong;
-                const o = (try self.backend.readObject(
-                    arena,
-                    oid,
-                )) orelse return error.CorruptIssue;
+                const read: ?contract.Object = if (ahead) |h| h.get(oid.bytes) else null;
+                const o: contract.Object = if (read) |r|
+                    .{ .kind = r.kind, .data = try arena.dupe(u8, r.data) }
+                else
+                    (try self.backend.readObject(arena, oid)) orelse return error.CorruptIssue;
                 if (o.kind != .commit) return error.CorruptIssue;
                 const c = object.Commit.parse(
                     arena,
@@ -1545,6 +1841,7 @@ pub fn Repo(comptime B: type) type {
             try checkOriginal(spec.original);
             if (spec.original.provider_id) |pid| try checkProviderId(pid);
             try spec.original.trailerList(arena, &list);
+            if (spec.patch) |p| try self.patchTrailers(arena, &list, p);
             if (self.call.author_id) |id| {
                 if (!uuid_fmt.isCanonical(id)) return error.InvalidValue;
                 try list.append(arena, .{ .key = issue_model.author_id_key, .value = id });
@@ -1562,6 +1859,8 @@ pub fn Repo(comptime B: type) type {
             while (attempt < self.limits.cas_retries) : (attempt += 1) {
                 const guarded = try self.runGuards(arena, .{
                     .id = null,
+                    .is_patch = spec.patch != null,
+                    .closes_added = if (spec.patch) |p| p.closes else &.{},
                     .parent = spec.parent,
                     .parent_changed = spec.parent != null,
                     .blockers_added = spec.blocked_by,
@@ -1579,6 +1878,8 @@ pub fn Repo(comptime B: type) type {
                 var ops: std.ArrayList(contract.RefUpdate) = .empty;
                 try ops.append(arena, .{ .name = name, .op = .{ .create = oid } });
                 try ops.appendSlice(arena, try guarded.ops(arena, oid));
+                if (spec.patch) |p| if (try self.pinFor(arena, uuid, p.revision)) |pin|
+                    try ops.append(arena, pin);
                 const created: Created = .{ .id = name[issue_ref_prefix.len..], .tip = oid };
                 if (self.call.dry_run) return created;
                 try ops.appendSlice(
@@ -1600,6 +1901,64 @@ pub fn Repo(comptime B: type) type {
             return error.ConcurrentModification;
         }
 
+        fn pinFor(
+            self: Self,
+            arena: Allocator,
+            id: []const u8,
+            revision: NewRevision,
+        ) Error!?contract.RefUpdate {
+            return pins_mod.pinOf(arena, self.backend, id, revision.head);
+        }
+
+        /// A new patch's own trailers.
+        fn patchTrailers(
+            self: Self,
+            arena: Allocator,
+            list: *std.ArrayList(trailers.Trailer),
+            p: PatchSpec,
+        ) Error!void {
+            const add = struct {
+                fn f(a: Allocator, l: anytype, key: []const u8, value: []const u8) !void {
+                    try l.append(a, .{ .key = key, .value = value });
+                }
+            }.f;
+            try add(arena, list, "X-Kind", @tagName(review_fmt.Kind.patch));
+            try self.branch("X-Base", p.base);
+            try add(arena, list, "X-Base", p.base);
+            if (p.head) |h| {
+                try self.branch("X-Head", h);
+                try add(arena, list, "X-Head", h);
+            }
+            if (p.draft) try add(arena, list, "X-Draft", "true");
+            try revisionTrailers(arena, list, p.revision);
+            if (p.closes.len > 0) {
+                const set = try self.closesSet(arena, p.closes, &.{});
+                try add(arena, list, "X-Closes", try labels_fmt.join(arena, set));
+            }
+            if (p.reviewers.len > 0) {
+                const people = try assigneeTexts(arena, p.reviewers);
+                const set = try self.assigneeSet(arena, people, &.{});
+                try add(arena, list, "X-Reviewers", try labels_fmt.join(arena, set));
+            }
+        }
+
+        fn revisionTrailers(
+            arena: Allocator,
+            list: *std.ArrayList(trailers.Trailer),
+            r: NewRevision,
+        ) Allocator.Error!void {
+            try list.append(arena, .{ .key = "X-Revision", .value = try r.head.hexAlloc(arena) });
+            try list.append(arena, .{
+                .key = "X-Revision-Base",
+                .value = try r.base.hexAlloc(arena),
+            });
+        }
+
+        fn branch(self: Self, key: []const u8, name: []const u8) Error!void {
+            if (!fields_fmt.isWritableRef(name))
+                return self.refuse(error.InvalidValue, key, name, null);
+        }
+
         /// `spec.comment` alone.
         fn writeComment(
             self: Self,
@@ -1608,23 +1967,51 @@ pub fn Repo(comptime B: type) type {
             spec: EditSpec,
         ) Error!Oid {
             const ref_name = try refFor(arena, issue_ref_prefix, ref_or_id);
-            const text = spec.comment.?;
             try self.checkLimits();
+            return self.appendCommit(arena, ref_name, spec.author, spec.expect, CommentBuilder{
+                .text = try self.commentMessage(arena, spec),
+                .about = spec.about,
+            });
+        }
+
+        /// Internal: the library's own plumbing, not API; it may change.
+        /// The commit message of `spec`'s comment alone.
+        pub fn commentMessage(self: Self, arena: Allocator, spec: EditSpec) Error![]const u8 {
+            const text = try commentText(spec);
             if (text.len > self.limits.max_body_bytes) return error.TooLong;
             try checkNotBlank(text);
             try checkOriginal(spec.original);
-            var provenance: std.ArrayList(trailers.Trailer) = .empty;
-            try spec.original.trailerList(arena, &provenance);
-            // 0.6 and upstream read `X-Sent-Commit` and `X-Local-Only` as
+            var list: std.ArrayList(trailers.Trailer) = .empty;
+            try spec.about.trailerList(arena, &list);
+            try spec.original.trailerList(arena, &list);
+            // Clients before 0.11, 0.6 and upstream read some of them as
             // fields: a one-line comment with them would read as an update.
-            if (spec.original.sent_commit != null or self.call.local_only)
-                try provenance.append(arena, .{ .key = message_key, .value = message_comment });
+            if (!spec.about.isEmpty() or spec.original.sent_commit != null or self.call.local_only)
+                try list.append(arena, .{ .key = message_key, .value = message_comment });
             const split = splitMessage(text);
-            const message = try trailers.build(arena, split.subject, split.body, provenance.items);
-            return self.appendCommit(arena, ref_name, spec.author, spec.expect, FixedMessage{
-                .text = message,
-            });
+            return trailers.build(arena, split.subject, split.body, list.items);
         }
+
+        /// The comment's text; a verdict without one says itself.
+        fn commentText(spec: EditSpec) Error![]const u8 {
+            if (spec.comment) |t| if (std.mem.trim(u8, t, " \t\r\n").len > 0) return t;
+            const review = spec.about.review orelse return spec.comment orelse error.EmptyText;
+            return switch (review.verdict) {
+                .approve => "Approve",
+                .request_changes => "Request changes",
+                .comment => error.EmptyText,
+            };
+        }
+
+        const CommentBuilder = struct {
+            text: []const u8,
+            about: About,
+
+            pub fn message(b: CommentBuilder, _: Allocator, current: Issue) Error![]const u8 {
+                try b.about.check(current);
+                return b.text;
+            }
+        };
 
         /// `spec.state` alone.
         fn writeState(
@@ -1652,13 +2039,24 @@ pub fn Repo(comptime B: type) type {
                 .closed => "Close issue",
                 .other => |s| try std.fmt.allocPrint(arena, "Change state to {s}", .{s}),
             };
-            const split = splitMessage(givenMessage(spec.message) orelse default_subject);
-            const message = try trailers.build(arena, split.subject, split.body, list.items);
             return self.appendCommit(arena, ref_name, spec.author, spec.expect, StateBuilder{
                 .repo = self,
-                .text = message,
+                .said = splitMessage(givenMessage(spec.message) orelse default_subject),
+                .list = list.items,
                 .closed = state.isDone(self.doneStates()),
+                .reason = spec.reason != null,
             });
+        }
+
+        /// The `Reason` of closing a patch that was merged before and
+        /// opened again: it isn't merged this time, and says so.
+        fn unmergedReason(self: Self, current: Issue, closed: bool) ?[]const u8 {
+            if (current.patch == null or !closed or self.isDone(current)) return null;
+            const before = current.field("Reason") orelse return null;
+            return if (std.mem.eql(u8, before, patch_model.merged_reason))
+                patch_model.unmerged_reason
+            else
+                null;
         }
 
         const StateBuilder = struct {
@@ -1666,10 +2064,19 @@ pub fn Repo(comptime B: type) type {
             pub const skip_unchanged = true;
 
             repo: Self,
-            text: []const u8,
+            said: SplitMessage,
+            list: []const trailers.Trailer,
             closed: bool,
+            /// Whether one is given.
+            reason: bool,
 
-            pub const message = fixedText;
+            pub fn message(b: StateBuilder, arena: Allocator, current: Issue) Error![]const u8 {
+                var list: std.ArrayList(trailers.Trailer) = .empty;
+                try list.appendSlice(arena, b.list);
+                if (!b.reason) if (b.repo.unmergedReason(current, b.closed)) |v|
+                    try list.append(arena, .{ .key = "Reason", .value = v });
+                return trailers.build(arena, b.said.subject, b.said.body, list.items);
+            }
 
             pub fn guard(
                 b: StateBuilder,
@@ -1679,6 +2086,7 @@ pub fn Repo(comptime B: type) type {
                 const was_closed = b.repo.isDone(current);
                 return b.repo.runGuards(arena, .{
                     .id = current.id,
+                    .is_patch = current.kind == .patch,
                     .parent = current.parent,
                     .closed = b.closed,
                     .state_changed = b.closed != was_closed,
@@ -1706,8 +2114,8 @@ pub fn Repo(comptime B: type) type {
             return deletes.items.len;
         }
 
-        /// Creates in this repository every issue, milestone, attachment and
-        /// tombstone ref `from` has, in one transaction, and returns how
+        /// Creates in this repository every issue, milestone, attachment,
+        /// tombstone and patch ref `from` has, in one transaction, and returns how
         /// many: an import written into a scratch repository that shares
         /// this one's objects lands at once or not at all. RefConflict when
         /// this repository has one of them; CorruptIssue when a tip's
@@ -1718,7 +2126,7 @@ pub fn Repo(comptime B: type) type {
             from: Self,
         ) (Error || error{RefConflict})!usize {
             var creates: std.ArrayList(contract.RefUpdate) = .empty;
-            for (all_ref_prefixes[0..4]) |prefix| {
+            for (all_ref_prefixes[0..shared_ref_prefixes]) |prefix| {
                 for (try from.backend.listRefs(arena, prefix)) |e| {
                     const blob = try self.backend.readObject(arena, e.oid);
                     if (blob == null) return error.CorruptIssue;
@@ -1770,6 +2178,7 @@ pub fn Repo(comptime B: type) type {
             ) Error!Guarded {
                 if (!b.deleted and current.deleted) return b.repo.runGuards(arena, .{
                     .id = current.id,
+                    .is_patch = current.kind == .patch,
                     .parent = current.parent,
                     .closed = b.repo.isDone(current),
                     .was_closed = b.repo.isDone(current),
@@ -1781,6 +2190,8 @@ pub fn Repo(comptime B: type) type {
                 var g: Guard = .{ .repo = b.repo, .arena = arena, .self_id = current.id };
                 // Before reading the children, so a new one conflicts.
                 try g.bumpGuard(current.id);
+                // What names a patch as its parent is no sub-issue of it.
+                if (current.kind == .patch) return g.result();
                 for (try g.childrenOf(current.id)) |c| {
                     if (!c.deleted) return error.ActiveChildren;
                     try g.pin(try refNameOf(arena, c.id), c.id, c.tip);
@@ -1926,15 +2337,21 @@ pub fn Repo(comptime B: type) type {
                     try checkTextVersion(c.history, b.expect_edits);
                 };
                 if (!found) return error.CommentNotFound;
-                const hex = b.comment.hex();
+                const target = switch (b.event) {
+                    .edit, .delete, .restore => b.comment,
+                    .resolve, .unresolve => patch_model.threadRoot(&current, b.comment),
+                };
+                const hex = target.hex();
                 const short = hex.short();
                 const verb = switch (b.event) {
-                    .edit => "Edit",
-                    .delete => "Delete",
-                    .restore => "Restore",
+                    .edit => "Edit comment",
+                    .delete => "Delete comment",
+                    .restore => "Restore comment",
+                    .resolve => "Resolve thread",
+                    .unresolve => "Reopen thread",
                 };
                 const subject = b.subject orelse
-                    try std.fmt.allocPrint(arena, "{s} comment {s}", .{ verb, short });
+                    try std.fmt.allocPrint(arena, "{s} {s}", .{ verb, short });
                 try b.attachments.check(current, b.repo.limits);
                 const kind = b.event.event();
                 var list: std.ArrayList(trailers.Trailer) = .empty;
@@ -1984,6 +2401,7 @@ pub fn Repo(comptime B: type) type {
                 fields.author = null;
                 fields.expect = null;
                 fields.original.provider_id = null;
+                if (!fields.about.isEmpty()) return error.InvalidValue;
                 if (u.comment_event) |ce| if (ce.event == .edit) {
                     fields.comment = null;
                     fields.attachments = .{};
@@ -2010,6 +2428,8 @@ pub fn Repo(comptime B: type) type {
                         .edit => .comment_edit,
                         .delete => .comment_delete,
                         .restore => .comment_restore,
+                        .resolve => .thread_resolve,
+                        .unresolve => .thread_unresolve,
                     };
                     break :blk try me.writeCommentEvent(arena, ref_or_id, ce.target, ce.event, e);
                 }
@@ -2017,22 +2437,26 @@ pub fn Repo(comptime B: type) type {
                     kind = .deleted;
                     break :blk try me.writeDeleted(arena, ref_or_id, d, e);
                 }
+                const says = e.comment != null or e.about.review != null;
+                if (!says and !e.about.isEmpty()) return error.InvalidValue;
                 var fields = e;
                 fields.state = null;
                 fields.comment = null;
+                fields.about = .{};
                 // Provenance rides along (an import's close restates it).
                 if (e.state != null) fields.original.provider_id = null;
                 const has_fields = !fields.isEmpty();
-                if (e.state != null and !has_fields and e.comment == null)
+                if (e.state != null and !has_fields and !says)
                     break :blk try me.writeState(arena, ref_or_id, e);
-                if (e.comment != null and e.state == null and !has_fields) {
-                    kind = .comment;
+                const said: Receipt.Kind = if (e.about.review != null) .review else .comment;
+                if (says and e.state == null and !has_fields) {
+                    kind = said;
                     break :blk try me.writeComment(arena, ref_or_id, e);
                 }
                 if (e.description != null) kind = .description_edit;
-                if (e.comment != null) kind = .comment;
+                if (says) kind = said;
                 var spec = e;
-                if (spec.comment != null) spec.message = null;
+                if (says) spec.message = null;
                 const r = me.writeEdit(arena, ref_or_id, spec) catch |err| switch (err) {
                     error.NothingToEdit => break :blk null,
                     else => return err,
@@ -2076,6 +2500,7 @@ pub fn Repo(comptime B: type) type {
         ) Error!Receipt {
             return self.update(arena, ref_or_id, .{ .edit = .{
                 .comment = spec.text,
+                .about = spec.about,
                 .original = spec.original,
                 .author = spec.author,
                 .expect = spec.expect,
@@ -2230,7 +2655,9 @@ pub fn Repo(comptime B: type) type {
                 .tip = r.tip,
                 .wrote = r.wrote and !skipped,
                 .retries = retries,
-                .kind = if (spec.comment != null)
+                .kind = if (spec.about.review != null)
+                    .review
+                else if (spec.comment != null)
                     .comment
                 else if (spec.description != null)
                     .description_edit
@@ -2474,6 +2901,8 @@ pub fn Repo(comptime B: type) type {
                         arena,
                         .{ .name = e.ref_name, .op = .{ .update = .{ .new = oid, .old = tip } } },
                     );
+                    if (e.spec.patch.revision) |r| if (try self.pinFor(arena, current.id, r)) |pin|
+                        try ops.append(arena, pin);
                     // As the batch leaves it, from memory: a dry run only
                     // hashed the commit.
                     const with = try arena.alloc(issue_model.CommitInput, commits.len + 1);
@@ -2619,6 +3048,41 @@ pub fn Repo(comptime B: type) type {
             return out;
         }
 
+        fn checkPatchEdit(
+            self: Self,
+            arena: Allocator,
+            spec: EditSpec,
+            changes: *std.ArrayList(Change),
+        ) Error!void {
+            const p = spec.patch;
+            if (p.base) |v| {
+                try self.branch("X-Base", v);
+                try changes.append(arena, .base);
+            }
+            if (p.head) |v| {
+                if (v == .set) try self.branch("X-Head", v.set);
+                try changes.append(arena, .head);
+            }
+            if (p.draft != null) try changes.append(arena, .draft);
+            if (p.revision != null) try changes.append(arena, .revision);
+            if (p.changesCloses()) {
+                for (p.add_closes) |v| try self.reference("X-Closes", v);
+                try changes.append(arena, .closes);
+            }
+            if (p.changesReviewers()) {
+                for (try assigneeTexts(arena, p.add_reviewers)) |v| {
+                    try self.checkText(v, self.limits.max_trailer_value_bytes);
+                    checkAssignee(v) catch |e| return self.refuse(e, "X-Reviewers", v, null);
+                }
+                try changes.append(arena, .reviewers);
+            }
+            if (p.merged_revision != null) {
+                const st = spec.state orelse return error.InvalidValue;
+                if (!st.isDone(&.{})) return error.InvalidValue;
+                try changes.append(arena, .merged);
+            }
+        }
+
         /// What `edit` checks before writing; the changes for the subject.
         fn checkEdit(self: Self, arena: Allocator, spec: EditSpec) Error![]const Change {
             const ms = MilestoneEdit.toParts(spec.milestone);
@@ -2718,9 +3182,11 @@ pub fn Repo(comptime B: type) type {
                     return error.AttachmentNotFound;
                 try changes.append(arena, .attachments);
             }
+            if (!spec.patch.isEmpty()) try self.checkPatchEdit(arena, spec, &changes);
             try checkOriginal(spec.original);
             if (spec.original.provider_id) |pid| try checkProviderId(pid);
-            if (spec.comment) |text| {
+            if (spec.comment != null or !spec.about.isEmpty()) {
+                const text = try commentText(spec);
                 if (spec.description != null or givenMessage(spec.message) != null)
                     return error.CommentNotAlone;
                 if (text.len > self.limits.max_body_bytes) return error.TooLong;
@@ -2792,7 +3258,7 @@ pub fn Repo(comptime B: type) type {
                 try ops.appendSlice(arena, try guarded.ops(arena, oid));
                 // More refs in the same transaction, like the derived
                 // attachment ref.
-                if (self.call.dry_run) return oid;
+                if (self.call.dry_run or self.call.detached) return oid;
                 if (@hasDecl(@TypeOf(builder), "after"))
                     try ops.appendSlice(arena, try builder.after(arena, current, oid));
                 self.forgetListing();
@@ -2868,6 +3334,57 @@ pub fn Repo(comptime B: type) type {
             return self.appendCommit(arena, ref_name, author, expect, builder);
         }
 
+        pub const Series = struct {
+            /// The commits', at least one.
+            messages: []const []const u8,
+            ops: []const contract.RefUpdate = &.{},
+        };
+
+        /// Internal: the library's own plumbing, not API; it may change.
+        /// Several commits on an issue, one on the other, in one ref
+        /// transaction: `builder.series(arena, current)`, asked afresh on
+        /// every attempt, is a `Series`. Returns the new tip.
+        pub fn appendSeries(
+            self: Self,
+            arena: Allocator,
+            ref_or_id: []const u8,
+            author: ?Signature,
+            expect: ?Oid,
+            builder: anytype,
+        ) Error!Oid {
+            try self.checkLimits();
+            const ref_name = try refFor(arena, issue_ref_prefix, ref_or_id);
+            for (0..self.limits.cas_retries) |attempt| {
+                const tip = (try self.backend.resolveRef(ref_name)) orelse
+                    return error.IssueDisappeared;
+                if (expect) |want| if (!want.eql(tip)) return error.VersionMismatch;
+                const current = try self.load(arena, .{ .name = ref_name, .tip = tip });
+                const who = try self.identity(arena, author);
+                var at = tip;
+                const series: Series = try builder.series(arena, current);
+                for (series.messages) |text| {
+                    const message = try self.stampAuthor(arena, text);
+                    at = try self.writeCommit(arena, &.{at}, who, message);
+                }
+                std.debug.assert(!at.eql(tip));
+                if (self.call.retries) |r| r.* = @intCast(attempt);
+                if (self.call.dry_run) return at;
+                var ops: std.ArrayList(contract.RefUpdate) = .empty;
+                try ops.append(arena, .{
+                    .name = ref_name,
+                    .op = .{ .update = .{ .new = at, .old = tip } },
+                });
+                try ops.appendSlice(arena, series.ops);
+                self.forgetListing();
+                self.backend.updateRefs(ops.items) catch |err| switch (err) {
+                    error.RefConflict => continue,
+                    else => |e| return e,
+                };
+                return at;
+            }
+            return error.ConcurrentModification;
+        }
+
         /// Internal: the library's own plumbing, not API; it may change.
         /// For the milestone catalog: `appendIssue` for `refs/milestones/`.
         pub fn appendMilestone(
@@ -2932,7 +3449,9 @@ pub fn Repo(comptime B: type) type {
                         .{ .key = "Fixed-By", .value = v },
                     );
                     if (spec.release) |v| try list.append(arena, .{ .key = "Release", .value = v });
-                    if (spec.reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
+                    const closed = parsed.isDone(b.repo.doneStates());
+                    const reason = spec.reason orelse b.repo.unmergedReason(current, closed);
+                    if (reason) |v| try list.append(arena, .{ .key = "Reason", .value = v });
                 }
                 if (spec.title) |t| try list.append(arena, .{ .key = "Title", .value = t });
                 const labels_changed = spec.set_labels != null or spec.add_labels.len > 0 or
@@ -3081,6 +3600,8 @@ pub fn Repo(comptime B: type) type {
                     try appendRefs(arena, &list, next.items, clear);
                 }
                 for (spec.extra) |f| try list.append(arena, .{ .key = f.key, .value = f.value });
+                if (!spec.patch.isEmpty()) try b.patchFields(arena, current, &list);
+                try spec.about.check(current);
                 try spec.attachments.trailerList(arena, &list);
                 if (spec.description) |d| {
                     try list.append(arena, .{
@@ -3106,16 +3627,26 @@ pub fn Repo(comptime B: type) type {
                 // Nothing to write, and a commit without trailers would
                 // read as a comment.
                 const records = spec.original.provider_id != null;
-                if (fields_written == 0 and !records and spec.comment == null and
+                const says = spec.comment != null or spec.about.review != null;
+                if (fields_written == 0 and !records and !says and
                     spec.description == null) return error.NothingToEdit;
-                if (spec.comment) |text| {
+                if (says) {
+                    const text = try commentText(spec);
+                    try spec.about.trailerList(arena, &list);
                     try list.append(arena, .{ .key = message_key, .value = message_comment });
                     const split = splitMessage(text);
                     return trailers.build(arena, split.subject, split.body, list.items);
                 }
                 const attachments_only = b.changes.len == 1 and b.changes[0] == .attachments;
+                const revision_only = b.changes.len == 1 and b.changes[0] == .revision;
                 const subject = givenMessage(spec.message) orelse if (attachments_only)
                     spec.attachments.subject()
+                else if (revision_only)
+                    try std.fmt.allocPrint(
+                        arena,
+                        "Record revision {s}",
+                        .{(try spec.patch.revision.?.head.hexAlloc(arena))[0..7]},
+                    )
                 else if (b.changes.len == 0 and records)
                     try recordSubject(arena, spec.original.provider_id.?)
                 else
@@ -3124,20 +3655,80 @@ pub fn Repo(comptime B: type) type {
                 return trailers.build(arena, split.subject, split.body, list.items);
             }
 
-            /// The derived attachment ref, in the same transaction.
+            /// A patch's own fields.
+            fn patchFields(
+                b: EditBuilder,
+                arena: Allocator,
+                current: Issue,
+                list: *std.ArrayList(trailers.Trailer),
+            ) Error!void {
+                const e = b.spec.patch;
+                const p = &(current.patch orelse return error.NotAPatch);
+                if (e.base) |v| try list.append(arena, .{ .key = "X-Base", .value = v });
+                if (EditSpec.textOf(e.head)) |v|
+                    try list.append(arena, .{ .key = "X-Head", .value = v });
+                if (e.draft) |v| try list.append(arena, .{
+                    .key = "X-Draft",
+                    .value = if (v) "true" else "false",
+                });
+                if (e.revision) |v| {
+                    const same = if (p.latest()) |now|
+                        now.head.eql(v.head) and now.base != null and now.base.?.eql(v.base)
+                    else
+                        false;
+                    if (!same) try revisionTrailers(arena, list, v);
+                }
+                // From the fresh state, like labels.
+                if (e.changesCloses()) {
+                    var next: std.ArrayList([]const u8) = .empty;
+                    try next.appendSlice(arena, p.closes);
+                    try next.appendSlice(arena, e.add_closes);
+                    for (e.add_closes) |c| if (std.mem.eql(u8, c, current.id))
+                        return b.repo.refuse(error.ClosesPatch, "X-Closes", c, null);
+                    const set = try b.repo.closesSet(arena, next.items, e.remove_closes);
+                    try list.append(arena, .{
+                        .key = "X-Closes",
+                        .value = try labels_fmt.join(arena, keepOrder(set, p.closes)),
+                    });
+                }
+                if (e.changesReviewers()) {
+                    const before = try assigneeTexts(arena, p.reviewers);
+                    var next: std.ArrayList([]const u8) = .empty;
+                    try next.appendSlice(arena, before);
+                    try next.appendSlice(arena, try assigneeTexts(arena, e.add_reviewers));
+                    const set = try b.repo.assigneeSet(arena, next.items, e.remove_reviewers);
+                    try list.append(arena, .{
+                        .key = "X-Reviewers",
+                        .value = try labels_fmt.join(arena, keepOrder(set, before)),
+                    });
+                }
+                if (e.merged_revision) |v| {
+                    if (p.revision(v) == null) return error.NoSuchRevision;
+                    try list.append(arena, .{
+                        .key = "X-Merged-Revision",
+                        .value = try v.hexAlloc(arena),
+                    });
+                }
+            }
+
+            /// The derived attachment ref and a new revision's pin, in the
+            /// same transaction.
             pub fn after(
                 b: EditBuilder,
                 arena: Allocator,
                 current: Issue,
                 new_tip: Oid,
             ) Error![]const contract.RefUpdate {
-                return b.repo.attachmentRefs(
+                const images = try b.repo.attachmentRefs(
                     arena,
                     current.id,
                     current.attachments,
                     new_tip,
                     b.spec.attachments,
                 );
+                const r = b.spec.patch.revision orelse return images;
+                const pin = (try b.repo.pinFor(arena, current.id, r)) orelse return images;
+                return std.mem.concat(arena, contract.RefUpdate, &.{ images, &.{pin} });
             }
 
             pub fn guard(
@@ -3178,11 +3769,20 @@ pub fn Repo(comptime B: type) type {
                     core_fmt.State.parse(st.text()).isDone(b.repo.doneStates())
                 else
                     was_closed;
+                if (spec.patch.revision != null and closed) return error.PatchClosed;
+                var closes: std.ArrayList([]const u8) = .empty;
+                if (current.patch) |*p| for (spec.patch.add_closes) |c| {
+                    if (labels_fmt.contains(p.closes, c)) continue;
+                    if (labels_fmt.contains(spec.patch.remove_closes, c)) continue;
+                    try closes.append(arena, c);
+                };
                 return b.repo.runGuards(arena, .{
                     .id = current.id,
+                    .is_patch = current.kind == .patch,
                     .parent = parent,
                     .parent_changed = spec.parent != null and parent != null,
                     .blockers_added = added.items,
+                    .closes_added = closes.items,
                     .closed = closed,
                     .state_changed = closed != was_closed,
                     .was_closed = was_closed,
@@ -3198,9 +3798,12 @@ pub fn Repo(comptime B: type) type {
         const Proposal = struct {
             /// Null on create.
             id: ?[]const u8,
+            /// No parent, no sub-issues, and no work of a milestone.
+            is_patch: bool = false,
             parent: ?[]const u8,
             parent_changed: bool = false,
             blockers_added: []const []const u8 = &.{},
+            closes_added: []const []const u8 = &.{},
             closed: bool,
             state_changed: bool = false,
             was_closed: bool = false,
@@ -3306,6 +3909,7 @@ pub fn Repo(comptime B: type) type {
                     if (p.id) |id| if (std.mem.eql(u8, id, up)) return null;
                     if ((try seen.getOrPut(g.arena, up)).found_existing) return null;
                     const anc = (try g.get(up)) orelse return null;
+                    if (anc.kind == .patch) return null;
                     if (anc.deleted) {
                         next = anc.parent;
                         continue;
@@ -3633,8 +4237,10 @@ pub fn Repo(comptime B: type) type {
             const eql = std.mem.eql;
 
             if (p.parent_changed) if (p.parent) |parent| {
+                if (p.is_patch) return error.PatchInHierarchy;
                 if (p.id) |id| if (eql(u8, id, parent)) return error.ParentIsSelf;
                 var cur = (try g.get(parent)) orelse return error.ReferenceNotFound;
+                if (cur.kind == .patch) return error.PatchInHierarchy;
                 if (cur.deleted) return error.ParentDeleted;
                 // Finding our own ID above the new parent means a cycle.
                 var depth_of_parent: u32 = 0;
@@ -3646,6 +4252,7 @@ pub fn Repo(comptime B: type) type {
                     try g.bumpGuard(cur.id);
                     const up = cur.parent orelse break;
                     cur = (try g.get(up)) orelse break; // dangling: treated as a root
+                    if (cur.kind == .patch) break; // no parent: a root too
                     depth_of_parent += 1;
                 }
                 var height: u32 = 0;
@@ -3664,6 +4271,7 @@ pub fn Repo(comptime B: type) type {
                     if (p.id) |id| if (std.mem.eql(u8, up, id)) break;
                     if ((try seen.getOrPut(arena, up)).found_existing) break;
                     const anc = (try g.get(up)) orelse break;
+                    if (anc.kind == .patch) break;
                     // Deleted ancestors don't count.
                     if (self.isDone(anc) and !anc.deleted) return error.ClosedAncestor;
                     next = anc.parent;
@@ -3672,7 +4280,8 @@ pub fn Repo(comptime B: type) type {
 
             // A closed issue coming back may have gained open work while
             // deleted: deleted ancestors don't stop it.
-            if (p.closed and (p.state_changed or p.restored)) if (p.id) |id| {
+            const coming_to_rest = p.closed and (p.state_changed or p.restored);
+            if (coming_to_rest and !p.is_patch) if (p.id) |id| {
                 try g.bumpGuard(id);
                 var height: u32 = 0;
                 for (try g.descendants(id, &height)) |d| {
@@ -3692,7 +4301,7 @@ pub fn Repo(comptime B: type) type {
             // write move the milestone's guard ref, like completing it.
             const placing = placing_open or (!p.closed and p.milestone_changed);
             const moves = p.milestone_changed or p.parent_changed or p.restored;
-            if (placing or moves) if (try g.effectiveMilestone(p)) |mid| {
+            if ((placing or moves) and !p.is_patch) if (try g.effectiveMilestone(p)) |mid| {
                 if (try g.milestone(mid)) |info| {
                     try g.bumpGuard(mid);
                     if (info.status == .completed) {
@@ -3717,6 +4326,10 @@ pub fn Repo(comptime B: type) type {
                         if (try g.get(y)) |next| try stack.append(arena, next);
                     }
                 }
+            }
+            for (p.closes_added) |c| {
+                const target = (try g.get(c)) orelse return error.ReferenceNotFound;
+                if (target.kind == .patch) return error.ClosesPatch;
             }
             return g.result();
         }
@@ -3795,6 +4408,28 @@ pub fn Repo(comptime B: type) type {
             return out.items;
         }
 
+        /// `referenceSet` for `X-Closes`, with the same limit.
+        fn closesSet(
+            self: Self,
+            arena: Allocator,
+            members: []const []const u8,
+            remove: []const []const u8,
+        ) Error![]const []const u8 {
+            var out: std.ArrayList([]const u8) = .empty;
+            for (members) |r| {
+                try self.reference("X-Closes", r);
+                if (labels_fmt.contains(out.items, r) or labels_fmt.contains(remove, r)) continue;
+                try out.append(arena, r);
+            }
+            if (out.items.len > self.limits.max_blockers) return self.refuse(
+                error.TooLong,
+                "X-Closes",
+                "",
+                self.limits.max_blockers,
+            );
+            return out.items;
+        }
+
         /// Valid, without duplicates or the removed ones (by value or
         /// email), at most `Limits.max_assignees`.
         fn assigneeSet(
@@ -3869,8 +4504,9 @@ pub fn Repo(comptime B: type) type {
             );
         }
 
+        /// Internal: the library's own plumbing, not API; it may change.
         /// Records what a write refused, for `diagnostics`, and returns `err`.
-        fn refuse(
+        pub fn refuse(
             self: Self,
             err: anytype,
             key: []const u8,
@@ -4073,9 +4709,12 @@ pub fn checkNotBlank(text: []const u8) error{EmptyText}!void {
 }
 
 /// Internal: the library's own plumbing, not API; it may change.
+pub const SplitMessage = struct { subject: []const u8, body: []const u8 };
+
+/// Internal: the library's own plumbing, not API; it may change.
 /// First paragraph is the subject, the rest the body, so `-m a -m b` gives
 /// subject "a" and body "b".
-pub fn splitMessage(text: []const u8) struct { subject: []const u8, body: []const u8 } {
+pub fn splitMessage(text: []const u8) SplitMessage {
     const trimmed = std.mem.trim(u8, text, "\n");
     var i: usize = 0;
     while (std.mem.findScalarPos(u8, trimmed, i, '\n')) |nl| {
@@ -5082,6 +5721,57 @@ test "host fields and provenance" {
     }
 }
 
+test "many issues read ahead load as each does alone" {
+    var fx: TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, var repo = try fx.open(23);
+    for (0..Repo(GitSim).Loader.at_once + 5) |n| {
+        const title = try std.fmt.allocPrint(arena, "Issue {d}", .{n});
+        _, const ref = try fx.issue(.{ .title = title });
+        for (0..n % 4) |_| _ = try repo.comment(arena, ref, .{ .text = title }, .{});
+    }
+    const all = try repo.refs(arena);
+    // One with a merge, and one whose history is another's too.
+    const who = try repo.identity(arena, null);
+    const left = try repo.writeCommit(arena, &.{all[0].tip}, who, "Left\n");
+    const right = try repo.writeCommit(arena, &.{all[0].tip}, who, "Right\n");
+    const merge = try repo.writeCommit(arena, &.{ left, right }, who, "Merge\n");
+    try sim.updateRefs(&.{
+        .{ .name = all[0].name, .op = .{ .update = .{ .new = merge, .old = all[0].tip } } },
+        .{ .name = all[1].name, .op = .{ .update = .{ .new = merge, .old = all[1].tip } } },
+    });
+
+    const refs = try repo.refs(arena);
+    const issues = try repo.loadAll(arena);
+    try testing.expectEqual(refs.len, issues.len);
+    for (refs, issues) |r, i| try testing.expectEqualDeep(try repo.load(arena, r), i);
+
+    // All of the first lot is there before the first issue is loaded.
+    var loader: Repo(GitSim).Loader = .init(repo, arena, refs);
+    defer loader.deinit();
+    _ = try loader.load(arena, refs[0]);
+    for (refs[0..Repo(GitSim).Loader.at_once]) |r| {
+        for (try repo.loadCommits(arena, r.tip)) |c|
+            try testing.expect(loader.objects.contains(c.oid.bytes));
+    }
+    try testing.expect(!loader.objects.contains(refs[refs.len - 1].tip.bytes));
+
+    // What can't be loaded fails as it does alone, and only that.
+    const blob = try sim.writeObject(.blob, "no issue\n");
+    try sim.updateRefs(&.{
+        .{ .name = refs[2].name, .op = .{ .update = .{ .new = blob, .old = refs[2].tip } } },
+    });
+    try testing.expectError(error.CorruptIssue, repo.loadAll(arena));
+    try testing.expectEqual(refs.len - 1, (try repo.loadForGuards(arena)).len);
+    repo.limits.max_commits_per_issue = 2;
+    var short: usize = 0;
+    for (try repo.refs(arena)) |r| {
+        if (repo.load(arena, r)) |_| short += 1 else |_| {}
+    }
+    try testing.expect(short > 0 and short < refs.len - 1);
+    try testing.expectEqual(short, (try repo.loadForGuards(arena)).len);
+}
+
 test "reactions" {
     var fx: TestRepo = .{};
     defer fx.deinit();
@@ -5498,8 +6188,15 @@ test "dropAll: every ref of the library's goes, the rest stays" {
     _ = try repo.create(arena, .{ .title = "Two" }, .{});
     const blob = try sim.writeObject(.blob, "x");
     try sim.updateRefs(&.{.{ .name = "refs/heads/main", .op = .{ .create = blob } }});
-    try testing.expect(try repo.dropAll(arena) >= 2);
+    const T = @import("test_repo.zig");
+    const head = try T.code(repo, arena, &.{}, "head\n");
+    const p = try T.rawPatch(repo, arena, head, head, true);
+    const drafts = try pins_mod.draftRefName(arena, p.id);
+    try sim.updateRefs(&.{.{ .name = drafts, .op = .{ .create = p.tip } }});
+    try testing.expect(try repo.dropAll(arena) >= 5);
     try testing.expectEqual(@as(usize, 0), (try repo.refs(arena)).len);
+    for ([_][]const u8{ pins_mod.ref_prefix, pins_mod.draft_ref_prefix }) |prefix|
+        try testing.expectEqual(@as(usize, 0), (try sim.listRefs(arena, prefix)).len);
     try testing.expect(try sim.resolveRef("refs/heads/main") != null);
     try testing.expectEqual(@as(usize, 0), try repo.dropAll(arena));
 }
@@ -5534,6 +6231,22 @@ test "adoptFrom: another repository's refs, at once, never over ours" {
     try testing.expectEqual(@as(usize, 2), (try main.refs(arena)).len);
     // Again: the refs are there, so nothing is taken.
     try testing.expectError(error.RefConflict, main.adoptFrom(arena, scratch));
+
+    // A patch comes with its pin, not with the drafts.
+    _ = try scratch.dropAll(arena);
+    const T = @import("test_repo.zig");
+    const head = try T.code(scratch, arena, &.{}, "head\n");
+    const p = try T.rawPatch(scratch, arena, head, head, true);
+    const drafts = try pins_mod.draftRefName(arena, p.id);
+    try scratch_sim.updateRefs(&.{.{ .name = drafts, .op = .{ .create = p.tip } }});
+    for ([_]Oid{ head, p.tip }) |oid| {
+        const o = (try scratch_sim.readObject(arena, oid)).?;
+        _ = try main_sim.writeObject(o.kind, o.data);
+    }
+    try testing.expectEqual(@as(usize, 2), try main.adoptFrom(arena, scratch));
+    const pin = try pins_mod.refName(arena, p.id, head);
+    try testing.expect((try main_sim.resolveRef(pin)).?.eql(head));
+    try testing.expect(try main_sim.resolveRef(drafts) == null);
 }
 
 test "open: git config's settings applied, invalid done states refused" {
@@ -5909,4 +6622,171 @@ test "edit: a new description keeps the lock, ref, host fields and provenance be
     try std.testing.expect(std.mem.find(u8, msg, "X-Forgejo-Project: 7") != null);
     const note = "X-Original-Author: Ada (edited on GitHub)";
     try std.testing.expect(std.mem.find(u8, msg, note) != null);
+}
+
+test "patches: a create and its edits, the pins in the same transaction" {
+    const T = @import("test_repo.zig");
+    var fx: T.TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(31);
+    const base = try T.code(repo, arena, &.{}, "base\n");
+    const one = try T.code(repo, arena, &.{base}, "one\n");
+    const two = try T.code(repo, arena, &.{base}, "two\n");
+    const bug, const bug_ref = try fx.issue(.{ .title = "Bug" });
+    const spec: PatchSpec = .{
+        .base = "main",
+        .head = "fix/bug",
+        .revision = .{ .head = one, .base = base },
+        .draft = true,
+        .closes = &.{bug.id},
+        .reviewers = &.{.byEmail("r@e.x")},
+    };
+    const p, const ref = try fx.issue(.{ .title = "Fix", .patch = spec });
+    var i = (try repo.find(arena, p.id)).?;
+    try testing.expectEqual(.patch, i.kind);
+    try testing.expectEqualStrings("main", i.patch.?.base.?);
+    try testing.expectEqualStrings("fix/bug", i.patch.?.head.?);
+    try testing.expect(i.patch.?.draft and i.patch.?.latest().?.head.eql(one));
+    try testing.expect(i.patch.?.latest().?.base.?.eql(base));
+    try testing.expectEqualStrings(bug.id, i.patch.?.closes[0]);
+    try testing.expectEqualStrings("r@e.x", i.patch.?.reviewers[0].email);
+    const pin = try pins_mod.refName(arena, p.id, one);
+    try testing.expect((try sim.resolveRef(pin)).?.eql(one));
+
+    // A patch in the hierarchy, one that closes a patch or nothing here.
+    try testing.expectError(error.PatchInHierarchy, repo.create(
+        arena,
+        .{ .title = "x", .parent = bug.id, .patch = spec },
+        .{},
+    ));
+    var closes_patch = spec;
+    closes_patch.closes = &.{p.id};
+    try testing.expectError(error.ClosesPatch, repo.create(
+        arena,
+        .{ .title = "x", .patch = closes_patch },
+        .{},
+    ));
+    closes_patch.closes = &.{"11111111-1111-4111-8111-111111111111"};
+    try testing.expectError(error.ReferenceNotFound, repo.create(
+        arena,
+        .{ .title = "x", .patch = closes_patch },
+        .{},
+    ));
+
+    // A revision: its pin comes with it, and saying it again writes nothing.
+    const new: EditSpec = .{ .patch = .{ .revision = .{ .head = two, .base = base } } };
+    var got = try repo.update(arena, ref, .{ .edit = new }, .{});
+    try testing.expect(got.wrote and got.changes[0] == .revision);
+    try testing.expect((try sim.resolveRef(try pins_mod.refName(arena, p.id, two))) != null);
+    got = try repo.update(arena, ref, .{ .edit = new }, .{});
+    try testing.expect(!got.wrote);
+    // Back to an earlier one, whose pin is there.
+    const back: EditSpec = .{ .patch = .{ .revision = .{ .head = one, .base = base } } };
+    _ = try repo.update(arena, ref, .{ .edit = back }, .{});
+    i = (try repo.find(arena, p.id)).?;
+    try testing.expect(i.patch.?.latest().?.head.eql(one) and i.patch.?.revisions.len == 2);
+
+    // The other fields, sets from the fresh state.
+    _ = try repo.update(arena, ref, .{ .edit = .{ .patch = .{
+        .draft = false,
+        .base = "dev",
+        .head = .clear,
+        .remove_closes = &.{bug.id},
+        .add_reviewers = &.{.byEmail("s@e.x")},
+        .remove_reviewers = &.{"r@e.x"},
+    } } }, .{});
+    i = (try repo.find(arena, p.id)).?;
+    try testing.expect(!i.patch.?.draft and i.patch.?.head == null and i.patch.?.closes.len == 0);
+    try testing.expectEqualStrings("dev", i.patch.?.base.?);
+    try testing.expectEqual(@as(usize, 1), i.patch.?.reviewers.len);
+    try testing.expectEqualStrings("s@e.x", i.patch.?.reviewers[0].email);
+    const itself: EditSpec = .{ .patch = .{ .add_closes = &.{p.id} } };
+    try testing.expectError(error.ClosesPatch, repo.update(arena, ref, .{ .edit = itself }, .{}));
+
+    // Not on an issue, nor a revision on a closed patch.
+    try testing.expectError(error.NotAPatch, repo.update(arena, bug_ref, .{ .edit = new }, .{}));
+    _ = try repo.setState(arena, ref, .{ .state = .closed }, .{});
+    try testing.expectError(error.PatchClosed, repo.update(arena, ref, .{ .edit = new }, .{}));
+}
+
+test "patches: line comments, replies, reviews and threads" {
+    const T = @import("test_repo.zig");
+    var fx: T.TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(32);
+    const base = try T.code(repo, arena, &.{}, "base\n");
+    const head = try T.code(repo, arena, &.{base}, "one\n");
+    const p, const ref = try fx.issue(.{ .title = "Fix", .patch = .{
+        .base = "main",
+        .revision = .{ .head = head, .base = base },
+    } });
+    const hash = review_fmt.anchorOf(&.{ "a", "b" });
+    const anchor: patch_model.Anchor = .{
+        .revision = head,
+        .path = "src/a.zig",
+        .side = .old,
+        .lines = .{ .first = 3, .last = 4 },
+        .hash = hash,
+    };
+    const first = try repo.comment(arena, ref, .{ .text = "Why?", .about = .{
+        .anchor = anchor,
+    } }, .{});
+    try testing.expectEqual(.comment, first.kind);
+    const reply = try repo.comment(arena, ref, .{ .text = "Because", .about = .{
+        .reply_to = first.tip,
+    } }, .{});
+    const approved = try repo.update(arena, ref, .{ .edit = .{ .about = .{
+        .review = .{ .verdict = .approve, .revision = head },
+    } } }, .{});
+    try testing.expectEqual(.review, approved.kind);
+    var i = (try repo.find(arena, p.id)).?;
+    try testing.expectEqual(@as(usize, 3), i.comments.len);
+    for (i.comments) |c| try testing.expectEqual(.comment, c.kind);
+    const at = i.comments[0].anchor.?;
+    try testing.expectEqualStrings("src/a.zig", at.path);
+    try testing.expect(at.side == .old and at.lines.?.last == 4 and at.revision.eql(head));
+    try testing.expectEqualStrings(hash.slice(), at.hash.?.slice());
+    try testing.expect(i.comments[1].reply_to.?.eql(first.tip));
+    try testing.expectEqualStrings("Approve", try i.comments[2].currentText(arena));
+    try testing.expectEqual(.approve, i.patch.?.reviews[0].verdict);
+    // The thread is settled through any of its comments, once.
+    const settle: CommentEventSpec = .{ .target = reply.tip, .event = .resolve };
+    var done = try repo.commentEvent(arena, ref, settle, .{});
+    try testing.expect(done.wrote and done.kind == .thread_resolve);
+    done = try repo.commentEvent(arena, ref, settle, .{});
+    try testing.expect(!done.wrote);
+    i = (try repo.find(arena, p.id)).?;
+    try testing.expect(i.comments[0].resolved and !i.comments[1].resolved);
+    _ = try repo.commentEvent(arena, ref, .{ .target = first.tip, .event = .unresolve }, .{});
+    i = (try repo.find(arena, p.id)).?;
+    try testing.expect(!i.comments[0].resolved);
+
+    // A verdict beside a field, and what is refused.
+    _ = try repo.update(arena, ref, .{ .edit = .{
+        .comment = "Not yet",
+        .add_labels = &.{"wip"},
+        .about = .{ .review = .{ .verdict = .request_changes, .revision = head } },
+    } }, .{});
+    i = (try repo.find(arena, p.id)).?;
+    try testing.expectEqual(.request_changes, i.patch.?.standing[0].verdict);
+    const E = struct { anyerror, []const u8, EditSpec };
+    const bug, const bug_ref = try fx.issue(.{ .title = "Bug" });
+    _ = bug;
+    for ([_]E{
+        .{ error.EmptyText, ref, .{ .about = .{
+            .review = .{ .verdict = .comment, .revision = head },
+        } } },
+        .{ error.NoSuchRevision, ref, .{ .about = .{
+            .review = .{ .verdict = .approve, .revision = base },
+        } } },
+        .{ error.NotAPatch, bug_ref, .{ .comment = "x", .about = .{ .anchor = anchor } } },
+        .{ error.CommentNotFound, bug_ref, .{ .comment = "x", .about = .{
+            .reply_to = first.tip,
+        } } },
+        .{ error.InvalidValue, ref, .{ .title = "x", .about = .{ .reply_to = first.tip } } },
+        .{ error.InvalidValue, ref, .{ .comment = "x", .about = .{ .anchor = .{
+            .revision = head,
+            .path = "../x",
+        } } } },
+    }) |c| try testing.expectError(c[0], repo.update(arena, c[1], .{ .edit = c[2] }, .{}));
 }

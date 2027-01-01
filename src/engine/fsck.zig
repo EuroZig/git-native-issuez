@@ -1,8 +1,8 @@
 //! Checking a repository's issue data (`git issue fsck`): upstream fsck's
 //! checks on every issue and milestone, attachment trailers and bytes, the
-//! derived attachment refs, quarantined remote versions and the problems
-//! across issues (hierarchy, blockers). A report of events in order, which
-//! a front end shows as it likes; `describe` words each one.
+//! derived attachment refs, patches' pins, quarantined remote versions and
+//! the problems across issues (hierarchy, blockers). A report of events in
+//! order, which a front end shows as it likes; `describe` words each one.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,6 +13,8 @@ const milestone_mod = @import("milestone.zig");
 const fields_fmt = @import("../format/fields.zig");
 const uuid_fmt = @import("../format/uuid.zig");
 const errors_mod = @import("errors.zig");
+const pins_mod = @import("pins.zig");
+const Oid = @import("../backend/object.zig").Oid;
 
 pub const Options = struct {
     /// Rewrite derived attachment refs that are missing or stale. Needs
@@ -77,6 +79,12 @@ pub fn Fsck(comptime B: type) type {
             bytes_unchecked,
             /// A note: stored objects no issue references (failed writes).
             orphans: usize,
+            /// A note: a patch's revision has no pin here, so its commit can
+            /// be missing or go with a `git gc`.
+            revision_unpinned: struct { id: []const u8, revision: Oid, missing: bool },
+            /// A note: a pin that names no revision of a patch here. It
+            /// keeps its commits, and is never pushed.
+            stray_pin: struct { id: []const u8, name: []const u8 },
             /// A note: remote versions refused by a merge, not acknowledged.
             quarantined: struct { remote: []const u8, count: usize },
             /// A note: hierarchy and blocker problems across issues.
@@ -136,6 +144,17 @@ pub fn Fsck(comptime B: type) type {
                     .orphans => |n| try w.print(
                         "{d} stored attachment object(s) no issue references (from failed writes)",
                         .{n},
+                    ),
+                    .revision_unpinned => |r| try w.print(
+                        "revision {s} has no ref in " ++ pins_mod.ref_prefix ++ "{s}",
+                        .{
+                            r.revision.hex().short(),
+                            if (r.missing) ", and its commit isn't here" else "",
+                        },
+                    ),
+                    .stray_pin => |r| try w.print(
+                        "{s} names no revision of a patch",
+                        .{r.name},
                     ),
                     .quarantined => |q| try w.print(
                         "{d} issue(s) quarantined from '{s}'",
@@ -242,11 +261,38 @@ pub fn Fsck(comptime B: type) type {
             try quarantine(arena, repo, &out);
             const issues = repo.loadAll(arena) catch null;
             if (issues) |list| {
+                try checkPins(arena, repo, list, &out);
                 if (Catalog.fromRepo(repo).project(arena, list, .{})) |proj| {
                     for (proj.problems) |p| try out.append(arena, .{ .projection = p });
                 } else |_| {}
             }
             return .{ .issues = refs.len, .milestones = milestones.len, .events = out.items };
+        }
+
+        /// Notes, not errors: a sync brings a pin the remote has, and a
+        /// patch reads without its commits.
+        fn checkPins(
+            arena: Allocator,
+            repo: Repo,
+            issues: []const issue_model.Issue,
+            out: *std.ArrayList(Event),
+        ) Repo.Error!void {
+            const refs = try repo.backend.listRefs(arena, pins_mod.ref_prefix);
+            var pinned: std.StringHashMapUnmanaged(void) = .empty;
+            for (refs) |r| try pinned.put(arena, r.name, {});
+            for (issues) |*issue| for (if (issue.patch) |p| p.revisions else &.{}) |r| {
+                const name = try pins_mod.refName(arena, issue.id, r.head);
+                if (pinned.remove(name)) continue;
+                try out.append(arena, .{ .revision_unpinned = .{
+                    .id = issue.id,
+                    .revision = r.head,
+                    .missing = try repo.backend.readObject(arena, r.head) == null,
+                } });
+            };
+            for (refs) |r| if (pinned.contains(r.name)) try out.append(arena, .{ .stray_pin = .{
+                .id = std.mem.sliceTo(r.name[pins_mod.ref_prefix.len..], '/'),
+                .name = r.name,
+            } });
         }
 
         fn checkAttachments(
@@ -420,6 +466,41 @@ test "Fsck: two milestones that aren't retired with one name, a note" {
         try testing.expect(std.mem.find(u8, text, "'v2'") != null);
     };
     try testing.expectEqual(@as(usize, 1), notes);
+    try testing.expectEqual(@as(usize, 0), report.errors());
+}
+
+test "Fsck: a revision without its pin and a pin without a revision, notes" {
+    const T = @import("test_repo.zig");
+    const GitSim = @import("../backend/GitSim.zig");
+    var fx: T.TestRepo = .{};
+    defer fx.deinit();
+    const arena, const sim, const repo = try fx.open(82);
+    const base = try T.code(repo, arena, &.{}, "base\n");
+    const head = try T.code(repo, arena, &.{base}, "head\n");
+    _ = try T.rawPatch(repo, arena, head, base, true);
+    const bare = try T.rawPatch(repo, arena, head, base, false);
+    const nowhere = @import("../backend/object.zig").hashObject(.sha1, .blob, "elsewhere");
+    const lost = try T.rawPatch(repo, arena, nowhere, base, false);
+    const stray = try pins_mod.refName(arena, bare.id, base);
+    try sim.updateRefs(&.{.{ .name = stray, .op = .{ .create = base } }});
+
+    const report = try Fsck(GitSim).run(arena, repo, .{});
+    var notes: usize = 0;
+    for (report.events) |e| switch (e) {
+        .revision_unpinned => |r| {
+            notes += 1;
+            const want = if (r.missing) lost else bare;
+            try testing.expectEqualStrings(want.id, r.id);
+            try testing.expect(r.revision.eql(if (r.missing) nowhere else head));
+        },
+        .stray_pin => |r| {
+            notes += 1;
+            try testing.expectEqualStrings(bare.id, r.id);
+            try testing.expectEqualStrings(stray, r.name);
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 3), notes);
     try testing.expectEqual(@as(usize, 0), report.errors());
 }
 

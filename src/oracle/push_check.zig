@@ -86,9 +86,15 @@ fn lessText(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-const Ours = enum { other, issue, milestone, attachments, tombstone, local, bad_name };
+const Ours = enum { other, issue, milestone, attachments, tombstone, pin, local, bad_name };
 
-fn classify(ref: []const u8) struct { Ours, []const u8 } {
+fn classify(c: commands.Clone, ref: []const u8) struct { Ours, []const u8 } {
+    if (std.mem.startsWith(u8, ref, "refs/patches/")) {
+        var parts = std.mem.splitScalar(u8, ref["refs/patches/".len..], '/');
+        const id = parts.first();
+        const named = isUuid(id) and c.isFullHex(parts.next() orelse "") and parts.next() == null;
+        return .{ if (named) .pin else .bad_name, id };
+    }
     const ours = [_]struct { []const u8, Ours }{
         .{ "refs/issues/", .issue },
         .{ "refs/milestones/", .milestone },
@@ -179,7 +185,7 @@ pub fn expect(
     }
     const out = try arena.alloc(Expect, updates.len);
     for (updates, out) |u, *e| {
-        const kind, const id = classify(u.ref);
+        const kind, const id = classify(c, u.ref);
         if (kind != .tombstone) continue;
         e.* = try tombstone(&run, u);
         if (!e.accept) continue;
@@ -198,7 +204,7 @@ pub fn expect(
         for (t.roots) |x| try run.purged.put(arena, x, {});
     }
     for (updates, out, 0..) |u, *e, i| {
-        const kind, const id = classify(u.ref);
+        const kind, const id = classify(c, u.ref);
         e.* = switch (kind) {
             .tombstone => continue,
             .other => .{ .action = "ignored", .accept = true, .kinds = &.{} },
@@ -209,12 +215,13 @@ pub fn expect(
             },
             .issue, .milestone => try issueOrMilestone(&run, u, kind, id, i),
             .attachments => try attachments(&run, u, id),
+            .pin => try pin(&run, u, id),
         };
     }
     // Two issues newly given one number in the same push.
     if (policy.allow_numbers) for (run.given, 0..) |g, i| {
         const n = g orelse continue;
-        const own = classify(updates[i].ref)[1];
+        const own = classify(c, updates[i].ref)[1];
         for (run.given, 0..) |h, j| {
             if (i == j) continue;
             const m = h orelse continue;
@@ -222,7 +229,7 @@ pub fn expect(
                 u8,
                 n,
                 m,
-            ) or std.mem.eql(u8, own, classify(updates[j].ref)[1])) continue;
+            ) or std.mem.eql(u8, own, classify(c, updates[j].ref)[1])) continue;
             out[i].accept = false;
             if (!commands.containsText(out[i].kinds, "number_taken")) {
                 const taken: []const []const u8 = &.{"number_taken"};
@@ -289,10 +296,49 @@ fn claimOf(c: commands.Clone, cm: object.Commit) Allocator.Error!?[]const u8 {
 fn deleteOf(r: *Run, kind: Ours, id: []const u8) Allocator.Error!Expect {
     var k: Kinds = .{ .arena = r.c.arena };
     const purged = if (r.tombs.get(id)) |t| t.issue else false;
-    if (!((kind == .issue or kind == .attachments) and purged)) {
+    if (!((kind == .issue or kind == .attachments or kind == .pin) and purged)) {
         try k.add("deleted");
     } else if (!r.policy.allow_purge) try k.add("purge_not_allowed");
     return k.done("delete");
+}
+
+/// format.md §11: a pin is on the commit it names, which the patch, as the
+/// push leaves it, records as a revision.
+fn pin(r: *Run, u: Update, id: []const u8) Allocator.Error!Expect {
+    const new = u.new orelse return deleteOf(r, .pin, id);
+    const arena = r.c.arena;
+    var k: Kinds = .{ .arena = arena };
+    const action = if (u.old == null)
+        "create"
+    else if (std.mem.eql(u8, u.old.?, new)) "fast_forward" else "rewrite";
+    if (r.tombs.get(id)) |t| if (t.issue) {
+        try k.add("purged");
+        return k.done(action);
+    };
+    if (!std.mem.endsWith(u8, u.ref, new) or !try records(r, id, new))
+        try k.addAt("not_a_revision", new, true);
+    return k.done(action);
+}
+
+/// A commit of patch `id`'s history says `X-Revision: <hex>`, a commit.
+fn records(r: *Run, id: []const u8, hex: []const u8) Allocator.Error!bool {
+    const arena = r.c.arena;
+    const name = try std.fmt.allocPrint(arena, "refs/issues/{s}", .{id});
+    var tip: ?[]const u8 = null;
+    for (r.c.clone.refs) |x| if (std.mem.eql(u8, x.name, name)) {
+        tip = x.oid;
+    };
+    for (r.updates) |x| if (std.mem.eql(u8, x.ref, name)) {
+        tip = x.new;
+    };
+    const n = r.c.naiveAt(&.{tip orelse return false}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (!n.isPatch()) return false;
+    for (n.revisions) |x| if (std.mem.startsWith(u8, x, hex))
+        return r.c.commit(hex) != null;
+    return false;
 }
 
 const Shape = enum { no, yes, resolve };

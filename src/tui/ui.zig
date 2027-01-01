@@ -17,7 +17,7 @@ const ui = @This();
 pub const Window = vaxis.Window;
 pub const Style = vaxis.Style;
 
-pub const View = enum { list, board, milestones, timeline, milestone, detail };
+pub const View = enum { list, board, milestones, timeline, patches, milestone, detail, diff };
 
 /// What a click means. One union for every view, so the hit map is shared.
 pub const Target = union(enum) {
@@ -54,6 +54,10 @@ pub const Target = union(enum) {
     tl_header,
     tl_zoom: timeline_view.Zoom,
     tl_command: TimelineCommand,
+    /// A row of a patch's diff, a file in its list, a button of its bar.
+    diff_row: u32,
+    diff_file: u32,
+    diff_command: DiffCommand,
     /// The star notice's buttons.
     star: StarChoice,
     /// Text to the clipboard.
@@ -116,6 +120,15 @@ pub const Copy = union(enum) {
     link: u8,
     /// The status bar's message.
     status,
+};
+
+pub const DiffCommand = enum {
+    /// Which revision, or what changed since one.
+    revision,
+    /// On the lines selected, or the thread's.
+    comment,
+    /// Your verdict, with the comments not submitted yet.
+    review,
 };
 
 pub const TimelineCommand = enum {
@@ -275,6 +288,9 @@ pub const Palette = struct {
     faint: vaxis.Color,
     /// Marked rows.
     mark_bg: vaxis.Color,
+    /// Lines a patch adds and takes away.
+    added_bg: vaxis.Color,
+    deleted_bg: vaxis.Color,
     /// The empty part of a progress bar.
     faint_bg: vaxis.Color,
     /// Text on a badge of `open`, `done`, `err`, `medium` or `label`.
@@ -306,6 +322,8 @@ pub const Palette = struct {
         .muted = .{ .index = 245 },
         .faint = .{ .index = 241 },
         .mark_bg = .{ .index = 22 },
+        .added_bg = .{ .index = 22 },
+        .deleted_bg = .{ .index = 52 },
         .faint_bg = .{ .index = 238 },
         .on_color = .{ .index = 16 },
         .open = .{ .index = 114 },
@@ -337,6 +355,8 @@ pub const Palette = struct {
         .muted = .{ .index = 242 },
         .faint = .{ .index = 247 },
         .mark_bg = .{ .index = 194 },
+        .added_bg = .{ .index = 194 },
+        .deleted_bg = .{ .index = 224 },
         .faint_bg = .{ .index = 252 },
         .on_color = .{ .index = 231 },
         .open = .{ .index = 28 },
@@ -656,8 +676,12 @@ pub const Line = struct {
     win: Window,
     x: u16 = 0,
     y: u16 = 0,
+    /// Behind pieces whose style has none.
+    bg: vaxis.Color = .default,
 
-    pub fn text(l: *Line, s: []const u8, style: Style) void {
+    pub fn text(l: *Line, s: []const u8, style_in: Style) void {
+        var style = style_in;
+        if (style.bg == .default) style.bg = l.bg;
         l.x += ui.text(l.win, l.x, l.y, s, style);
     }
 

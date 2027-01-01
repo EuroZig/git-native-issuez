@@ -15,6 +15,7 @@ const Oid = object.Oid;
 pub const command = @import("command.zig");
 pub const Command = command.Command;
 pub const purge = @import("purge.zig");
+pub const patch = @import("patch.zig");
 pub const push_check = @import("push_check.zig");
 
 /// Reasons a transition was rejected, and checks left out.
@@ -47,16 +48,22 @@ pub const owned_prefixes = [_][]const u8{
     "refs/issuez-guard/",
     "refs/issuez-cache/",
     "refs/issuez-purged/",
+    pin_prefix,
+    draft_prefix,
 };
+
+/// A patch's revisions, `refs/patches/<uuid>/<oid>` (format.md §12).
+pub const pin_prefix = "refs/patches/";
+pub const draft_prefix = "refs/issuez-drafts/";
 
 pub fn isOwnedRef(name: []const u8) bool {
     for (owned_prefixes) |p| if (std.mem.startsWith(u8, name, p)) return true;
-    // Fetch staging: refs/remotes/<remote>/{issues,milestones,attachments}/
+    // Fetch staging: refs/remotes/<remote>/{issues,milestones,attachments,issuez-patches}/
     if (std.mem.startsWith(u8, name, "refs/remotes/")) {
         const rest = name["refs/remotes/".len..];
         const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
         const ns = rest[slash + 1 ..];
-        for ([_][]const u8{ "issues/", "milestones/", "attachments/" }) |p|
+        for ([_][]const u8{ "issues/", "milestones/", "attachments/", "issuez-patches/" }) |p|
             if (std.mem.startsWith(u8, ns, p)) return true;
     }
     return false;
@@ -77,6 +84,17 @@ pub fn checkInvariants(
     after: World,
     report: *Report,
 ) Allocator.Error!void {
+    return invariants(arena, before, after, true, report);
+}
+
+fn invariants(
+    arena: Allocator,
+    before: World,
+    after: World,
+    /// No branch may move.
+    foreign: bool,
+    report: *Report,
+) Allocator.Error!void {
     if (before.format != after.format) try report.fail("object format changed", .{});
     if (!std.mem.eql(u8, before.identity.name, after.identity.name) or
         !std.mem.eql(u8, before.identity.email, after.identity.email))
@@ -95,7 +113,19 @@ pub fn checkInvariants(
             continue;
         }
         try checkClone(arena, before.format, b, a, report);
+        if (foreign) try checkForeign(b, a, report);
     }
+}
+
+/// Refs outside our namespaces never change.
+fn checkForeign(b: World.Clone, a: World.Clone, report: *Report) Allocator.Error!void {
+    for (b.refs) |r| if (!isOwnedRef(r.name)) {
+        const now = findRef(a, r.name);
+        if (now == null or !std.mem.eql(u8, now.?, r.oid))
+            try report.fail("clone '{s}': foreign ref {s} was changed", .{ a.name, r.name });
+    };
+    for (a.refs) |r| if (!isOwnedRef(r.name) and findRef(b, r.name) == null)
+        try report.fail("clone '{s}': foreign ref {s} was created", .{ a.name, r.name });
 }
 
 fn checkClone(
@@ -178,15 +208,6 @@ fn checkClone(
     }
 
     try checkParentCache(arena, format, a, report);
-
-    // Refs outside our namespaces never change.
-    for (b.refs) |r| if (!isOwnedRef(r.name)) {
-        const now = findRef(a, r.name);
-        if (now == null or !std.mem.eql(u8, now.?, r.oid))
-            try report.fail("clone '{s}': foreign ref {s} was changed", .{ a.name, r.name });
-    };
-    for (a.refs) |r| if (!isOwnedRef(r.name) and findRef(b, r.name) == null)
-        try report.fail("clone '{s}': foreign ref {s} was created", .{ a.name, r.name });
 }
 
 /// A guard of an issue this step purged: `<uuid>` with an issue tombstone
@@ -231,6 +252,8 @@ fn checkPurgedStay(
         if (only) |o| if (!std.mem.eql(u8, o, id)) continue;
         const t = try purge.read(c, r.oid);
         const issue = try std.fmt.allocPrint(c.arena, "refs/issues/{s}", .{id});
+        if (t.issue) for (c.clone.refs) |x| if (pinOfPatch(x.name, id))
+            try report.fail("{s} has {s} of a purged patch", .{ what, x.name });
         const tip = c.ref(issue) orelse continue;
         if (t.issue) {
             try report.fail("{s} has purged issue {s}", .{ what, id });
@@ -240,9 +263,19 @@ fn checkPurgedStay(
     }
 }
 
+/// Patch `id`'s own pins, and its drafts.
+fn pinOfPatch(name: []const u8, id: []const u8) bool {
+    if (std.mem.startsWith(u8, name, draft_prefix))
+        return std.mem.eql(u8, name[draft_prefix.len..], id);
+    return std.mem.startsWith(u8, name, pin_prefix) and
+        std.mem.startsWith(u8, name[pin_prefix.len..], id);
+}
+
 /// `refs/remotes/.../issues/<id>`, `.../attachments/<id>`, or sync's
-/// records of it, but not `seen/`.
-fn namesPurged(name: []const u8, id: []const u8) bool {
+/// records of it, but not `seen/`. For the `whole` issue a patch's
+/// revisions too, wherever they are pinned.
+fn namesPurged(name: []const u8, id: []const u8, whole: bool) bool {
+    if (whole and pinOfPatch(name, id)) return true;
     if (!std.mem.startsWith(u8, name, "refs/remotes/") and
         !std.mem.startsWith(u8, name, "refs/issuez-sync/")) return false;
     if (std.mem.startsWith(u8, name, "refs/issuez-sync/")) {
@@ -254,7 +287,8 @@ fn namesPurged(name: []const u8, id: []const u8) bool {
     var prev: []const u8 = "";
     while (parts.next()) |p| {
         if (std.mem.eql(u8, p, id) and
-            (std.mem.eql(u8, prev, "issues") or std.mem.eql(u8, prev, "attachments"))) return true;
+            (std.mem.eql(u8, prev, "issues") or std.mem.eql(u8, prev, "attachments") or
+                (whole and std.mem.eql(u8, prev, "patches")))) return true;
         prev = p;
     }
     return false;
@@ -358,7 +392,7 @@ fn checkPurge(
             if (dc.parents.len != 0) try report.fail("purge kept the history of {s}", .{derived});
             continue;
         }
-        if (ch.new == null and namesPurged(ch.name, id)) continue;
+        if (ch.new == null and namesPurged(ch.name, id, first == null)) continue;
         try report.fail("purge changed {s}", .{ch.name});
     }
     if (first != null) {
@@ -370,7 +404,7 @@ fn checkPurge(
             );
         }
     }
-    for (a.clone.refs) |r| if (namesPurged(r.name, id))
+    for (a.clone.refs) |r| if (namesPurged(r.name, id, first == null))
         try report.fail("purge kept {s}", .{r.name});
     // Only merge and push apply every tombstone again (§10): upstream may
     // have brought other purged issues back meanwhile.
@@ -404,8 +438,8 @@ fn checkParentCache(
         const now = c.ref(name) orelse continue;
         if (!std.mem.eql(u8, now, entry_tip)) continue;
         const naive = c.naive(now) catch continue;
-        const linked = issuez.format.uuid.isCanonical(naive.parent);
-        const want: []const u8 = if (linked) naive.parent else "";
+        const parent = naive.parentInEffect();
+        const want: []const u8 = if (issuez.format.uuid.isCanonical(parent)) parent else "";
         const has_parent = parent_text.len > 0 and parent_text[0] == '=';
         const got: []const u8 = if (has_parent) parent_text[1..] else "";
         if (!std.mem.eql(u8, want, got)) try report.fail(
@@ -497,7 +531,9 @@ pub fn checkTransition(
     exit_code: u8,
     report: *Report,
 ) (Allocator.Error || error{NoRule})!void {
-    try checkInvariants(arena, before, after, report);
+    // patch.checkMerge says which branches a merge may move.
+    const merges_code = cmd == .patch and cmd.patch.sub == .merge;
+    try invariants(arena, before, after, !merges_code, report);
     if (before.clones.len != after.clones.len) return;
     const target = if (clone_name) |n| (before.cloneIndex(n) orelse return error.NoRule) else 0;
 
@@ -510,6 +546,7 @@ pub fn checkTransition(
     const b = before.clones[target];
     const a = after.clones[target];
 
+    if (merges_code) return checkPatchMerge(arena, before, after, target, cmd, exit_code, report);
     if (exit_code != 0) {
         // format.md §6: a retired one's name, or a new one, is free.
         if (cmd == .milestone and cmd.milestone.sub == .create) {
@@ -529,7 +566,10 @@ pub fn checkTransition(
     // Fetching bytes may write a derived commit as loose objects, never refs.
     if (attaches and cmd == .read)
         return expectCloneUnchanged(arena, before.format, b, a, report, false);
-    if (cmd == .read) return expectCloneUnchanged(arena, before.format, b, a, report, true);
+    // Whether a patch can be merged is asked of git, which writes the trees.
+    const merges = cmd == .read and
+        (commands.containsText(cmd.read, "show") or commands.containsText(cmd.read, "patch"));
+    if (cmd == .read) return expectCloneUnchanged(arena, before.format, b, a, report, !merges);
     const cb = try commands.Clone.init(arena, before.format, b);
     const ca = try commands.Clone.init(arena, after.format, a);
     switch (cmd) {
@@ -543,7 +583,7 @@ pub fn checkTransition(
         else
             return checkEdit(arena, after, cb, ca, x, report),
         .merge, .push, .sync => |x| {
-            try checkSync(arena, before, after, target, cmd, x, report);
+            try checkSync(arena, before, after, target, cmd, x, true, null, report);
             if (!x.check) try checkDerivedAfterSync(arena, before, after, target, report);
         },
         .quarantine => |x| return checkResolve(arena, cb, ca, x, report),
@@ -560,8 +600,61 @@ pub fn checkTransition(
         .attach => |x| return checkAttach(arena, after, cb, ca, x, report),
         .react => |x| return checkReact(arena, after, cb, ca, x, report),
         .purge => |x| return checkPurge(arena, after, cb, ca, x, report),
+        .patch => |x| return patch.check(.{
+            .arena = arena,
+            .world = after,
+            .b = cb,
+            .a = ca,
+            .x = x,
+            .report = report,
+        }),
         .repair => return checkRepair(arena, cb, ca, report),
     }
+}
+
+/// `patch merge`: with a remote it is a merge from there, a push of what
+/// the patch needs, and the merge of the code.
+fn checkPatchMerge(
+    arena: Allocator,
+    before: World,
+    after: World,
+    target: usize,
+    cmd: Command,
+    exit_code: u8,
+    report: *Report,
+) (Allocator.Error || error{NoRule})!void {
+    const x = cmd.patch;
+    const lb = try commands.Clone.init(arena, before.format, before.clones[target]);
+    const la = try commands.Clone.init(arena, after.format, after.clones[target]);
+    const found = try lb.matching(x.id);
+    const n = if (found.len == 1) try lb.naive(lb.ref(found[0]).?) else null;
+    if (n == null or !n.?.isPatch()) {
+        if (exit_code == 0) try report.fail("merged '{s}', which is no patch", .{x.id});
+        return expectCloneUnchanged(arena, before.format, lb.clone, la.clone, report, false);
+    }
+    var step: patch.Step = .{
+        .arena = arena,
+        .world = after,
+        .cmd = cmd.verb(),
+        .lb = lb,
+        .la = la,
+        .rb = null,
+        .ra = null,
+        .follows = !x.no_remote and !x.dry_run,
+        .complete = exit_code == 0,
+        .merge = .{ .id = found[0]["refs/issues/".len..], .x = x },
+        .report = report,
+    };
+    if (x.no_remote) {
+        try patch.checkFollowed(step);
+    } else {
+        const at = syncRemoteIndex(before, target, cmd) orelse return error.NoRule;
+        step.rb = try commands.Clone.init(arena, before.format, before.clones[at]);
+        step.ra = try commands.Clone.init(arena, after.format, after.clones[at]);
+        const sync: command.Sync = .{ .remote = "origin" };
+        try checkSync(arena, before, after, target, cmd, sync, step.complete, step, report);
+    }
+    return patch.checkMerge(step, exit_code);
 }
 
 /// The remote is another clone of the world (`remote.<name>.url = sim:<clone>`).
@@ -572,6 +665,10 @@ fn checkSync(
     target: usize,
     which: Command,
     x: command.Sync,
+    /// It succeeded: nothing is left undone.
+    complete: bool,
+    /// Of a `patch merge`.
+    merging: ?patch.Step,
     report: *Report,
 ) (Allocator.Error || error{NoRule})!void {
     const cmd = which.verb();
@@ -579,6 +676,7 @@ fn checkSync(
     const check_only = x.check;
     const no_fetch = x.no_fetch;
     const pushing = which != .merge;
+    const sends = which == .push or which == .sync;
     const lb = try commands.Clone.init(arena, before.format, before.clones[target]);
     const la = try commands.Clone.init(arena, after.format, after.clones[target]);
 
@@ -662,7 +760,7 @@ fn checkSync(
 
     // Push only merges when rejected, so only merge and sync promise to
     // take what the remote has.
-    const merges_everything = which != .push;
+    const merges_everything = which != .push and complete;
 
     // Tombstones are never deleted or rewound, merge and sync take the
     // remote's, and push sends them.
@@ -699,8 +797,8 @@ fn checkSync(
         );
     };
     if (check_only) return;
-    try checkPurgedStay(arena, la, cmd, null, report);
-    if (pushing) {
+    if (complete) try checkPurgedStay(arena, la, cmd, null, report);
+    if (sends) {
         try checkPurgedStay(arena, ra.?, "the remote", null, report);
         for (la.clone.refs) |r| {
             if (!std.mem.startsWith(u8, r.name, purge.prefix)) continue;
@@ -709,6 +807,26 @@ fn checkSync(
                 try report.fail("{s}: remote lacks local {s}", .{ cmd, r.name });
         }
     }
+
+    try checkPins(arena, lb, la, rb, ra, .{
+        .cmd = cmd,
+        .remote = name,
+        .takes = merges_everything and !no_fetch,
+        .sends = sends,
+    }, report);
+    // What it wrote to patches whose branches moved.
+    try patch.checkFollowed(merging orelse .{
+        .arena = arena,
+        .world = after,
+        .cmd = cmd,
+        .lb = lb,
+        .la = la,
+        .rb = rb,
+        .ra = ra,
+        .follows = !no_fetch,
+        .complete = which != .push,
+        .report = report,
+    });
 
     // New merge commits have the deterministic shape and restate our own
     // resolution of their parents.
@@ -771,7 +889,7 @@ fn checkSync(
             try report.fail("{s}: merging {s} lost the remote's number {s}", .{ cmd, id, theirs });
     };
 
-    if (pushing) {
+    if (sends) {
         // After a successful push the remote has every non-quarantined local
         // tip.
         for (la.clone.refs) |r| {
@@ -784,6 +902,102 @@ fn checkSync(
                 try report.fail("{s}: remote lacks local tip of {s}", .{ cmd, id });
         }
     }
+}
+
+/// Whether pin `name` is on `oid`, the commit it names, and the patch in
+/// `c` records that as a revision.
+fn isPinned(c: commands.Clone, name: []const u8, oid: []const u8) Allocator.Error!bool {
+    const rest = name[pin_prefix.len..];
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    if (!std.mem.eql(u8, rest[slash + 1 ..], oid) or c.commit(oid) == null) return false;
+    const issue = try std.fmt.allocPrint(c.arena, "refs/issues/{s}", .{rest[0..slash]});
+    const n = c.naive(c.ref(issue) orelse return false) catch return false;
+    if (!n.isPatch()) return false;
+    for (n.revisions) |r| {
+        if (std.mem.eql(u8, std.mem.sliceTo(r, ' '), oid)) return true;
+    } else return false;
+}
+
+/// The pins in effect: those `c`'s patches record, by name.
+pub fn pinsOf(arena: Allocator, c: commands.Clone) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (c.clone.refs) |r| if (std.mem.startsWith(u8, r.name, pin_prefix) and
+        try isPinned(c, r.name, r.oid)) try out.append(arena, r.name);
+    return out.items;
+}
+
+const PinRules = struct {
+    cmd: []const u8,
+    remote: []const u8,
+    /// Merges what the remote has now, and pushes what is here.
+    takes: bool,
+    sends: bool,
+};
+
+/// Pins never move and go only with a purge (format.md §12). A sync adds
+/// those of revisions the patches have, on either side, and nothing else.
+fn checkPins(
+    arena: Allocator,
+    lb: commands.Clone,
+    la: commands.Clone,
+    rb: ?commands.Clone,
+    ra: ?commands.Clone,
+    rules: PinRules,
+    report: *Report,
+) Allocator.Error!void {
+    const sides = [_]struct { ?commands.Clone, ?commands.Clone, []const u8 }{
+        .{ lb, la, "local" }, .{ rb, ra, "remote" },
+    };
+    for (sides) |side| {
+        const b = side[0] orelse continue;
+        const a = side[1].?;
+        for (try refChanges(arena, b, a)) |ch| {
+            if (std.mem.startsWith(u8, ch.name, draft_prefix) and ch.new != null)
+                try report.fail("{s} wrote {s} {s}", .{ rules.cmd, side[2], ch.name });
+            if (!std.mem.startsWith(u8, ch.name, pin_prefix) and
+                !std.mem.startsWith(u8, ch.name, draft_prefix)) continue;
+            const new = ch.new orelse {
+                var id = std.mem.splitScalar(u8, ch.name, '/');
+                for (0..2) |_| _ = id.next();
+                const t = try purge.of(a, id.next().?);
+                if (t == null or !t.?.issue)
+                    try report.fail("{s} deleted {s} {s}", .{ rules.cmd, side[2], ch.name });
+                continue;
+            };
+            if (ch.old != null) {
+                try report.fail("{s} moved {s} {s}", .{ rules.cmd, side[2], ch.name });
+            } else if (std.mem.startsWith(u8, ch.name, pin_prefix) and
+                !try isPinned(a, ch.name, new) and !try isPinned(la, ch.name, new))
+            {
+                try report.fail("{s} added {s} {s}, no revision", .{
+                    rules.cmd, side[2], ch.name,
+                });
+            }
+        }
+    }
+    if (rules.takes) for (rb.?.clone.refs) |r| {
+        if (!std.mem.startsWith(u8, r.name, pin_prefix)) continue;
+        if (rb.?.commit(r.oid) == null) continue;
+        if (la.ref(r.name) != null) continue;
+        // `la` may lack the commit: that is the point.
+        const rest = r.name[pin_prefix.len..];
+        const id = std.mem.sliceTo(rest, '/');
+        const issue = try std.fmt.allocPrint(arena, "refs/issues/{s}", .{id});
+        const n = la.naive(la.ref(issue) orelse continue) catch continue;
+        if (!n.isPatch() or !std.mem.endsWith(u8, r.name, r.oid)) continue;
+        for (n.revisions) |x| if (std.mem.startsWith(u8, x, r.oid))
+            try report.fail("{s} left the remote's {s} there", .{ rules.cmd, r.name });
+    };
+    if (rules.sends) for (try pinsOf(arena, la)) |pin| {
+        const id = std.mem.sliceTo(pin[pin_prefix.len..], '/');
+        const marker = try std.fmt.allocPrint(
+            arena,
+            "refs/issuez-sync/{s}/quarantined/issues/{s}",
+            .{ rules.remote, id },
+        );
+        if (la.ref(marker) != null) continue;
+        if (ra.?.ref(pin) == null) try report.fail("{s}: remote lacks {s}", .{ rules.cmd, pin });
+    };
 }
 
 /// Checks every merge commit added on top of `old`, or in the whole
@@ -914,7 +1128,7 @@ fn sameNaive(a: commands.NaiveIssue, b: commands.NaiveIssue) bool {
 }
 
 /// Same members, in any order. Members are unique.
-fn sameMembers(a: []const []const u8, b: []const []const u8) bool {
+pub fn sameMembers(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     outer: for (a) |x| {
         for (b) |y| if (std.mem.eql(u8, x, y)) continue :outer;
@@ -923,7 +1137,7 @@ fn sameMembers(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
-fn splitSet(arena: Allocator, value: []const u8) Allocator.Error![]const []const u8 {
+pub fn splitSet(arena: Allocator, value: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, value, ',');
     while (it.next()) |m| {
@@ -973,7 +1187,7 @@ fn purgedInto(
     return isAncestorIn(c, want, now);
 }
 
-fn isAncestorIn(
+pub fn isAncestorIn(
     c: commands.Clone,
     ancestor: []const u8,
     descendant: []const u8,
@@ -987,6 +1201,7 @@ fn isAncestorIn(
 fn syncRemoteIndex(world: World, target: usize, cmd: Command) ?usize {
     const name = switch (cmd) {
         .push, .sync => |x| x.remote,
+        .patch => |x| if (x.sub == .merge and !x.no_remote) "origin" else return null,
         else => return null,
     };
     var key_buf: [300]u8 = undefined;
@@ -998,9 +1213,9 @@ fn syncRemoteIndex(world: World, target: usize, cmd: Command) ?usize {
     return null;
 }
 
-const RefChange = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
+pub const RefChange = struct { name: []const u8, old: ?[]const u8, new: ?[]const u8 };
 
-fn refChanges(
+pub fn refChanges(
     arena: Allocator,
     b: commands.Clone,
     a: commands.Clone,
@@ -1142,7 +1357,7 @@ fn issueIdOf(name: []const u8, remote: []const u8) ?SyncedId {
     return null;
 }
 
-fn configEqual(b: World.Clone, a: World.Clone) bool {
+pub fn configEqual(b: World.Clone, a: World.Clone) bool {
     if (b.config.len != a.config.len) return false;
     for (b.config, a.config) |x, y| {
         if (!std.mem.eql(u8, x.key, y.key) or !std.mem.eql(u8, x.value, y.value)) return false;
@@ -1166,11 +1381,12 @@ fn checkInit(
         // And only the staging refspecs may be added.
         const remote = e.key["remote.".len .. e.key.len - ".fetch".len];
         var ok = false;
-        for ([_][]const u8{ "issues", "milestones", "attachments" }) |ns| {
+        for ([_][]const u8{ "issues", "milestones", "attachments", "patches" }) |ns| {
             const expected = try std.fmt.allocPrint(
                 arena,
-                "+refs/{s}/*:refs/remotes/{s}/{s}/*",
-                .{ ns, remote, ns },
+                "+refs/{s}/*:refs/remotes/{s}/{s}{s}/*",
+                // refs/remotes/<remote>/patches/ may be the remote's branches.
+                .{ ns, remote, if (std.mem.eql(u8, ns, "patches")) "issuez-" else "", ns },
             );
             if (std.mem.eql(u8, e.value, expected)) ok = true;
         }
@@ -1245,7 +1461,7 @@ fn checkCreate(
 }
 
 /// A set's separator (format.md §3): an assignee or a ref can't have one.
-fn hasComma(v: []const u8) bool {
+pub fn hasComma(v: []const u8) bool {
     return std.mem.findScalar(u8, v, ',') != null;
 }
 
@@ -1339,19 +1555,21 @@ fn checkComment(
     if (!sameLines(want, got)) try report.fail("comment text differs:\n{s}", .{c.message});
 }
 
-fn checkState(
+pub fn checkState(
     arena: Allocator,
     world: World,
     b: commands.Clone,
     a: commands.Clone,
     x: command.State,
     report: *Report,
-) Allocator.Error!void {
+) (Allocator.Error || error{NoRule})!void {
     if (x.comment.len > 0 and x.message != null) return report.fail(
         "state with -c and -m succeeded",
         .{},
     );
-    const want = try commands.expectedStateTrailers(arena, x);
+    const name = (try targetRef(b, x.id, report, "state")) orelse return;
+    const previous = try b.naive(b.ref(name).?);
+    const want = try commands.expectedStateTrailers(arena, b, x, previous);
     if (x.comment.len == 0 and try checkSkipped(arena, b, a, "state", x.id, want, report)) return;
     const c = (try appendCommit(arena, world, b, a, "state", x.id, report)) orelse return;
     const block = try commands.trailersOf(arena, c.message);
@@ -1407,7 +1625,7 @@ fn checkEdit(
         const previous = try b.naive(b.ref(name).?);
         const resolved = (try commands.resolveExt(arena, b, x.ext, x.milestone, previous)) orelse
             return report.fail("edit succeeded with values the oracle rejects", .{});
-        const want = try commands.expectedEditTrailers(arena, x, resolved, previous);
+        const want = try commands.expectedEditTrailers(arena, b, x, resolved, previous);
         _ = try checkSkipped(arena, b, a, "edit", x.id, want, report);
         return;
     }
@@ -1429,13 +1647,13 @@ fn checkEdit(
         report,
         "edit",
         try commands.trailersOf(arena, c.message),
-        try commands.expectedEditTrailers(arena, x, resolved, previous),
+        try commands.expectedEditTrailers(arena, b, x, resolved, previous),
     );
 }
 
 /// Subjects the CLI picks itself ("Close issue") are its own business. A
 /// message the user gave has to be the subject.
-fn expectSubject(
+pub fn expectSubject(
     arena: Allocator,
     report: *Report,
     cmd: []const u8,
@@ -1450,7 +1668,7 @@ fn expectSubject(
 }
 
 /// What follows the subject: the body and the trailers.
-fn afterSubject(message: []const u8) []const u8 {
+pub fn afterSubject(message: []const u8) []const u8 {
     const at = std.mem.find(u8, message, "\n\n") orelse return "";
     return message[at + 2 ..];
 }
@@ -1761,7 +1979,7 @@ fn checkDeleted(
 }
 
 /// Non-root, single-parent commits without `X-Event`.
-fn commentCommits(
+pub fn commentCommits(
     arena: Allocator,
     c: commands.Clone,
     tip: []const u8,
@@ -1874,7 +2092,7 @@ fn checkDescription(
             return report.fail("edit succeeded with values the oracle rejects", .{});
         try want.appendSlice(
             arena,
-            try commands.expectedEditTrailers(arena, x, resolved, previous),
+            try commands.expectedEditTrailers(arena, b, x, resolved, previous),
         );
     }
     try want.append(arena, .{ .key = "X-Event", .value = "description-edit" });
@@ -1907,7 +2125,7 @@ fn eventBody(
     return w.written();
 }
 
-fn expectBlock(
+pub fn expectBlock(
     report: *Report,
     cmd: []const u8,
     block: commands.Block,
@@ -1947,13 +2165,13 @@ fn sameLabelSet(a: []const u8, b: []const u8) bool {
     return commands.sameSet(la, lb);
 }
 
-fn sameLines(a: []const []const u8, b: []const []const u8) bool {
+pub fn sameLines(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
     return true;
 }
 
-fn checkIdentity(world: World, c: object.Commit, report: *Report) Allocator.Error!void {
+pub fn checkIdentity(world: World, c: object.Commit, report: *Report) Allocator.Error!void {
     if (!std.mem.eql(u8, c.author.name, world.identity.name) or !std.mem.eql(
         u8,
         c.author.email,
@@ -1962,7 +2180,7 @@ fn checkIdentity(world: World, c: object.Commit, report: *Report) Allocator.Erro
         try report.fail("commit author is not the world identity", .{});
 }
 
-fn isV4Uuid(id: []const u8) bool {
+pub fn isV4Uuid(id: []const u8) bool {
     if (id.len != 36) return false;
     for (id, 0..) |ch, i| {
         const hyphen = i == 8 or i == 13 or i == 18 or i == 23;
@@ -2054,6 +2272,7 @@ test "foreign refs and lost objects" {
 
 test {
     _ = command;
+    _ = patch;
     _ = upstream;
 }
 
@@ -2098,7 +2317,7 @@ fn worldFile(world: World, path: []const u8) ?[]const u8 {
     return null;
 }
 
-fn sha256Hex(data: []const u8) [64]u8 {
+pub fn sha256Hex(data: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);

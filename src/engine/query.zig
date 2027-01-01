@@ -33,8 +33,12 @@ pub const Filter = struct {
     workflow_states: []const []const u8 = &fields_fmt.default_workflow,
     /// false hides deleted issues, true shows only those, null both.
     deleted: ?bool = false,
+    /// false hides patches (format.md §12), true shows only those, null
+    /// both.
+    patches: ?bool = false,
 
     pub fn matches(f: Filter, issue: Issue) bool {
+        if (f.patches) |p| if ((issue.kind == .patch) != p) return false;
         if (f.deleted) |d| if (issue.deleted != d) return false;
         if (f.state) |s| if (!issue.state.eql(s)) return false;
         if (f.done) |d| if (issue.state.isDone(f.done_states) != d) return false;
@@ -396,6 +400,16 @@ test "filter and sort like git issue ls" {
         .workflow_states = &.{ "todo", "doing" },
     }, .{});
     try testing.expectEqual(@as(usize, 2), todo.len);
+
+    // Patches only when asked for.
+    var mixed = issues;
+    mixed[0].kind = .patch;
+    try testing.expectEqual(@as(usize, 2), (try list(arena, &mixed, .{}, .{})).len);
+    const patches = try list(arena, &mixed, .{ .patches = true }, .{});
+    try testing.expectEqual(@as(usize, 1), patches.len);
+    try testing.expectEqualStrings("a", patches[0].id);
+    const both = try list(arena, &mixed, .{ .patches = null }, .{});
+    try testing.expectEqual(@as(usize, 3), both.len);
 }
 
 test "search finds fixed strings line by line" {
