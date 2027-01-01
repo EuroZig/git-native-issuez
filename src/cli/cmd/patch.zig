@@ -358,6 +358,10 @@ fn Run(comptime B: type) type {
             return ref.id();
         }
 
+        fn onTerminal(r: Self) bool {
+            return std.Io.File.stdout().isTty(r.ctx.io) catch false;
+        }
+
         fn issueIds(r: Self, prefixes: []const []const u8) ![]const []const u8 {
             const out = try r.ctx.arena.alloc([]const u8, prefixes.len);
             for (prefixes, out) |p, *id| id.* = try r.issueId(p);
@@ -612,7 +616,11 @@ fn Run(comptime B: type) type {
             const g = r.given;
             const w = r.ctx.out;
             const mode = show.Color.parse(r.ctx.err, g.color) orelse return error.Said;
-            const color = B == issuez.backend.GitProcess and mode.on(r.ctx);
+            const real = B == issuez.backend.GitProcess;
+            const look: output.Look = .{
+                .color = real and mode.on(r.ctx),
+                .terminal = real and (mode == .always or r.onTerminal()),
+            };
             const issue = try r.only();
             const p = &issue.patch.?;
             if (g.range) |text| {
@@ -628,7 +636,7 @@ fn Run(comptime B: type) type {
                     try r.commitsOf(p, new),
                 );
                 if (!g.json) {
-                    try output.rangeDiff(w, pairs, color);
+                    try output.rangeDiff(w, pairs, look);
                     return common.exit_ok;
                 }
                 var s = json.begin(w);
@@ -664,7 +672,7 @@ fn Run(comptime B: type) type {
                 "the change is too long to print; ask for files with --path (--stat lists them)",
                 .{},
             );
-            if (g.stat) try output.stat(arena, w, d) else try output.diff(arena, w, d, color);
+            if (g.stat) try output.stat(arena, w, d) else try output.diff(arena, w, d, look);
             return common.exit_ok;
         }
 
@@ -809,7 +817,7 @@ fn Run(comptime B: type) type {
                     .issue = &read.issue,
                     .threads = threads,
                     .drafts = read.drafts,
-                });
+                }, B == issuez.backend.GitProcess and r.onTerminal());
                 return common.exit_ok;
             }
             var s = json.begin(w);

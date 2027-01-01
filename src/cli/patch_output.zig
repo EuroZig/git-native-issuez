@@ -354,6 +354,7 @@ pub fn threads(
     arena: std.mem.Allocator,
     w: *Writer,
     t: issuez.json.Threads,
+    terminal: bool,
 ) (Writer.Error || std.mem.Allocator.Error)!void {
     const all = t.issue.comments;
     var first = true;
@@ -379,8 +380,8 @@ pub fn threads(
         };
         if (x.thread.resolved) try w.writeAll(" (resolved)");
         try w.writeByte('\n');
-        try threadComment(arena, w, t, root, false);
-        for (x.thread.replies) |r| try threadComment(arena, w, t, all[r], true);
+        try threadComment(arena, w, t, root, false, terminal);
+        for (x.thread.replies) |r| try threadComment(arena, w, t, all[r], true, terminal);
     }
 }
 
@@ -390,6 +391,7 @@ fn threadComment(
     t: issuez.json.Threads,
     c: Comment,
     reply: bool,
+    terminal: bool,
 ) (Writer.Error || std.mem.Allocator.Error)!void {
     if (c.deleted) return;
     const indent = if (reply) "    " else "  ";
@@ -397,9 +399,9 @@ fn threadComment(
         if (d.eql(c.oid)) break true;
     } else false;
     const hex = c.oid.hex();
-    try w.print("{s}{s} ({f}){s}{s}{s}", .{
+    try w.print("{s}{f} ({f}){s}{s}{s}", .{
         indent,
-        c.author.name,
+        Shown{ .text = c.author.name, .terminal = terminal },
         issuez.format.time.IsoDate{ .time = c.author.time, .tz = c.author.tz_offset_minutes },
         if (draft) " (draft)" else "",
         if (c.edited) " (edited)" else "",
@@ -410,12 +412,77 @@ fn threadComment(
         try w.print(" {s} {f}", .{ said(r.verdict), revision(&t.issue.patch.?, r.revision) });
     try w.writeAll(":\n");
     var lines = std.mem.splitScalar(u8, try c.currentText(arena), '\n');
-    while (lines.next()) |l| if (l.len > 0) try w.print("{s}{s}\n", .{ indent, l }) else {
+    while (lines.next()) |l| if (l.len > 0) try w.print("{s}{f}\n", .{
+        indent, Shown{ .text = l, .terminal = terminal },
+    }) else {
         try w.writeByte('\n');
     };
 }
 
 // ─── Code ──────────────────────────────────────────────────────────────
+
+/// How changes are printed.
+pub const Look = struct {
+    color: bool = false,
+    /// For eyes, not for `git apply`.
+    terminal: bool = false,
+};
+
+/// Someone else's text in a line. A terminal would do what it says (`\r`
+/// to write over the line, `ESC[1A` over the one above), and hide from a
+/// reviewer what is there: it shows as `^M` and `^[`, as in git's pager,
+/// and what turns the direction of text around as `<U+202E>`.
+const Shown = struct {
+    text: []const u8,
+    terminal: bool,
+
+    pub fn format(s: Shown, w: *Writer) Writer.Error!void {
+        if (!s.terminal) return w.writeAll(s.text);
+        var i: usize = 0;
+        while (i < s.text.len) {
+            const c = s.text[i];
+            if (c < 0x20 and c != '\t' or c == 0x7f) {
+                try w.writeAll(&.{ '^', c ^ 0x40 });
+                i += 1;
+                continue;
+            }
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (len == 0 or i + len > s.text.len or
+                !std.unicode.utf8ValidateSlice(s.text[i..][0..len]))
+            {
+                // Not UTF-8: a lone 0x80 to 0x9f is a control character.
+                try w.print("<{X:0>2}>", .{c});
+                i += 1;
+                continue;
+            }
+            const bytes = s.text[i..][0..len];
+            i += len;
+            const point = std.unicode.utf8Decode(bytes) catch unreachable;
+            switch (point) {
+                0x80...0x9f, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x2069 => try w.print(
+                    "<U+{X:0>4}>",
+                    .{point},
+                ),
+                else => try w.writeAll(bytes),
+            }
+        }
+    }
+};
+
+test Shown {
+    const t = std.testing;
+    const cases = [_][2][]const u8{
+        .{ "a\tgröße 漢", "a\tgröße 漢" },
+        .{ "int evil();\rint good();", "int evil();^Mint good();" },
+        .{ "\x1b[1A\x1b[2K\x7f", "^[[1A^[[2K^?" },
+        .{ "a\u{202e}b\u{9b}", "a<U+202E>b<U+009B>" },
+        .{ "a\x9b2K\xc3", "a<9B>2K<C3>" },
+    };
+    for (cases) |c| {
+        try t.expectFmt(c[1], "{f}", .{Shown{ .text = c[0], .terminal = true }});
+        try t.expectFmt(c[0], "{f}", .{Shown{ .text = c[0], .terminal = false }});
+    }
+}
 
 const Paint = enum {
     head,
@@ -433,10 +500,10 @@ const Paint = enum {
     }
 };
 
-fn painted(w: *Writer, text: []const u8, paint: ?Paint) Writer.Error!void {
-    if (paint) |p| try w.print("{s}{s}\x1b[m\n", .{ p.code(), text }) else {
-        try w.print("{s}\n", .{text});
-    }
+fn painted(w: *Writer, text: []const u8, look: Look, paint: ?Paint) Writer.Error!void {
+    const shown: Shown = .{ .text = text, .terminal = look.terminal };
+    const p = (if (look.color) paint else null) orelse return w.print("{f}\n", .{shown});
+    try w.print("{s}{f}\x1b[m\n", .{ p.code(), shown });
 }
 
 /// As `git diff` prints it, with its colors when asked to.
@@ -444,9 +511,9 @@ pub fn diff(
     arena: std.mem.Allocator,
     w: *Writer,
     d: issuez.backend.diff.Diff,
-    color: bool,
+    look: Look,
 ) (Writer.Error || std.mem.Allocator.Error)!void {
-    if (!color) return issuez.backend.diff.write(d, w);
+    if (!look.color and !look.terminal) return issuez.backend.diff.write(d, w);
     for (d.files) |f| {
         var text: Writer.Allocating = .init(arena);
         issuez.backend.diff.writeFile(f, &text.writer) catch return error.OutOfMemory;
@@ -458,7 +525,7 @@ pub fn diff(
             if (std.mem.startsWith(u8, l, "diff --git ")) in_hunk = false;
             const hunk = std.mem.startsWith(u8, l, "@@ ");
             if (hunk) in_hunk = true;
-            try painted(w, l, if (!in_hunk) .head else if (hunk) .hunk else signPaint(l));
+            try painted(w, l, look, if (!in_hunk) .head else if (hunk) .hunk else signPaint(l));
         }
     }
 }
@@ -483,10 +550,10 @@ pub fn stat(
     var most: u32 = 1;
     for (d.files, names) |f, *name| {
         const moved = f.status == .renamed or f.status == .copied;
-        name.* = if (moved)
-            try std.fmt.allocPrint(arena, "{s} => {s}", .{ f.old.?.path, f.path() })
-        else
-            f.path();
+        const quoted = issuez.backend.diff.quoted;
+        name.* = if (moved) try std.fmt.allocPrint(arena, "{f} => {f}", .{
+            quoted("", f.old.?.path), quoted("", f.path()),
+        }) else try std.fmt.allocPrint(arena, "{f}", .{quoted("", f.path())});
         widest = @max(widest, @min(name.len, 60));
         most = @max(most, f.added +| f.deleted);
     }
@@ -515,9 +582,9 @@ pub fn stat(
 }
 
 /// As `git range-diff`: `=` the same commit, `!` changed, `<` gone, `>` new.
-pub fn rangeDiff(w: *Writer, r: issuez.backend.diff.RangeDiff, color: bool) Writer.Error!void {
+pub fn rangeDiff(w: *Writer, r: issuez.backend.diff.RangeDiff, look: Look) Writer.Error!void {
     for (r.pairs) |p| {
-        const paint: ?Paint = if (!color) null else switch (p.change) {
+        const paint: ?Paint = if (!look.color) null else switch (p.change) {
             .same => null,
             .changed => .hunk,
             .added => .added,
@@ -532,10 +599,13 @@ pub fn rangeDiff(w: *Writer, r: issuez.backend.diff.RangeDiff, color: bool) Writ
             .deleted => '<',
         })});
         try rangeSide(w, p.new);
-        try w.print(" {s}{s}\n", .{ p.subject, if (paint != null) "\x1b[m" else "" });
+        try w.print(" {f}{s}\n", .{
+            Shown{ .text = p.subject, .terminal = look.terminal },
+            if (paint != null) "\x1b[m" else "",
+        });
         for (p.diff) |l| {
             try w.writeAll("    ");
-            try painted(w, l, if (color) signPaint(l) else null);
+            try painted(w, l, look, signPaint(l));
         }
     }
 }

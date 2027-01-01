@@ -182,12 +182,12 @@ pub fn writeHunk(h: Hunk, w: *std.Io.Writer) std.Io.Writer.Error!void {
     }
 }
 
-fn quoted(prefix: []const u8, path: []const u8) Quoted {
+pub fn quoted(prefix: []const u8, path: []const u8) Quoted {
     return .{ .prefix = prefix, .path = path };
 }
 
 /// A path as git prints it with `core.quotePath` off.
-const Quoted = struct {
+pub const Quoted = struct {
     prefix: []const u8,
     path: []const u8,
 
