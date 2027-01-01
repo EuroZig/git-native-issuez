@@ -196,14 +196,15 @@ pub const Mirrors = struct {
 /// `[patches]`: what is asked of a patch before it is merged, and where
 /// one goes.
 pub const Patches = struct {
-    /// Approvals of the current revision, not the author's.
-    required_approvals: u32 = 0,
+    /// Approvals of the current revision, not the author's; null: it
+    /// isn't said, so none.
+    required_approvals: ?u32 = null,
     /// The branch a new patch is to be merged into; null: the one the
     /// remote's `HEAD` names.
     default_base: ?[]const u8 = null,
 
     pub fn rules(p: Patches) patch_model.Rules {
-        return .{ .required_approvals = p.required_approvals };
+        return .{ .required_approvals = p.required_approvals orelse 0 };
     }
 };
 
@@ -1296,7 +1297,11 @@ pub const PatchSetting = enum {
     /// Its value now, as text ("" for none).
     pub fn current(s: PatchSetting, arena: Allocator, p: Patches) Allocator.Error![]const u8 {
         return switch (s) {
-            .required_approvals => std.fmt.allocPrint(arena, "{d}", .{p.required_approvals}),
+            .required_approvals => std.fmt.allocPrint(
+                arena,
+                "{d}",
+                .{p.required_approvals orelse 0},
+            ),
             .default_base => p.default_base orelse "",
         };
     }
@@ -1982,7 +1987,7 @@ test "[patches]: approvals and the base, checked when read and written" {
     const wrong = try parse(arena, "[patches]\n\trequiredApprovals = two\n" ++
         "\tdefaultBase = a..b\n\tci = yes\n");
     try testing.expectEqual(@as(usize, 3), wrong.problems.len);
-    try testing.expectEqual(@as(u32, 0), wrong.patches.required_approvals);
+    try testing.expect(wrong.patches.required_approvals == null);
     try testing.expect(wrong.patches.default_base == null);
 
     const set = try patchSettingEdit(.required_approvals, " 1 ");

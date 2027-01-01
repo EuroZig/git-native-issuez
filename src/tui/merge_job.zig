@@ -68,7 +68,7 @@ fn attempt(
     const outcome = try issuez.PatchMerge(B).init(repo, remote).merge(arena, id, .{
         .strategy = ask.strategy,
         .revision = ask.revision,
-        .rules = ask.rules,
+        .rules = .{ .base_or = ask.rules },
         .force = ask.force,
         .delete_head = ask.delete_head,
         .progress = progress,
@@ -120,6 +120,7 @@ fn attempt(
         const kept = switch (h.here) {
             .in_use => " here, it is checked out",
             .moved => " here, it has other commits",
+            .needed => ": another open patch needs it",
             .deleted, .absent => if ((h.remote orelse .absent) == .moved)
                 " on the remote, it has other commits"
             else

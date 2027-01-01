@@ -1537,6 +1537,8 @@ pub const BranchDelete = enum(u32) {
     moved,
     /// checked out in a work tree: it stays
     in_use,
+    /// another open patch comes from it or goes into it: it stays
+    needed,
     _,
 
     pub const c_name = "issuez_branch_delete";
@@ -1555,7 +1557,7 @@ pub const MergeInfo = extern struct {
     /// the base branch had it already, by a plain git merge say: only the patch is closed
     found: bool,
     /// whether it conflicts was looked at; a preview can't where the base branch or the commits
-    /// aren't here, or git is older than 2.38
+    /// aren't here, or git is older than 2.40
     conflicts_known: bool,
     /// issuez_branch_move: the base branch here, after a merge on the remote
     local_base: u32,
@@ -2252,7 +2254,8 @@ pub const items = [_]Item{
         "A staging repo inheriting repo's settings and options, sharing its objects. " ++
             "Replay with ordinary writes, then commit_import. Closing it removes its " ++
             "private refs, also after failure. The target stays alive while staging. " ++
-            "Do not write to a staging repo concurrently with commit or close.",
+            "Do not write to a staging repo concurrently with commit or close. It has " ++
+            "none of the target's branches, so create patches in the target itself.",
     ),
     f(
         "issuez_repo_commit_import",

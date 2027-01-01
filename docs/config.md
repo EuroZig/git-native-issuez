@@ -63,7 +63,7 @@ doesn't ask.
 
 | Key | Default | What |
 | --- | --- | --- |
-| `requiredApprovals` | `0` | how many reviewers must approve the current revision, the author not counted |
+| `requiredApprovals` | `0` | how many reviewers must approve the current revision, the author not counted. A merge goes by the `.gitissuez` of the branch it goes into, so that a patch can't loosen the rule for itself |
 | `defaultBase` | the branch the remote's `HEAD` names | the branch a new patch is to be merged into |
 
 ### `[mirrors]`

@@ -986,7 +986,7 @@ fn Run(comptime B: type) type {
             const outcome = try issuez.PatchMerge(B).init(r.repo, remote).merge(arena, issue.id, .{
                 .strategy = strategy,
                 .revision = if (revision) |x| x.head else null,
-                .rules = if (r.ctx.repoConfig()) |c| c.patches.rules() else .{},
+                .rules = .{ .base_or = if (r.ctx.repoConfig()) |c| c.patches.rules() else .{} },
                 .force = g.force,
                 .message = try g.text(arena),
                 .delete_head = g.delete_branch,

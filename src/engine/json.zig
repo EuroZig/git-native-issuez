@@ -866,7 +866,7 @@ test "the documented keys of patches" {
 
     const found = (try repo.find(arena, p.id)).?;
     const merge = try issuez.PatchMerge(GitSim).init(repo, null).preview(arena, p.id, .{
-        .required_approvals = 1,
+        .exactly = .{ .required_approvals = 1 },
     });
     const v = try roundTrip(arena, issue, .{ arena, found, IssueOptions{
         .full = true,

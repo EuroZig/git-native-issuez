@@ -180,6 +180,9 @@ pub const DeleteBranch = enum {
     moved,
     /// Checked out in a work tree.
     in_use,
+    /// Another open patch comes from it or goes into it. A merge says so; a
+    /// backend doesn't know.
+    needed,
 };
 
 /// What a backend's `mergeCommits` takes: `theirs` into `ours`, as

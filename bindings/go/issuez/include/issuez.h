@@ -677,7 +677,8 @@ void issuez_repo_set_logger(issuez_repo *repo, issuez_log_level min_level, issue
  * A staging repo inheriting repo's settings and options, sharing its objects.
  * Replay with ordinary writes, then commit_import. Closing it removes its
  * private refs, also after failure. The target stays alive while staging. Do
- * not write to a staging repo concurrently with commit or close.
+ * not write to a staging repo concurrently with commit or close. It has none of
+ * the target's branches, so create patches in the target itself.
  */
 issuez_code issuez_repo_begin_import(issuez_repo *repo, issuez_cancel *cancel, issuez_repo **out,
                                      issuez_error **err);
@@ -1570,6 +1571,8 @@ typedef enum issuez_branch_delete {
     ISSUEZ_BRANCH_DELETE_ABSENT = 2,
     ISSUEZ_BRANCH_DELETE_MOVED = 3, /* it has other commits now: it stays */
     ISSUEZ_BRANCH_DELETE_IN_USE = 4, /* checked out in a work tree: it stays */
+    /* another open patch comes from it or goes into it: it stays */
+    ISSUEZ_BRANCH_DELETE_NEEDED = 5,
 } issuez_branch_delete;
 
 typedef struct issuez_merge_info {
@@ -1580,7 +1583,7 @@ typedef struct issuez_merge_info {
     issuez_str base; /* the branch merged into; {NULL,0} when unknown */
     /* the base branch had it already, by a plain git merge say: only the patch is closed */
     bool found;
-    /* whether it conflicts was looked at; a preview can't where the base branch or the commits aren't here, or git is older than 2.38 */
+    /* whether it conflicts was looked at; a preview can't where the base branch or the commits aren't here, or git is older than 2.40 */
     bool conflicts_known;
     uint32_t local_base; /* issuez_branch_move: the base branch here, after a merge on the remote */
     issuez_str head; /* DELETE_HEAD: the branch it came from; {NULL,0} otherwise */

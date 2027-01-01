@@ -93,15 +93,16 @@ Deleted branch fix/login on origin
 ```
 
 The merge is made on top of the branch as the remote has it now, without
-touching your work tree, and is pushed together with the closed patch: both
-arrive, or neither. `--merge` makes a merge commit, the default; `--squash`
+checking anything out, and is pushed together with the closed patch: both
+arrive, or neither. Your own copy of the branch follows when nothing is lost.
+`--merge` makes a merge commit, the default; `--squash`
 one commit, `--rebase` each commit again, and `--ff-only` nothing but moves
 the branch.
 
 It doesn't merge, and says why, when there are conflicts, the patch is a
 draft, changes are requested, approvals are missing or a blocker is open.
 `--force` merges despite the last three. How many approvals it takes is in
-`.gitissuez`, for everyone:
+the `.gitissuez` of the branch it goes into, for everyone:
 
 ```toml
 [patches]

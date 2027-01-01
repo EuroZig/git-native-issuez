@@ -631,10 +631,10 @@ const Said = struct {
 };
 
 /// How many approvals: as the call says, or `.gitissuez`.
-fn rulesOf(c: *Call, p: *const write.Plan) !model.Rules {
-    if (p.merge.required_approvals) |n| return .{ .required_approvals = n };
+fn rulesOf(c: *Call, p: *const write.Plan) !issuez.patch_merge.RulesFrom {
+    if (p.merge.required_approvals) |n| return .{ .exactly = .{ .required_approvals = n } };
     const cfg = try issuez.repo_config.load(repo_mod.Backend, c.arena(), &c.session.backend);
-    return if (cfg) |x| x.patches.rules() else .{};
+    return .{ .base_or = if (cfg) |x| x.patches.rules() else .{} };
 }
 
 pub fn issuez_patch_merge(

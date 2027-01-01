@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const code_mod = @import("code.zig");
 const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
 const trailers = @import("../format/trailers.zig");
@@ -13,6 +14,7 @@ const issue_model = @import("../model/issue.zig");
 const patch_model = @import("../model/patch.zig");
 const patches_mod = @import("patches.zig");
 const projection_mod = @import("projection.zig");
+const repo_config = @import("repo_config.zig");
 const repo_mod = @import("repo.zig");
 const sync_mod = @import("sync.zig");
 
@@ -48,14 +50,25 @@ pub const Strategy = enum {
     }
 };
 
+/// The rules a merge keeps to.
+pub const RulesFrom = union(enum) {
+    /// These, whatever the repository says: a host with its own.
+    exactly: patch_model.Rules,
+    /// `.gitissuez`'s on the base branch, or these where it sets none: the
+    /// work tree's, say. Not the other way round: with the patch checked
+    /// out, that file is the patch's, which can't loosen its own rules.
+    base_or: patch_model.Rules,
+
+    pub const default: RulesFrom = .{ .base_or = .{} };
+};
+
 pub const Spec = struct {
     strategy: Strategy = .default,
     /// The revision looked at. Null: the current one here, before the
     /// remote is asked. When the patch has another by then, it isn't
     /// merged.
     revision: ?Oid = null,
-    /// `.gitissuez`'s (`repo_config.Patches.rules`).
-    rules: patch_model.Rules = .{},
+    rules: RulesFrom = .default,
     /// Merge despite missing approvals, change requests and open blockers.
     force: bool = false,
     /// The message of the merge or the squashed commit. Null: "Merge patch
@@ -160,21 +173,25 @@ pub fn PatchMerge(comptime B: type) type {
             self: Self,
             arena: Allocator,
             id: []const u8,
-            rules: patch_model.Rules,
+            rules: RulesFrom,
         ) Error!Preview {
             const issue = try self.patch(arena, id);
             const p = &issue.patch.?;
             const projected = try self.project(arena);
             const at = projected.find(issue.id) orelse return error.IssueDisappeared;
+            const on = if (p.base) |base| try self.patches().tipOf(arena, base) else null;
             var out: Preview = .{
-                .obstacles = try projected.patchObstacles(arena, at, rules),
+                .obstacles = try projected.patchObstacles(
+                    arena,
+                    at,
+                    try self.rulesAt(arena, on, rules),
+                ),
                 .contained = false,
                 .conflicts = null,
                 .closes = try patches_mod.closing(arena, &projected, p),
             };
             const now = p.latest() orelse return out;
-            const base = p.base orelse return out;
-            const tip = (try self.patches().tipOf(arena, base)) orelse return out;
+            const tip = on orelse return out;
             if (try self.patches().commitAt(arena, now.head) == null) return out;
             out.contained = try self.b().isAncestor(now.head, tip);
             if ((try self.b().mergeBases(arena, tip, now.head)).len == 0) return out;
@@ -191,8 +208,9 @@ pub fn PatchMerge(comptime B: type) type {
             return out;
         }
 
-        /// `options.dry_run`: everything up to the push, a fetch too, and
-        /// says what would be merged.
+        /// `options.dry_run`: everything up to the push, and says what would
+        /// be merged. That takes a fetch, and what others wrote on issues
+        /// comes with it, but this writes nothing of its own.
         pub fn merge(
             self: Self,
             arena: Allocator,
@@ -217,6 +235,7 @@ pub fn PatchMerge(comptime B: type) type {
                 const got = try sync.merge(arena, remote, .{
                     .progress = spec.progress,
                     .also_fetch = try P.refspecsOf(arena, try self.remoteKey(arena), asked),
+                    .follow = !options.dry_run,
                 });
                 for (got.patches) |f| if (std.mem.eql(u8, f.id, before.id)) switch (f.what) {
                     .revision => {},
@@ -239,6 +258,7 @@ pub fn PatchMerge(comptime B: type) type {
                 const base = issue.patch.?.base orelse return error.NoSuchBase;
                 // Another base came with the sync: ask for that one.
                 if (!std.mem.eql(u8, base, asked.patch.?.base orelse "")) continue;
+                if (options.dry_run) if (try self.wouldFollow(arena, issue, base)) |o| return o;
                 const base_ref = try patches_mod.branchRef(arena, base);
                 const tip = (try self.theirTip(arena, base)) orelse return error.NoSuchBase;
                 const by = switch (try self.build(arena, issue, want, tip, spec)) {
@@ -285,6 +305,31 @@ pub fn PatchMerge(comptime B: type) type {
             return error.PushRoundsExhausted;
         }
 
+        /// What a dry run says when the sync of a real one would have
+        /// recorded a new revision, or closed the patch as merged.
+        fn wouldFollow(
+            self: Self,
+            arena: Allocator,
+            issue: Issue,
+            base: []const u8,
+        ) Error!?Outcome {
+            if (issue.deleted or self.repo.isDone(issue)) return null;
+            const key = try self.remoteKey(arena);
+            const found = self.patches().look(arena, key, issue) catch |e| switch (e) {
+                // A sync passes over those too.
+                error.NothingToMerge, error.UnrelatedHistories, error.NoSuchCommit => return null,
+                else => |x| return x,
+            };
+            const news = found orelse return null;
+            if (news.merged) |m| return try self.planned(arena, issue.id, .{
+                .by = m.by,
+                .revision = m.revision,
+                .base = base,
+                .found = true,
+            });
+            return if (news.revision) |r| .{ .superseded = r.head } else null;
+        }
+
         /// What a dry run says: with the issues the merge would close.
         fn planned(self: Self, arena: Allocator, id: []const u8, done: Merged) Error!Outcome {
             var out = done;
@@ -303,6 +348,7 @@ pub fn PatchMerge(comptime B: type) type {
             spec: Spec,
             options: repo_mod.WriteOptions,
         ) Error!Outcome {
+            if (try self.patches().commitAt(arena, want) == null) return error.NoSuchCommit;
             for (0..max_rounds) |_| {
                 const issue = try self.patch(arena, id);
                 const base = issue.patch.?.base orelse return error.NoSuchBase;
@@ -310,8 +356,15 @@ pub fn PatchMerge(comptime B: type) type {
                 const tip = (try self.b().commitOf(arena, base_ref)) orelse
                     return error.NoSuchBase;
                 var done: Merged = .{ .by = want, .revision = want, .base = base };
+                const p = &issue.patch.?;
                 const open = !self.repo.isDone(issue) and !issue.deleted;
-                if (open and try self.b().isAncestor(want, tip)) {
+                // `build` says what is wrong with another revision, and with
+                // one that was merged before: opened again, its merge was
+                // reverted, say.
+                const closable = open and (p.latest() orelse
+                    return error.NoSuchRevision).head.eql(want) and
+                    !(if (p.merged_revision) |m| m.eql(want) else false);
+                if (closable and try self.b().isAncestor(want, tip)) {
                     done.by = (try self.patches().mergedBy(arena, want, tip)).commit;
                     done.found = true;
                 } else {
@@ -407,6 +460,14 @@ pub fn PatchMerge(comptime B: type) type {
             const head = (try self.patch(arena, id)).patch.?.head orelse return;
             const name = patches_mod.branchName(head) orelse return;
             const ref = try patches_mod.branchRef(arena, name);
+            if (try self.isNeeded(arena, id, name)) {
+                out.head_branch = .{
+                    .name = name,
+                    .remote = if (self.remote != null) .needed else null,
+                    .here = .needed,
+                };
+                return;
+            }
             const there: ?contract.DeleteBranch = if (self.remote) |remote| blk: {
                 if (comptime !contract.hasLeasedPush(B)) return error.LeasedPushUnsupported;
                 const tip = (try self.theirTip(arena, name)) orelse break :blk .absent;
@@ -423,6 +484,20 @@ pub fn PatchMerge(comptime B: type) type {
             };
         }
 
+        /// Whether another open patch comes from that branch or goes into
+        /// it.
+        fn isNeeded(self: Self, arena: Allocator, id: []const u8, name: []const u8) Error!bool {
+            for (try self.repo.loadForGuards(arena)) |*i| {
+                const p = &(i.patch orelse continue);
+                if (i.deleted or self.repo.isDone(i.*) or std.mem.eql(u8, i.id, id)) continue;
+                for ([_]?[]const u8{ p.base, p.head }) |branch| {
+                    const other = patches_mod.branchName(branch orelse continue) orelse continue;
+                    if (std.mem.eql(u8, other, name)) return true;
+                }
+            }
+            return false;
+        }
+
         // ─── The commits ───────────────────────────────────────────────
 
         const Built = union(enum) { commit: Oid, outcome: Outcome };
@@ -437,7 +512,7 @@ pub fn PatchMerge(comptime B: type) type {
             tip: Oid,
             spec: Spec,
         ) Error!Built {
-            const why = try self.obstacles(arena, issue.id, spec);
+            const why = try self.obstacles(arena, issue.id, tip, spec);
             // Said before what the new revision lacks, its approvals say.
             const done = why.len > 0 and why[0] == .done;
             if (issue.patch.?.latest()) |now| if (!done and !now.head.eql(want))
@@ -460,15 +535,39 @@ pub fn PatchMerge(comptime B: type) type {
             self: Self,
             arena: Allocator,
             id: []const u8,
+            tip: Oid,
             spec: Spec,
         ) Error![]const patch_model.Obstacle {
             const projected = try self.project(arena);
             const at = projected.find(id) orelse return error.IssueDisappeared;
-            const all = try projected.patchObstacles(arena, at, spec.rules);
+            const rules = try self.rulesAt(arena, tip, spec.rules);
+            const all = try projected.patchObstacles(arena, at, rules);
             if (!spec.force) return all;
             var out: std.ArrayList(patch_model.Obstacle) = .empty;
             for (all) |o| if (!o.canForce()) try out.append(arena, o);
             return out.items;
+        }
+
+        /// `tip`: what the base branch is; null when it isn't here.
+        fn rulesAt(
+            self: Self,
+            arena: Allocator,
+            tip: ?Oid,
+            from: RulesFrom,
+        ) Error!patch_model.Rules {
+            const otherwise = switch (from) {
+                .exactly => |r| return r,
+                .base_or => |r| r,
+            };
+            const code: code_mod.Code(B) = .init(arena, self.b());
+            const found = code.file(tip orelse return otherwise, repo_config.file_name) catch |e|
+                switch (e) {
+                    error.CorruptCode => return error.NoSuchBase,
+                    else => |x| return x,
+                };
+            const file = found orelse return otherwise;
+            const there = (try repo_config.parse(arena, file.data)).patches;
+            return if (there.required_approvals != null) there.rules() else otherwise;
         }
 
         fn project(self: Self, arena: Allocator) Error!projection_mod.Projection {
@@ -758,7 +857,7 @@ test "merge: on the remote's base, with the closed patch, then here" {
     try testing.expect((try s.there("refs/heads/main")).?.eql(s.main));
     try testing.expect(try s.there("refs/issues/x") == null);
 
-    const seen = try m.preview(arena, s.id, .{});
+    const seen = try m.preview(arena, s.id, .default);
     try testing.expect(seen.obstacles.len == 0 and !seen.contained);
     try testing.expectEqual(@as(usize, 0), seen.conflicts.?.len);
     try testing.expect(seen.closes[0].result == .closed);
@@ -906,7 +1005,7 @@ test "merge: what stops it changes nothing" {
     const a = try s.hub.on(0);
     const repo = a.sync.repo;
     const m: Merge = .init(repo, "origin");
-    const rules: patch_model.Rules = .{ .required_approvals = 1 };
+    const rules: RulesFrom = .{ .base_or = .{ .required_approvals = 1 } };
 
     // Rules, and what force does about them.
     const why = (try m.merge(arena, s.id, .{ .rules = rules }, .{})).refused;
@@ -928,7 +1027,7 @@ test "merge: what stops it changes nothing" {
         try testing.expectEqual(@as(usize, 1), paths.len);
         try testing.expectEqualStrings("b", paths[0]);
     }
-    try testing.expectEqualStrings("b", (try m.preview(arena, s.id, .{})).conflicts.?[0]);
+    try testing.expectEqualStrings("b", (try m.preview(arena, s.id, .default)).conflicts.?[0]);
     try testing.expect((try s.there("refs/heads/main")).?.eql(rival));
 
     // Commits pushed since it was looked at.
@@ -980,4 +1079,101 @@ test "merge: merged on the remote already, and without a remote" {
     try a.set("refs/heads/main", hand);
     const mine = (try Merge.init(a.sync.repo, null).merge(arena, s.id, .{}, .{})).merged;
     try testing.expect(mine.found and mine.by.eql(hand));
+    // Opened again after a revert: merging that revision does nothing.
+    _ = try a.sync.repo.setState(arena, s.id, .{ .state = .open }, .{});
+    const here: Merge = .init(a.sync.repo, null);
+    try testing.expectError(error.NothingToMerge, here.merge(arena, s.id, .{}, .{}));
+
+    // Merged by hand, but it has newer commits: it isn't merged.
+    s = try .init(arena);
+    a = try s.hub.on(0);
+    try a.set("refs/heads/main", try T.code(a.sync.repo, arena, &.{ s.main, s.more }, "by hand\n"));
+    const newer = try T.code(a.sync.repo, arena, &.{s.more}, "more\n");
+    _ = try a.patches.update(arena, s.id, .{ .commit = newer }, .{});
+    const old = try Merge.init(a.sync.repo, null).merge(arena, s.id, .{ .revision = s.more }, .{});
+    try testing.expect(old.superseded.eql(newer));
+    try testing.expect((try a.patch(s.id)).state == .open);
+}
+
+test "merge: a dry run writes nothing of its own" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var s: Setup = try .init(arena);
+    const a = try s.hub.on(0);
+    const m: Merge = .init(a.sync.repo, "origin");
+    _ = try a.sync.sync(arena, "origin", .{});
+    const was = try a.patch(s.id);
+
+    // Commits it doesn't know yet, then those merged.
+    const newer = try T.code(a.sync.repo, arena, &.{s.more}, "more\n");
+    try a.publish("fix", newer);
+    const new = try m.merge(arena, s.id, .{}, .{ .dry_run = true });
+    try testing.expect(new.superseded.eql(newer));
+    const by = try T.code(a.sync.repo, arena, &.{ s.main, newer }, "by hand\n");
+    try a.publish("main", by);
+    const found = (try m.merge(arena, s.id, .{}, .{ .dry_run = true })).merged;
+    try testing.expect(found.found and found.by.eql(by) and found.revision.eql(newer));
+    try testing.expect(found.closes[0].result == .closed);
+
+    try testing.expect((try a.patch(s.id)).tip.eql(was.tip));
+    try testing.expect((try a.patch(s.bug)).state == .open);
+    // What it said.
+    const got = (try m.merge(arena, s.id, .{}, .{})).merged;
+    try testing.expect(got.found and got.by.eql(by) and got.revision.eql(newer));
+    try testing.expect((try a.patch(s.bug)).state == .closed);
+}
+
+test "merge: a patch can't loosen the rules on its base" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var s: Setup = try .init(arena);
+    const a = try s.hub.on(0);
+    const strict = "[patches]\n\trequiredApprovals = 1\n";
+    const main = try T.codeWith(a.sync.repo, arena, &.{s.main}, "rules\n", &.{
+        .{ repo_config.file_name, strict }, Setup.files[0], Setup.files[1], .{ "c", "2\n" },
+    });
+    try a.publish("main", main);
+    try a.set("refs/heads/main", main);
+    // None, as the patch that is checked out has it.
+    const loose: RulesFrom = .{ .base_or = .{} };
+    for ([_]?[]const u8{ "origin", null }) |remote| {
+        const m: Merge = .init(a.sync.repo, remote);
+        const why = (try m.merge(arena, s.id, .{ .rules = loose }, .{})).refused;
+        try testing.expectEqual(@as(u32, 1), why[0].approvals.need);
+        const seen = try m.preview(arena, s.id, loose);
+        try testing.expectEqual(@as(u32, 1), seen.obstacles[0].approvals.need);
+        // A host's own rules stand.
+        const own = try m.preview(arena, s.id, .{ .exactly = .{} });
+        try testing.expectEqual(@as(usize, 0), own.obstacles.len);
+    }
+}
+
+test "merge: a branch another open patch needs stays" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]?[]const u8{ "origin", null }) |remote| {
+        var s: Setup = try .init(arena);
+        const a = try s.hub.on(0);
+        const top = try T.codeWith(a.sync.repo, arena, &.{s.more}, "on top\n", &.{
+            .{ "a", "2\n" }, .{ "b", "2\n" }, Setup.files[2], .{ "d", "1\n" },
+        });
+        try a.set("refs/heads/top", top);
+        const on_top = try a.sync.repo.create(arena, .{
+            .title = "On top",
+            .patch = (try a.patches.propose(arena, "fix", "top")).spec(),
+        }, .{});
+        const m: Merge = .init(a.sync.repo, remote);
+        const head = (try m.merge(arena, s.id, .{ .delete_head = true }, .{})).merged.head_branch.?;
+        try testing.expectEqual(contract.DeleteBranch.needed, head.here);
+        try testing.expectEqual(remote == null, head.remote == null);
+        try testing.expect((try a.sim.resolveRef("refs/heads/fix")).?.eql(s.more));
+        try testing.expect((try s.there("refs/heads/fix")).?.eql(s.more));
+        // Nothing needs its own.
+        _ = try a.sync.repo.edit(arena, on_top.id, .{ .patch = .{ .base = "main" } }, .{});
+        const last = (try m.merge(arena, on_top.id, .{ .delete_head = true }, .{})).merged;
+        try testing.expectEqual(contract.DeleteBranch.deleted, last.head_branch.?.here);
+    }
 }

@@ -110,7 +110,9 @@ second milestone with a name an open or completed one has is refused
 (`ISSUEZ_PROBLEM_MILESTONE_NAME_TAKEN`), also when the source has two.
 Close staging after success or failure;
 it retains the target until closed. A conflicting target ref publishes
-nothing. Do not write concurrently with commit or close.
+nothing. Do not write concurrently with commit or close. Staging has none
+of the target's branches, and a patch needs the one it goes into: create
+patches in the target itself.
 
 `issuez_issue_load_at` and `issuez_milestone_load_at` read captured tips.
 `issuez_write_load_issue` and `issuez_write_load_milestone` use the

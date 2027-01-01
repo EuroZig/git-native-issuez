@@ -706,7 +706,7 @@ pub fn Store(comptime B: type) type {
             if (self.snap.isDone(i)) return;
             out.drafts = (try issuez.Drafts(B).init(self.repo()).list(a, id)).len;
             const pm = issuez.PatchMerge(B).init(self.repo(), self.patchRemote());
-            out.merge = try pm.preview(a, id, rules);
+            out.merge = try pm.preview(a, id, .{ .base_or = rules });
         }
 
         /// Where `at` of a patch's revision is in the work tree now, in the

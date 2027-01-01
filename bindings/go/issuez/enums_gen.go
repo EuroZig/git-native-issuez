@@ -28,6 +28,8 @@ func (v BranchDelete) String() string {
 		return "moved"
 	case HeadInUse:
 		return "in_use"
+	case HeadNeeded:
+		return "needed"
 	}
 	return "BranchDelete(" + strconv.Itoa(int(v)) + ")"
 }

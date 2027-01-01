@@ -765,9 +765,16 @@ pub fn openMerge(s: *AppState, i: u32) void {
     if (p.draft) return s.fail("it is a draft: T makes it ready for review", .{});
     if (p.latest() == null) return s.fail("it has no commits", .{});
     if (info.merge) |m| {
-        if (m.contained) return s.fail("{s} has these commits already: y closes it", .{
-            p.base orelse "its base",
-        });
+        // Without a remote no sync closes it, but this does.
+        const again = if (p.merged_revision) |r| r.eql(p.latest().?.head) else false;
+        if (m.contained and again) return s.fail(
+            "{s} has had these commits since it was merged: U brings new ones",
+            .{p.base orelse "its base"},
+        );
+        if (m.contained and s.snap.remote.name != null) return s.fail(
+            "{s} has these commits already: y closes it",
+            .{p.base orelse "its base"},
+        );
         if (m.conflicts) |paths| if (paths.len > 0) return s.fail("both sides changed {s}: " ++
             "merge {s} into the branch, then U", .{ paths[0], p.base orelse "the base" });
     }

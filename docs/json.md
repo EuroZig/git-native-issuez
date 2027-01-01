@@ -372,8 +372,8 @@ exits with 1 then):
   `absent`, `diverged` (it has other commits and stays) or `in_use`
   (changes in its work tree are in the way); null when it wasn't touched.
 - `head_branch` is null without `--delete-branch`; `remote` and `here` are
-  `deleted`, `absent`, `moved` (it has other commits and stays) or
-  `in_use`.
+  `deleted`, `absent`, `moved` (it has other commits and stays), `in_use`
+  or `needed` (another open patch comes from it or goes into it).
 - `problem`: it is merged, but something after that failed; the next sync
   does it.
 

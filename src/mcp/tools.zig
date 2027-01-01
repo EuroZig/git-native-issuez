@@ -1314,7 +1314,7 @@ pub fn Handler(comptime Repos: type) type {
             const merge = if (s.repo.isDone(issue)) null else try patch_tools.mergeOf(
                 arena,
                 issuez.PatchMerge(B).init(s.repo, s.remote)
-                    .preview(arena, issue.id, s.patch_config.rules()) catch |e|
+                    .preview(arena, issue.id, .{ .base_or = s.patch_config.rules() }) catch |e|
                     return s.fail(ctx, e),
             );
             return .{

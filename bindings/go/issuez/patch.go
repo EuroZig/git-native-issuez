@@ -637,7 +637,7 @@ type Merge struct {
 	// MergeConflicts: the files both sides changed.
 	Conflicts []string
 	// Whether it conflicts was looked at; a preview can't where the base
-	// branch or the commits aren't here, or git is older than 2.38.
+	// branch or the commits aren't here, or git is older than 2.40.
 	ConflictsKnown bool
 	// What became of the issues it closes; when MergeReady, what would.
 	Closes []Closing
@@ -688,6 +688,7 @@ const (
 	HeadAbsent  BranchDelete = C.ISSUEZ_BRANCH_DELETE_ABSENT
 	HeadMoved   BranchDelete = C.ISSUEZ_BRANCH_DELETE_MOVED  // it has other commits now: it stays
 	HeadInUse   BranchDelete = C.ISSUEZ_BRANCH_DELETE_IN_USE // checked out in a work tree: it stays
+	HeadNeeded  BranchDelete = C.ISSUEZ_BRANCH_DELETE_NEEDED // another open patch comes from it or goes into it: it stays
 )
 
 // Obstacle is one thing in a merge's way.

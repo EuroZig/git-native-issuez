@@ -22,7 +22,7 @@ pub fn preview(
         else => |x| return x,
     };
     const rules: model.Rules = if (ctx.repoConfig()) |c| c.patches.rules() else .{};
-    return issuez.PatchMerge(B).init(repo, remote).preview(ctx.arena, id, rules);
+    return issuez.PatchMerge(B).init(repo, remote).preview(ctx.arena, id, .{ .base_or = rules });
 }
 
 /// A patch in a list: `1a2b3c4 [draft] Faster ls (fast into main; 1 approval)`.
@@ -274,8 +274,13 @@ pub fn merged(
         ),
     };
     if (m.head_branch) |h| {
-        if (h.remote) |r| try branch(out, err, h.name, asked.remote, r);
-        try branch(out, err, h.name, null, h.here);
+        if (h.here == .needed) try err.print(
+            "note: branch {s} stays: another open patch needs it\n",
+            .{h.name},
+        ) else {
+            if (h.remote) |r| try branch(out, err, h.name, asked.remote, r);
+            try branch(out, err, h.name, null, h.here);
+        }
     }
     if (m.trouble) |e| try err.print(
         "warning: merged, but then: {s}; 'git issue sync' does the rest\n",
@@ -294,7 +299,7 @@ fn branch(
     const there = remote orelse "";
     switch (what) {
         .deleted => try out.print("Deleted branch {s}{s}{s}\n", .{ name, on, there }),
-        .absent => {},
+        .absent, .needed => {},
         .moved => try err.print("note: branch {s}{s}{s} stays: it has other commits now\n", .{
             name, on, there,
         }),

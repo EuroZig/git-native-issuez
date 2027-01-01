@@ -57,7 +57,7 @@ pub fn standing(s: *const AppState, a: Allocator, i: u32) Allocator.Error!Standi
     if ((try p.changeRequests(a)).len > 0)
         return .{ .text = "✗ changes requested", .fg = palette.err };
     const have = (try p.approvals(a)).len;
-    const need = s.patch_config.required_approvals;
+    const need = s.patch_config.rules().required_approvals;
     if (have < need) return .{
         .text = try std.fmt.allocPrint(a, "{d}/{d} approvals", .{ have, need }),
         .fg = palette.medium,

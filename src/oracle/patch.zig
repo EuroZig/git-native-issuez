@@ -165,7 +165,8 @@ pub fn branch(c: Clone, name: []const u8) Allocator.Error!?[]const u8 {
     return c.ref(try std.mem.concat(c.arena, u8, &.{ heads_prefix, short }));
 }
 
-/// What `name` is on the remote, as last fetched by anyone, else here.
+/// What `name` is on the remote, as last fetched by git or a sync, else
+/// here. The sync's counts when it is ahead of git's.
 fn baseTip(c: Clone, name: []const u8) Allocator.Error!?[]const u8 {
     const short = branchName(name) orelse return branch(c, name);
     const synced = c.ref(
@@ -824,6 +825,7 @@ pub fn checkFollowed(s: Step) Error!void {
         try root.checkIdentity(s.world, m.commit, s.report);
         const n = try s.la.naive(try m.commit.parents[0].hexAlloc(arena));
         if (!isActive(s.la, n)) try s.fail("wrote to {s}, which is closed", .{m.id});
+        if (s.merge) |x| if (x.x.dry_run) try s.fail("a dry run wrote to {s}", .{m.id});
         if (valueOf(block, "X-Revision")) |head| {
             if (!s.follows) try s.fail("recorded a revision of {s}", .{m.id});
             try checkRecorded(s, m, n, block, head);
@@ -1207,7 +1209,8 @@ pub fn checkMerge(s: Step, exit_code: u8) Error!void {
                     !try root.isAncestorIn(a, ch.old.?, by))
                     try s.fail("moved the {s} here, not forward to the merge", .{ch.name});
             } else if (!x.delete_branch or head == null or !eql(u8, name, head.?) or
-                ch.new != null or !eql(u8, ch.old.?, merged))
+                ch.new != null or !eql(u8, ch.old.?, merged) or
+                try isNeeded(s.la, mine.id, name))
                 try s.fail("changed {s}", .{ch.name});
         }
         if (!done) continue;
@@ -1220,10 +1223,23 @@ pub fn checkMerge(s: Step, exit_code: u8) Error!void {
         if (x.delete_branch) if (head) |name| {
             const at = (try branch(a, name)) orelse continue;
             const checked_out = i == 0 and eql(u8, branchName(a.clone.head) orelse "", name);
-            if (eql(u8, at, merged) and !checked_out)
+            const needed = try isNeeded(s.la, mine.id, name);
+            if (eql(u8, at, merged) and !checked_out and !needed)
                 try s.fail("left {s}, which is merged", .{name});
         };
     }
+}
+
+/// Another open patch than `id` comes from that branch or goes into it.
+fn isNeeded(c: Clone, id: []const u8, name: []const u8) Error!bool {
+    for (c.clone.refs) |r| {
+        if (!std.mem.startsWith(u8, r.name, issue_prefix) or
+            eql(u8, r.name[issue_prefix.len..], id)) continue;
+        const n = try c.naive(r.oid);
+        if (!n.isPatch() or !isActive(c, n)) continue;
+        for (n.patch[1..3]) |at| if (eql(u8, branchName(at) orelse "", name)) return true;
+    }
+    return false;
 }
 
 fn foreignChanges(arena: Allocator, b: Clone, a: Clone) Allocator.Error![]const root.RefChange {
@@ -1247,6 +1263,8 @@ fn checkRefused(s: Step, n: NaiveIssue) Error!void {
     if (currentOf(n)) |now| if (!eql(u8, now, head)) return;
     if (baseOf(n, head) == null) return;
     const base = (try branch(c, n.patch[1])) orelse return;
+    // A dry run says what its branch has now, and records nothing.
+    if (x.dry_run) if (try branch(c, n.patch[2])) |there| if (!eql(u8, there, head)) return;
     const here = s.la;
     // Fetched, if it could be.
     if (here.commit(head) == null or here.commit(base) == null) return;

@@ -640,7 +640,7 @@ fn checkPatchMerge(
         .la = la,
         .rb = null,
         .ra = null,
-        .follows = !x.no_remote,
+        .follows = !x.no_remote and !x.dry_run,
         .complete = exit_code == 0,
         .merge = .{ .id = found[0]["refs/issues/".len..], .x = x },
         .report = report,
