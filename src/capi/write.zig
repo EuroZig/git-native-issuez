@@ -50,13 +50,14 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
         @backingInt(Opt.expect), @backingInt(Opt.drafts) => set_only,
         else => null,
     };
-    if (list == .patch_merge) return if (target == @backingInt(Field.revision)) set_only else switch (@as(Opt, @fromBackingInt(@intCast(target)))) {
-        .merge_strategy,
-        .merge_message,
-        .required_approvals,
-        .force,
-        .delete_head,
-        .dry_run,
+    if (list == .patch_merge) return switch (target) {
+        @backingInt(Field.revision),
+        @backingInt(Opt.merge_strategy),
+        @backingInt(Opt.merge_message),
+        @backingInt(Opt.required_approvals),
+        @backingInt(Opt.force),
+        @backingInt(Opt.delete_head),
+        @backingInt(Opt.dry_run),
         => set_only,
         else => null,
     };
