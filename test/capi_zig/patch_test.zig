@@ -20,6 +20,16 @@ const bob: c.issuez_actor = .{
     .reserved = .{ 0, 0, 0, 0 },
 };
 
+/// A comment on lines `first` to `last` of a.txt.
+fn onLines(text: []const u8, first: u32, last: u32) c.issuez_review_comment {
+    var out = std.mem.zeroes(c.issuez_review_comment);
+    out.text = str(text);
+    out.path = str("a.txt");
+    out.first_line = first;
+    out.last_line = last;
+    return out;
+}
+
 /// Code on `main` and a branch `fix` of it.
 const Code = struct {
     r: fixture.Repo,
@@ -48,6 +58,81 @@ const Code = struct {
 
     fn at(x: *Code, name: []const u8) !c.issuez_oid {
         return fixture.oidParse(try x.r.git(&.{ "rev-parse", name }));
+    }
+
+    /// A review by Bob; the receipt's commit.
+    fn review(
+        x: *Code,
+        id: c.issuez_str,
+        verdict: c.issuez_verdict,
+        comments: []const c.issuez_review_comment,
+        ops: []const c.issuez_op,
+    ) !c.issuez_oid {
+        var w: ?*c.issuez_write = null;
+        var err: ?*c.issuez_error = null;
+        const got = c.issuez_patch_review(
+            x.r.handle,
+            id,
+            verdict,
+            comments.ptr,
+            comments.len,
+            ops.ptr,
+            ops.len,
+            &bob,
+            null,
+            &w,
+            &err,
+        );
+        return (try fixture.wrote(got, w, err, "review")).commit;
+    }
+
+    fn reviewRefused(
+        x: *Code,
+        id: c.issuez_str,
+        want: c.issuez_code,
+        verdict: c.issuez_verdict,
+        comments: []const c.issuez_review_comment,
+        ops: []const c.issuez_op,
+    ) !void {
+        var w: ?*c.issuez_write = null;
+        var err: ?*c.issuez_error = null;
+        defer c.issuez_error_free(err);
+        const h = x.r.handle;
+        const n = comments.len;
+        const o = ops.ptr;
+        const before = try fixture.load(h, id);
+        defer c.issuez_issue_free(before);
+        const got = c.issuez_patch_review(
+            h,
+            id,
+            verdict,
+            comments.ptr,
+            n,
+            o,
+            ops.len,
+            &bob,
+            null,
+            &w,
+            &err,
+        );
+        try expect.code(want, got, err);
+        try testing.expect(w == null);
+        // All of it or nothing.
+        const after = try fixture.load(h, id);
+        defer c.issuez_issue_free(after);
+        try testing.expect(fixture.oidEql(
+            c.issuez_issue_info_of(before).*.tip,
+            c.issuez_issue_info_of(after).*.tip,
+        ));
+    }
+
+    fn threads(x: *Code, id: c.issuez_str, ops: []const c.issuez_op) !*c.issuez_threads {
+        var out: ?*c.issuez_threads = null;
+        var err: ?*c.issuez_error = null;
+        defer c.issuez_error_free(err);
+        const got = c.issuez_patch_threads(x.r.handle, id, ops.ptr, ops.len, null, &out, &err);
+        try expect.code(c.ISSUEZ_OK, got, err);
+        return out.?;
     }
 
     fn propose(x: *Code) !fixture.Created {
@@ -281,4 +366,340 @@ test "issuez_opt_patch_remote: the base is the remote's, as last fetched" {
     defer c.issuez_error_free(err);
     const got = c.issuez_issue_create(h, &ops, ops.len, &fixture.ada, null, &w, &err);
     try expect.code(c.ISSUEZ_E_GUARD, got, err);
+}
+
+// covers: issuez_issue_review_count, issuez_issue_review_at, issuez_threads_len
+// covers: issuez_threads_at, issuez_threads_free, issuez_thread_comment_at
+// covers: issuez_patch_threads, issuez_opt_path, issuez_opt_work_tree
+test "issuez_patch_review: a verdict and comments on lines, which are followed" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const h = x.r.handle;
+    const made = try x.propose();
+    const id = made.idStr();
+    var old = onLines("Why was it quiet?", 2, 0);
+    old.side = c.ISSUEZ_SIDE_OLD;
+    const said = try x.review(id, c.ISSUEZ_VERDICT_REQUEST_CHANGES, &.{
+        onLines("Too loud", 2, 3), old,
+    }, &.{c.issuez_set_comment(str("Nearly"))});
+    {
+        const i = try fixture.load(h, id);
+        defer c.issuez_issue_free(i);
+        try testing.expectEqual(1, c.issuez_issue_review_count(i));
+        const r = c.issuez_issue_review_at(i, 0).*;
+        try testing.expect(fixture.oidEql(r.comment, said) and fixture.oidEql(r.revision, x.fix));
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_VERDICT_REQUEST_CHANGES), r.verdict);
+        try testing.expect(r.counts);
+        try expect.str("bob@example.invalid", r.author.*.email);
+        try testing.expect(c.issuez_issue_review_at(i, 1) == null);
+        try testing.expectEqual(3, c.issuez_issue_comment_count(i));
+    }
+    // Comments alone are no review; one of them answers.
+    const root = blk: {
+        const t = try x.threads(id, &.{c.issuez_opt_path(str("a.txt"))});
+        defer c.issuez_threads_free(t);
+        try testing.expectEqual(2, c.issuez_threads_len(t));
+        const first = c.issuez_threads_at(t, 0);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_SIDE_NEW), first.*.side);
+        try testing.expectEqual(2, first.*.first_line);
+        try testing.expectEqual(3, first.*.last_line);
+        try testing.expect(!first.*.resolved and !first.*.outdated);
+        const second = c.issuez_threads_at(t, 1);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_SIDE_OLD), second.*.side);
+        try testing.expectEqual(2, second.*.last_line);
+        try testing.expect(c.issuez_threads_at(t, 2) == null);
+        const root = c.issuez_thread_comment_at(first, 0).*;
+        try expect.str("Too loud", root.text);
+        try expect.str("a.txt", root.anchor.*.path);
+        break :blk root.id;
+    };
+    var answer = std.mem.zeroes(c.issuez_review_comment);
+    answer.text = str("By much");
+    answer.reply_to = root;
+    _ = try x.review(id, c.ISSUEZ_VERDICT_COMMENT, &.{answer}, &.{});
+
+    // Two lines above it and another line changed: it moves.
+    _ = try x.commit("Number", "zero\nhalf\none\nTWO\nthree\n");
+    _ = try fixture.update(h, id, &.{c.issuez_set_revision(std.mem.zeroes(c.issuez_oid))});
+    {
+        const t = try x.threads(id, &.{});
+        defer c.issuez_threads_free(t);
+        const first = c.issuez_threads_at(t, 0);
+        try testing.expectEqual(4, first.*.first_line);
+        try testing.expectEqual(2, first.*.comment_count);
+        try expect.str("By much", c.issuez_thread_comment_at(first, 1).*.text);
+        try testing.expect(c.issuez_thread_comment_at(first, 2) == null);
+        // The summary is a thread of its own, on no file.
+        try testing.expectEqual(3, c.issuez_threads_len(t));
+    }
+    // Where it was; and on another path there is none.
+    {
+        const t = try x.threads(id, &.{c.issuez_set_revision(x.fix)});
+        defer c.issuez_threads_free(t);
+        try testing.expectEqual(2, c.issuez_threads_at(t, 0).*.first_line);
+        const none = try x.threads(id, &.{c.issuez_opt_path(str("b.txt"))});
+        defer c.issuez_threads_free(none);
+        try testing.expectEqual(0, c.issuez_threads_len(none));
+    }
+    // The work tree, not committed: its line is gone.
+    const path = try std.fs.path.join(x.r.arena(), &.{ x.r.path, "a.txt" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "one\nsix\n" });
+    {
+        const t = try x.threads(id, &.{c.issuez_opt_work_tree(true)});
+        defer c.issuez_threads_free(t);
+        const first = c.issuez_threads_at(t, 0);
+        try testing.expect(first.*.outdated and first.*.path.ptr == null);
+        try testing.expectEqual(0, first.*.first_line);
+    }
+
+    // The first revision can still be judged, which doesn't count for this one.
+    _ = try x.review(id, c.ISSUEZ_VERDICT_APPROVE, &.{}, &.{c.issuez_set_revision(x.fix)});
+    const i = try fixture.load(h, id);
+    defer c.issuez_issue_free(i);
+    try testing.expectEqual(2, c.issuez_issue_review_count(i));
+    try testing.expect(!c.issuez_issue_review_at(i, 1).*.counts);
+
+    const bug = try fixture.titled(h, "Too quiet");
+    _ = try fixture.comment(h, bug.idStr(), "Yes");
+    const t = try x.threads(bug.idStr(), &.{});
+    defer c.issuez_threads_free(t);
+    try testing.expectEqual(1, c.issuez_threads_len(t));
+    try testing.expect(!c.issuez_threads_at(t, 0).*.outdated);
+}
+
+test "issuez_patch_review: what it refuses, and then writes nothing" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const made = try x.propose();
+    const id = made.idStr();
+    const invalid: c.issuez_code = c.ISSUEZ_E_INVALID_VALUE;
+    const not_found: c.issuez_code = c.ISSUEZ_E_NOT_FOUND;
+    const comment: c.issuez_verdict = c.ISSUEZ_VERDICT_COMMENT;
+    const fine = onLines("Fine", 1, 1);
+    const ok = [_]c.issuez_review_comment{fine};
+
+    try x.reviewRefused(id, c.ISSUEZ_E_INVALID_ARGUMENT, 9, &ok, &.{});
+    try x.reviewRefused(id, invalid, comment, &.{}, &.{});
+    try x.reviewRefused(id, invalid, comment, &.{ fine, onLines(" ", 1, 1) }, &.{});
+    try x.reviewRefused(id, invalid, comment, &.{ fine, onLines("x", 3, 2) }, &.{});
+    try x.reviewRefused(id, invalid, comment, &.{ fine, onLines("x", 0, 2) }, &.{});
+    try x.reviewRefused(id, invalid, comment, &.{ fine, onLines("x", 2, 99) }, &.{});
+    var odd = fine;
+    odd.path = str("gone.txt");
+    try x.reviewRefused(id, invalid, comment, &.{ fine, odd }, &.{});
+    odd.path = str("../a.txt");
+    try x.reviewRefused(id, invalid, comment, &.{odd}, &.{});
+    odd.path = .{};
+    try x.reviewRefused(id, invalid, comment, &.{odd}, &.{});
+    odd = fine;
+    odd.reply_to = made.tip;
+    try x.reviewRefused(id, invalid, comment, &.{odd}, &.{});
+    odd = fine;
+    odd.reserved[1] = 1;
+    try x.reviewRefused(id, invalid, comment, &.{odd}, &.{});
+    odd = fine;
+    odd.side = 3;
+    try x.reviewRefused(id, invalid, comment, &.{odd}, &.{});
+    odd = fine;
+    odd.revision = x.base;
+    try x.reviewRefused(id, not_found, comment, &.{odd}, &.{});
+    var answer = std.mem.zeroes(c.issuez_review_comment);
+    answer.text = str("To what?");
+    answer.reply_to = x.fix;
+    try x.reviewRefused(id, not_found, comment, &.{ fine, answer }, &.{});
+
+    const approve: c.issuez_verdict = c.ISSUEZ_VERDICT_APPROVE;
+    const other = c.issuez_set_revision(x.base);
+    try x.reviewRefused(id, not_found, approve, &.{}, &.{other});
+    try x.reviewRefused(id, c.ISSUEZ_E_VERSION_MISMATCH, approve, &ok, &.{c.issuez_expect(x.fix)});
+    const title = c.issuez_set_title(str("x"));
+    try x.reviewRefused(id, invalid, approve, &.{}, &.{title});
+    const bug = try fixture.titled(x.r.handle, "Too quiet");
+    try x.reviewRefused(bug.idStr(), invalid, approve, &.{}, &.{});
+}
+
+// covers: issuez_patch_draft_edit, issuez_patch_draft_remove, issuez_opt_drafts
+test "issuez_patch_draft_add: comments kept here until a review submits them" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const h = x.r.handle;
+    const made = try x.propose();
+    const id = made.idStr();
+    var err: ?*c.issuez_error = null;
+    defer c.issuez_error_free(err);
+    var first: c.issuez_oid = undefined;
+    var second: c.issuez_oid = undefined;
+    const loud = onLines("Too loud", 2, 2);
+    const ok: c.issuez_code = c.ISSUEZ_OK;
+    try expect.code(ok, c.issuez_patch_draft_add(h, id, &loud, null, &first, &err), err);
+    const file = onLines("And no title", 0, 0);
+    try expect.code(ok, c.issuez_patch_draft_add(h, id, &file, null, &second, &err), err);
+    const softer = str("Too loud?");
+    try expect.code(ok, c.issuez_patch_draft_edit(h, id, &first, softer, null, &first, &err), err);
+
+    const show = [_]c.issuez_op{c.issuez_opt_drafts(true)};
+    {
+        // Only who asks sees them; the patch has none.
+        const t = try x.threads(id, &.{});
+        defer c.issuez_threads_free(t);
+        try testing.expectEqual(0, c.issuez_threads_len(t));
+        const with = try x.threads(id, &show);
+        defer c.issuez_threads_free(with);
+        try testing.expectEqual(2, c.issuez_threads_len(with));
+        const d = c.issuez_thread_comment_at(c.issuez_threads_at(with, 0), 0).*;
+        try testing.expect(d.draft);
+        try expect.str("Too loud?", d.text);
+        try testing.expect(fixture.oidEql(d.id, first));
+    }
+    const gone = c.issuez_patch_draft_remove(h, id, &x.fix, null, &err);
+    try expect.code(c.ISSUEZ_E_NOT_FOUND, gone, err);
+    c.issuez_error_free(err);
+    err = null;
+    const zero = std.mem.zeroes(c.issuez_oid);
+    const none = c.issuez_patch_draft_remove(h, id, &zero, null, &err);
+    try expect.code(c.ISSUEZ_E_INVALID_ARGUMENT, none, err);
+    c.issuez_error_free(err);
+    err = null;
+    // Another one's ID may have changed with the edit: by what is listed.
+    {
+        const with = try x.threads(id, &show);
+        defer c.issuez_threads_free(with);
+        const d = c.issuez_thread_comment_at(c.issuez_threads_at(with, 1), 0).*;
+        try expect.code(ok, c.issuez_patch_draft_remove(h, id, &d.id, null, &err), err);
+    }
+
+    // A review leaves them alone unless told.
+    _ = try x.review(id, c.ISSUEZ_VERDICT_COMMENT, &.{}, &.{c.issuez_set_comment(str("Hm"))});
+    _ = try x.review(id, c.ISSUEZ_VERDICT_APPROVE, &.{onLines("Here too", 1, 1)}, &show);
+    {
+        const t = try x.threads(id, &show);
+        defer c.issuez_threads_free(t);
+        var on_file: usize = 0;
+        for (0..c.issuez_threads_len(t)) |k| {
+            const one = c.issuez_threads_at(t, k);
+            try testing.expect(!c.issuez_thread_comment_at(one, 0).*.draft);
+            if (one.*.path.len > 0) on_file += 1;
+        }
+        try testing.expectEqual(2, on_file);
+    }
+    try expect.code(ok, c.issuez_patch_draft_add(h, id, &loud, null, null, &err), err);
+    try expect.code(ok, c.issuez_patch_draft_remove(h, id, null, null, &err), err);
+    const t = try x.threads(id, &show);
+    defer c.issuez_threads_free(t);
+    for (0..c.issuez_threads_len(t)) |k|
+        try testing.expect(!c.issuez_thread_comment_at(c.issuez_threads_at(t, k), 0).*.draft);
+}
+
+// covers: issuez_diff_too_long, issuez_diff_file_count, issuez_diff_file_at, issuez_diff_free
+// covers: issuez_diff_file_hunk_at, issuez_diff_hunk_line_at, issuez_opt_context
+// covers: issuez_opt_hunks
+test "issuez_diff_commits: files, hunks and lines" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const h = x.r.handle;
+    _ = try x.r.git(&.{ "mv", "a.txt", "b.txt" });
+    _ = try x.r.git(&.{ "commit", "-q", "-m", "Move" });
+    const moved = try x.at("HEAD");
+    var err: ?*c.issuez_error = null;
+    defer c.issuez_error_free(err);
+    var d: ?*c.issuez_diff = null;
+    const ok: c.issuez_code = c.ISSUEZ_OK;
+    {
+        const ops = [_]c.issuez_op{c.issuez_opt_context(0)};
+        const got = c.issuez_diff_commits(h, &x.base, &x.fix, &ops, ops.len, null, &d, &err);
+        try expect.code(ok, got, err);
+        defer c.issuez_diff_free(d);
+        try testing.expect(!c.issuez_diff_too_long(d));
+        try testing.expectEqual(1, c.issuez_diff_file_count(d));
+        const f = c.issuez_diff_file_at(d, 0);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_FILE_MODIFIED), f.*.status);
+        try expect.str("a.txt", f.*.new_path);
+        try testing.expectEqual(0o100644, f.*.old_mode);
+        try testing.expect(f.*.added == 1 and f.*.deleted == 1 and f.*.hunk_count == 1);
+        const hunk = c.issuez_diff_file_hunk_at(f, 0);
+        try testing.expect(c.issuez_diff_file_hunk_at(f, 1) == null);
+        try testing.expectEqual(2, hunk.*.new_start);
+        try testing.expectEqual(2, hunk.*.line_count);
+        const gone = c.issuez_diff_hunk_line_at(hunk, 0).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_LINE_DELETED), gone.kind);
+        try testing.expect(gone.old_line == 2 and gone.new_line == 0);
+        const new = c.issuez_diff_hunk_line_at(hunk, 1).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_LINE_ADDED), new.kind);
+        try expect.str("TWO", new.text);
+        try testing.expect(c.issuez_diff_hunk_line_at(hunk, 2) == null);
+    }
+    {
+        const ops = [_]c.issuez_op{c.issuez_opt_hunks(false)};
+        const got = c.issuez_diff_commits(h, &x.base, &moved, &ops, ops.len, null, &d, &err);
+        try expect.code(ok, got, err);
+        defer c.issuez_diff_free(d);
+        const f = c.issuez_diff_file_at(d, 0).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_FILE_RENAMED), f.status);
+        try expect.str("a.txt", f.old_path);
+        try expect.str("b.txt", f.new_path);
+        try testing.expect(f.similarity >= 50 and f.hunk_count == 0);
+    }
+    {
+        // All of it, and only one path of it.
+        const ops = [_]c.issuez_op{c.issuez_opt_path(str("c.txt"))};
+        try expect.code(ok, c.issuez_diff_commits(h, null, &moved, null, 0, null, &d, &err), err);
+        const f = c.issuez_diff_file_at(d, 0).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_FILE_ADDED), f.status);
+        try testing.expect(f.old_path.ptr == null and f.old_blob.len == 0);
+        c.issuez_diff_free(d);
+        const got = c.issuez_diff_commits(h, null, &moved, &ops, ops.len, null, &d, &err);
+        try expect.code(ok, got, err);
+        defer c.issuez_diff_free(d);
+        try testing.expectEqual(0, c.issuez_diff_file_count(d));
+    }
+    d = null;
+    var absent = x.fix;
+    absent.bytes[0] ^= 0xff;
+    const lost = c.issuez_diff_commits(h, &absent, &x.fix, null, 0, null, &d, &err);
+    try expect.code(c.ISSUEZ_E_NOT_FOUND, lost, err);
+    c.issuez_error_free(err);
+    err = null;
+    const bad = [_]c.issuez_op{ c.issuez_opt_context(-1), c.issuez_opt_path(.{}) };
+    const got = c.issuez_diff_commits(h, null, &moved, &bad, bad.len, null, &d, &err);
+    try expect.code(c.ISSUEZ_E_INVALID_VALUE, got, err);
+    try testing.expectEqual(2, c.issuez_problems_len(c.issuez_error_problems(err)));
+    try testing.expect(d == null);
+}
+
+// covers: issuez_range_diff_len, issuez_range_diff_at, issuez_range_pair_line_at
+// covers: issuez_range_diff_free
+test "issuez_range_diff_commits: a commit amended, and one more" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const h = x.r.handle;
+    const text = "one\nTWO\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+    const before = try x.commit("Count on", text);
+    _ = try x.r.git(&.{ "checkout", "-q", "-b", "again", "HEAD~1" });
+    const amended = try x.commit("Count on\n\nTo ten.", text);
+    const more = try x.commit("Count back", "ten\nnine\n");
+    var err: ?*c.issuez_error = null;
+    defer c.issuez_error_free(err);
+    var d: ?*c.issuez_range_diff = null;
+    const b = &x.base;
+    const got = c.issuez_range_diff_commits(h, b, &before, b, &more, null, &d, &err);
+    try expect.code(c.ISSUEZ_OK, got, err);
+    defer c.issuez_range_diff_free(d);
+    try testing.expectEqual(3, c.issuez_range_diff_len(d));
+    const same = c.issuez_range_diff_at(d, 0).*;
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_COMMIT_SAME), same.change);
+    try expect.str("Shout", same.subject);
+    try testing.expectEqual(0, same.line_count);
+    const first = c.issuez_range_diff_at(d, 1);
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_COMMIT_CHANGED), first.*.change);
+    try testing.expect(fixture.oidEql(first.*.old_commit, before));
+    try testing.expect(fixture.oidEql(first.*.new_commit, amended));
+    try expect.str("Count on", first.*.subject);
+    try testing.expect(first.*.line_count > 0);
+    try testing.expect(c.issuez_range_pair_line_at(first, 0).len > 0);
+    try testing.expect(c.issuez_range_pair_line_at(first, first.*.line_count).ptr == null);
+    const second = c.issuez_range_diff_at(d, 2).*;
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_COMMIT_ADDED), second.change);
+    try testing.expectEqual(0, second.old_commit.len);
+    const none = c.issuez_range_diff_commits(h, b, null, b, &more, null, &d, &err);
+    try expect.code(c.ISSUEZ_E_INVALID_ARGUMENT, none, err);
 }

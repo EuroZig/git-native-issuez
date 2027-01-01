@@ -399,6 +399,9 @@ pub const Opt = enum(u32) {
     resolve_thread,
     /// update: oid. The write opens the thread again; as RESOLVE_THREAD
     unresolve_thread,
+    /// threads, review: num 0/1 (default 0). The drafts kept in this repository are among the
+    /// threads; a review submits them, before its comments
+    drafts,
 
     /// query: num 0 not done (default), 1 done, -1 any
     q_done = 0x200,
@@ -493,6 +496,17 @@ pub const Opt = enum(u32) {
     /// its issue numbers are Provider-IDs naming it, which only the host writes unless
     /// ALLOW_NUMBERS; NEEDS_NUMBER says which issues have none yet
     host_repository,
+
+    /// threads: ADD str, only those on this file; diff: ADD str, only this file or directory. From
+    /// the top of the tree; OR
+    path = 0x600,
+    /// threads: num 0/1 (default 0). Where they are in the work tree's files as they are, HEAD's
+    /// in a bare repository; not with REVISION
+    work_tree,
+    /// diff: num, unchanged lines around a change (default 3)
+    context,
+    /// diff: num 0/1 (default 1). 0: only the files and how many lines changed
+    hunks,
     _,
 
     pub const c_name = "issuez_opt";
@@ -508,6 +522,9 @@ pub const OpList = enum(u32) {
     query,
     open,
     push_check,
+    patch_threads,
+    patch_review,
+    diff,
     _,
 
     pub const c_name = "issuez_op_list";
@@ -851,6 +868,9 @@ pub const PushVerdicts = Handle("issuez_push_verdicts");
 pub const PurgeResult = Handle("issuez_purge_result");
 pub const RepoConfig = Handle("issuez_repo_config");
 pub const Completion = Handle("issuez_completion");
+pub const Threads = Handle("issuez_threads");
+pub const Diff = Handle("issuez_diff");
+pub const RangeDiff = Handle("issuez_range_diff");
 
 // ─── Records ───────────────────────────────────────────────────────────
 
@@ -1397,6 +1417,160 @@ pub const Op = extern struct {
 
     pub const c_name = "issuez_op";
     pub const type_kind: TypeKind = .input;
+};
+
+pub const ReviewComment = extern struct {
+    /// Markdown
+    text: Str = .{},
+    /// the comment it answers, which has the place then; zero: none
+    reply_to: Oid = .{},
+    /// the file it is on, from the top of the tree; empty: on the whole patch
+    path: Str = .{},
+    /// issuez_side; 0: NEW. OLD: the lines are counted as in the base, for deleted ones
+    side: u32 = 0,
+    /// from 1; 0: on the whole file
+    first_line: u32 = 0,
+    /// 0: the one line
+    last_line: u32 = 0,
+    /// the revision path and lines are of; zero: the one reviewed, or the current one
+    revision: Oid = .{},
+    /// zero
+    reserved: [4]u64 = @splat(0),
+
+    pub const c_name = "issuez_review_comment";
+    pub const type_kind: TypeKind = .input;
+};
+
+pub const Thread = extern struct {
+    /// settled
+    resolved: bool,
+    /// its lines changed or went since: it has no place, its first comment's anchor says where
+    /// it was
+    outdated: bool,
+    /// where it is now; {NULL,0} when outdated, or on no file
+    path: Str,
+    /// issuez_side; 0 without a path
+    side: u32,
+    /// 0: on the whole file
+    first_line: u32,
+    last_line: u32,
+    /// see issuez_thread_comment_at
+    comment_count: usize,
+
+    pub const c_name = "issuez_thread";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const FileStatus = enum(u32) {
+    unknown = 0,
+    added,
+    deleted,
+    modified,
+    renamed,
+    copied,
+    /// a file that became a symlink, say
+    type_changed,
+    _,
+
+    pub const c_name = "issuez_file_status";
+    pub const c_prefix = "ISSUEZ_FILE_";
+};
+
+pub const DiffFile = extern struct {
+    /// issuez_file_status
+    status: u32,
+    /// {NULL,0} when added
+    old_path: Str,
+    /// {NULL,0} when deleted
+    new_path: Str,
+    /// as in a tree: 0100644, 0100755, 0120000 (a symlink), 0160000 (a submodule); 0: none
+    old_mode: u32,
+    new_mode: u32,
+    /// zero when added
+    old_blob: Oid,
+    /// zero when deleted
+    new_blob: Oid,
+    /// RENAMED, COPIED: in percent
+    similarity: u32,
+    /// it has no lines: no hunks, and nothing is counted
+    binary: bool,
+    added: u32,
+    deleted: u32,
+    /// see issuez_diff_file_hunk_at
+    hunk_count: usize,
+
+    pub const c_name = "issuez_diff_file";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const DiffHunk = extern struct {
+    /// from 1; the line before when the hunk has none on that side
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+    /// what git found it to be in: a function's line, often
+    section: Str,
+    /// see issuez_diff_hunk_line_at
+    line_count: usize,
+
+    pub const c_name = "issuez_diff_hunk";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const LineKind = enum(u32) {
+    unknown = 0,
+    context,
+    added,
+    deleted,
+    _,
+
+    pub const c_name = "issuez_line_kind";
+    pub const c_prefix = "ISSUEZ_LINE_";
+};
+
+pub const DiffLine = extern struct {
+    /// issuez_line_kind
+    kind: u32,
+    /// its number in the old file; 0 where it isn't
+    old_line: u32,
+    /// its number in the new file; 0 where it isn't
+    new_line: u32,
+    /// without its LF; bytes as they are, of any encoding
+    text: Str,
+    /// the file ends here without an LF
+    no_newline: bool,
+
+    pub const c_name = "issuez_diff_line";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const CommitChange = enum(u32) {
+    unknown = 0,
+    same,
+    /// see issuez_range_pair_line_at
+    changed,
+    added,
+    deleted,
+    _,
+
+    pub const c_name = "issuez_commit_change";
+    pub const c_prefix = "ISSUEZ_COMMIT_";
+};
+
+pub const RangePair = extern struct {
+    /// issuez_commit_change
+    change: u32,
+    /// zero when added
+    old_commit: Oid,
+    /// zero when deleted
+    new_commit: Oid,
+    subject: Str,
+    /// CHANGED: lines of the diff of the two commits' patches
+    line_count: usize,
+
+    pub const c_name = "issuez_range_pair";
+    pub const type_kind: TypeKind = .record;
 };
 
 pub const RefUpdate = extern struct {
@@ -2171,6 +2345,107 @@ pub const items = [_]Item{
         "The UUID of an issue that merging it closes.",
     ),
 
+    .{ .section = .{
+        "Patches: threads and diffs",
+        "What a patch changes is the diff from its revision's base to its commit. Line numbers " ++
+            "and paths are as issuez_review_comment takes them.",
+    } },
+    .{ .handles = &.{ Threads, Diff, RangeDiff } },
+    f(
+        "issuez_patch_threads",
+        fn (?*Repo, Str, OpsPtr, usize, Can, ?*?*Threads, Err) callconv(.c) Code,
+        &.{ "repo", "id", "ops", "n", "cancel", "out", "err" },
+        "The comments of a patch as threads, and where the lines each is on are in the current " ++
+            "revision, or with REVISION SET oid in another one or any commit. They follow " ++
+            "their lines through changes and renames. Of an issue: its threads, on no file. " ++
+            "ops: FIELD_REVISION, OPT_WORK_TREE, OPT_DRAFTS, OPT_PATH (may be NULL, 0).",
+    ),
+    f("issuez_threads_len", fn (?*const Threads) callconv(.c) usize, &.{"t"}, ""),
+    .{ .type = Thread },
+    f(
+        "issuez_threads_at",
+        fn (?*const Threads, usize) callconv(.c) ?*const Thread,
+        &.{ "t", "i" },
+        "",
+    ),
+    f(
+        "issuez_thread_comment_at",
+        fn (?*const Thread, usize) callconv(.c) ?*const Comment,
+        &.{ "t", "k" },
+        "The first starts the thread, the rest answer it, oldest first.",
+    ),
+    f("issuez_threads_free", fn (?*Threads) callconv(.c) void, &.{"t"}, ""),
+    f(
+        "issuez_diff_commits",
+        fn (?*Repo, ?*const Oid, ?*const Oid, OpsPtr, usize, Can, ?*?*Diff, Err) callconv(.c) Code,
+        &.{ "repo", "old_or_null", "new_commit", "ops", "n", "cancel", "out", "err" },
+        "What two commits differ in, renames found; old NULL: everything is added. ops: " ++
+            "OPT_PATH, OPT_CONTEXT, OPT_HUNKS (may be NULL, 0). NOT_FOUND: a commit isn't here.",
+    ),
+    f(
+        "issuez_diff_too_long",
+        fn (?*const Diff) callconv(.c) bool,
+        &.{"d"},
+        "The hunks are too many to hand out: there are none. Ask for single files.",
+    ),
+    f("issuez_diff_file_count", fn (?*const Diff) callconv(.c) usize, &.{"d"}, ""),
+    .{ .type = FileStatus },
+    .{ .type = DiffFile },
+    f(
+        "issuez_diff_file_at",
+        fn (?*const Diff, usize) callconv(.c) ?*const DiffFile,
+        &.{ "d", "i" },
+        "By path, as git orders them.",
+    ),
+    .{ .type = DiffHunk },
+    f(
+        "issuez_diff_file_hunk_at",
+        fn (?*const DiffFile, usize) callconv(.c) ?*const DiffHunk,
+        &.{ "f", "k" },
+        "",
+    ),
+    .{ .type = LineKind },
+    .{ .type = DiffLine },
+    f(
+        "issuez_diff_hunk_line_at",
+        fn (?*const DiffHunk, usize) callconv(.c) ?*const DiffLine,
+        &.{ "h", "k" },
+        "",
+    ),
+    f("issuez_diff_free", fn (?*Diff) callconv(.c) void, &.{"d"}, ""),
+    f(
+        "issuez_range_diff_commits",
+        fn (
+            ?*Repo,
+            ?*const Oid,
+            ?*const Oid,
+            ?*const Oid,
+            ?*const Oid,
+            Can,
+            ?*?*RangeDiff,
+            Err,
+        ) callconv(.c) Code,
+        &.{ "repo", "old_base", "old_commit", "new_base", "new_commit", "cancel", "out", "err" },
+        "How the commits of one revision became those of another (git range-diff), in the " ++
+            "order of the new one.",
+    ),
+    f("issuez_range_diff_len", fn (?*const RangeDiff) callconv(.c) usize, &.{"d"}, ""),
+    .{ .type = CommitChange },
+    .{ .type = RangePair },
+    f(
+        "issuez_range_diff_at",
+        fn (?*const RangeDiff, usize) callconv(.c) ?*const RangePair,
+        &.{ "d", "i" },
+        "",
+    ),
+    f(
+        "issuez_range_pair_line_at",
+        fn (?*const RangePair, usize) callconv(.c) Str,
+        &.{ "p", "k" },
+        "+, - or a space for what changed between the two patches, then the patch's own line.",
+    ),
+    f("issuez_range_diff_free", fn (?*RangeDiff) callconv(.c) void, &.{"d"}, ""),
+
     .{ .section = .{ "Issues: query", "" } },
     .{ .type = Sort },
     f(
@@ -2284,6 +2559,67 @@ pub const items = [_]Item{
         &.{ "w", "cancel", "out", "err" },
         "The milestone at the receipt's exact new tip, owned by the caller.",
     ),
+    .{ .section = .{
+        "Patches: review",
+        "A patch is made and changed like any issue: issuez_issue_create with BASE proposes a " ++
+            "branch, issuez_issue_update with REVISION records its new commits. A review is " ++
+            "a verdict on one revision, with a summary and comments on its lines.",
+    } },
+    .{ .type = ReviewComment },
+    .{ .raw =
+    \\#ifdef __cplusplus
+    \\#define ISSUEZ_REVIEW_COMMENT_INIT {}
+    \\#else
+    \\#define ISSUEZ_REVIEW_COMMENT_INIT { 0 }
+    \\#endif
+    },
+    f(
+        "issuez_patch_review",
+        fn (
+            ?*Repo,
+            Str,
+            Verdict,
+            ?[*]const ReviewComment,
+            usize,
+            OpsPtr,
+            usize,
+            ?*const Actor,
+            Can,
+            ?*?*Write,
+            Err,
+        ) callconv(.c) Code,
+        &.{
+            "repo",   "id",  "verdict", "comments", "n_comments", "ops", "n_ops", "actor",
+            "cancel", "out", "err",
+        },
+        "The comments and the verdict, all at once or not at all, each a commit. ops: " ++
+            "FIELD_COMMENT (the summary), FIELD_REVISION (the one judged, default the " ++
+            "current), OPT_EXPECT, OPT_DRAFTS. VERDICT_COMMENT without a summary writes only " ++
+            "the comments: how to comment on lines at once. The receipt's commit is the " ++
+            "last one, the review's when there is one; issuez_issue_load_since its old tip " ++
+            "has the others. An approval by the patch's author doesn't count.",
+    ),
+    f(
+        "issuez_patch_draft_add",
+        fn (?*Repo, Str, ?*const ReviewComment, Can, ?*Oid, Err) callconv(.c) Code,
+        &.{ "repo", "id", "comment", "cancel", "out", "err" },
+        "Keeps a comment in this repository, for one person's clone: no sync sends it until " ++
+            "a review with OPT_DRAFTS submits it. issuez_patch_threads shows it with " ++
+            "OPT_DRAFTS. out: its ID. A host with many users keeps their drafts itself.",
+    ),
+    f(
+        "issuez_patch_draft_edit",
+        fn (?*Repo, Str, ?*const Oid, Str, Can, ?*Oid, Err) callconv(.c) Code,
+        &.{ "repo", "id", "draft", "text", "cancel", "out", "err" },
+        "Another text, in the same place. out: its ID now, another one.",
+    ),
+    f(
+        "issuez_patch_draft_remove",
+        fn (?*Repo, Str, ?*const Oid, Can, Err) callconv(.c) Code,
+        &.{ "repo", "id", "draft_or_null", "cancel", "err" },
+        "NULL: all of them.",
+    ),
+
     .{ .section = .{ "Milestones", "" } },
     .{ .handles = &.{MilestoneList} },
     .{ .type = MilestoneStatus },
@@ -2857,6 +3193,11 @@ pub const helpers = [_]Helper{
     h(.set, "resolve_thread", .oid, .{ .name = "issuez_resolve_thread" }),
     h(.set, "unresolve_thread", .oid, .{ .name = "issuez_unresolve_thread" }),
     h(.set, "patch_remote", .str, .{}),
+    h(.set, "drafts", .num, .{ .num_type = "bool", .param = "drafts" }),
+    h(.add, "path", .str, .{}),
+    h(.set, "work_tree", .num, .{ .num_type = "bool", .param = "work_tree" }),
+    h(.set, "context", .num, .{ .param = "lines" }),
+    h(.set, "hunks", .num, .{ .num_type = "bool", .param = "hunks" }),
     h(.set, "q_deleted", .num, .{ .param = "deleted" }),
     h(.add, "q_workflow_state", .str, .{}),
     h(.set, "q_no_labels", .none, .{}),

@@ -52,6 +52,9 @@ const milestone: c.issuez_op_list = c.ISSUEZ_LIST_MILESTONE_UPDATE;
 const query: c.issuez_op_list = c.ISSUEZ_LIST_QUERY;
 const open: c.issuez_op_list = c.ISSUEZ_LIST_OPEN;
 const push: c.issuez_op_list = c.ISSUEZ_LIST_PUSH_CHECK;
+const review: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_REVIEW;
+const threads: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_THREADS;
+const diff: c.issuez_op_list = c.ISSUEZ_LIST_DIFF;
 
 const uuid = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
 const ada = "ada@example.invalid";
@@ -344,6 +347,11 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
             .oid = true,
         }),
         strRow("opt_patch_remote", "origin", set, "OPT_PATCH_REMOTE", open),
+        row("opt_drafts", .{true}, set, "OPT_DRAFTS", review, .{ .num = 1 }),
+        strRow("opt_path", "src/a.zig", add, "OPT_PATH", threads),
+        row("opt_work_tree", .{true}, set, "OPT_WORK_TREE", threads, .{ .num = 1 }),
+        row("opt_context", .{5}, set, "OPT_CONTEXT", diff, .{ .num = 5 }),
+        row("opt_hunks", .{false}, set, "OPT_HUNKS", diff, .{ .num = 0 }),
         row("q_deleted", .{1}, set, "OPT_Q_DELETED", query, .{ .num = 1 }),
         strRow("q_workflow_state", "ready", add, "OPT_Q_WORKFLOW_STATE", query),
         row("q_no_labels", .{}, set, "OPT_Q_NO_LABELS", query, .{}),

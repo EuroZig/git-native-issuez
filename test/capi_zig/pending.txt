@@ -1,4 +1,2 @@
 # C API functions and helpers without a Zig test yet.
 # Take a name off when its test lands; the list must end empty.
-issuez_issue_review_count
-issuez_issue_review_at

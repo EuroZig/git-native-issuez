@@ -18,7 +18,13 @@ versions may change the library API; the on-disk format only ever grows (see
   issue, `issuez_reply_to` answers a comment, `issuez_resolve_thread` and
   `_unresolve_thread` settle a thread. Queries leave patches out unless
   asked with `issuez_q_patches`; `issuez_opt_patch_remote` names the remote
-  their branches are on. In the library: `Patches.headTip`, and
+  their branches are on. `issuez_patch_threads` has the comments as
+  threads, where their lines are now, `issuez_diff_commits` a diff as
+  files, hunks and lines, `issuez_range_diff_commits` what became of each
+  commit between two revisions. `issuez_patch_review` writes a verdict with
+  comments on lines, all or none; `issuez_patch_draft_add`, `_edit` and
+  `_remove` keep comments in a clone until then. In the library:
+  `Patches.headTip`, `Drafts.submit` takes comments that are no drafts, and
   `view.Field` has a patch's fields.
 - `git issue mcp` has patches (#74): `list_patches`, `show_patch` and
   `patch_diff`, which numbers the lines as `comment_patch` takes them, for

@@ -12,6 +12,7 @@ const rt = @import("rt.zig");
 const repo_mod = @import("repo.zig");
 const read = @import("read.zig");
 const more = @import("more.zig");
+const patch = @import("patch.zig");
 const issuez = @import("issuez");
 const MilestoneEdit = issuez.engine.MilestoneEdit;
 
@@ -44,6 +45,11 @@ const add_remove: []const Verb = &.{ .add, .remove };
 fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
     const update = list == .issue_update;
     const milestone = list == .milestone_create or list == .milestone_update;
+    if (list == .patch_review) return switch (target) {
+        @backingInt(Field.comment), @backingInt(Field.revision) => set_only,
+        @backingInt(Opt.expect), @backingInt(Opt.drafts) => set_only,
+        else => null,
+    };
     if (target >= 0x100) return switch (@as(Opt, @fromBackingInt(@intCast(target)))) {
         // A new commit has no tip to expect, and its subject is the title.
         .expect, .subject => if (list == .issue_create or list == .milestone_create)
@@ -246,7 +252,12 @@ pub fn issuez_ops_validate(
     var problems: Problems = .empty;
     const slice = rt.sliceOf(api.Op, ops, n);
     switch (list) {
-        .issue_create, .issue_update, .milestone_create, .milestone_update => validate(
+        .issue_create,
+        .issue_update,
+        .milestone_create,
+        .milestone_update,
+        .patch_review,
+        => validate(
             a,
             list,
             slice,
@@ -254,6 +265,8 @@ pub fn issuez_ops_validate(
         ) catch return rt.oom(err),
         .query => _ = read.parseQuery(a, slice, &problems) catch return rt.oom(err),
         .open => repo_mod.validateOpen(a, slice, &problems) catch return rt.oom(err),
+        .patch_threads => _ = patch.parseThreads(a, slice, &problems) catch return rt.oom(err),
+        .diff => _ = patch.parseDiff(a, slice, &problems) catch return rt.oom(err),
         .push_check => _ = more.parsePushOps(a, slice, &problems) catch return rt.oom(err),
         else => return rt.badArgument(err, "not an issuez_op_list"),
     }
@@ -336,6 +349,8 @@ const Plan = struct {
     reaction_target: ?Oid = null,
     /// ISSUEZ_OPT_RANK_BEFORE / RANK_AFTER: placed beside this issue.
     beside: ?struct { id: []const u8, after: bool } = null,
+    /// ISSUEZ_OPT_DRAFTS, of a review.
+    drafts: bool = false,
     /// The op each field came from, -1 for none.
     op_of: [32]i64 = @splat(-1),
 
@@ -408,6 +423,7 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                         else => .unresolve,
                     } };
                 },
+                .drafts => p.drafts = op.num != 0,
                 .reply_to => p.edit.about.reply_to = rt.oidFrom(op.oid),
                 .reaction_target => p.reaction_target = rt.oidFrom(op.oid),
                 .rank_before, .rank_after => {
@@ -732,7 +748,7 @@ fn copyPerson(a: Allocator, p: ?*const api.Person) Allocator.Error!?*const api.P
 
 /// A write's receipt, allocated before its commit: one whose commit
 /// landed returns OK, whatever memory is left then.
-fn reserveWrite(c: *Call) Allocator.Error!*WriteObj {
+pub fn reserveWrite(c: *Call) Allocator.Error!*WriteObj {
     const arena = try rt.newArena();
     errdefer rt.freeArena(arena);
     const w = try arena.allocator().create(WriteObj);
@@ -742,7 +758,7 @@ fn reserveWrite(c: *Call) Allocator.Error!*WriteObj {
 
 /// Fills a reserved receipt, which can't fail: the entry's changes and
 /// author are left out when there is no memory for them.
-fn makeWrite(
+pub fn makeWrite(
     c: *Call,
     w: *WriteObj,
     kind: api.Kind,
@@ -860,7 +876,7 @@ pub fn issuez_write_load_milestone(
 
 /// The actor's signature; its `user_id`, a UUID, goes on the call's
 /// commits as `X-Author-Id`. Null with an error set when it can't be one.
-fn signatureOf(
+pub fn signatureOf(
     c: *Call,
     actor: ?*const api.Actor,
     out: *?Signature,
@@ -908,18 +924,18 @@ fn checked(
 }
 
 /// What every write starts from: its plan, who writes it, and its receipt.
-const Begun = struct {
+pub const Begun = struct {
     plan: Plan,
     author: ?Signature,
     who: Signature,
     /// Freed with the call unless the write hands it out.
     receipt: ?*WriteObj,
 
-    fn discard(b: *Begun) void {
+    pub fn discard(b: *Begun) void {
         if (b.receipt) |w| rt.freeArena(w.arena);
     }
 
-    fn give(b: *Begun, out: *?*api.Write, w: *WriteObj) Code {
+    pub fn give(b: *Begun, out: *?*api.Write, w: *WriteObj) Code {
         assert(b.receipt == w);
         b.receipt = null;
         out.* = @ptrCast(w);
@@ -928,7 +944,7 @@ const Begun = struct {
 };
 
 /// The start of a write: `out` is set, or the failure's code comes back.
-fn beginWrite(
+pub fn beginWrite(
     c: *Call,
     out: *Begun,
     list: api.OpList,
@@ -982,6 +998,7 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
         error.PatchClosed,
         => .revision,
         error.ClosesPatch => .closes,
+        error.NoSuchFile, error.NoSuchLines => .comment,
         error.UnknownWorkflowState, error.InvalidWorkflowStates => .workflow_state,
         error.MilestoneCompleted,
         error.MilestoneRetired,
@@ -1015,7 +1032,7 @@ fn fieldOf(e: anyerror, p: *const Plan) Field {
     };
 }
 
-fn writeFailed(c: *Call, err: ?*?*api.Error, e: anyerror, p: *const Plan, id: []const u8) Code {
+pub fn writeFailed(c: *Call, err: ?*?*api.Error, e: anyerror, p: *const Plan, id: []const u8) Code {
     const code = rt.codeOf(e);
     switch (code) {
         .e_invalid_value, .e_guard, .e_limit => {
