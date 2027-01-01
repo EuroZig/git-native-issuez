@@ -54,6 +54,19 @@ in a flake, pin a release as an input
 (`github:EuroZig/nix-git-native-issuez/v0.10.2`) and take its
 `packages.<system>.default`, or its overlay for `pkgs.git-native-issuez`.
 
+# [Arch Linux]($heading.id('arch-linux'))
+
+```console
+$ git clone https://aur.archlinux.org/git-native-issuez-bin.git
+$ cd git-native-issuez-bin && makepkg -si
+```
+
+The AUR package
+[git-native-issuez-bin](https://aur.archlinux.org/packages/git-native-issuez-bin)
+installs the release archives, full flavor, for x86_64 and aarch64, with the
+entry points, the man pages and the bash, zsh and fish completions. Each
+release updates it. Any AUR helper works too: `paru -S git-native-issuez-bin`.
+
 # [mise]($heading.id('mise'))
 
 [mise](https://mise.jdx.dev) installs and verifies releases with its

@@ -134,7 +134,7 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    `NIX_DEPLOY_KEY`; it checks both flavors and tags the flake `vX.Y.Z`)
    and `EuroZig/git-native-issuez-go`, the Go module with the archives
    (`tools/go-module.sh`, deploy key in the secret `GO_MODULE_DEPLOY_KEY`).
-   The `aur` job updates the AUR package once it is switched on (below).
+   The `aur` job updates the AUR package, `git-native-issuez-bin` (below).
    It also copies the minimal builds and `SHA256SUMS` to the releases of
    codeberg.org/EuroZig/issuez-sync (`git-native-issuez-vX.Y.Z`, binaries
    only), where issuez-sync installs from when GitHub is down
@@ -169,33 +169,22 @@ names the tests that cover it. Update [CHANGELOG.md](CHANGELOG.md) under
    its tag (`EuroZig/issuez-sync@vX.Y.Z`) by hand, in the workflow and
    both copies.
 
-The AUR package, `git-native-issuez-bin` (the full flavor, for Arch
-Linux), isn't published yet: that takes an AUR account. Until then the
-`aur` job is skipped. To switch it on:
+The `aur` job pushes with the AUR account's key, in the secret
+`AUR_SSH_KEY`. It opens every package of that account, so only the
+`release` environment has it, which only `v*` tags reach. The job runs
+while the repository variable `AUR_PUBLISH` is `true`; without it, it is
+skipped. To push a release's package by hand, with that key
+(`tools/aur-package.sh` needs docker):
 
-1. Make a key for it alone, without a passphrase
-   (`ssh-keygen -t ed25519 -N '' -f aur-key`), and add `aur-key.pub` to the
-   AUR account. It opens every package of that account, so the secret goes
-   into the `release` environment, which only `v*` tags reach:
-   `gh secret set AUR_SSH_KEY --env release < aur-key`.
-2. `gh variable set AUR_PUBLISH --body true`. The next release creates the
-   package.
-3. To publish a release that is out already, push it by hand, with that key
-   (`tools/aur-package.sh` needs docker):
-
-   ```sh
-   export GIT_SSH_COMMAND='ssh -i /path/to/aur-key -o IdentitiesOnly=yes'
-   git clone ssh://aur@aur.archlinux.org/git-native-issuez-bin.git /tmp/aur
-   gh release download vX.Y.Z -p SHA256SUMS -D /tmp
-   sh tools/aur-package.sh X.Y.Z /tmp/SHA256SUMS /tmp/aur
-   git -C /tmp/aur add PKGBUILD .SRCINFO
-   git -C /tmp/aur commit -m "git-native-issuez X.Y.Z"
-   git -C /tmp/aur push origin HEAD:refs/heads/master
-   ```
-
-4. Once the package is there, add it to the install instructions in
-   `README.md` and `site/content/docs/installation.smd`, and take this list
-   out.
+```sh
+export GIT_SSH_COMMAND='ssh -i /path/to/aur-key -o IdentitiesOnly=yes'
+git clone ssh://aur@aur.archlinux.org/git-native-issuez-bin.git /tmp/aur
+gh release download vX.Y.Z -p SHA256SUMS -D /tmp
+sh tools/aur-package.sh X.Y.Z /tmp/SHA256SUMS /tmp/aur
+git -C /tmp/aur add PKGBUILD .SRCINFO
+git -C /tmp/aur commit -m "git-native-issuez X.Y.Z"
+git -C /tmp/aur push origin HEAD:refs/heads/master
+```
 
 `zig build release` cross-compiles both flavors for every platform and
 writes the archives and their `SHA256SUMS` to `zig-out/release/`; run it

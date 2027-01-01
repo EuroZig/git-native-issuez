@@ -55,6 +55,7 @@ It reads and writes the format of
   - [install.sh](#installsh)
   - [Homebrew](#homebrew)
   - [Nix](#nix)
+  - [Arch Linux](#arch-linux)
   - [mise](#mise)
   - [From source](#from-source)
 - [Development](#development)
@@ -73,6 +74,9 @@ brew install git-native-issuez
 
 # Nix (Linux, Apple silicon)
 nix profile install github:EuroZig/nix-git-native-issuez
+
+# Arch Linux (AUR)
+paru -S git-native-issuez-bin
 ```
 
 Windows archives, the CLI-only flavor, the installer's options, [mise](#mise)
@@ -537,6 +541,19 @@ nix profile install github:EuroZig/nix-git-native-issuez#minimal   # the CLI onl
 In a flake, pin a release as an input
 (`github:EuroZig/nix-git-native-issuez/v0.10.2`) and take its
 `packages.<system>.default`, or its overlay for `pkgs.git-native-issuez`.
+
+### Arch Linux
+
+The AUR package
+[git-native-issuez-bin](https://aur.archlinux.org/packages/git-native-issuez-bin)
+installs the release archives, full flavor, for x86_64 and aarch64, with the
+entry points, the man pages and the bash, zsh and fish completions. Each
+release updates it. Any AUR helper works, and so does `makepkg`:
+
+```sh
+git clone https://aur.archlinux.org/git-native-issuez-bin.git
+cd git-native-issuez-bin && makepkg -si
+```
 
 ### mise
 
