@@ -661,3 +661,45 @@ test "the branch checked out becomes a patch, once" {
     try testing.expect(h.shows("your branch is this patch already"));
     try testing.expectEqual(1, h.snap().issues.len);
 }
+
+const FakeOpener = struct {
+    path_buf: [100]u8 = undefined,
+    path: []const u8 = "",
+    line: u32 = 0,
+
+    fn open(context: *anyopaque, path: []const u8, line: u32) anyerror!void {
+        const f: *FakeOpener = @ptrCast(@alignCast(context));
+        @memcpy(f.path_buf[0..path.len], path);
+        f.path = f.path_buf[0..path.len];
+        f.line = line;
+    }
+};
+
+test "the diff: o opens the file where the line is in the work tree" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    h.app.state.openDiff(id, null);
+    try h.draw();
+    try h.press('G', .{});
+    try h.press('o', .{});
+    try testing.expect(h.shows("no editor integration here"));
+    var fake: FakeOpener = .{};
+    h.app.code_opener = .{ .context = &fake, .open = FakeOpener.open };
+    try h.press('o', .{});
+    try testing.expect(h.shows("isn't in your work tree"));
+    try testing.expectEqual(0, fake.line);
+
+    // Two lines further down there.
+    const repo = h.app.store.backend;
+    const here = "zero\nhalf\none\ntwo\nTHREE\nfour\nfive\nsix\n";
+    try testing.expect(try repo.writeRepoFile(project.a, "src/list.zig", here));
+    try h.press('o', .{});
+    try testing.expectEqualStrings("src/list.zig", fake.path);
+    try testing.expectEqual(8, fake.line);
+    // Gone since: about where it was.
+    try testing.expect(try repo.writeRepoFile(project.a, "src/list.zig", "one\n"));
+    try h.press('o', .{});
+    try testing.expectEqual(1, fake.line);
+}

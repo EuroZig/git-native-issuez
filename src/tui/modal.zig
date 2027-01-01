@@ -2866,6 +2866,7 @@ const help_lines = [_]HelpLine{
     helpBinding("r  x", "answer the thread / settle it, or open it again"),
     helpBinding("e  d", "edit / drop a comment not submitted"),
     helpBinding("R", "review: submit them with your verdict"),
+    helpBinding("o", "open the file at the line, in flow"),
     helpBinding("s", "another revision, or what changed since one"),
     helpBinding("← →", "scroll long lines"),
     helpBinding("esc", "back"),

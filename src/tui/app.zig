@@ -57,6 +57,8 @@ pub fn App(comptime B: type) type {
         /// Edits descriptions and comments in the user's editor, in the
         /// background; null edits them in the dialog, as in the tests.
         editor_runner: ?EditorRunner = null,
+        /// Opens a file of the work tree in the user's editor.
+        code_opener: ?CodeOpener = null,
         /// Checks a token with its forge and saves it, in the background;
         /// posts back to `signedIn`. Null: no signing in here.
         sign_in_runner: ?SignInRunner = null,
@@ -128,6 +130,12 @@ pub fn App(comptime B: type) type {
             cancel: *const fn (context: *anyopaque) void,
         };
 
+        pub const CodeOpener = struct {
+            context: *anyopaque,
+            /// `path` from the top of the work tree. Returns at once.
+            open: *const fn (context: *anyopaque, path: []const u8, line: u32) anyerror!void,
+        };
+
         pub const Runner = struct {
             context: *anyopaque,
             /// error.SyncRunning when one is running already.
@@ -180,6 +188,7 @@ pub fn App(comptime B: type) type {
             self.import_runner = null;
             self.mirror_runner = null;
             self.editor_runner = null;
+            self.code_opener = null;
             self.sign_in_runner = null;
             self.sign_in = .{};
             self.asked_as_you = false;
@@ -416,6 +425,25 @@ pub fn App(comptime B: type) type {
                     s.patch_info.id = .{};
                     s.diff.refresh(oid);
                     s.info("kept here: R submits it with your review", .{});
+                },
+                .open_code => |at| {
+                    const r = self.code_opener orelse {
+                        s.fail("no editor integration here: in a Flow Control terminal, " ++
+                            "files open in flow", .{});
+                        return true;
+                    };
+                    const found = st.inWorkTree(at) catch |e| return self.failed(e);
+                    const file = found orelse {
+                        s.fail("{s} isn't in your work tree: esc, then B checks the patch out", .{
+                            at.path,
+                        });
+                        return true;
+                    };
+                    r.open(r.context, file.path, file.line) catch |e| {
+                        s.fail("your editor can't open it: {t}", .{e});
+                        return true;
+                    };
+                    s.info("opened {s}:{d}", .{ file.path, file.line });
                 },
                 .drop_draft => |x| {
                     st.dropDraft(x.id.slice(), x.draft) catch |e| return self.failed(e);

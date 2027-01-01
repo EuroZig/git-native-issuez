@@ -709,6 +709,29 @@ pub fn Store(comptime B: type) type {
             out.merge = try pm.preview(a, id, rules);
         }
 
+        /// Where `at` of a patch's revision is in the work tree now, in the
+        /// scratch arena; null when that file isn't there.
+        pub fn inWorkTree(
+            self: *Self,
+            at: diff_view.Where,
+        ) !?struct { path: []const u8, line: u32 } {
+            const a = self.begin();
+            var code: issuez.code.Code(B) = .init(a, self.backend);
+            const anchor = try code.anchor(at.revision, at.base, .{
+                .path = at.path,
+                .side = at.side,
+                .lines = at.lines,
+            });
+            switch (try code.place(anchor, at.base, .work_tree)) {
+                .at => |x| return .{ .path = x.path, .line = if (x.lines) |l| l.first else 1 },
+                .outdated => {},
+            }
+            // Changed since: about there.
+            const all = (try code.lines(null, at.path)) orelse return null;
+            const was = if (at.lines) |l| l.first else 1;
+            return .{ .path = at.path, .line = @min(was, @max(all.len, 1)) };
+        }
+
         /// The tip of the drafts of the patch `id`, its full ID.
         pub fn draftsRef(self: *Self, id: []const u8) !?Oid {
             var buf: [512]u8 = undefined;

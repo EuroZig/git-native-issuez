@@ -1172,6 +1172,8 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         return command(s, .comment);
     } else if (k.matches('R', .{})) {
         return command(s, .review);
+    } else if (k.matches('o', .{})) {
+        return openCode(s);
     } else if (k.matches('r', .{})) {
         return answer(s);
     } else if (k.matches('x', .{})) {
@@ -1296,6 +1298,26 @@ fn addComment(s: *AppState) AppState.Action {
         return s.noted("a comment is on lines or a file: none here", .{});
     const issue = &s.snap.issues[s.snap.find(d.id.slice()) orelse return .none];
     return modal.draftComment(s, issue, where);
+}
+
+/// What the cursor is on, in the user's editor: the lines, a comment's or
+/// the file.
+fn openCode(s: *AppState) AppState.Action {
+    const d = &s.diff;
+    if (whereNow(d)) |at| return .{ .open_code = at };
+    const c = commentHere(d) orelse return s.noted("o opens a file: none here", .{});
+    const issue = &d.data.?.issue;
+    const a = issue.comments[c.thread.root].anchor orelse
+        return s.noted("this thread is on no file", .{});
+    const own = issue.patch.?.revision(a.revision) orelse
+        return s.noted("its revision isn't the patch's", .{});
+    return .{ .open_code = .{
+        .revision = a.revision,
+        .base = own.base,
+        .path = a.path,
+        .side = a.side,
+        .lines = a.lines,
+    } };
 }
 
 fn answer(s: *AppState) AppState.Action {

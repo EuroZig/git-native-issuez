@@ -209,6 +209,8 @@ const Event = union(enum) {
     signed_in,
     /// The user's editor is done: `EditorWorker.finish`, with the edit.
     editor_done: u32,
+    /// flow couldn't open a file.
+    open_failed: anyerror,
     /// An issue's missing image bytes were fetched, or couldn't be.
     images_fetched,
 };
@@ -1187,6 +1189,48 @@ test "a mirror run says the JSON's problem and what a token would do" {
     try std.testing.expectEqualStrings("just this", MirrorWorker.firstError("just this\nand"));
 }
 
+/// Opens files of the work tree in the flow whose terminal this runs in:
+/// `flow FILE:LINE`, which exits once the buffer is closed. Any number at
+/// once; quitting ends the waiting, not the editing.
+const FileOpener = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    loop: *vaxis.Loop(Event),
+    /// The top of the work tree.
+    dir: []const u8,
+    group: std.Io.Group = .init,
+
+    fn open(context: *anyopaque, path: []const u8, line: u32) anyerror!void {
+        const w: *FileOpener = @ptrCast(@alignCast(context));
+        const target = try std.fmt.allocPrint(w.gpa, "{s}{c}{s}:{d}", .{
+            w.dir, std.fs.path.sep, path, line,
+        });
+        errdefer w.gpa.free(target);
+        try w.group.concurrent(w.io, work, .{ w, target });
+    }
+
+    fn work(w: *FileOpener, target: []const u8) std.Io.Cancelable!void {
+        defer w.gpa.free(target);
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        _ = std.process.run(arena_state.allocator(), w.io, .{
+            .argv = &.{ "flow", target },
+            .environ_map = w.environ_map,
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => |x| w.loop.postEvent(.{ .open_failed = x }) catch |p|
+                if (p == error.Canceled) return error.Canceled,
+        };
+    }
+
+    fn stop(w: *FileOpener) void {
+        w.group.cancel(w.io);
+    }
+};
+
 /// The editor integration, for now with flow: edits a description or
 /// comment in the flow whose terminal this runs in (`FLOW_TERMINAL`), as
 /// `e` and `c` open them and ctrl+o asks. `flow FILE` opens the file
@@ -1650,6 +1694,20 @@ fn run(
         app.editor_runner = null;
         editor_worker.stop();
     }
+    const work_tree = app.store.backend.work_tree;
+    var opener: FileOpener = .{
+        .io = io,
+        .gpa = gpa,
+        .environ_map = environ_map,
+        .loop = &loop,
+        .dir = work_tree orelse "",
+    };
+    if (environ_map.get("FLOW_TERMINAL") != null and work_tree != null)
+        app.code_opener = .{ .context = &opener, .open = FileOpener.open };
+    defer {
+        app.code_opener = null;
+        opener.stop();
+    }
     var ticker: Ticker = .{ .io = io, .loop = &loop };
     ticker.thread = std.Thread.spawn(.{}, Ticker.run, .{&ticker}) catch null;
     defer if (ticker.thread) |t| {
@@ -1762,6 +1820,10 @@ fn run(
             .signed_in => blk: {
                 sign_in_worker.finish();
                 app.signedIn(sign_in_worker.result);
+                break :blk null;
+            },
+            .open_failed => |e| blk: {
+                app.state.fail("flow can't open it: {t}", .{e});
                 break :blk null;
             },
             .editor_done => |edit| blk: {

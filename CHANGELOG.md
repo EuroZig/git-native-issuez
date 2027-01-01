@@ -68,6 +68,7 @@ versions may change the library API; the on-disk format only ever grows (see
   your verdict. In a patch's view `M` merges it in the background, onto
   the remote's base and with the strategy you pick, `U` records the
   branch's new commits, `B` checks it out and `i` asks reviewers.
+  `o` opens the file at its line in flow, in a Flow Control terminal.
   In the tab `n` proposes the branch checked out. `F` has the `[patches]`
   settings.
 - Filters (`/` in the terminal UI, the views of `.gitissuez`, `filter.zig`)

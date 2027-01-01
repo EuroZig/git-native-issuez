@@ -74,6 +74,8 @@ pub const Action = union(enum) {
     draft: struct { id: Id, draft: bool },
     /// A comment on a patch, kept here until the review is submitted.
     draft_comment: struct { to: diff_view.Draft, text: []const u8 },
+    /// The user's editor at these lines, as they are in the work tree.
+    open_code: diff_view.Where,
     drop_draft: struct { id: Id, draft: issuez.engine.Oid },
     review: struct { of: diff_view.Review, text: []const u8 },
     /// The branch checked out, as a new patch: asks for its title first,
