@@ -151,6 +151,9 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ### Fixed
 
+- The terminal UI's sync badge and the buttons beside it were missing at
+  some widths, where `+ View` or `☰` had taken their place, and the badge
+  in windows too narrow for the buttons. It stays now as long as it fits.
 - The mirror: an issue linked to a forge that the mirror hadn't seen there
   yet (sent as you, or imported, since its last run, or after a lost
   state) keeps what was changed there meanwhile. The first run took this

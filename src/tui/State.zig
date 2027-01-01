@@ -1027,7 +1027,8 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         .diff => f.fmt("± #{s}", .{issuez.format.uuid.shortId(s.diff.id.slice())}),
         else => null,
     };
-    const keep = right + 2 + if (back_label) |t| bar.gwidth(t) + 2 else 0;
+    // As much as the right side asks for below, or it would go for a view.
+    const keep = right + 3 + if (back_label) |t| bar.gwidth(t) + 2 else 0;
     const fits = struct {
         fn check(line: *const ui.Line, w: u16, kept: u16) bool {
             return @as(u32, line.x) + w + kept <= line.win.width;
@@ -1076,6 +1077,18 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
             x += try ui.button(f, bar, x, 0, b[0], .{ .command = b[1] }, st);
             x += 1;
         }
+    } else {
+        // The buttons have keys; only the badge says where syncing stands.
+        const alone = bar.gwidth(badge.text) + 3;
+        if (bar.width > alone + l.x) _ = try ui.button(
+            f,
+            bar,
+            bar.width - alone,
+            0,
+            badge.text,
+            .{ .command = .sync_panel },
+            badge.style,
+        );
     }
 }
 

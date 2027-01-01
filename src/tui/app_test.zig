@@ -3908,6 +3908,40 @@ test "menus: a letter jumps by its first character, j and k still move" {
     try testing.expectEqual(at, h.app.state.modal.?.menu.selected);
 }
 
+test "sync: the badge is in the bar at every width, and no view button takes its place" {
+    const h = try Harness.createRemote();
+    defer h.destroy();
+    _ = try h.app.store.create(.{ .title = "Made here" });
+    try h.draw();
+    var big = try vaxis.Screen.init(
+        testing.allocator,
+        .{ .rows = 24, .cols = 200, .x_pixel = 0, .y_pixel = 0 },
+    );
+    defer big.deinit(testing.allocator);
+    for (90..201) |width| {
+        errdefer std.debug.print("{d} columns\n", .{width});
+        const w: ui.Window = .{
+            .x_off = 0,
+            .y_off = 0,
+            .parent_x_off = 0,
+            .parent_y_off = 0,
+            .width = @intCast(width),
+            .height = 24,
+            .screen = &big,
+        };
+        try h.app.draw(w, @divFloor(h.now_ms, 1000));
+        var bar: std.ArrayList(u8) = .empty;
+        defer bar.deinit(testing.allocator);
+        for (0..width) |x| {
+            const cell = big.readCell(@intCast(x), 0) orelse continue;
+            try bar.appendSlice(testing.allocator, cell.char.grapheme);
+        }
+        try testing.expect(std.mem.find(u8, bar.items, "⇅ origin ↑1") != null);
+        if (std.mem.find(u8, bar.items, "+ View") != null)
+            try testing.expect(std.mem.find(u8, bar.items, "+ New") != null);
+    }
+}
+
 test "sync: y brings in what the remote has and pushes ours; the badge counts" {
     const h = try Harness.createRemote();
     defer h.destroy();
