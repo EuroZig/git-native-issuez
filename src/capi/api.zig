@@ -507,6 +507,20 @@ pub const Opt = enum(u32) {
     context,
     /// diff: num 0/1 (default 1). 0: only the files and how many lines changed
     hunks,
+
+    /// merge: num (issuez_merge_strategy, default MERGE)
+    merge_strategy = 0x700,
+    /// merge: str, the message of the merge or the squashed commit. Default: "Merge patch 1a2b3c4:
+    /// title", or the patch's title and description
+    merge_message,
+    /// merge: num, how many approvals it needs. Default: [patches] requiredApprovals of .gitissuez
+    required_approvals,
+    /// merge: num 0/1 (default 0). Despite missing approvals, change requests and open blockers
+    force,
+    /// merge: num 0/1 (default 0). Deletes the branch it comes from too, if that has nothing more
+    delete_head,
+    /// merge: num 0/1 (default 0). Everything but the merge: READY says it would go through now
+    dry_run,
     _,
 
     pub const c_name = "issuez_opt";
@@ -525,6 +539,7 @@ pub const OpList = enum(u32) {
     patch_threads,
     patch_review,
     diff,
+    patch_merge,
     _,
 
     pub const c_name = "issuez_op_list";
@@ -871,6 +886,7 @@ pub const Completion = Handle("issuez_completion");
 pub const Threads = Handle("issuez_threads");
 pub const Diff = Handle("issuez_diff");
 pub const RangeDiff = Handle("issuez_range_diff");
+pub const Merge = Handle("issuez_merge");
 
 // ─── Records ───────────────────────────────────────────────────────────
 
@@ -1461,6 +1477,172 @@ pub const Thread = extern struct {
     pub const type_kind: TypeKind = .record;
 };
 
+pub const MergeStrategy = enum(u32) {
+    unknown = 0,
+    /// a merge commit, always
+    merge,
+    /// one commit with all changes, by the author of the first, the others as Co-authored-by
+    squash,
+    /// each commit again on top of the base, with its author and message
+    rebase,
+    /// the base branch moves to the patch's commit, or it isn't merged
+    ff_only,
+    _,
+
+    pub const c_name = "issuez_merge_strategy";
+    pub const c_prefix = "ISSUEZ_MERGE_STRATEGY_";
+};
+
+pub const MergeOutcome = enum(u32) {
+    unknown = 0,
+    merged,
+    /// preview, DRY_RUN: nothing is in its way
+    ready,
+    /// see the obstacles
+    refused,
+    /// see the conflicts
+    conflicts,
+    /// it has another revision by now, not the one to merge: look at that one first
+    superseded,
+    _,
+
+    pub const c_name = "issuez_merge_outcome";
+    pub const c_prefix = "ISSUEZ_MERGE_";
+};
+
+pub const BranchMove = enum(u32) {
+    /// not asked to
+    unknown = 0,
+    moved,
+    /// it has the commit already
+    current,
+    /// no such branch here
+    absent,
+    /// it has commits the other doesn't
+    diverged,
+    /// changes in the work tree it is checked out in are in the way
+    in_use,
+    _,
+
+    pub const c_name = "issuez_branch_move";
+    pub const c_prefix = "ISSUEZ_BRANCH_MOVE_";
+};
+
+pub const BranchDelete = enum(u32) {
+    /// not asked to
+    unknown = 0,
+    deleted,
+    absent,
+    /// it has other commits now: it stays
+    moved,
+    /// checked out in a work tree: it stays
+    in_use,
+    _,
+
+    pub const c_name = "issuez_branch_delete";
+    pub const c_prefix = "ISSUEZ_BRANCH_DELETE_";
+};
+
+pub const MergeInfo = extern struct {
+    /// issuez_merge_outcome
+    outcome: u32,
+    /// the one merged, or to be; SUPERSEDED: the one it has now; zero when it has none
+    revision: Oid,
+    /// MERGED: the merge, the last commit written, or revision itself
+    commit: Oid,
+    /// the branch merged into; {NULL,0} when unknown
+    base: Str,
+    /// the base branch had it already, by a plain git merge say: only the patch is closed
+    found: bool,
+    /// whether it conflicts was looked at; a preview can't where the base branch or the commits
+    /// aren't here, or git is older than 2.38
+    conflicts_known: bool,
+    /// issuez_branch_move: the base branch here, after a merge on the remote
+    local_base: u32,
+    /// DELETE_HEAD: the branch it came from; {NULL,0} otherwise
+    head: Str,
+    /// issuez_branch_delete: head on the remote
+    head_remote: u32,
+    /// issuez_branch_delete: head here
+    head_local: u32,
+    /// an issuez_code: MERGED, but what comes after went wrong with this, and the next sync does
+    /// the rest; 0 otherwise
+    trouble: u32,
+    /// what it says of it
+    trouble_message: Str,
+
+    pub const c_name = "issuez_merge_info";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ObstacleKind = enum(u32) {
+    unknown = 0,
+    /// merged, closed or deleted
+    done,
+    draft,
+    /// it has no commits
+    no_revision,
+    /// have of need
+    approvals,
+    /// person and review
+    changes_requested,
+    /// blocker isn't done
+    blocked_by,
+    _,
+
+    pub const c_name = "issuez_obstacle_kind";
+    pub const c_prefix = "ISSUEZ_OBSTACLE_";
+};
+
+pub const Obstacle = extern struct {
+    /// issuez_obstacle_kind
+    kind: u32,
+    /// in a few words, in English: "it has 1 of 2 approvals"
+    message: Str,
+    /// FORCE merges despite it
+    can_force: bool,
+    /// APPROVALS
+    have: u32,
+    need: u32,
+    /// CHANGES_REQUESTED: by whom; NULL otherwise
+    person: ?*const Person,
+    /// CHANGES_REQUESTED: the review's comment
+    review: Oid,
+    /// BLOCKED_BY: a UUID
+    blocker: Str,
+
+    pub const c_name = "issuez_obstacle";
+    pub const type_kind: TypeKind = .record;
+};
+
+pub const ClosingResult = enum(u32) {
+    unknown = 0,
+    closed,
+    /// it was already, or is deleted
+    done,
+    /// it isn't here
+    missing,
+    /// it stays open, see message
+    refused,
+    _,
+
+    pub const c_name = "issuez_closing_result";
+    pub const c_prefix = "ISSUEZ_CLOSING_";
+};
+
+pub const Closing = extern struct {
+    id: Str,
+    /// {NULL,0} when MISSING
+    title: Str,
+    /// issuez_closing_result
+    result: u32,
+    /// REFUSED: why, open sub-issues say
+    message: Str,
+
+    pub const c_name = "issuez_closing";
+    pub const type_kind: TypeKind = .record;
+};
+
 pub const FileStatus = enum(u32) {
     unknown = 0,
     added,
@@ -1821,10 +2003,11 @@ pub const preamble =
     \\  CANCELLED didn't happen (a ref update, once started, isn't
     \\  interrupted), and one whose commit landed returns OK, memory left
     \\  or not: its receipt is allocated first, and its entry may then
-    \\  lack its changes and author. Two exceptions, where a failed call
+    \\  lack its changes and author. Exceptions, where a failed call
     \\  may have written: GIT when git's answer to the ref update couldn't
     \\  be read, and an issuez_purge_comment that can't read the issue
-    \\  back. Reload to see which. The library
+    \\  back. Reload to see which. An issuez_patch_merge makes several
+    \\  writes and may have merged whatever it returns but OK. The library
     \\  installs no signal handlers. It writes to
     \\  pipes, so a host must not die of SIGPIPE: ignore it, or handle it as
     \\  the Go runtime does.
@@ -2620,6 +2803,76 @@ pub const items = [_]Item{
         "NULL: all of them.",
     ),
 
+    .{ .section = .{
+        "Patches: merging",
+        "A merge needs no work tree, so a bare repository will do. With OPT_PATCH_REMOTE it is " ++
+            "made on the base branch as the remote has it now, and goes there together with " ++
+            "the closed patch or not at all; the branch here follows if it can. Without, the " ++
+            "base branch here is merged into: a host's own hooks don't run, and it tells " ++
+            "its clients. The issues the patch closes are closed after that.",
+    } },
+    .{ .handles = &.{Merge} },
+    .{ .type = MergeStrategy },
+    .{ .type = MergeOutcome },
+    .{ .type = BranchMove },
+    .{ .type = BranchDelete },
+    .{ .type = MergeInfo },
+    f(
+        "issuez_patch_merge",
+        fn (
+            ?*Repo,
+            Str,
+            OpsPtr,
+            usize,
+            ?*const Actor,
+            Can,
+            ?*?*Merge,
+            Err,
+        ) callconv(.c) Code,
+        &.{ "repo", "id", "ops", "n", "actor", "cancel", "out", "err" },
+        "OK says that it was looked at: whether it is merged is issuez_merge_info.outcome. ops: " ++
+            "FIELD_REVISION (the one shown to who merges: with another by now it is SUPERSEDED; " ++
+            "default the current), OPT_MERGE_STRATEGY, OPT_MERGE_MESSAGE, " ++
+            "OPT_REQUIRED_APPROVALS, OPT_FORCE, OPT_DELETE_HEAD, OPT_DRY_RUN (may be NULL, " ++
+            "0). GUARD: this way to merge can't do it (FF_ONLY on a base that moved on), or " ++
+            "nothing of it is left to merge. Anything else but OK: it may be merged, reload.",
+    ),
+    f(
+        "issuez_patch_merge_preview",
+        fn (?*Repo, Str, OpsPtr, usize, Can, ?*?*Merge, Err) callconv(.c) Code,
+        &.{ "repo", "id", "ops", "n", "cancel", "out", "err" },
+        "What a merge would meet as far as is known here, for a page that shows the patch: " ++
+            "asks no remote and writes nothing. All obstacles and conflicts at once; ops: " ++
+            "OPT_REQUIRED_APPROVALS, OPT_FORCE (may be NULL, 0), the others count for nothing.",
+    ),
+    f("issuez_merge_info_of", fn (?*const Merge) callconv(.c) ?*const MergeInfo, &.{"m"}, ""),
+    f("issuez_merge_obstacle_count", fn (?*const Merge) callconv(.c) usize, &.{"m"}, ""),
+    .{ .type = ObstacleKind },
+    .{ .type = Obstacle },
+    f(
+        "issuez_merge_obstacle_at",
+        fn (?*const Merge, usize) callconv(.c) ?*const Obstacle,
+        &.{ "m", "i" },
+        "What is in its way; none left out.",
+    ),
+    f("issuez_merge_conflict_count", fn (?*const Merge) callconv(.c) usize, &.{"m"}, ""),
+    f(
+        "issuez_merge_conflict_at",
+        fn (?*const Merge, usize) callconv(.c) Str,
+        &.{ "m", "i" },
+        "A file both sides changed.",
+    ),
+    f("issuez_merge_closing_count", fn (?*const Merge) callconv(.c) usize, &.{"m"}, ""),
+    .{ .type = ClosingResult },
+    .{ .type = Closing },
+    f(
+        "issuez_merge_closing_at",
+        fn (?*const Merge, usize) callconv(.c) ?*const Closing,
+        &.{ "m", "i" },
+        "What became of the issues it closes; when READY, what would.",
+    ),
+    f("issuez_merge_free", fn (?*Merge) callconv(.c) void, &.{"m"}, ""),
+
     .{ .section = .{ "Milestones", "" } },
     .{ .handles = &.{MilestoneList} },
     .{ .type = MilestoneStatus },
@@ -3198,6 +3451,15 @@ pub const helpers = [_]Helper{
     h(.set, "work_tree", .num, .{ .num_type = "bool", .param = "work_tree" }),
     h(.set, "context", .num, .{ .param = "lines" }),
     h(.set, "hunks", .num, .{ .num_type = "bool", .param = "hunks" }),
+    h(.set, "merge_strategy", .num, .{
+        .num_type = "issuez_merge_strategy",
+        .param = "strategy",
+    }),
+    h(.set, "merge_message", .str, .{}),
+    h(.set, "required_approvals", .num, .{ .param = "approvals" }),
+    h(.set, "force", .num, .{ .num_type = "bool", .param = "force" }),
+    h(.set, "delete_head", .num, .{ .num_type = "bool", .param = "delete_head" }),
+    h(.set, "dry_run", .num, .{ .num_type = "bool", .param = "dry_run" }),
     h(.set, "q_deleted", .num, .{ .param = "deleted" }),
     h(.add, "q_workflow_state", .str, .{}),
     h(.set, "q_no_labels", .none, .{}),

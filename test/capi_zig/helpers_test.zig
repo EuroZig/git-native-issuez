@@ -55,6 +55,7 @@ const push: c.issuez_op_list = c.ISSUEZ_LIST_PUSH_CHECK;
 const review: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_REVIEW;
 const threads: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_THREADS;
 const diff: c.issuez_op_list = c.ISSUEZ_LIST_DIFF;
+const merge: c.issuez_op_list = c.ISSUEZ_LIST_PATCH_MERGE;
 
 const uuid = "0b6c4f63-6f5a-4a3e-9c2b-1d2e3f4a5b6c";
 const ada = "ada@example.invalid";
@@ -352,6 +353,19 @@ test "issuez_set_title: each builds its op, and its call accepts it" {
         row("opt_work_tree", .{true}, set, "OPT_WORK_TREE", threads, .{ .num = 1 }),
         row("opt_context", .{5}, set, "OPT_CONTEXT", diff, .{ .num = 5 }),
         row("opt_hunks", .{false}, set, "OPT_HUNKS", diff, .{ .num = 0 }),
+        .{
+            .name = "issuez_opt_merge_strategy",
+            .op = c.issuez_opt_merge_strategy(c.ISSUEZ_MERGE_STRATEGY_REBASE),
+            .verb = c.ISSUEZ_OP_SET,
+            .target = c.ISSUEZ_OPT_MERGE_STRATEGY,
+            .list = c.ISSUEZ_LIST_PATCH_MERGE,
+            .want = .{ .num = c.ISSUEZ_MERGE_STRATEGY_REBASE },
+        },
+        strRow("opt_merge_message", "text", set, "OPT_MERGE_MESSAGE", merge),
+        row("opt_required_approvals", .{2}, set, "OPT_REQUIRED_APPROVALS", merge, .{ .num = 2 }),
+        row("opt_force", .{true}, set, "OPT_FORCE", merge, .{ .num = 1 }),
+        row("opt_delete_head", .{true}, set, "OPT_DELETE_HEAD", merge, .{ .num = 1 }),
+        row("opt_dry_run", .{true}, set, "OPT_DRY_RUN", merge, .{ .num = 1 }),
         row("q_deleted", .{1}, set, "OPT_Q_DELETED", query, .{ .num = 1 }),
         strRow("q_workflow_state", "ready", add, "OPT_Q_WORKFLOW_STATE", query),
         row("q_no_labels", .{}, set, "OPT_Q_NO_LABELS", query, .{}),

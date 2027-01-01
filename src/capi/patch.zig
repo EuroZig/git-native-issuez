@@ -601,3 +601,231 @@ pub fn issuez_patch_draft_remove(
     Drafts.init(c.engine()).remove(c.arena(), id.slice(), which) catch |e| return c.fail(err, e);
     return .ok;
 }
+
+// ─── Merging ───────────────────────────────────────────────────────────
+
+const PatchMerge = issuez.PatchMerge(repo_mod.Backend);
+const model = issuez.model.patch;
+
+const MergeObj = struct {
+    arena: *std.heap.ArenaAllocator,
+    info: api.MergeInfo,
+    obstacles: []const api.Obstacle,
+    conflicts: []const Str,
+    closings: []const api.Closing,
+};
+
+/// What a merge or its preview has to say, before it is a handle.
+const Said = struct {
+    outcome: api.MergeOutcome,
+    base: ?[]const u8 = null,
+    revision: ?Oid = null,
+    found: bool = false,
+    conflicts_known: bool = true,
+    obstacles: []const model.Obstacle = &.{},
+    conflicts: []const []const u8 = &.{},
+    closes: []const issuez.patches.Closing = &.{},
+    merged: ?issuez.patch_merge.Merged = null,
+    /// The patch's `Issue.author_ids`.
+    author_ids: @FieldType(Issue, "author_ids") = &.{},
+};
+
+/// How many approvals: as the call says, or `.gitissuez`.
+fn rulesOf(c: *Call, p: *const write.Plan) !model.Rules {
+    if (p.merge.required_approvals) |n| return .{ .required_approvals = n };
+    const cfg = try issuez.repo_config.load(repo_mod.Backend, c.arena(), &c.session.backend);
+    return if (cfg) |x| x.patches.rules() else .{};
+}
+
+pub fn issuez_patch_merge(
+    repo: ?*api.Repo,
+    id: Str,
+    ops: ?[*]const api.Op,
+    n: usize,
+    actor: ?*const api.Actor,
+    cancel: ?*api.Cancel,
+    out: ?*?*api.Merge,
+    err: ?*?*api.Error,
+) callconv(.c) Code {
+    const o = out orelse return rt.badArgument(err, "out is NULL");
+    var c: Call = undefined;
+    if (begin(repo, id, cancel, err, &c)) |code| return code;
+    defer c.end();
+    var w: write.Begun = undefined;
+    if (write.beginWrite(&c, &w, .patch_merge, ops, n, actor, err)) |code| return code;
+    defer w.discard();
+    const obj = mergeOf(&c, id.slice(), &w) catch |e|
+        return write.writeFailed(&c, err, e, &w.plan, id.slice());
+    o.* = @ptrCast(obj);
+    return .ok;
+}
+
+fn mergeOf(c: *Call, id: []const u8, w: *const write.Begun) !*MergeObj {
+    const a = c.arena();
+    const m = &w.plan.merge;
+    const named = if (w.plan.patch.revision) |r| r.commit else null;
+    const engine = c.engine();
+    const merger: PatchMerge = .init(engine, c.repo.patch_remote);
+    const outcome = try merger.merge(a, id, .{
+        .strategy = m.strategy,
+        .revision = named,
+        .rules = try rulesOf(c, &w.plan),
+        .force = m.force,
+        .message = m.message,
+        .delete_head = m.delete_head,
+        .author = w.author,
+    }, .{
+        .author_id = c.author_id,
+        .diagnostics = &c.diagnostics.?,
+        .dry_run = m.dry_run,
+    });
+    var said: Said = switch (outcome) {
+        .merged => |x| .{
+            .outcome = if (m.dry_run) .ready else .merged,
+            .base = x.base,
+            .revision = x.revision,
+            .found = x.found,
+            .closes = x.closes,
+            .merged = if (m.dry_run) null else x,
+        },
+        .refused => |x| .{ .outcome = .refused, .obstacles = x, .conflicts_known = false },
+        .conflicts => |x| .{ .outcome = .conflicts, .conflicts = x },
+        .superseded => |x| .{ .outcome = .superseded, .revision = x, .conflicts_known = false },
+    };
+    if (said.base == null) if (try c.engine().find(a, id)) |issue| {
+        const p = issue.patch.?;
+        said.base = p.base;
+        said.author_ids = issue.author_ids;
+        if (said.revision == null)
+            said.revision = named orelse if (p.latest()) |r| r.head else null;
+    };
+    return rt.owned(MergeObj, makeMerge, .{said});
+}
+
+pub fn issuez_patch_merge_preview(
+    repo: ?*api.Repo,
+    id: Str,
+    ops: ?[*]const api.Op,
+    n: usize,
+    cancel: ?*api.Cancel,
+    out: ?*?*api.Merge,
+    err: ?*?*api.Error,
+) callconv(.c) Code {
+    const o = out orelse return rt.badArgument(err, "out is NULL");
+    var c: Call = undefined;
+    if (begin(repo, id, cancel, err, &c)) |code| return code;
+    defer c.end();
+    var p: write.Plan = undefined;
+    const slice = rt.sliceOf(api.Op, ops, n);
+    const failed = write.checked(c.arena(), .patch_merge, slice, &.{}, &p, err) catch |e|
+        return c.fail(err, e);
+    if (failed) |code| return code;
+    const obj = previewOf(&c, id.slice(), &p) catch |e|
+        return write.writeFailed(&c, err, e, &p, id.slice());
+    o.* = @ptrCast(obj);
+    return .ok;
+}
+
+fn previewOf(c: *Call, id: []const u8, plan: *const write.Plan) !*MergeObj {
+    const a = c.arena();
+    const issue = (try c.engine().find(a, id)) orelse return error.IssueDisappeared;
+    const p = &(issue.patch orelse return error.NotAPatch);
+    const merger: PatchMerge = .init(c.engine(), c.repo.patch_remote);
+    const seen = try merger.preview(a, id, try rulesOf(c, plan));
+    var obstacles: std.ArrayList(model.Obstacle) = .empty;
+    for (seen.obstacles) |x|
+        if (!plan.merge.force or !x.canForce()) try obstacles.append(a, x);
+    const conflicts = seen.conflicts orelse &.{};
+    return rt.owned(MergeObj, makeMerge, .{Said{
+        .outcome = if (obstacles.items.len > 0)
+            .refused
+        else if (conflicts.len > 0) .conflicts else .ready,
+        .base = p.base,
+        .revision = if (p.latest()) |r| r.head else null,
+        .found = seen.contained,
+        .conflicts_known = seen.conflicts != null,
+        .obstacles = obstacles.items,
+        .conflicts = conflicts,
+        .closes = seen.closes,
+        .author_ids = issue.author_ids,
+    }});
+}
+
+fn makeMerge(a: Allocator, said: Said) Allocator.Error!MergeObj {
+    const obstacles = try a.alloc(api.Obstacle, said.obstacles.len);
+    for (said.obstacles, obstacles) |x, *o| {
+        o.* = .{
+            .kind = @backingInt(rt.mirrored(api.ObstacleKind, std.meta.activeTag(x))),
+            .message = try rt.dupeZ(a, try std.fmt.allocPrint(a, "{f}", .{x})),
+            .can_force = x.canForce(),
+            .have = 0,
+            .need = 0,
+            .person = null,
+            .review = .{},
+            .blocker = .{},
+        };
+        switch (x) {
+            .approvals => |k| {
+                o.have = k.have;
+                o.need = k.need;
+            },
+            .changes_requested => |r| {
+                const uid = issuez.model.issue.authorIdAt(said.author_ids, r.commit);
+                o.person = try rt.newPerson(a, r.author, uid);
+                o.review = rt.oidOf(r.commit);
+            },
+            .blocked_by => |id| o.blocker = try rt.dupeZ(a, id),
+            .done, .draft, .no_revision => {},
+        }
+    }
+    const closings = try a.alloc(api.Closing, said.closes.len);
+    for (said.closes, closings) |x, *o| o.* = .{
+        .id = try rt.dupeZ(a, x.id),
+        .title = if (x.result == .missing) .{} else try rt.dupeZ(a, x.title),
+        .result = @backingInt(rt.mirrored(api.ClosingResult, std.meta.activeTag(x.result))),
+        .message = if (x.result == .refused) try textOf(a, x.result.refused) else .{},
+    };
+    const m = said.merged;
+    const head = if (m) |x| x.head_branch else null;
+    const trouble = if (m) |x| x.trouble else null;
+    return .{
+        .arena = undefined,
+        .info = .{
+            .outcome = @backingInt(said.outcome),
+            .revision = if (said.revision) |x| rt.oidOf(x) else .{},
+            .commit = if (m) |x| rt.oidOf(x.by) else .{},
+            .base = try rt.optZ(a, said.base),
+            .found = said.found,
+            .conflicts_known = said.conflicts_known,
+            .local_base = if (m) |x| if (x.local) |l|
+                @backingInt(rt.mirrored(api.BranchMove, l))
+            else
+                0 else 0,
+            .head = if (head) |x| try rt.dupeZ(a, x.name) else .{},
+            .head_remote = if (head) |x| if (x.remote) |r|
+                @backingInt(rt.mirrored(api.BranchDelete, r))
+            else
+                0 else 0,
+            .head_local = if (head) |x| @backingInt(rt.mirrored(api.BranchDelete, x.here)) else 0,
+            .trouble = if (trouble) |e| @intCast(@backingInt(rt.codeOf(e))) else 0,
+            .trouble_message = if (trouble) |e| try textOf(a, e) else .{},
+        },
+        .obstacles = obstacles,
+        .conflicts = try rt.strs(a, said.conflicts),
+        .closings = closings,
+    };
+}
+
+fn textOf(a: Allocator, e: anyerror) Allocator.Error!Str {
+    return rt.dupeZ(a, issuez.errors.describe(e) orelse @errorName(e));
+}
+
+const MergeReads = rt.Reads(api.Merge, MergeObj);
+pub const issuez_merge_info_of = MergeReads.ref("info");
+pub const issuez_merge_obstacle_count = MergeReads.count("obstacles");
+pub const issuez_merge_obstacle_at = MergeReads.refAt("obstacles");
+pub const issuez_merge_conflict_count = MergeReads.count("conflicts");
+pub const issuez_merge_conflict_at = MergeReads.at("conflicts");
+pub const issuez_merge_closing_count = MergeReads.count("closings");
+pub const issuez_merge_closing_at = MergeReads.refAt("closings");
+pub const issuez_merge_free = MergeReads.free();

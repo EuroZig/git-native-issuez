@@ -50,6 +50,16 @@ fn verbsOf(list: api.OpList, target: u32) ?[]const Verb {
         @backingInt(Opt.expect), @backingInt(Opt.drafts) => set_only,
         else => null,
     };
+    if (list == .patch_merge) return if (target == @backingInt(Field.revision)) set_only else switch (@as(Opt, @fromBackingInt(@intCast(target)))) {
+        .merge_strategy,
+        .merge_message,
+        .required_approvals,
+        .force,
+        .delete_head,
+        .dry_run,
+        => set_only,
+        else => null,
+    };
     if (target >= 0x100) return switch (@as(Opt, @fromBackingInt(@intCast(target)))) {
         // A new commit has no tip to expect, and its subject is the title.
         .expect, .subject => if (list == .issue_create or list == .milestone_create)
@@ -222,6 +232,11 @@ fn checkOps(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Prob
             op.target == @backingInt(Opt.resolve_thread) or
             op.target == @backingInt(Opt.unresolve_thread);
         if (oid_opt and rt.oidFrom(op.oid) == null) try check.add(.bad_format, "not an object ID");
+        if (op.target == @backingInt(Opt.merge_strategy) and (op.num < 1 or op.num > 4))
+            try check.add(.bad_format, "not a merge strategy");
+        if (op.target == @backingInt(Opt.required_approvals) and
+            (op.num < 0 or op.num > std.math.maxInt(u32)))
+            try check.add(.bad_format, "not a number of approvals");
     }
 }
 
@@ -257,6 +272,7 @@ pub fn issuez_ops_validate(
         .milestone_create,
         .milestone_update,
         .patch_review,
+        .patch_merge,
         => validate(
             a,
             list,
@@ -297,7 +313,7 @@ fn SetEdit(comptime Item: type) type {
 }
 
 /// What an op list asks for, with the op each part came from.
-const Plan = struct {
+pub const Plan = struct {
     comment: ?[]const u8 = null,
     state: ?[]const u8 = null,
     fixed_by: ?[]const u8 = null,
@@ -351,6 +367,15 @@ const Plan = struct {
     beside: ?struct { id: []const u8, after: bool } = null,
     /// ISSUEZ_OPT_DRAFTS, of a review.
     drafts: bool = false,
+    /// How to merge a patch.
+    merge: struct {
+        strategy: issuez.patch_merge.Strategy = .default,
+        message: ?[]const u8 = null,
+        required_approvals: ?u32 = null,
+        force: bool = false,
+        delete_head: bool = false,
+        dry_run: bool = false,
+    } = .{},
     /// The op each field came from, -1 for none.
     op_of: [32]i64 = @splat(-1),
 
@@ -424,6 +449,20 @@ fn plan(a: Allocator, list: api.OpList, ops: []const api.Op, problems: *Problems
                     } };
                 },
                 .drafts => p.drafts = op.num != 0,
+                .merge_strategy => p.merge.strategy = switch (@as(
+                    api.MergeStrategy,
+                    @fromBackingInt(@intCast(op.num)),
+                )) {
+                    .squash => .squash,
+                    .rebase => .rebase,
+                    .ff_only => .ff_only,
+                    else => .merge,
+                },
+                .merge_message => p.merge.message = s,
+                .required_approvals => p.merge.required_approvals = @intCast(op.num),
+                .force => p.merge.force = op.num != 0,
+                .delete_head => p.merge.delete_head = op.num != 0,
+                .dry_run => p.merge.dry_run = op.num != 0,
                 .reply_to => p.edit.about.reply_to = rt.oidFrom(op.oid),
                 .reaction_target => p.reaction_target = rt.oidFrom(op.oid),
                 .rank_before, .rank_after => {
@@ -893,7 +932,7 @@ pub fn signatureOf(
 }
 
 /// Format problems first, then the plan's; INVALID_VALUE with all of them.
-fn checked(
+pub fn checked(
     a: Allocator,
     list: api.OpList,
     slice: []const api.Op,

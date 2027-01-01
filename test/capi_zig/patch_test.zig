@@ -703,3 +703,249 @@ test "issuez_range_diff_commits: a commit amended, and one more" {
     const none = c.issuez_range_diff_commits(h, b, null, b, &more, null, &d, &err);
     try expect.code(c.ISSUEZ_E_INVALID_ARGUMENT, none, err);
 }
+
+const Merging = struct {
+    x: *Code,
+    h: *c.issuez_repo,
+
+    fn run(m: Merging, id: c.issuez_str, ops: []const c.issuez_op) !*c.issuez_merge {
+        var out: ?*c.issuez_merge = null;
+        var err: ?*c.issuez_error = null;
+        defer c.issuez_error_free(err);
+        const got = c.issuez_patch_merge(
+            m.h,
+            id,
+            ops.ptr,
+            ops.len,
+            &fixture.ada,
+            null,
+            &out,
+            &err,
+        );
+        try expect.code(c.ISSUEZ_OK, got, err);
+        return out.?;
+    }
+
+    fn refuses(
+        m: Merging,
+        id: c.issuez_str,
+        want: c.issuez_code,
+        ops: []const c.issuez_op,
+    ) !void {
+        var out: ?*c.issuez_merge = null;
+        var err: ?*c.issuez_error = null;
+        defer c.issuez_error_free(err);
+        const ada = &fixture.ada;
+        const got = c.issuez_patch_merge(m.h, id, ops.ptr, ops.len, ada, null, &out, &err);
+        try expect.code(want, got, err);
+        try testing.expect(out == null);
+    }
+
+    fn preview(m: Merging, id: c.issuez_str, ops: []const c.issuez_op) !*c.issuez_merge {
+        var out: ?*c.issuez_merge = null;
+        var err: ?*c.issuez_error = null;
+        defer c.issuez_error_free(err);
+        const got = c.issuez_patch_merge_preview(m.h, id, ops.ptr, ops.len, null, &out, &err);
+        try expect.code(c.ISSUEZ_OK, got, err);
+        return out.?;
+    }
+};
+
+fn outcomeOf(m: *const c.issuez_merge) c_uint {
+    return c.issuez_merge_info_of(m).*.outcome;
+}
+
+// covers: issuez_merge_info_of, issuez_merge_free, issuez_patch_merge_preview
+// covers: issuez_merge_closing_count, issuez_merge_closing_at, issuez_opt_merge_message
+// covers: issuez_opt_dry_run, issuez_opt_delete_head, issuez_opt_merge_strategy
+test "issuez_patch_merge: into the base branch of a repository that has no work tree" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const bug = try fixture.titled(x.r.handle, "Too quiet");
+    const made = try x.propose();
+    const id = made.idStr();
+    _ = try fixture.update(x.r.handle, id, &.{c.issuez_add_closes(bug.idStr())});
+    // The base moves on.
+    _ = try x.r.git(&.{ "checkout", "-q", "main" });
+    _ = try x.r.git(&.{ "commit", "-q", "--allow-empty", "-m", "Meanwhile" });
+    const moved = try x.at("main");
+    _ = try x.r.git(&.{ "checkout", "-q", "--detach" });
+    const on: Merging = .{ .x = &x, .h = x.r.handle };
+
+    {
+        const m = try on.preview(id, &.{});
+        defer c.issuez_merge_free(m);
+        const info = c.issuez_merge_info_of(m).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_READY), info.outcome);
+        try testing.expect(info.conflicts_known and !info.found and info.commit.len == 0);
+        try testing.expect(fixture.oidEql(info.revision, x.fix));
+        try expect.str("main", info.base);
+    }
+    {
+        const m = try on.run(id, &.{c.issuez_opt_dry_run(true)});
+        defer c.issuez_merge_free(m);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_READY), outcomeOf(m));
+        const closing = c.issuez_merge_closing_at(m, 0).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_CLOSING_CLOSED), closing.result);
+        try testing.expect(fixture.oidEql(try x.at("main"), moved));
+    }
+    const ff = c.issuez_opt_merge_strategy(c.ISSUEZ_MERGE_STRATEGY_FF_ONLY);
+    try on.refuses(id, c.ISSUEZ_E_GUARD, &.{ff});
+    {
+        const m = try on.run(id, &.{
+            c.issuez_opt_merge_strategy(c.ISSUEZ_MERGE_STRATEGY_SQUASH),
+            c.issuez_opt_merge_message(str("Shout, at last")),
+            c.issuez_opt_delete_head(true),
+            c.issuez_set_revision(x.fix),
+        });
+        defer c.issuez_merge_free(m);
+        const info = c.issuez_merge_info_of(m).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_MERGED), info.outcome);
+        try testing.expect(fixture.oidEql(info.commit, try x.at("main")));
+        try testing.expect(fixture.oidEql(moved, try x.at("main~1")));
+        try testing.expectEqual(0, info.trouble);
+        // Nowhere else to follow.
+        try testing.expectEqual(0, info.local_base);
+        try expect.str("fix", info.head);
+        try testing.expectEqual(0, info.head_remote);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_BRANCH_DELETE_DELETED), info.head_local);
+        try testing.expectEqual(1, c.issuez_merge_closing_count(m));
+        const closing = c.issuez_merge_closing_at(m, 0).*;
+        try expect.str(bug.idSlice(), closing.id);
+        try expect.str("Too quiet", closing.title);
+        try testing.expect(closing.message.ptr == null);
+        try testing.expectEqual(0, c.issuez_merge_conflict_count(m));
+        try testing.expectEqual(0, c.issuez_merge_obstacle_count(m));
+    }
+    const said = try x.r.git(&.{ "log", "-1", "--format=%an: %s", "main" });
+    try testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, said, "\n"), ": Shout, at last"));
+    const i = try fixture.load(x.r.handle, id);
+    defer c.issuez_issue_free(i);
+    const p = c.issuez_issue_patch(i).*;
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_PATCH_MERGED), p.status);
+    try testing.expect(fixture.oidEql(p.merged_revision, x.fix));
+    try on.refuses(bug.idStr(), c.ISSUEZ_E_INVALID_VALUE, &.{});
+}
+
+// covers: issuez_merge_obstacle_count, issuez_merge_obstacle_at, issuez_merge_conflict_count
+// covers: issuez_merge_conflict_at, issuez_opt_required_approvals, issuez_opt_force
+test "issuez_patch_merge: what is in its way" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    const h = x.r.handle;
+    const on: Merging = .{ .x = &x, .h = h };
+    const made = try x.propose();
+    const id = made.idStr();
+    const bug = try fixture.titled(h, "First this");
+    _ = try fixture.update(h, id, &.{c.issuez_add_blocker(bug.idStr())});
+    const said = try x.review(id, c.ISSUEZ_VERDICT_REQUEST_CHANGES, &.{}, &.{
+        c.issuez_set_comment(str("No")),
+    });
+    const two = c.issuez_opt_required_approvals(2);
+    const force = c.issuez_opt_force(true);
+    const preview_and_merge = [_]*c.issuez_merge{
+        try on.preview(id, &.{two}),
+        try on.run(id, &.{two}),
+    };
+    for (preview_and_merge) |m| {
+        defer c.issuez_merge_free(m);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_REFUSED), outcomeOf(m));
+        try expect.str("main", c.issuez_merge_info_of(m).*.base);
+        var seen: [3]bool = @splat(false);
+        const n = c.issuez_merge_obstacle_count(m);
+        try testing.expectEqual(3, n);
+        for (0..n) |k| {
+            const o = c.issuez_merge_obstacle_at(m, k).*;
+            try testing.expect(o.can_force and o.message.len > 0);
+            switch (o.kind) {
+                c.ISSUEZ_OBSTACLE_APPROVALS => {
+                    try testing.expect(o.have == 0 and o.need == 2);
+                    try expect.str("it has 0 of 2 approvals", o.message);
+                    seen[0] = true;
+                },
+                c.ISSUEZ_OBSTACLE_CHANGES_REQUESTED => {
+                    try expect.str("bob@example.invalid", o.person.*.email);
+                    try testing.expect(fixture.oidEql(o.review, said));
+                    seen[1] = true;
+                },
+                c.ISSUEZ_OBSTACLE_BLOCKED_BY => {
+                    try expect.str(bug.idSlice(), o.blocker);
+                    seen[2] = true;
+                },
+                else => return error.UnexpectedObstacle,
+            }
+        }
+        try testing.expect(seen[0] and seen[1] and seen[2]);
+        try testing.expect(c.issuez_merge_obstacle_at(m, n) == null);
+    }
+    {
+        const m = try on.preview(id, &.{ two, force });
+        defer c.issuez_merge_free(m);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_READY), outcomeOf(m));
+    }
+    // The same lines changed on both sides.
+    _ = try x.r.git(&.{ "checkout", "-q", "main" });
+    _ = try x.commit("Whisper", "one\n(two)\nthree\n");
+    for ([_]*c.issuez_merge{ try on.preview(id, &.{force}), try on.run(id, &.{force}) }) |m| {
+        defer c.issuez_merge_free(m);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_CONFLICTS), outcomeOf(m));
+        try testing.expect(c.issuez_merge_info_of(m).*.conflicts_known);
+        try testing.expectEqual(1, c.issuez_merge_conflict_count(m));
+        try expect.str("a.txt", c.issuez_merge_conflict_at(m, 0));
+        try testing.expect(c.issuez_merge_conflict_at(m, 1).ptr == null);
+    }
+    // Another revision than the one looked at.
+    _ = try x.r.git(&.{ "checkout", "-q", "fix" });
+    const more = try x.commit("Louder", "one\nTWO!\nthree\n");
+    _ = try fixture.update(h, id, &.{c.issuez_set_revision(more)});
+    {
+        const m = try on.run(id, &.{ force, c.issuez_set_revision(x.fix) });
+        defer c.issuez_merge_free(m);
+        const info = c.issuez_merge_info_of(m).*;
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_SUPERSEDED), info.outcome);
+        try testing.expect(fixture.oidEql(info.revision, more));
+    }
+    const invalid: c.issuez_code = c.ISSUEZ_E_INVALID_VALUE;
+    try on.refuses(id, invalid, &.{c.issuez_opt_merge_strategy(5)});
+    try on.refuses(id, invalid, &.{c.issuez_opt_required_approvals(-1)});
+    try on.refuses(id, invalid, &.{c.issuez_set_title(str("x"))});
+}
+
+test "issuez_patch_merge: on a remote, which a clone follows, by the rules of .gitissuez" {
+    var x: Code = try .init(.{});
+    defer x.r.deinit();
+    _ = try x.r.git(&.{ "checkout", "-q", "main" });
+    const rules = try std.fs.path.join(x.r.arena(), &.{ x.r.path, ".gitissuez" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = rules,
+        .data = "[patches]\n\trequiredApprovals = 1\n",
+    });
+    _ = try x.r.git(&.{ "add", ".gitissuez" });
+    _ = try x.r.git(&.{ "commit", "-q", "-m", "Rules" });
+    const hub = try fixture.hub(&x.r, "hub.git");
+    _ = try x.r.git(&.{ "push", "-q", "origin", "main", "fix" });
+    const h = try x.r.open(&.{c.issuez_opt_patch_remote(str("origin"))});
+    defer c.issuez_repo_close(h);
+    const made = try x.propose();
+    const id = made.idStr();
+    const on: Merging = .{ .x = &x, .h = h };
+    {
+        const m = try on.run(id, &.{});
+        defer c.issuez_merge_free(m);
+        try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_REFUSED), outcomeOf(m));
+        try testing.expectEqual(1, c.issuez_merge_obstacle_at(m, 0).*.need);
+    }
+    _ = try x.review(id, c.ISSUEZ_VERDICT_APPROVE, &.{}, &.{});
+    const m = try on.run(id, &.{c.issuez_opt_delete_head(true)});
+    defer c.issuez_merge_free(m);
+    const info = c.issuez_merge_info_of(m).*;
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_MERGE_MERGED), info.outcome);
+    try expect.str("", info.trouble_message);
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_BRANCH_MOVE_MOVED), info.local_base);
+    try testing.expectEqual(@as(c_uint, c.ISSUEZ_BRANCH_DELETE_DELETED), info.head_remote);
+    const there = (try fixture.revParse(x.r.arena(), hub, "refs/heads/main")).?;
+    try testing.expect(fixture.oidEql(try fixture.oidParse(there), info.commit));
+    try testing.expect(try fixture.revParse(x.r.arena(), hub, "refs/heads/fix") == null);
+    const ref = try std.fmt.allocPrint(x.r.arena(), "refs/issues/{s}", .{made.idSlice()});
+    try testing.expect(try fixture.revParse(x.r.arena(), hub, ref) != null);
+}

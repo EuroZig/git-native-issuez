@@ -108,10 +108,11 @@
  *   CANCELLED didn't happen (a ref update, once started, isn't
  *   interrupted), and one whose commit landed returns OK, memory left
  *   or not: its receipt is allocated first, and its entry may then
- *   lack its changes and author. Two exceptions, where a failed call
+ *   lack its changes and author. Exceptions, where a failed call
  *   may have written: GIT when git's answer to the ref update couldn't
  *   be read, and an issuez_purge_comment that can't read the issue
- *   back. Reload to see which. The library
+ *   back. Reload to see which. An issuez_patch_merge makes several
+ *   writes and may have merged whatever it returns but OK. The library
  *   installs no signal handlers. It writes to
  *   pipes, so a host must not die of SIGPIPE: ignore it, or handle it as
  *   the Go runtime does.
@@ -540,6 +541,17 @@ typedef enum issuez_opt {
     ISSUEZ_OPT_CONTEXT = 1538, /* diff: num, unchanged lines around a change (default 3) */
     /* diff: num 0/1 (default 1). 0: only the files and how many lines changed */
     ISSUEZ_OPT_HUNKS = 1539,
+    ISSUEZ_OPT_MERGE_STRATEGY = 1792, /* merge: num (issuez_merge_strategy, default MERGE) */
+    /* merge: str, the message of the merge or the squashed commit. Default: "Merge patch 1a2b3c4: title", or the patch's title and description */
+    ISSUEZ_OPT_MERGE_MESSAGE = 1793,
+    /* merge: num, how many approvals it needs. Default: [patches] requiredApprovals of .gitissuez */
+    ISSUEZ_OPT_REQUIRED_APPROVALS = 1794,
+    /* merge: num 0/1 (default 0). Despite missing approvals, change requests and open blockers */
+    ISSUEZ_OPT_FORCE = 1795,
+    /* merge: num 0/1 (default 0). Deletes the branch it comes from too, if that has nothing more */
+    ISSUEZ_OPT_DELETE_HEAD = 1796,
+    /* merge: num 0/1 (default 0). Everything but the merge: READY says it would go through now */
+    ISSUEZ_OPT_DRY_RUN = 1797,
 } issuez_opt;
 
 typedef struct issuez_op {
@@ -575,6 +587,7 @@ typedef enum issuez_op_list {
     ISSUEZ_LIST_PATCH_THREADS = 8,
     ISSUEZ_LIST_PATCH_REVIEW = 9,
     ISSUEZ_LIST_DIFF = 10,
+    ISSUEZ_LIST_PATCH_MERGE = 11,
 } issuez_op_list;
 
 /*
@@ -1506,6 +1519,161 @@ issuez_code issuez_patch_draft_edit(issuez_repo *repo, issuez_str id, const issu
 issuez_code issuez_patch_draft_remove(issuez_repo *repo, issuez_str id,
                                       const issuez_oid *draft_or_null, issuez_cancel *cancel,
                                       issuez_error **err);
+
+
+/* ---------------------------------------- Patches: merging --------------------------------- */
+/*
+ * A merge needs no work tree, so a bare repository will do. With
+ * OPT_PATCH_REMOTE it is made on the base branch as the remote has it now, and
+ * goes there together with the closed patch or not at all; the branch here
+ * follows if it can. Without, the base branch here is merged into: a host's own
+ * hooks don't run, and it tells its clients. The issues the patch closes are
+ * closed after that.
+ */
+
+typedef struct issuez_merge issuez_merge;
+
+typedef enum issuez_merge_strategy {
+    ISSUEZ_MERGE_STRATEGY_UNKNOWN = 0,
+    ISSUEZ_MERGE_STRATEGY_MERGE = 1, /* a merge commit, always */
+    /* one commit with all changes, by the author of the first, the others as Co-authored-by */
+    ISSUEZ_MERGE_STRATEGY_SQUASH = 2,
+    /* each commit again on top of the base, with its author and message */
+    ISSUEZ_MERGE_STRATEGY_REBASE = 3,
+    /* the base branch moves to the patch's commit, or it isn't merged */
+    ISSUEZ_MERGE_STRATEGY_FF_ONLY = 4,
+} issuez_merge_strategy;
+
+typedef enum issuez_merge_outcome {
+    ISSUEZ_MERGE_UNKNOWN = 0,
+    ISSUEZ_MERGE_MERGED = 1,
+    ISSUEZ_MERGE_READY = 2, /* preview, DRY_RUN: nothing is in its way */
+    ISSUEZ_MERGE_REFUSED = 3, /* see the obstacles */
+    ISSUEZ_MERGE_CONFLICTS = 4, /* see the conflicts */
+    /* it has another revision by now, not the one to merge: look at that one first */
+    ISSUEZ_MERGE_SUPERSEDED = 5,
+} issuez_merge_outcome;
+
+typedef enum issuez_branch_move {
+    ISSUEZ_BRANCH_MOVE_UNKNOWN = 0, /* not asked to */
+    ISSUEZ_BRANCH_MOVE_MOVED = 1,
+    ISSUEZ_BRANCH_MOVE_CURRENT = 2, /* it has the commit already */
+    ISSUEZ_BRANCH_MOVE_ABSENT = 3, /* no such branch here */
+    ISSUEZ_BRANCH_MOVE_DIVERGED = 4, /* it has commits the other doesn't */
+    /* changes in the work tree it is checked out in are in the way */
+    ISSUEZ_BRANCH_MOVE_IN_USE = 5,
+} issuez_branch_move;
+
+typedef enum issuez_branch_delete {
+    ISSUEZ_BRANCH_DELETE_UNKNOWN = 0, /* not asked to */
+    ISSUEZ_BRANCH_DELETE_DELETED = 1,
+    ISSUEZ_BRANCH_DELETE_ABSENT = 2,
+    ISSUEZ_BRANCH_DELETE_MOVED = 3, /* it has other commits now: it stays */
+    ISSUEZ_BRANCH_DELETE_IN_USE = 4, /* checked out in a work tree: it stays */
+} issuez_branch_delete;
+
+typedef struct issuez_merge_info {
+    uint32_t outcome; /* issuez_merge_outcome */
+    /* the one merged, or to be; SUPERSEDED: the one it has now; zero when it has none */
+    issuez_oid revision;
+    issuez_oid commit; /* MERGED: the merge, the last commit written, or revision itself */
+    issuez_str base; /* the branch merged into; {NULL,0} when unknown */
+    /* the base branch had it already, by a plain git merge say: only the patch is closed */
+    bool found;
+    /* whether it conflicts was looked at; a preview can't where the base branch or the commits aren't here, or git is older than 2.38 */
+    bool conflicts_known;
+    uint32_t local_base; /* issuez_branch_move: the base branch here, after a merge on the remote */
+    issuez_str head; /* DELETE_HEAD: the branch it came from; {NULL,0} otherwise */
+    uint32_t head_remote; /* issuez_branch_delete: head on the remote */
+    uint32_t head_local; /* issuez_branch_delete: head here */
+    /* an issuez_code: MERGED, but what comes after went wrong with this, and the next sync does the rest; 0 otherwise */
+    uint32_t trouble;
+    issuez_str trouble_message; /* what it says of it */
+} issuez_merge_info;
+
+/*
+ * OK says that it was looked at: whether it is merged is
+ * issuez_merge_info.outcome. ops: FIELD_REVISION (the one shown to who merges:
+ * with another by now it is SUPERSEDED; default the current),
+ * OPT_MERGE_STRATEGY, OPT_MERGE_MESSAGE, OPT_REQUIRED_APPROVALS, OPT_FORCE,
+ * OPT_DELETE_HEAD, OPT_DRY_RUN (may be NULL, 0). GUARD: this way to merge can't
+ * do it (FF_ONLY on a base that moved on), or nothing of it is left to merge.
+ * Anything else but OK: it may be merged, reload.
+ */
+issuez_code issuez_patch_merge(issuez_repo *repo, issuez_str id, const issuez_op *ops, size_t n,
+                               const issuez_actor *actor, issuez_cancel *cancel, issuez_merge **out,
+                               issuez_error **err);
+
+/*
+ * What a merge would meet as far as is known here, for a page that shows the
+ * patch: asks no remote and writes nothing. All obstacles and conflicts at
+ * once; ops: OPT_REQUIRED_APPROVALS, OPT_FORCE (may be NULL, 0), the others
+ * count for nothing.
+ */
+issuez_code issuez_patch_merge_preview(issuez_repo *repo, issuez_str id, const issuez_op *ops,
+                                       size_t n, issuez_cancel *cancel, issuez_merge **out,
+                                       issuez_error **err);
+
+const issuez_merge_info *issuez_merge_info_of(const issuez_merge *m);
+
+size_t issuez_merge_obstacle_count(const issuez_merge *m);
+
+typedef enum issuez_obstacle_kind {
+    ISSUEZ_OBSTACLE_UNKNOWN = 0,
+    ISSUEZ_OBSTACLE_DONE = 1, /* merged, closed or deleted */
+    ISSUEZ_OBSTACLE_DRAFT = 2,
+    ISSUEZ_OBSTACLE_NO_REVISION = 3, /* it has no commits */
+    ISSUEZ_OBSTACLE_APPROVALS = 4, /* have of need */
+    ISSUEZ_OBSTACLE_CHANGES_REQUESTED = 5, /* person and review */
+    ISSUEZ_OBSTACLE_BLOCKED_BY = 6, /* blocker isn't done */
+} issuez_obstacle_kind;
+
+typedef struct issuez_obstacle {
+    uint32_t kind; /* issuez_obstacle_kind */
+    issuez_str message; /* in a few words, in English: "it has 1 of 2 approvals" */
+    bool can_force; /* FORCE merges despite it */
+    uint32_t have; /* APPROVALS */
+    uint32_t need;
+    const issuez_person *person; /* CHANGES_REQUESTED: by whom; NULL otherwise */
+    issuez_oid review; /* CHANGES_REQUESTED: the review's comment */
+    issuez_str blocker; /* BLOCKED_BY: a UUID */
+} issuez_obstacle;
+
+/*
+ * What is in its way; none left out.
+ */
+const issuez_obstacle *issuez_merge_obstacle_at(const issuez_merge *m, size_t i);
+
+size_t issuez_merge_conflict_count(const issuez_merge *m);
+
+/*
+ * A file both sides changed.
+ */
+issuez_str issuez_merge_conflict_at(const issuez_merge *m, size_t i);
+
+size_t issuez_merge_closing_count(const issuez_merge *m);
+
+typedef enum issuez_closing_result {
+    ISSUEZ_CLOSING_UNKNOWN = 0,
+    ISSUEZ_CLOSING_CLOSED = 1,
+    ISSUEZ_CLOSING_DONE = 2, /* it was already, or is deleted */
+    ISSUEZ_CLOSING_MISSING = 3, /* it isn't here */
+    ISSUEZ_CLOSING_REFUSED = 4, /* it stays open, see message */
+} issuez_closing_result;
+
+typedef struct issuez_closing {
+    issuez_str id;
+    issuez_str title; /* {NULL,0} when MISSING */
+    uint32_t result; /* issuez_closing_result */
+    issuez_str message; /* REFUSED: why, open sub-issues say */
+} issuez_closing;
+
+/*
+ * What became of the issues it closes; when READY, what would.
+ */
+const issuez_closing *issuez_merge_closing_at(const issuez_merge *m, size_t i);
+
+void issuez_merge_free(issuez_merge *m);
 
 
 /* ---------------------------------------- Milestones --------------------------------------- */
@@ -2836,6 +3004,48 @@ static inline issuez_op issuez_opt_hunks(bool hunks) {
     o.verb = ISSUEZ_OP_SET;
     o.target = ISSUEZ_OPT_HUNKS;
     o.num = hunks;
+    return o;
+}
+static inline issuez_op issuez_opt_merge_strategy(issuez_merge_strategy strategy) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_MERGE_STRATEGY;
+    o.num = strategy;
+    return o;
+}
+static inline issuez_op issuez_opt_merge_message(issuez_str v) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_MERGE_MESSAGE;
+    o.str = v;
+    return o;
+}
+static inline issuez_op issuez_opt_required_approvals(int64_t approvals) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_REQUIRED_APPROVALS;
+    o.num = approvals;
+    return o;
+}
+static inline issuez_op issuez_opt_force(bool force) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_FORCE;
+    o.num = force;
+    return o;
+}
+static inline issuez_op issuez_opt_delete_head(bool delete_head) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_DELETE_HEAD;
+    o.num = delete_head;
+    return o;
+}
+static inline issuez_op issuez_opt_dry_run(bool dry_run) {
+    issuez_op o = ISSUEZ_OP_INIT;
+    o.verb = ISSUEZ_OP_SET;
+    o.target = ISSUEZ_OPT_DRY_RUN;
+    o.num = dry_run;
     return o;
 }
 static inline issuez_op issuez_q_deleted(int64_t deleted) {

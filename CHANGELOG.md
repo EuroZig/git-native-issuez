@@ -23,7 +23,10 @@ versions may change the library API; the on-disk format only ever grows (see
   files, hunks and lines, `issuez_range_diff_commits` what became of each
   commit between two revisions. `issuez_patch_review` writes a verdict with
   comments on lines, all or none; `issuez_patch_draft_add`, `_edit` and
-  `_remove` keep comments in a clone until then. In the library:
+  `_remove` keep comments in a clone until then. `issuez_patch_merge`
+  merges as the command does, into the branch here or the remote's, and
+  says what was in its way, `issuez_patch_merge_preview` before anyone
+  tries. In the library:
   `Patches.headTip`, `Drafts.submit` takes comments that are no drafts, and
   `view.Field` has a patch's fields.
 - `git issue mcp` has patches (#74): `list_patches`, `show_patch` and
