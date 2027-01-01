@@ -587,22 +587,6 @@ pub fn readGeneration(gp: *const GitProcess) ?u64 {
     return gp.generation;
 }
 
-/// Deprecated: unused since 0.10.2, `Repo.Listing` keeps `loadAll`'s
-/// issues; kept for 0.10's API, to go in 0.11.
-pub const Memo = struct { generation: u64, key: usize, ptr: *const anyopaque, len: usize };
-
-/// Deprecated, see `Memo`: always null.
-pub fn memoGet(gp: *const GitProcess) ?Memo {
-    _ = gp;
-    return null;
-}
-
-/// Deprecated, see `Memo`: keeps nothing.
-pub fn memoPut(gp: *GitProcess, m: Memo) Error!void {
-    _ = gp;
-    _ = m;
-}
-
 fn readCache(gp: *GitProcess) Error!?*ReadCache {
     if (!gp.cache_reads) return null;
     if (gp.read_cache == null) {

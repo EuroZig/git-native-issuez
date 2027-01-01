@@ -149,6 +149,11 @@ versions may change the library API; the on-disk format only ever grows (see
   `ISSUEZ_PROBLEM_NOT_A_REVISION`, `ISSUEZ_FSCK_REVISION_UNPINNED` and
   `ISSUEZ_FSCK_STRAY_PIN`.
 
+### Removed
+
+- The library: `GitProcess.Memo`, `memoGet` and `memoPut`, deprecated in
+  0.10.2.
+
 ### Fixed
 
 - The terminal UI's sync badge and the buttons beside it were missing at
