@@ -130,7 +130,7 @@ pub const Rewritten = struct {
     map: []const Moved,
 };
 
-const Index = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize);
+pub const Index = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize);
 
 /// The ID a commit had before any purge: its `X-Rewritten-From`, or its own.
 /// Tombstones name comments by it, so a purge recorded after another one
@@ -138,7 +138,7 @@ const Index = std.AutoHashMapUnmanaged([Oid.max_byte_len]u8, usize);
 /// Anyone can write the trailer: one that names a commit still in the
 /// history (the root, another's comment) is ignored, or purging this
 /// commit would purge that one too. A rewrite replaces what it names.
-fn firstId(
+pub fn firstId(
     format: object.ObjectFormat,
     oid: Oid,
     block: trailers.Block,
@@ -165,7 +165,7 @@ fn targetId(
     return if (containsOid(recorded, named)) named else first;
 }
 
-fn indexOf(arena: Allocator, commits: []const issue_model.CommitInput) Allocator.Error!Index {
+pub fn indexOf(arena: Allocator, commits: []const issue_model.CommitInput) Allocator.Error!Index {
     var index: Index = .empty;
     for (commits, 0..) |c, i| try index.put(arena, c.oid.bytes, i);
     return index;

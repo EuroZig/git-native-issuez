@@ -10,9 +10,11 @@ const Allocator = std.mem.Allocator;
 const contract = @import("../backend/contract.zig");
 const object = @import("../backend/object.zig");
 const review_fmt = @import("../format/review.zig");
+const trailers = @import("../format/trailers.zig");
 const issue_model = @import("../model/issue.zig");
 const patch_model = @import("../model/patch.zig");
 const pins_mod = @import("pins.zig");
+const purge = @import("purge.zig");
 const repo_mod = @import("repo.zig");
 
 const Oid = object.Oid;
@@ -256,8 +258,10 @@ pub fn Drafts(comptime B: type) type {
                 else
                     .{ .tip = null, .oids = &.{} };
                 var out: std.ArrayList([]const u8) = .empty;
-                for (now.oids) |oid|
-                    try out.append(arena, (try s.drafts.commit(arena, oid)).message);
+                for (now.oids) |oid| {
+                    const message = (try s.drafts.commit(arena, oid)).message;
+                    try out.append(arena, try s.drafts.answering(arena, current, message));
+                }
                 try out.appendSlice(arena, s.comments);
                 if (s.review) |text| try out.append(arena, text);
                 if (out.items.len == 0) return error.EmptyText;
@@ -270,6 +274,45 @@ pub fn Drafts(comptime B: type) type {
                 };
             }
         };
+
+        /// A draft's message with the ID its `X-Reply-To` has now: a purge
+        /// gives the comments after it, and the one purged, another.
+        fn answering(
+            self: Self,
+            arena: Allocator,
+            current: issue_model.Issue,
+            message: []const u8,
+        ) R.Error![]const u8 {
+            const format = self.repo.backend.objectFormat();
+            const key = "X-Reply-To";
+            const block = try trailers.parse(arena, message, .{});
+            const was = trailers.lastValue(block, key) orelse return message;
+            const to = Oid.parseHex(format, was) catch return message;
+            for (current.comments) |c| if (c.oid.eql(to)) return message;
+            const commits = try self.repo.loadCommits(arena, current.tip);
+            const history = try purge.indexOf(arena, commits);
+            for (commits) |c| {
+                const said = try trailers.parse(arena, c.message, .{});
+                const first = purge.firstId(format, c.oid, said, &history);
+                if (c.oid.eql(first) or !first.eql(try self.firstOf(arena, to))) continue;
+                const line = try std.fmt.allocPrint(arena, "\n{s}: {s}", .{ key, was });
+                const at = std.mem.findLast(u8, message, line) orelse break;
+                return std.fmt.allocPrint(arena, "{s}\n{s}: {f}{s}", .{
+                    message[0..at], key, c.oid, message[at + line.len ..],
+                });
+            }
+            return self.repo.refuse(error.CommentNotFound, key, was, null);
+        }
+
+        /// The ID a comment had before any purge, when it is still here.
+        fn firstOf(self: Self, arena: Allocator, oid: Oid) R.Error!Oid {
+            const c = self.commit(arena, oid) catch |e| switch (e) {
+                error.CorruptIssue => return oid,
+                else => |x| return x,
+            };
+            const block = try trailers.parse(arena, c.message, .{});
+            return purge.firstId(self.repo.backend.objectFormat(), oid, block, &.empty);
+        }
 
         fn patch(self: Self, arena: Allocator, id: []const u8) R.Error!issue_model.Issue {
             const issue = (try self.repo.find(arena, id)) orelse return error.IssueDisappeared;
@@ -455,6 +498,33 @@ test "drafts: kept here, with IDs that last, submitted at once" {
 
     const bug = try repo.create(arena, .{ .title = "Bug" }, .{});
     try testing.expectError(error.NotAPatch, drafts.add(arena, bug.id, .{ .text = "x" }));
+}
+
+test "submit: an answer finds the comment a purge gave another ID" {
+    var fx: T.TestRepo = .{};
+    defer fx.deinit();
+    const arena, _, const repo = try fx.open(78);
+    const head = try T.code(repo, arena, &.{}, "head\n");
+    const p = try repo.create(arena, .{
+        .title = "Fix",
+        .patch = .{ .base = "main", .revision = .{ .head = head, .base = head } },
+    }, .{});
+    const secret = try repo.comment(arena, p.id, .{ .text = "My password" }, .{});
+    const asked = try repo.comment(arena, p.id, .{ .text = "Why?" }, .{});
+    const drafts: Drafts(GitSim) = .init(repo);
+    const text = "Because\n\nX-Reply-To: is no trailer here\n\nof this";
+    for ([_]Oid{ asked.tip, secret.tip }) |to|
+        _ = try drafts.add(arena, p.id, .{ .text = text, .reply_to = to });
+    const purger: purge.Purge(GitSim) = .fromRepo(repo);
+    _ = try purger.comment(arena, p.id, secret.tip, .{}, .{});
+
+    _ = try drafts.submit(arena, p.id, .{ .verdict = .comment }, .{});
+    const issue = (try repo.find(arena, p.id)).?;
+    try testing.expectEqual(@as(usize, 4), issue.comments.len);
+    try testing.expect(!issue.comments[1].oid.eql(asked.tip));
+    try testing.expect(issue.comments[2].reply_to.?.eql(issue.comments[1].oid));
+    try testing.expect(issue.comments[3].reply_to.?.eql(issue.comments[0].oid));
+    try testing.expectEqualStrings(text, try issue.comments[2].currentText(arena));
 }
 
 test "submit: a comment meanwhile is kept, before the review" {

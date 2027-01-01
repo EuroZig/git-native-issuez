@@ -4381,7 +4381,7 @@ pub fn Repo(comptime B: type) type {
 
         /// Internal: the library's own plumbing, not API; it may change.
         /// Records what a write refused, for `diagnostics`, and returns `err`.
-        fn refuse(
+        pub fn refuse(
             self: Self,
             err: anytype,
             key: []const u8,
