@@ -17,8 +17,8 @@ approach before you put in the work.
 - For the completion and man page test: zsh, fish and mandoc. Each check
   is skipped without its tool.
 - For the C API and Go binding (`zig build test-bindings`, part of
-  `zig build ci`): a C compiler and Go 1.26 or newer; git-lfs for the
-  attachment scenarios. For `zig build test-bindings-linux`, the same in a
+  `zig build ci`): a C compiler and Go 1.26 or newer (`mise.toml` has
+  one); git-lfs for the attachment scenarios. For `zig build test-bindings-linux`, the same in a
   Linux container: docker.
 - For the MCP server's end-to-end tests (`zig build e2e`, part of
   `zig build ci`): Node.js 20 or newer and npm. They drive `git-issue mcp`
