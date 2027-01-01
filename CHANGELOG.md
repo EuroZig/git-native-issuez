@@ -8,6 +8,19 @@ versions may change the library API; the on-disk format only ever grows (see
 
 ## [Unreleased]
 
+Patches: propose a branch, review it line by line and merge it, all in git,
+from the command line, the terminal UI, an MCP client, C and Go. They sync
+with the issues; no forge is involved.
+
+Upgrading from 0.10.2:
+
+- Run `git issue init <remote>` again in each clone: it adds the refspec
+  that fetches patches' commits.
+- A host that hands `issuez_push_check` only some of a push's refs has to
+  include `refs/patches/` from now on.
+- Merging patches needs git 2.40; for everything else 2.30 is enough, as
+  before.
+
 ### Added
 
 - The C API has patches (#74): an issue's `kind`, `issuez_issue_patch` and
@@ -48,9 +61,9 @@ versions may change the library API; the on-disk format only ever grows (see
   `patches.openPatchOf`.
 - `git issue patch` (#72): `create` proposes the branch checked out, with a
   single commit's own message unless you give a title; `ls`, `show`,
-  `update` (record new commits as a revision), `checkout`, `reviewers`,
-  `ready`, `draft`, `close` and `reopen`. `<patch>` may be left out on the
-  patch's branch. `diff` prints a revision's change, or only files of it
+  `update` (record new commits as a revision), `checkout` (never moving a
+  branch of yours that isn't the patch's), `reviewers`, `ready`, `draft`,
+  `close` and `reopen`. `<patch>` may be left out on the patch's branch. `diff` prints a revision's change, or only files of it
   or how much changed (`--path`, `--stat`), and with `--range 1..2` what
   changed between two revisions, commit by commit. `comment` comments on
   the patch, on lines of it (`--path src/a.zig --line 12-14`) or answers a
@@ -61,10 +74,10 @@ versions may change the library API; the on-disk format only ever grows (see
   submits them with the verdict; `drafts` lists them. `merge` merges it
   onto the remote's base without your work tree, with a merge commit,
   `--squash`, `--rebase` or `--ff-only`, pushed with the closed patch, all
-  or nothing; it says what is in the way, and `--dry-run` only that. `git
-  issue show` shows a patch the same way: its
-  branches, revision, reviews and whether it can be merged. In the
-  library: `Patches.describe`, `model.patch.statusOf`, `Patch.named`.
+  or nothing, with the objects git-lfs keeps of it; it says what is in
+  the way, and `--dry-run` only that. `git issue show` shows a patch the
+  same way: its branches, revision, reviews and whether it can be merged.
+  In the library: `Patches.describe`, `model.patch.statusOf`, `Patch.named`.
 - Patches, issues that propose a change, in the format and the library
   (docs/format.md §12): `Issue.kind` and `Issue.patch` have the
   revisions, reviews, reviewers and the issues a merge closes, a comment
@@ -141,9 +154,9 @@ versions may change the library API; the on-disk format only ever grows (see
   and `fastForward`, which moves a local branch and the work tree it is
   checked out in only when nothing is lost. Optional
   (`contract.hasBranches`).
-- `.gitissuez` takes `[patches]`: `requiredApprovals` and `defaultBase`
-  (docs/config.md), in the library as `RepoConfig.patches` and
-  `repo_config.patchSettingEdit` (#71).
+- `.gitissuez` takes `[patches]`: `requiredApprovals`, which counts as the
+  branch merged into has it, and `defaultBase` (docs/config.md), in the
+  library as `RepoConfig.patches` and `repo_config.patchSettingEdit` (#71).
 - The library: `issuez.pins`, `MergeReport.revisions` and
   `PushReport.revisions`. The C API: `ISSUEZ_KIND_REVISION`,
   `ISSUEZ_PROBLEM_NOT_A_REVISION`, `ISSUEZ_FSCK_REVISION_UNPINNED` and
