@@ -116,9 +116,9 @@ Upgrading from 0.10.2:
   threads where their lines are now, another revision, or what changed
   since one. There `c` comments on a line, the lines selected or a file,
   `r` answers, `x` resolves; comments stay here until `R` submits them with
-  your verdict. In a patch's view `M` merges it in the background, onto
-  the remote's base and with the strategy you pick, `U` records the
-  branch's new commits, `B` checks it out and `i` asks reviewers.
+  your verdict. `M` merges a patch in the background, from the tab too,
+  onto the remote's base and with the strategy you pick. In its view `U`
+  records the branch's new commits, `B` checks it out and `i` asks reviewers.
   `o` opens the file at its line in flow, in a Flow Control terminal.
   In the tab `n` proposes the branch checked out. `F` has the `[patches]`
   settings.

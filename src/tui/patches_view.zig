@@ -37,6 +37,10 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         if (s.patches.selectedIssue()) |i| s.openDiff(s.snap.issues[i].id, null);
         return .none;
     }
+    if (k.matches('M', .{})) {
+        const i = s.patches.selectedIssue() orelse return .none;
+        return .{ .merge_menu = .of(s.snap.issues[i].id) };
+    }
     return list_view.tableKey(s, &s.patches, k) orelse .none;
 }
 

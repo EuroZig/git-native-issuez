@@ -460,6 +460,12 @@ pub fn App(comptime B: type) type {
                     },
                     .new => |p| modal.newPatch(s, p),
                 },
+                .merge_menu => |id| {
+                    s.openIssue(id.slice());
+                    // The menu says what is in the way.
+                    self.readPatch();
+                    if (st.snap.find(id.slice())) |i| modal.openMerge(s, i);
+                },
                 .create_patch => |p| {
                     const id = st.createPatch(p) catch |e| return self.failed(e);
                     s.closeModal();

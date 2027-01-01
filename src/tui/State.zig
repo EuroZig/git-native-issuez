@@ -81,6 +81,8 @@ pub const Action = union(enum) {
     /// The branch checked out, as a new patch: asks for its title first,
     /// or opens the one it has already.
     propose_patch,
+    /// Shows the patch, and asks how to merge it.
+    merge_menu: Id,
     create_patch: store.NewPatch,
     merge_patch: merge_job.Ask,
     /// The branch's new commits, as the patch's next revision.
@@ -1224,7 +1226,7 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         else
             "↑↓ row  ←→ scroll  z Z zoom  . today  [ ] group  space fold  ⏎ open  D deps  v " ++
                 "grouping  E edit  / filter",
-        .patches => "↑↓ move  ⏎ open  n propose your branch  D diff  x close/reopen  " ++
+        .patches => "↑↓ move  ⏎ open  n propose your branch  D diff  M merge  x close/reopen  " ++
             "/ filter  s sort  b then  f scope  " ++
             "? help  q quit",
         .milestone => if (s.milestone.split)
@@ -1463,7 +1465,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
             q.then_reverse = !q.then_reverse;
             return .none;
         }
-        if (k.matches('M', .{})) {
+        // In the patches tab it is merge, as in a patch.
+        if (!patches and k.matches('M', .{})) {
             modal_mod.openMilestones(s);
             return .none;
         }

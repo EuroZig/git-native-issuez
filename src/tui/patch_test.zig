@@ -675,6 +675,41 @@ test "merged by hand in a repository without a remote: the merge closes it" {
     try testing.expect(h.shows("since it was merged: U brings new ones"));
 }
 
+test "M among the patches merges the selected one, elsewhere it is the milestones" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const cat = issuez.Catalog(GitSim).fromRepo(h.app.store.repo());
+    _ = try cat.create(project.a, .{ .name = "v1.0" }, .{});
+    try h.app.store.reload();
+    try h.press('p', .{});
+    // None selected.
+    try h.press('M', .{});
+    try testing.expect(h.app.state.modal == null);
+    const draft = try project.patch("Half done", "half", changed, .{ .draft = true });
+    const fast = try project.patch("Faster ls", "fast", changed, .{});
+    h.app.state.patches.selected_id = .of(draft);
+    try h.draw();
+    try h.press('M', .{});
+    try testing.expect(h.shows("it is a draft: T makes it ready"));
+    try h.press(K.escape, .{});
+    try testing.expectEqual(ui.View.patches, h.app.state.view);
+    h.app.state.patches.selected_id = .of(fast);
+    try h.draw();
+    try h.press('M', .{});
+    try testing.expectEqualStrings(fast, h.app.state.modal.?.menu.purpose.merge.slice());
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("into main"));
+    try h.press(K.escape, .{});
+
+    try h.press(K.escape, .{});
+    try testing.expectEqual(ui.View.patches, h.app.state.view);
+    try h.press(K.tab, .{});
+    try testing.expectEqual(ui.View.list, h.app.state.view);
+    try h.press('M', .{});
+    try testing.expectEqualStrings("milestones", @tagName(h.app.state.modal.?.menu.purpose));
+}
+
 test "a patch is merged from its view, and what is in the way is said" {
     const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{
         .{ .name = "me", .config = &.{.{ .key = "remote.origin.url", .value = "sim:hub" }} },

@@ -131,8 +131,9 @@ A patch opens like an issue, with its branches, reviews and comments, and
 what is in the way of merging it:
 
 - `D` shows what it changes, `R` reviews it.
-- `M` merges it, after asking how and saying what it closes. It is merged
-  onto the branch as the remote has it, and your work tree stays as it is.
+- `M` merges it, after asking how and saying what it closes; in the tab,
+  the selected one. It is merged onto the branch as the remote has it, and
+  your work tree stays as it is.
 - `U` records the branch's new commits, `B` checks it out, `i` says who
   should review it, and `T` makes a draft ready.
 
