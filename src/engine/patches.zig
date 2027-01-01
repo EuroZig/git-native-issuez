@@ -44,6 +44,23 @@ pub const Proposal = struct {
     }
 };
 
+/// The open patch that proposes that branch for that base already.
+pub fn openPatchOf(
+    issues: []const Issue,
+    done_states: []const []const u8,
+    proposal: Proposal,
+) ?*const Issue {
+    const head = proposal.head orelse return null;
+    for (issues) |*i| {
+        const p = &(i.patch orelse continue);
+        if (i.deleted or i.state.isDone(done_states)) continue;
+        const name = branchName(p.head orelse continue) orelse continue;
+        if (std.mem.eql(u8, name, head) and
+            std.mem.eql(u8, p.base orelse "", proposal.base)) return i;
+    }
+    return null;
+}
+
 /// What a sync did to a patch whose branches moved.
 pub const Followed = struct {
     id: []const u8,

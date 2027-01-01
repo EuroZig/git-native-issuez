@@ -796,12 +796,11 @@ pub fn Store(comptime B: type) type {
             const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
             const base = try patches.defaultBase(a, config);
             const p = try patches.propose(a, base, null);
-            if (p.head) |head| for (self.snap.issues, 0..) |issue, i| {
-                const has = &(issue.patch orelse continue);
-                if (issue.deleted or self.snap.isDone(@intCast(i))) continue;
-                if (std.mem.eql(u8, has.head orelse "", head) and
-                    std.mem.eql(u8, has.base orelse "", base)) return .{ .known = .of(issue.id) };
-            };
+            if (issuez.patches.openPatchOf(
+                self.snap.issues,
+                self.snap.settings.done_states,
+                p,
+            )) |known| return .{ .known = .of(known.id) };
             const says = try patches.describe(a, p.revision);
             return .{ .new = .{
                 .title = if (says) |x| x.title else "",

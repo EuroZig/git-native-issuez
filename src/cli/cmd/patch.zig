@@ -477,14 +477,12 @@ fn Run(comptime B: type) type {
             const base = g.base orelse
                 try p.defaultBase(arena, if (r.ctx.repoConfig()) |c| c.patches else .{});
             const proposal = try p.propose(arena, base, g.head);
-            if (proposal.head) |head| for (try r.from(head)) |i| {
-                if (!std.mem.eql(u8, i.patch.?.base orelse "", base)) continue;
-                return r.say(
-                    "patch {s} proposes '{s}' already; 'git issue patch update' records " ++
-                        "its new commits",
-                    .{ uuid.shortId(i.id), head },
-                );
-            };
+            const all = try r.repo.loadAll(arena);
+            if (issuez.patches.openPatchOf(all, r.repo.doneStates(), proposal)) |i| return r.say(
+                "patch {s} proposes '{s}' already; 'git issue patch update' records " ++
+                    "its new commits",
+                .{ uuid.shortId(i.id), proposal.head.? },
+            );
             var title = g.title orelse words;
             var body = try g.text(arena);
             if (title.len == 0) {
