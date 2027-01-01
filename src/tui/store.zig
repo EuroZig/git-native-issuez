@@ -121,6 +121,14 @@ pub const RemoteState = struct {
     }
 };
 
+/// What a patch is made of, besides the branch checked out.
+pub const NewPatch = struct {
+    title: []const u8,
+    /// Its commit's text below the subject.
+    body: []const u8,
+    base: []const u8,
+};
+
 /// What the create form asks for. References are full IDs.
 pub const CreateInput = struct {
     title: []const u8,
@@ -750,6 +758,47 @@ pub fn Store(comptime B: type) type {
             }, .{});
             self.reloadAfterWrite();
             return n;
+        }
+
+        pub const Proposed = union(enum) {
+            /// The open patch of this branch into that base.
+            known: Id,
+            new: struct { title: []const u8, body: []const u8, base: []const u8, head: []const u8 },
+        };
+
+        /// What proposing the branch checked out would make. In the scratch
+        /// arena.
+        pub fn proposed(self: *Self, config: issuez.repo_config.Patches) !Proposed {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const base = try patches.defaultBase(a, config);
+            const p = try patches.propose(a, base, null);
+            if (p.head) |head| for (self.snap.issues, 0..) |issue, i| {
+                const has = &(issue.patch orelse continue);
+                if (issue.deleted or self.snap.isDone(@intCast(i))) continue;
+                if (std.mem.eql(u8, has.head orelse "", head) and
+                    std.mem.eql(u8, has.base orelse "", base)) return .{ .known = .of(issue.id) };
+            };
+            const says = try patches.describe(a, p.revision);
+            return .{ .new = .{
+                .title = if (says) |x| x.title else "",
+                .body = if (says) |x| x.body else "",
+                .base = base,
+                .head = p.head orelse "these commits",
+            } };
+        }
+
+        pub fn createPatch(self: *Self, new: NewPatch) !Id {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const made = try self.repo().create(a, .{
+                .title = new.title,
+                .body = new.body,
+                .patch = (try patches.propose(a, new.base, null)).spec(),
+            }, .{});
+            const id: Id = .of(made.id);
+            self.reloadAfterWrite();
+            return id;
         }
 
         /// The number of the revision recorded; null without new commits.

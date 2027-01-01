@@ -26,7 +26,7 @@ pub fn draw(s: *AppState, f: ui.Frame, win: ui.Window) Allocator.Error!void {
         .query = s.pt_query,
         .columns = .patches,
         .empty = if (any) "No patches match the filter." else "No patches yet: " ++
-            "git issue patch create proposes the branch you are on.",
+            "n proposes the branch you are on.",
     });
 }
 

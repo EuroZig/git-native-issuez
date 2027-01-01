@@ -424,6 +424,26 @@ pub fn App(comptime B: type) type {
                     s.diff.refresh(null);
                     s.info("dropped", .{});
                 },
+                .propose_patch => switch (st.proposed(s.patch_config) catch |e|
+                    return self.failed(e)) {
+                    .known => |id| {
+                        s.openIssue(id.slice());
+                        s.info("your branch is this patch already: U records its new commits", .{});
+                    },
+                    .new => |p| modal.newPatch(s, .{
+                        .title = p.title,
+                        .body = p.body,
+                        .base = p.base,
+                    }, p.head),
+                },
+                .create_patch => |p| {
+                    const id = st.createPatch(p) catch |e| return self.failed(e);
+                    s.closeModal();
+                    s.openIssue(id.slice());
+                    s.info("created patch #{s}: y shares it, i asks reviewers", .{
+                        shortId(id.slice()),
+                    });
+                },
                 .merge_patch => |*ask| {
                     s.closeModal();
                     self.mergePatch(ask);

@@ -76,6 +76,10 @@ pub const Action = union(enum) {
     draft_comment: struct { to: diff_view.Draft, text: []const u8 },
     drop_draft: struct { id: Id, draft: issuez.engine.Oid },
     review: struct { of: diff_view.Review, text: []const u8 },
+    /// The branch checked out, as a new patch: asks for its title first,
+    /// or opens the one it has already.
+    propose_patch,
+    create_patch: store.NewPatch,
     merge_patch: merge_job.Ask,
     /// The branch's new commits, as the patch's next revision.
     update_patch: Id,
@@ -996,7 +1000,11 @@ fn drawTopBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
     // Right side buttons.
     const buttons = [_]struct { []const u8, ui.Command }{
         .{
-            if (s.view == .milestones) "+ Milestone" else "+ New",
+            switch (s.view) {
+                .milestones => "+ Milestone",
+                .patches => "+ Patch",
+                else => "+ New",
+            },
             if (s.view == .milestones) .new_milestone else .new_issue,
         },
         .{ "⟳", .reload },
@@ -1201,7 +1209,8 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         else
             "↑↓ row  ←→ scroll  z Z zoom  . today  [ ] group  space fold  ⏎ open  D deps  v " ++
                 "grouping  E edit  / filter",
-        .patches => "↑↓ move  ⏎ open  x close/reopen  / filter  s sort  b then  f scope  " ++
+        .patches => "↑↓ move  ⏎ open  n propose your branch  D diff  x close/reopen  " ++
+            "/ filter  s sort  b then  f scope  " ++
             "? help  q quit",
         .milestone => if (s.milestone.split)
             "+ add existing  m move to…  space mark  > < move across  tab pane  p pick pane  [ " ++
@@ -1417,7 +1426,8 @@ fn handleKey(s: *State, k: vaxis.Key) Allocator.Error!Action {
     const patches = s.view == .patches;
     if (s.view == .list or s.view == .board or s.view == .milestone or patches or timeline) {
         const q = s.issueQuery();
-        if (k.matches('n', .{}) and !patches) {
+        if (k.matches('n', .{})) {
+            if (patches) return .propose_patch;
             s.newIssue(null);
             return .none;
         }
@@ -1679,7 +1689,11 @@ fn contextMenu(s: *State, m: vaxis.Mouse, found: ?ui.Hits.Found) Allocator.Error
 
 pub fn command(s: *State, c: ui.Command) Action {
     switch (c) {
-        .new_issue => if (s.view == .milestones) modal_mod.newMilestone(s) else s.newIssue(null),
+        .new_issue => switch (s.view) {
+            .milestones => modal_mod.newMilestone(s),
+            .patches => return .propose_patch,
+            else => s.newIssue(null),
+        },
         .new_milestone => modal_mod.newMilestone(s),
         .reload => return .reload,
         .help => s.openModal(.{ .help = .{} }),

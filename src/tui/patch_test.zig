@@ -626,3 +626,38 @@ test "what a merge takes is a setting of the repository" {
     try h.press(K.escape, .{});
     try testing.expect(h.shows("⊘ not to be merged: it has 0 of 1 approvals"));
 }
+
+test "the branch checked out becomes a patch, once" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const a = project.a;
+    try h.press('p', .{});
+    try testing.expect(h.shows("n proposes the branch you are on"));
+    // Nothing on it that main doesn't have.
+    try h.press('n', .{});
+    try testing.expect(h.app.state.modal == null);
+
+    const message = "Faster ls\n\nIt read everything.\n";
+    const tip = try code(&h.sim, a, &.{project.base}, message, changed);
+    // The simulator's clones are on main: into another one.
+    try setBranch(&h.sim, a, "stable", project.base);
+    h.app.state.patch_config.default_base = "stable";
+    try setBranch(&h.sim, a, "main", tip);
+    try h.click(.{ .command = .new_issue });
+    try testing.expect(h.shows("Propose main into stable"));
+    try testing.expect(h.shows("Faster ls"));
+    try h.typeText("!");
+    try h.press(K.enter, .{});
+    try testing.expectEqual(ui.View.detail, h.app.state.view);
+    try testing.expect(h.shows("Faster ls!"));
+    try testing.expect(h.shows("It read everything."));
+    try testing.expect(h.shows("revision 1 of 1"));
+
+    // Again: shown, not made twice.
+    try h.press(K.escape, .{});
+    try h.press('n', .{});
+    try testing.expectEqual(ui.View.detail, h.app.state.view);
+    try testing.expect(h.shows("your branch is this patch already"));
+    try testing.expectEqual(1, h.snap().issues.len);
+}

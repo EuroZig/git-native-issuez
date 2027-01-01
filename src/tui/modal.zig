@@ -133,6 +133,8 @@ pub const Purpose = union(enum) {
     reply: struct { id: Id, to: issuez.engine.Oid },
     /// What a thread that is on no code can be told.
     thread: struct { id: Id, comment: issuez.engine.Oid },
+    /// The title of a new patch; strings in the modal arena.
+    new_patch: store.NewPatch,
     /// How to merge a patch.
     merge: Id,
     /// Which verdict on this revision.
@@ -154,7 +156,7 @@ pub const Purpose = union(enum) {
             .milestone_block, .milestone_unblock => null,
             .view_name, .view_key, .templates, .template_name => null,
             .import_source, .import, .token, .mirror, .copy, .context, .theme => null,
-            .diff_revision, .draft, .reply, .thread, .merge, .verdict, .review => null,
+            .diff_revision, .draft, .reply, .thread, .new_patch, .merge, .verdict, .review => null,
         };
     }
 };
@@ -735,6 +737,21 @@ pub fn openThread(s: *AppState, issue: *const issuez.engine.Issue, at: u32) void
         .options = options,
         .purpose = .{ .thread = .{ .id = .of(issue.id), .comment = c.oid } },
     } });
+}
+
+/// `new` with its title to be changed, from the branch `head`.
+pub fn newPatch(s: *AppState, new: store.NewPatch, head: []const u8) void {
+    openPrompt(
+        s,
+        s.fmtInput("Propose {s} into {s}", .{ head, new.base }),
+        "its title; the description can come after",
+        new.title,
+        .{ .new_patch = new },
+        true,
+    );
+    // In the dialog's arena, now that it is open.
+    const kept = &s.modal.?.prompt.purpose.new_patch;
+    kept.* = .{ .title = "", .body = dupe(s, new.body), .base = dupe(s, new.base) };
 }
 
 /// How to merge the patch, unless it can't be.
@@ -1662,6 +1679,10 @@ fn promptSubmit(s: *AppState, p: *Prompt) Action {
             return .{ .stage = .{
                 .dates = if (sd.start) .{ .id = sd.id, .start = d } else .{ .id = sd.id, .due = d },
             } };
+        },
+        .new_patch => |new| {
+            if (t.len == 0) return s.failed("a patch needs a title", .{});
+            return .{ .create_patch = .{ .title = t, .body = new.body, .base = new.base } };
         },
         .stage_ms_due => |id| {
             const d: ?Date = if (t.len == 0) null else dateOrFail(s, t) orelse return .none;
