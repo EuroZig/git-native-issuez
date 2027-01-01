@@ -21,6 +21,7 @@ const milestone_view = @import("milestone_view.zig");
 const milestone_filter = @import("issuez").milestone_filter;
 const timeline_view = @import("timeline_view.zig");
 const sync_job = @import("sync_job.zig");
+const merge_job = @import("merge_job.zig");
 const modal_mod = @import("modal.zig");
 const star_mod = @import("star.zig");
 const custom_view = @import("custom_view.zig");
@@ -75,6 +76,10 @@ pub const Action = union(enum) {
     draft_comment: struct { to: diff_view.Draft, text: []const u8 },
     drop_draft: struct { id: Id, draft: issuez.engine.Oid },
     review: struct { of: diff_view.Review, text: []const u8 },
+    merge_patch: merge_job.Ask,
+    /// The branch's new commits, as the patch's next revision.
+    update_patch: Id,
+    checkout_patch: Id,
     /// An answer to a comment, at once.
     reply: struct { id: Id, to: issuez.engine.Oid, text: []const u8 },
     /// The thread `comment` is in, settled or open again.
@@ -1207,7 +1212,8 @@ fn drawStatusBar(s: *State, f: ui.Frame, bar: ui.Window) Allocator.Error!void {
         .detail => if (s.detail.select != null)
             "↑↓ j k extend  g G to the start / end  o other end  y ⏎ copy  esc cancel"
         else if (s.detail.isPatch(s.snap))
-            "↑↓ select  ⏎ edit/open  D diff  R review  e description  c comment  T ready/draft  " ++
+            "↑↓ select  ⏎ edit/open  D diff  R review  M merge  " ++
+                "U update  B check out  c comment  T ready/draft  e description  " ++
                 "x close/reopen  t title  r raw  v select text  esc back  ? help"
         else
             "↑↓ select  ⏎ edit/open  e description  c comment  a sub-issue  " ++

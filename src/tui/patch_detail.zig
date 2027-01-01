@@ -82,7 +82,8 @@ pub fn drawSection(c: *Canvas, i: u32) Allocator.Error!void {
         var l: ui.Line = .{ .f = f, .win = row, .x = 2 };
         try drawVerdict(&l, r.author.name, p, r);
     }
-    for (p.reviewers) |a| if (p.awaitsReviewOf(a.email)) {
+    const open = status == .open or status == .draft;
+    if (open) for (p.reviewers) |a| if (p.awaitsReviewOf(a.email)) {
         const row = c.line() orelse continue;
         var l: ui.Line = .{ .f = f, .win = row, .x = 2 };
         const mine = std.ascii.eqlIgnoreCase(a.email, s.snap.me);

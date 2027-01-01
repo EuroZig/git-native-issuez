@@ -10,6 +10,7 @@ const ui = @import("ui.zig");
 const store_mod = @import("store.zig");
 const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
+const merge_job = @import("merge_job.zig");
 const modal = @import("modal.zig");
 const milestone_view = @import("milestone_view.zig");
 const filter = @import("issuez").filter;
@@ -136,6 +137,12 @@ pub fn App(comptime B: type) type {
                 kind: sync_job.Kind,
                 auto: bool,
                 fetched: bool,
+            ) anyerror!void,
+            /// Merges a patch; the result goes to `patchMerged`.
+            merge: *const fn (
+                context: *anyopaque,
+                remote: ?[]const u8,
+                ask: *const merge_job.Ask,
             ) anyerror!void,
         };
 
@@ -416,6 +423,21 @@ pub fn App(comptime B: type) type {
                     s.patch_info.id = .{};
                     s.diff.refresh(null);
                     s.info("dropped", .{});
+                },
+                .merge_patch => |*ask| {
+                    s.closeModal();
+                    self.mergePatch(ask);
+                },
+                .update_patch => |id| {
+                    const n = st.updatePatch(id.slice()) catch |e| return self.failed(e);
+                    if (n) |number| s.info("revision {d} is recorded", .{number}) else s.info(
+                        "nothing to record: the branch has no other commits",
+                        .{},
+                    );
+                },
+                .checkout_patch => |id| {
+                    const to = st.checkoutPatch(id.slice()) catch |e| return self.failed(e);
+                    s.info("on {s} now", .{to});
                 },
                 .reply => |r| {
                     st.reply(r.id.slice(), r.to, r.text) catch |e| return self.failed(e);
@@ -1056,6 +1078,37 @@ pub fn App(comptime B: type) type {
                 null,
             );
             self.syncDone(summary, s.now_s);
+        }
+
+        /// In the background with a runner, as a sync is, and never beside
+        /// one.
+        fn mergePatch(self: *Self, ask: *const merge_job.Ask) void {
+            const s = &self.state;
+            if (self.refuseWhileSyncing()) return;
+            const remote = self.store.snap.remote.name;
+            if (self.runner) |r| r.merge(r.context, remote, ask) catch |e| {
+                var buf: [400]u8 = undefined;
+                return s.fail("the merge couldn't start: {s}", .{self.store.describe(e, &buf)});
+            };
+            s.sync.running = .patch;
+            s.sync.setRunningRemote(remote orelse "your base branch");
+            s.sync.auto = false;
+            s.sync.phase = null;
+            s.info("merging #{s}…", .{shortId(ask.id.slice())});
+            if (self.runner != null) return;
+            const arena = self.inline_arena.allocator();
+            const done = merge_job.run(B, self.store.backend, arena, remote, ask, null);
+            self.patchMerged(&done);
+        }
+
+        /// The merge is over: what came of it shows, and all reloads.
+        pub fn patchMerged(self: *Self, done: *const merge_job.Result) void {
+            const s = &self.state;
+            s.sync.running = null;
+            s.sync.phase = null;
+            s.patch_info.id = .{};
+            if (done.merged) s.info("{s}", .{done.text()}) else s.fail("{s}", .{done.text()});
+            self.store.reload() catch |e| return self.failWith(e);
         }
 
         fn sendThroughForge(

@@ -45,6 +45,10 @@ pub const Item = union(enum) {
     diff,
     /// Your verdict.
     review,
+    merge,
+    /// Records the branch's new commits.
+    update,
+    checkout,
     /// A draft made ready for review, or one ready a draft.
     ready,
     /// A comment and its answers, by its index in the issue's comments.
@@ -376,11 +380,13 @@ fn drawActions(s: *AppState, f: ui.Frame, bar: ui.Window, i: u32) Allocator.Erro
         .{ .back, "‹ Back" },
         .{ .diff, "± Diff  D" },
         .{ .review, "✓ Review  R" },
-        .{ .title, "✎ Title  t" },
-        .{ .description, "✎ Description  e" },
+        .{ .merge, "⇢ Merge  M" },
         .{ .comment, "✉ Comment  c" },
         .{ .ready, if (p.draft) "◉ Ready  T" else "○ Draft  T" },
         toggle,
+        .{ .update, "↑ Update  U" },
+        .{ .checkout, "⎇ Check out  B" },
+        .{ .description, "✎ Description  e" },
     } else &.{
         .{ .back, "‹ Back" },
         .{ .title, "✎ Title  t" },
@@ -943,23 +949,26 @@ fn sortedChildren(arena: Allocator, snap: *const Snapshot, i: u32) Allocator.Err
     return out.items;
 }
 
-const field_order = std.enums.values(Field);
-/// Without a parent, which a patch can't have.
-const patch_fields = blk: {
-    var out: [field_order.len - 1]Field = undefined;
+const issue_fields = fieldsWithout(.reviewers);
+/// A patch can't have a parent.
+const patch_fields = fieldsWithout(.parent);
+
+fn fieldsWithout(comptime field: Field) [std.enums.values(Field).len - 1]Field {
+    const all = std.enums.values(Field);
+    var out: [all.len - 1]Field = undefined;
     var n: usize = 0;
-    for (field_order) |f| if (f != .parent) {
+    for (all) |f| if (f != field) {
         out[n] = f;
         n += 1;
     };
-    break :blk out;
-};
+    return out;
+}
 
 fn drawFields(c: *Canvas, i: u32) Allocator.Error!void {
     const two = c.win.width >= 90;
     const col_w: u16 = if (two) c.win.width / 2 else c.win.width;
     const patch = c.s.snap.issues[i].patch != null;
-    const order: []const Field = if (patch) &patch_fields else field_order;
+    const order: []const Field = if (patch) &patch_fields else &issue_fields;
     var n: usize = 0;
     while (n < order.len) {
         const per_row: usize = if (two) 2 else 1;
@@ -1025,6 +1034,12 @@ fn drawField(c: *Canvas, cell: ui.Window, i: u32, field: Field, focused: bool) v
                 std.mem.join(f.arena, ", ", emails.items) catch ""
             else
                 issue.field("Assignee") orelse "";
+            _ = fieldValue(v, if (shown.len > 0) shown else null, plain, empty);
+        },
+        .reviewers => {
+            var emails: std.ArrayList([]const u8) = .empty;
+            if (issue.patch) |p| for (p.reviewers) |a| emails.append(f.arena, a.email) catch {};
+            const shown = std.mem.join(f.arena, ", ", emails.items) catch "";
             _ = fieldValue(v, if (shown.len > 0) shown else null, plain, empty);
         },
         .labels => {
@@ -1135,6 +1150,12 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         return activate(s, i, .diff);
     } else if (k.matches('R', .{})) {
         return activate(s, i, .review);
+    } else if (k.matches('M', .{})) {
+        return activate(s, i, .merge);
+    } else if (k.matches('U', .{})) {
+        return activate(s, i, .update);
+    } else if (k.matches('B', .{})) {
+        return activate(s, i, .checkout);
     } else if (k.matches('T', .{})) {
         return activate(s, i, .ready);
     } else if (k.matches('r', .{})) {
@@ -1152,7 +1173,7 @@ pub fn key(s: *AppState, k: vaxis.Key) Allocator.Error!AppState.Action {
         const shortcuts = [_]struct { u21, Field }{
             .{ 's', .state },  .{ 'w', .workflow },  .{ 'p', .priority }, .{ 'u', .assignee },
             .{ 'l', .labels }, .{ 'm', .milestone }, .{ 'P', .parent },   .{ 'b', .blocked_by },
-            .{ 'S', .start },  .{ 'd', .due },       .{ 'E', .estimate },
+            .{ 'S', .start },  .{ 'd', .due },       .{ 'E', .estimate }, .{ 'i', .reviewers },
         };
         for (shortcuts) |sc| if (k.matches(sc[0], .{})) return activate(s, i, .{ .field = sc[1] });
     }
@@ -1340,9 +1361,13 @@ fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
     switch (it) {
         .add_child, .add_existing => if (patch != null)
             return s.noted("a patch has no sub-issues", .{}),
-        .field => |field| if (field == .parent and patch != null)
-            return s.noted("a patch has no parent", .{}),
-        .diff, .review, .ready, .thread => if (patch == null)
+        .field => |field| {
+            if (field == .parent and patch != null)
+                return s.noted("a patch has no parent", .{});
+            if (field == .reviewers and patch == null)
+                return s.noted("only patches (p) have reviewers", .{});
+        },
+        .diff, .review, .merge, .update, .checkout, .ready, .thread => if (patch == null)
             return s.noted("that is for patches (p): this is an issue", .{}),
         else => {},
     }
@@ -1362,6 +1387,9 @@ fn activate(s: *AppState, i: u32, it: Item) AppState.Action {
                 return s.noted("no commits to review yet", .{});
             modal.openReview(s, .of(issue.id), issue, now.head, s.patch_info.drafts);
         },
+        .merge => modal.openMerge(s, i),
+        .update => return .{ .update_patch = .of(s.snap.issues[i].id) },
+        .checkout => return .{ .checkout_patch = .of(s.snap.issues[i].id) },
         // On code: there. Else what can be done with it.
         .thread => |n| {
             const issue = &s.snap.issues[i];

@@ -1377,6 +1377,11 @@ test "ctrl+c asks again when text would be lost" {
     try testing.expect(!try h.app.handle(ctrl_c, h.now_ms));
 }
 
+/// Of the runners that only sync.
+fn noMerge(_: *anyopaque, _: ?[]const u8, _: *const @import("merge_job.zig").Ask) anyerror!void {
+    unreachable;
+}
+
 /// Stands in for flow: notes what it was given, the test answers.
 const FakeEditor = struct {
     name: std.ArrayList(u8) = .empty,
@@ -4196,7 +4201,11 @@ test "sync: a sync that can't start says why; an automatic one only in the badge
         }
     };
     var context: u8 = 0;
-    h.app.runner = .{ .context = &context, .start = Fake.start };
+    h.app.runner = .{
+        .context = &context,
+        .start = Fake.start,
+        .merge = noMerge,
+    };
     try h.press('y', .{});
     try testing.expect(h.app.state.sync.running == null);
     try testing.expect(h.shows("sync with origin couldn't start"));
@@ -4242,7 +4251,11 @@ test "sync: a push the forge says you can't make asks whether to send through it
         }
     };
     var context: u8 = 0;
-    h.app.runner = .{ .context = &context, .start = Fake.start };
+    h.app.runner = .{
+        .context = &context,
+        .start = Fake.start,
+        .merge = noMerge,
+    };
     try h.press('y', .{});
     var refused: sync_job.Summary = .{ .kind = .sync };
     refused.setRemote("origin");
@@ -4291,7 +4304,11 @@ test "sync: what wants a token asks for it, then runs again; as you, once a sess
     };
     Fake.calls = 0;
     var context: u8 = 0;
-    h.app.runner = .{ .context = &context, .start = Fake.start };
+    h.app.runner = .{
+        .context = &context,
+        .start = Fake.start,
+        .merge = noMerge,
+    };
     var sign_in: FakeSignIn = .{ .h = h };
     sign_in.install();
 

@@ -509,3 +509,93 @@ test "a thread is settled and opened again, in the diff and the patch" {
     try save(h);
     try testing.expect(h.shows("approved #"));
 }
+
+test "a patch is merged from its view, and what is in the way is said" {
+    const h = try Harness.createWorld(.{ .seed = 7, .clones = &.{
+        .{ .name = "me", .config = &.{.{ .key = "remote.origin.url", .value = "sim:hub" }} },
+        .{ .name = "hub" },
+    } });
+    defer h.destroy();
+    const project = try Project.init(h);
+    const a = project.a;
+    const pushed = try h.sim.pushLeased(a, "origin", &.{.{
+        .src = try project.base.hexAlloc(a),
+        .dst = "refs/heads/main",
+        .expect = null,
+    }});
+    try testing.expect(!pushed.rejected());
+    const bug = try h.app.store.create(.{ .title = "ls is slow" });
+    const id = try project.patch("Faster ls", "fast", changed, .{ .draft = true });
+    _ = try h.app.store.repo().update(a, id, .{ .edit = .{
+        .patch = .{ .add_closes = &.{bug.slice()} },
+    } }, .{});
+    try h.app.store.reload();
+    h.app.state.patch_config.required_approvals = 1;
+    h.app.state.openIssue(id);
+    try h.draw();
+    try h.press('M', .{});
+    try testing.expect(h.shows("it is a draft: T makes it ready"));
+    try h.press('T', .{});
+
+    // Too few approvals: only when told twice.
+    try h.press('M', .{});
+    try testing.expect(h.shows("into main"));
+    try h.press(K.down, .{});
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("squashed into one commit"));
+    try testing.expect(h.shows("In the way: it has 0 of 1 approvals"));
+    try testing.expect(h.shows("Closes #"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.app.state.modal == null);
+    try testing.expect(!h.snap().isDone(h.snap().find(id).?));
+
+    try h.press('M', .{});
+    try h.press(K.down, .{});
+    try h.press(K.enter, .{});
+    try h.press(K.right, .{});
+    try h.press(K.right, .{});
+    try testing.expect(h.shows("Merge anyway, delete fast"));
+    try h.press(K.enter, .{});
+    try testing.expect(h.shows("closed 1 issue"));
+    try testing.expect(h.shows("deleted fast"));
+    try testing.expect(h.shows("✓ merged into main: revision 1"));
+    try testing.expect(h.snap().isDone(h.snap().find(bug.slice()).?));
+    try testing.expect(h.app.state.sync.running == null);
+    try h.press('M', .{});
+    try testing.expect(h.shows("it is merged already"));
+}
+
+test "a patch gets its branch's new commits and its reviewers" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{
+        .reviewers = &.{"bob@example.invalid"},
+    });
+    h.app.state.openIssue(id);
+    try h.draw();
+    try h.press('U', .{});
+    try testing.expect(h.shows("nothing to record"));
+    const now = h.snap().issues[h.snap().find(id).?].patch.?.latest().?;
+    const more = try code(&h.sim, project.a, &.{now.head}, "More\n", changed);
+    try setBranch(&h.sim, project.a, "fast", more);
+    try h.press('U', .{});
+    try testing.expect(h.shows("revision 2 is recorded"));
+    try testing.expect(h.shows("revision 2 of 2"));
+
+    try h.press('i', .{});
+    try testing.expect(h.shows("bob@example.invalid"));
+    try h.press('u', .{ .ctrl = true });
+    try h.typeText("cy@example.invalid");
+    try h.press(K.enter, .{});
+    const p = h.snap().issues[h.snap().find(id).?].patch.?;
+    try testing.expect(p.awaitsReviewOf("cy@example.invalid"));
+    try testing.expectEqual(1, p.reviewers.len);
+    // Not of an issue, which has no such field either.
+    const issue = try h.app.store.create(.{ .title = "An issue" });
+    h.app.state.openIssue(issue.slice());
+    try h.draw();
+    try testing.expect(!h.shows("Reviewers"));
+    try h.press('i', .{});
+    try testing.expect(h.shows("only patches (p) have reviewers"));
+}

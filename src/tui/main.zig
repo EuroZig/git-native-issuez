@@ -11,6 +11,7 @@ const RepoWatcher = @import("RepoWatcher");
 const app_mod = @import("app.zig");
 const State = @import("State.zig");
 const sync_job = @import("sync_job.zig");
+const merge_job = @import("merge_job.zig");
 const star = @import("star.zig");
 const user_state = @import("user_state.zig");
 const custom_view = @import("custom_view.zig");
@@ -190,6 +191,8 @@ const Event = union(enum) {
     sync_phase,
     /// The sync job is done: `SyncWorker.summary`.
     sync_done,
+    /// The patch's merge is over: `SyncWorker.merged`.
+    patch_merged,
     /// Every few seconds, for automatic syncs.
     tick,
     /// Whether to ask for a star: `StarWorker.checked`.
@@ -239,6 +242,10 @@ const SyncWorker = struct {
     phase: std.atomic.Value(u8) = .init(0),
     /// Written by the task before it posts `sync_done`.
     summary: sync_job.Summary = .{},
+    /// To be merged, in place of a sync.
+    merge_ask: merge_job.Ask = undefined,
+    /// Written by the task before it posts `patch_merged`.
+    merged: merge_job.Result = .{},
     /// The task's git, while it runs: what sending reads.
     job_git: ?*GitProcess = null,
 
@@ -259,6 +266,46 @@ const SyncWorker = struct {
         w.fetched = fetched;
         w.readSshConfig();
         w.task = try w.io.concurrent(work, .{w});
+    }
+
+    /// Without a remote, into the branch here. error.SyncRunning too.
+    fn startMerge(
+        context: *anyopaque,
+        remote: ?[]const u8,
+        ask: *const merge_job.Ask,
+    ) anyerror!void {
+        const w: *SyncWorker = @ptrCast(@alignCast(context));
+        if (w.task != null) return error.SyncRunning;
+        const name = remote orelse "";
+        w.remote_len = @min(name.len, w.remote_buf.len);
+        @memcpy(w.remote_buf[0..w.remote_len], name[0..w.remote_len]);
+        w.merge_ask = ask.*;
+        w.readSshConfig();
+        w.task = try w.io.concurrent(workMerge, .{w});
+    }
+
+    fn workMerge(w: *SyncWorker) void {
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        w.merged = w.mergeJob(arena_state.allocator());
+        w.post(.patch_merged);
+    }
+
+    fn mergeJob(w: *SyncWorker, a: std.mem.Allocator) merge_job.Result {
+        const git_or_error = if (w.environment(a)) |env| w.openGit(&env) else |e| e;
+        var git = git_or_error catch |e| {
+            var out: merge_job.Result = .{};
+            out.say("not merged: {f}", .{
+                issuez.errors.Description{ .err = e, .limits = .{} },
+            });
+            return out;
+        };
+        defer git.close();
+        const remote = if (w.remote_len > 0) w.remote_buf[0..w.remote_len] else null;
+        return merge_job.run(GitProcess, &git, a, remote, &w.merge_ask, .{
+            .context = w,
+            .phase = onPhase,
+        });
     }
 
     fn readSshConfig(w: *SyncWorker) void {
@@ -485,6 +532,13 @@ const SyncWorker = struct {
         if (w.task) |*t| t.await(w.io);
         w.task = null;
         return w.summary;
+    }
+
+    /// After `patch_merged`.
+    fn finishMerge(w: *SyncWorker) *const merge_job.Result {
+        if (w.task) |*t| t.await(w.io);
+        w.task = null;
+        return &w.merged;
     }
 
     /// Quitting: a sync still running is cancelled, and over before what
@@ -1482,7 +1536,11 @@ fn run(
         .loop = &loop,
         .config = app.store.backend,
     };
-    app.runner = .{ .context = &worker, .start = SyncWorker.start };
+    app.runner = .{
+        .context = &worker,
+        .start = SyncWorker.start,
+        .merge = SyncWorker.startMerge,
+    };
     // Before the loop stops: the task posts to it.
     defer {
         app.runner = null;
@@ -1661,6 +1719,10 @@ fn run(
             },
             .sync_done => blk: {
                 app.syncDone(worker.finish(), nowS(io));
+                break :blk null;
+            },
+            .patch_merged => blk: {
+                app.patchMerged(worker.finishMerge());
                 break :blk null;
             },
             .tick => blk: {

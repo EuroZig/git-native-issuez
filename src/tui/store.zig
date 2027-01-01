@@ -752,6 +752,27 @@ pub fn Store(comptime B: type) type {
             return n;
         }
 
+        /// The number of the revision recorded; null without new commits.
+        pub fn updatePatch(self: *Self, id: []const u8) !?u32 {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            if (!(try patches.update(a, id, .{}, .{})).wrote) return null;
+            self.reloadAfterWrite();
+            const p = self.snap.issues[self.snap.find(id) orelse return null].patch orelse
+                return null;
+            return p.numberOf((p.latest() orelse return null).head);
+        }
+
+        /// Where the work tree is now, for the status line.
+        pub fn checkoutPatch(self: *Self, id: []const u8) ![]const u8 {
+            const a = self.begin();
+            const patches = issuez.Patches(B).init(self.repo(), self.patchRemote());
+            const at = try patches.checkout(a, id, null, false);
+            if (at.branch) |b| return b;
+            const hex = at.commit.hex();
+            return a.dupe(u8, hex.short());
+        }
+
         pub fn reply(self: *Self, id: []const u8, to: Oid, text: []const u8) !void {
             _ = try self.update(id, .{ .edit = .{
                 .comment = text,
