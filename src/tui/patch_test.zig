@@ -391,6 +391,65 @@ test "a revision is its commit's author's, whoever recorded it" {
     try testing.expect(std.mem.find(u8, options[1].label, " by ") != null);
 }
 
+test "the diff: the cursor stays on a draft submitted, and where one was dropped" {
+    const h = try Harness.create();
+    defer h.destroy();
+    const project = try Project.init(h);
+    const id = try project.patch("Faster ls", "fast", changed, .{});
+    h.app.state.openDiff(id, null);
+    try h.draw();
+    const d = &h.app.state.diff;
+    // The last line, and one above it.
+    for ([_][]const u8{ "Why six?", "Why shout?" }, [_]usize{ 0, 3 }) |text, above| {
+        try h.press('G', .{});
+        for (0..20) |_| {
+            if (d.current().? == .line) break;
+            try h.press('k', .{});
+        }
+        for (0..above) |_| try h.press('k', .{});
+        try h.press('c', .{});
+        try h.typeText(text);
+        try save(h);
+        try testing.expect(d.current().? == .comment);
+    }
+    const before = d.data.?.issue.comments[d.current().?.comment.comment];
+
+    try h.press('R', .{});
+    h.app.state.modal.?.menu.selected = 2;
+    try h.press(K.enter, .{});
+    try save(h);
+    const after = d.data.?.issue.comments[d.current().?.comment.comment];
+    try testing.expect(!before.oid.eql(after.oid));
+    try testing.expectEqualStrings("Why shout?", after.head);
+
+    // An answer dropped: back on what it answered.
+    try h.press('r', .{});
+    try h.typeText("Hm.");
+    try save(h);
+    try testing.expectEqualStrings(
+        "Hm.",
+        d.data.?.issue.comments[d.current().?.comment.comment].head,
+    );
+    try h.press('d', .{});
+    try h.press(K.right, .{});
+    try h.press(K.enter, .{});
+    const left = d.data.?.issue.comments[d.current().?.comment.comment];
+    try testing.expect(left.oid.eql(after.oid));
+
+    // A thread dropped: on its line.
+    try h.press('k', .{});
+    const line = d.current().?.line;
+    try h.press('c', .{});
+    try h.typeText("Never mind.");
+    try save(h);
+    try testing.expect(d.current().? == .comment);
+    try h.press('d', .{});
+    try h.press(K.right, .{});
+    try h.press(K.enter, .{});
+    // Above it is the other thread of that line.
+    try testing.expectEqual(line, d.current().?.line);
+}
+
 /// The comments of a patch and the drafts still kept here.
 fn counts(h: *Harness, a: Allocator, id: []const u8) ![2]usize {
     const issue = h.snap().issues[h.snap().find(id).?];

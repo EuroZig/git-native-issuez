@@ -137,9 +137,43 @@ const Place = union(enum) {
     top,
     file: []const u8,
     line: struct { path: []const u8, text: []const u8, old: u32, new: u32 },
-    comment: Oid,
+    /// `key` is its `commentKey`: a draft is another commit once it is
+    /// submitted.
+    comment: struct { oid: Oid, key: ?u64 = null },
     pair: u32,
+
+    fn dupe(p: Place, a: Allocator) Place {
+        return switch (p) {
+            .file => |path| .{ .file = a.dupe(u8, path) catch "" },
+            .line => |l| .{ .line = .{
+                .path = a.dupe(u8, l.path) catch "",
+                .text = a.dupe(u8, l.text) catch "",
+                .old = l.old,
+                .new = l.new,
+            } },
+            .top, .comment, .pair => p,
+        };
+    }
 };
+
+/// What a comment says, and about what.
+fn commentKey(cm: issuez.model.issue.Comment) u64 {
+    var h: std.hash.Wyhash = .init(0);
+    h.update(cm.head);
+    for (cm.body) |l| {
+        h.update("\n");
+        h.update(l);
+    }
+    h.update(&.{0});
+    if (cm.reply_to) |to| h.update(to.slice());
+    if (cm.anchor) |at| {
+        h.update(at.revision.slice());
+        h.update(at.path);
+        h.update(@tagName(at.side));
+        if (at.lines) |l| h.update(std.mem.asBytes(&[2]u32{ l.first, l.last }));
+    }
+    return h.final();
+}
 
 /// A row of the file list: a directory's name, or a file under it.
 const TreeRow = union(enum) { dir: []const u8, file: struct { index: u32, name: []const u8 } };
@@ -173,6 +207,8 @@ pub const State = struct {
     cursor: u32 = 0,
     /// Where it goes when there are new rows.
     place: Place = .top,
+    /// And when that is gone: what a comment is under.
+    above: Place = .top,
     /// The other end of selected lines.
     anchor: ?u32 = null,
     scroll: u32 = 0,
@@ -202,7 +238,8 @@ pub const State = struct {
         d.shift = 0;
         d.cursor = 0;
         d.anchor = null;
-        d.place = if (comment) |c| .{ .comment = c } else .top;
+        d.place = if (comment) |c| .{ .comment = .{ .oid = c } } else .top;
+        d.above = .top;
         // The place is found when the rows are laid out.
         d.dropRows();
         d.follow = true;
@@ -230,20 +267,12 @@ pub const State = struct {
     /// `data` is in `arena`, which is the state's from now on.
     pub fn adopt(d: *State, arena: std.heap.ArenaAllocator, data: Data, tip: Oid) void {
         d.keepPlace();
-        if (d.next) |c| d.place = .{ .comment = c };
+        if (d.next) |c| d.place = .{ .comment = .{ .oid = c } };
         d.next = null;
         var next = arena;
-        // It may name a path in the old one.
-        d.place = switch (d.place) {
-            .file => |p| .{ .file = next.allocator().dupe(u8, p) catch "" },
-            .line => |l| .{ .line = .{
-                .path = next.allocator().dupe(u8, l.path) catch "",
-                .text = next.allocator().dupe(u8, l.text) catch "",
-                .old = l.old,
-                .new = l.new,
-            } },
-            else => |x| x,
-        };
+        // They may name a path in the old one.
+        d.place = d.place.dupe(next.allocator());
+        d.above = d.above.dupe(next.allocator());
         d.dropRows();
         if (d.arena) |*a| a.deinit();
         d.arena = next;
@@ -258,6 +287,7 @@ pub const State = struct {
         d.arena = null;
         d.data = null;
         d.place = .top;
+        d.above = .top;
         d.problem_len = @intCast(@min(why.len, d.problem_buf.len));
         @memcpy(d.problem_buf[0..d.problem_len], why[0..d.problem_len]);
         d.settled(tip);
@@ -287,12 +317,37 @@ pub const State = struct {
     /// Remembers where the cursor is, for the next rows.
     fn keepPlace(d: *State) void {
         const data = &(d.data orelse return);
-        d.place = switch (d.current() orelse return) {
+        const now = d.current() orelse return;
+        d.place = placeOf(data, now);
+        d.above = .top;
+        if (now != .comment) return;
+        // An answer is under the comment that starts its thread, and that
+        // one under a line or a file.
+        var n = d.cursor;
+        while (n > 0) {
+            n -= 1;
+            const r = d.list()[n];
+            const over = switch (r) {
+                .line, .file => true,
+                .comment => |c| !now.comment.root and c.root,
+                else => false,
+            };
+            if (!over) continue;
+            d.above = placeOf(data, r);
+            return;
+        }
+    }
+
+    fn placeOf(data: *const Data, r: Row) Place {
+        return switch (r) {
             .gap, .note, .text, .whole, .elsewhere => .top,
             .file => |f| .{ .file = data.diff.files[f].path() },
             .hunk => |h| lineAt(data, h.file, h.hunk, 0),
             .line => |l| lineAt(data, l.file, l.hunk, l.line),
-            .comment => |c| .{ .comment = data.issue.comments[c.comment].oid },
+            .comment => |c| blk: {
+                const cm = data.issue.comments[c.comment];
+                break :blk .{ .comment = .{ .oid = cm.oid, .key = commentKey(cm) } };
+            },
             .pair => |p| .{ .pair = p },
             .pair_line => |p| .{ .pair = p.pair },
         };
@@ -306,12 +361,17 @@ pub const State = struct {
 
     /// The row the kept place is now, or the nearest before it.
     fn findPlace(d: *const State, data: *const Data) u32 {
+        return d.find(data, d.place) orelse d.find(data, d.above) orelse
+            d.stop(0, 1) orelse 0;
+    }
+
+    fn find(d: *const State, data: *const Data, place: Place) ?u32 {
         const rows = d.list();
-        var near: u32 = 0;
+        var near: ?u32 = null;
         var best: struct { same: bool, off: u32 } = .{ .same = false, .off = std.math.maxInt(u32) };
         for (rows, 0..) |r, n| {
             const at: u32 = @intCast(n);
-            switch (d.place) {
+            switch (place) {
                 .top => break,
                 .file => |p| if (r == .file and
                     std.mem.eql(u8, data.diff.files[r.file].path(), p)) return at,
@@ -339,14 +399,17 @@ pub const State = struct {
                     best = .{ .same = same, .off = off };
                     near = at;
                 },
-                .comment => |c| if (r == .comment and
-                    data.issue.comments[r.comment.comment].oid.eql(c)) return at,
+                .comment => |c| if (r == .comment) {
+                    const cm = data.issue.comments[r.comment.comment];
+                    if (cm.oid.eql(c.oid)) return at;
+                    // The newest that says the same.
+                    if (c.key) |k| if (commentKey(cm) == k) {
+                        near = at;
+                    };
+                },
                 .pair => |p| if (r == .pair and r.pair == p) return at,
             }
         }
-        if (d.place == .top or near == 0) for (rows, 0..) |r, n| {
-            if (r.stops()) return @intCast(n);
-        };
         return near;
     }
 
@@ -568,7 +631,7 @@ fn isShown(f: *const diff_mod.File, side: review_fmt.Side, line: u32) bool {
 
 /// Unfolds what the comment to go to is in.
 fn reveal(gpa: Allocator, d: *State, data: *const Data) Allocator.Error!void {
-    const wanted = if (d.place == .comment) d.place.comment else return;
+    const wanted = if (d.place == .comment) d.place.comment.oid else return;
     for (data.threads) |t| {
         const all = data.issue.comments;
         const inner = for (t.thread.replies) |r| {
@@ -1246,7 +1309,7 @@ fn activate(s: *AppState) Allocator.Error!AppState.Action {
             const root = data.issue.comments[data.threads[c.thread].thread.root].oid;
             try d.toggle(s.gpa, foldKey(.thread, root.slice()));
             // An answer is folded away.
-            d.place = .{ .comment = root };
+            d.place = .{ .comment = .{ .oid = root } };
         },
         .line => return addComment(s),
         else => {},
