@@ -3,7 +3,7 @@ url github:EuroZig/git-native-issuez
 host github.com
 account github-actions[bot] 41898282
 trusted JanBeelte 114063253
-cursor 1798740864
+cursor 1798763725
 lastrun 1798742732
 listed 1798742732
 full 1798740668
@@ -475,9 +475,9 @@ issue 3bd52db4-d53e-41ce-a88b-bf3f78122cc4 66 6983999647
  seen 1797247235 0
 issue 74458aed-5cd9-4a46-8686-362f6d83d39e 67 6987190439
  title b47dc645b7d522ddb8c37a041b7ece8d
- body 4bfc0e7a4d226968205e1dfb38acffba
+ body cdd0a8c3cd326d11de4daf0e2cd2745c
  state open
- labels ai design patches status:ready
+ labels ai design patches status:in-progress
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -485,9 +485,9 @@ issue 74458aed-5cd9-4a46-8686-362f6d83d39e 67 6987190439
  seen 1797198407 0
 issue 8125d354-aa95-47c8-bc2f-e64cc2097d2d 68 6987190555
  title 727152a6200d7fde0717842b1fc8ebaf
- body 81a989910c659be1e7af5ef4eb18ca3a
- state open
- labels ai format patches status:backlog
+ body 65ba8d883191b71f1cf6b93daf37a263
+ state closed completed
+ labels ai format patches status:in-progress
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -495,8 +495,8 @@ issue 8125d354-aa95-47c8-bc2f-e64cc2097d2d 68 6987190555
  seen 1797234866 0
 issue 8f4aea61-7af4-47b1-af8e-ccb5ae1256ac 69 6987190726
  title 2d4ed8946a130fbd42357728cf954b67
- body cc2acd18c6fa6ef2c42601596e15a771
- state open
+ body 21cf2d1dd58b3400063ad8faf118a931
+ state closed completed
  labels ai patches status:backlog sync
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
@@ -506,8 +506,8 @@ issue 8f4aea61-7af4-47b1-af8e-ccb5ae1256ac 69 6987190726
 issue a4a69896-3499-4973-a06c-8caf8fd650f5 70 6987190937
  title 4cf1e875dd04994881504d8c155a2a78
  body 8b33263889f2b3a54ed99b3af3c5043e
- state open
- labels ai patches status:backlog
+ state closed completed
+ labels ai patches status:in-progress
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -515,9 +515,9 @@ issue a4a69896-3499-4973-a06c-8caf8fd650f5 70 6987190937
  seen 1797234869 0
 issue 1928a368-0db5-48b6-abb8-e64ed408cf1f 71 6987191101
  title b8d11827e518a372325030fb364807ef
- body 5735f2eaf7ac0025d3a65dfb55947ca7
- state open
- labels ai patches status:backlog
+ body c782cbf23f4b7b56c178dc3e5ecee982
+ state closed completed
+ labels ai patches status:in-progress
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -526,8 +526,8 @@ issue 1928a368-0db5-48b6-abb8-e64ed408cf1f 71 6987191101
 issue 17657b0a-6ac7-4828-a9c9-f44c09ee5b58 72 6987191225
  title 2d1bed05261c3a235fb8773e68ace3bf
  body 32db784ef2afcc53b7d69a7dde7b2c11
- state open
- labels ai cli patches status:backlog
+ state closed completed
+ labels ai cli patches status:in-progress
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -536,8 +536,8 @@ issue 17657b0a-6ac7-4828-a9c9-f44c09ee5b58 72 6987191225
 issue aecc2ae2-c4c0-4290-8a8d-b30ab5b07477 73 6987191338
  title 9b8d3c0b9b24a0d9d9652572e7234735
  body 9a63975cfac3436b3571a9dd8cd9753d
- state open
- labels ai patches status:backlog tui
+ state closed completed
+ labels ai patches status:in-progress tui
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -547,7 +547,7 @@ issue f5d58f1f-6381-4360-abb6-3d2b6e69a43a 74 6987191514
  title 01df8617b224a49c9b2358447c76daea
  body 3eee77ec56516faeaacf909cb39de487
  state open
- labels ai mcp patches status:backlog
+ labels ai mcp patches status:in-progress
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
  rtotal 0
@@ -1048,7 +1048,7 @@ issue 8097916b-3063-4491-bee2-ccc8537e09fb 119 7411432116
 issue 82e50fae-b89d-4478-8870-2eb245fde395 121 7414327238
  title e7ed0856dea97b257b5add5aacd896cf
  body 51da6bb8853a74c04bc6073f5d541af5
- state open
+ state closed completed
  labels mirror priority:low review
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
@@ -1058,7 +1058,7 @@ issue 82e50fae-b89d-4478-8870-2eb245fde395 121 7414327238
 issue ee2bbaac-bd2b-4017-89ae-46ebdcc962b1 122 7414327467
  title aff6f45931ec53cce1ec1bbd04831026
  body 9c1fc3e50ed1e9e2ffb780bd4bc9746a
- state open
+ state closed completed
  labels priority:low review sync
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
@@ -1068,7 +1068,7 @@ issue ee2bbaac-bd2b-4017-89ae-46ebdcc962b1 122 7414327467
 issue 087faffd-c54d-4af8-8610-95e3f9fd86e0 123 7415873738
  title 6bf194e4b84c744e717174c1c33e2a40
  body db19d35a49a1b20ed990187d73df7eca
- state open
+ state closed completed
  labels mirror priority:medium review
  assignees
  header e3b0c44298fc1c149afbf4c8996fb924
