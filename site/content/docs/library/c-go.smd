@@ -27,6 +27,12 @@ filter of yours, as the terminal UI does. `issuez_complete_filter` and
 `issuez_complete_milestone_filter` complete a filter's term at the cursor
 as its filter does, and `issuez_fuzzy_match` matches one string.
 
+A patch is an issue with a base branch: `issuez_issue_create` with
+`issuez_set_base` proposes one, `issuez_patch_threads` and
+`issuez_diff_commits` are what its page shows, `issuez_patch_review` and
+`issuez_patch_merge` review and merge it
+([docs/embedding.md](https://github.com/EuroZig/git-native-issuez/blob/main/docs/embedding.md#patches)).
+
 >[]($block.attrs('warning'))
 >Before 1.0, the header and the library must have the same minor version.
 
@@ -39,5 +45,7 @@ $ go get github.com/EuroZig/git-native-issuez-go/issuez
 The module comes with the release's libraries. `Repo.Config` reads
 `.gitissuez`, and `AddMirror`, `SetView` and the others edit it;
 `ViewIssues` and `ViewMilestones` run a view; `CompleteFilter`,
-`CompleteMilestoneFilter` and `FuzzyMatch` complete a filter. See
+`CompleteMilestoneFilter` and `FuzzyMatch` complete a filter. For patches
+there are `Edit.SetBase`, `Issue.Patch`, `PatchThreads`, `DiffCommits`,
+`Review` and `MergePatch`. See
 [bindings/go](https://github.com/EuroZig/git-native-issuez/blob/main/bindings/go/README.md).
